@@ -36,7 +36,7 @@ jobs:
         run: |
           set -o pipefail
           if ! bash tools/run_tests.sh 2>&1 | tee /tmp/host-tests.log; then
-            TAIL=$(tail -n 30 /tmp/host-tests.log | tr '\n' ' ' | cut -c1-1800 || true)
+            TAIL=$(tail -n 10 /tmp/host-tests.log | tr '\n' ' ' | cut -c1-1800 || true)
             echo "::error title=Host Tests Failed::${TAIL}"
             exit 1
           fi

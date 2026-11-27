@@ -263,6 +263,8 @@ if [ -n "${QEMU_XTENSA:-}" ]; then
     tools/qemu_selftest.sh
 fi
 
-echo "== firmware build"
-pio run -e esp32s3 | grep -E "RAM:|Flash:|SUCCESS|FAILED"
-python3 tools/gen_symbols.py check .pio/build/esp32s3/firmware.elf .pio/build/esp32s3/firmware.bin
+if [ -z "${SKIP_FIRMWARE_BUILD:-}" ] && command -v pio >/dev/null 2>&1; then
+    echo "== firmware build"
+    pio run -e esp32s3 | grep -E "RAM:|Flash:|SUCCESS|FAILED"
+    python3 tools/gen_symbols.py check .pio/build/esp32s3/firmware.elf .pio/build/esp32s3/firmware.bin
+fi

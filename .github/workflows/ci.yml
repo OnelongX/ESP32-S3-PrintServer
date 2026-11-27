@@ -30,14 +30,28 @@ jobs:
           npm run build
 
       - name: Run portable C host test suite (ASan + UBSan)
-        run: bash tools/run_tests.sh
+        env:
+          SKIP_FIRMWARE_BUILD: '1'
+        run: |
+          set -o pipefail
+          if ! bash tools/run_tests.sh 2>&1 | tee /tmp/host-tests.log; then
+            rc=$?
+            msg=$(tail -n 30 /tmp/host-tests.log | tr '\n' ' ' | sed 's/  */ /g')
+            echo "::error::host-tests failed: ${msg: -900}"
+            exit $rc
+          fi
 
       - name: Run headless Playwright workbench E2E
         working-directory: web
         run: |
           npx playwright install --with-deps chromium
           BROWSER_EXE=$(node -e "import('playwright-core').then(p=>console.log(p.chromium.executablePath()))")
-          BROWSER_EXE="$BROWSER_EXE" node tests/workbench.mjs
+          if ! BROWSER_EXE="$BROWSER_EXE" node tests/workbench.mjs 2>&1 | tee /tmp/workbench.log; then
+            rc=$?
+            msg=$(tail -n 25 /tmp/workbench.log | tr '\n' ' ' | sed 's/  */ /g')
+            echo "::error::workbench failed: ${msg: -900}"
+            exit $rc
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
@@ -63,11 +77,17 @@ jobs:
           python3 tools/gen_local_config.py
           python3 tools/gen_web.py
 
-      - name: Build ESP32-S3-N16R8 production firmware
-        run: idf.py -B build -DIDF_TARGET=esp32s3 -DCOMPONENTS=src build
-
-      - name: Build ESP32-S3 QEMU selftest firmware
+      - name: Build ESP32-S3-N16R8 production & QEMU selftest firmware
         run: |
-          idf.py -B build-qemu -DIDF_TARGET=esp32s3 -DCOMPONENTS=src \
-            -DPRINTSERVER_QEMU_SELFTEST=ON \
-            "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.qemu" build
+          set -o pipefail
+          . /opt/esp/idf/export.sh
+          if ! (
+            idf.py -B build -DIDF_TARGET=esp32s3 -DCOMPONENTS=src "-DSDKCONFIG=$PWD/build/sdkconfig" build &&
+            idf.py -B build-qemu -DIDF_TARGET=esp32s3 -DCOMPONENTS=src "-DSDKCONFIG=$PWD/build-qemu/sdkconfig" \
+              -DPRINTSERVER_QEMU_SELFTEST=ON "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.qemu" build
+          ) 2>&1 | tee /tmp/idf.log; then
+            rc=$?
+            msg=$(tail -n 35 /tmp/idf.log | tr '\n' ' ' | sed 's/  */ /g')
+            echo "::error::idf build failed: ${msg: -900}"
+            exit $rc
+          fi

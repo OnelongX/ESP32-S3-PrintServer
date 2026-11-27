@@ -45,7 +45,7 @@ jobs:
         working-directory: web
         shell: bash
         run: |
-          npx playwright install --with-deps chromium
+          ./node_modules/.bin/playwright-core install --with-deps chromium
           BROWSER_EXE=$(node -e "import('playwright-core').then(p=>console.log(p.chromium.executablePath()))")
           set -o pipefail
           if ! BROWSER_EXE="$BROWSER_EXE" node tests/workbench.mjs 2>&1 | tee /tmp/workbench.log; then

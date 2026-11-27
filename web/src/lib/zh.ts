@@ -47,6 +47,7 @@ const SCAN_HTTP: Labels = {
   'The printer is busy':'打印机忙，请稍后再扫描', 'Cannot start the scan':'无法启动扫描',
   'dpi must be 150, 300 or 600, paper a4, letter or card':'请选择支持的纸张和分辨率',
   'dpi must be 75, 150, 300 or 600, paper a4, letter or card':'请选择支持的纸张和分辨率',
+  'Unauthorized':'局域网访问口令无效或未填写',
 };
 export const scanResponse = (body: string, status: number) => label(SCAN_HTTP, body.trim(), `扫描请求失败（HTTP ${status}）`);
 

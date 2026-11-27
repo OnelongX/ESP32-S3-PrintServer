@@ -205,7 +205,7 @@
       </button>
     {/if}
     <button class="btn primary" onclick={() => input.click()}>
-      {#if uploading}<LoaderCircle size={17} class="spin" />{:else}<Upload size={17} />{/if} Upload
+      {#if uploading}<LoaderCircle size={17} class="spin" />{:else}<Upload size={17} />{/if} 上传
     </button>
     <input bind:this={input} type="file" accept="application/pdf,image/*" multiple hidden onchange={onPick} />
   </div>

@@ -57,8 +57,14 @@
 
   // svelte-ignore state_referenced_locally
   fileSource(file).then(
-    (s) => (src = s),
-    (e) => (loadError = displayError(e, '无法读取文件')),
+    (s) => {
+      if (closed) return;
+      s.pin?.();
+      src = s;
+    },
+    (e) => {
+      if (!closed) loadError = displayError(e, '无法读取文件');
+    },
   );
 
   const count = $derived(src?.pages.length ?? file.pages ?? 1);
@@ -176,6 +182,7 @@
 
   onDestroy(() => {
     closed = true;
+    src?.unpin?.();
   });
 
   const marginStyle = $derived.by(() => {

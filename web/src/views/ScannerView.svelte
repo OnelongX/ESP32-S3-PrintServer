@@ -5,10 +5,13 @@
   import Printer from '@lucide/svelte/icons/printer';
   import Download from '@lucide/svelte/icons/download';
   import Layers from '@lucide/svelte/icons/layers';
+  import FileDown from '@lucide/svelte/icons/file-down';
+  import Plus from '@lucide/svelte/icons/plus';
+  import Trash2 from '@lucide/svelte/icons/trash-2';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
   import { device } from '../lib/device.svelte';
-  import { download, files, formatSize, thumbUrl } from '../lib/files.svelte';
-  import { addFilesToWork } from '../lib/process.svelte';
+  import { download, files, formatSize, thumbUrl, type StoredFile } from '../lib/files.svelte';
+  import { addFilesToWork, exportPdf, pageItems } from '../lib/process.svelte';
   import {
     cancelScan,
     scanProgress,
@@ -16,10 +19,11 @@
     sourceLabel,
     startKept,
     startStream,
+    whenSaved,
     type ScanPaper,
   } from '../lib/scan.svelte';
   import { go, openPrint, openViewer, toast } from '../lib/ui.svelte';
-      import { defaultPaper } from '../lib/layout';
+  import { defaultPaper } from '../lib/layout';
 
   const saved = (() => {
     try {
@@ -30,12 +34,16 @@
   })();
   let paper = $state<ScanPaper>(saved.paper || defaultPaper());
   let dpi = $state<number>(saved.dpi || 150);
+  let gray = $state<boolean>(saved.gray ?? false);
+  let clean = $state<boolean>(saved.clean ?? false);
   let starting = $state(false);
   let canceling = $state(false);
+  let batch = $state<StoredFile[]>([]);
+  let merging = $state(false);
 
   $effect(() => {
     try {
-      localStorage.setItem('scanSettings.v2', JSON.stringify({ paper, dpi }));
+      localStorage.setItem('scanSettings.v2', JSON.stringify({ paper, dpi, gray, clean }));
     } catch {
       /* private mode */
     }
@@ -74,20 +82,61 @@
     }
   }
 
-  async function scan() {
+  async function runScan(): Promise<StoredFile | null> {
     starting = true;
+    const opts = { gray, clean };
     try {
       if (dpi >= 600) {
-        const p = startStream(paper, dpi);
+        const p = startStream(paper, dpi, opts);
         starting = false;
-        await p;
+        return await p;
       } else {
-        await startKept(paper, dpi);
+        const id = await startKept(paper, dpi, opts);
+        starting = false;
+        return await whenSaved(id);
       }
     } catch (e) {
       toast(displayError(e, '无法启动扫描'), 'error');
+      return null;
     } finally {
       starting = false;
+    }
+  }
+
+  async function scan() {
+    await runScan();
+  }
+
+  function addToBatch(f: StoredFile) {
+    if (!batch.some((x) => x.id === f.id)) batch = [...batch, f];
+  }
+
+  async function scanNext() {
+    if (scanUi.lastFile) addToBatch(scanUi.lastFile);
+    const next = await runScan();
+    if (next) addToBatch(next);
+  }
+
+  async function mergeBatchPdf() {
+    if (!batch.length || merging) return;
+    merging = true;
+    try {
+      const targetPaper = paper === 'card' ? defaultPaper() : paper;
+      const out = await exportPdf(
+        pageItems(batch),
+        { paper: targetPaper, dpi: dpi >= 300 ? 300 : 200, fallback: defaultPaper() },
+        () => {},
+      );
+      toast(`已合并 ${batch.length} 页为「${out.name}」`, 'ok', [
+        { label: '打印', run: () => openPrint(out) },
+        { label: '下载', run: () => download(out.blob, out.name) },
+        { label: '查看', run: () => openViewer(out) },
+      ]);
+      batch = [];
+    } catch (e) {
+      toast(`合并 PDF 失败：${displayError(e, '请重试')}`, 'error');
+    } finally {
+      merging = false;
     }
   }
 </script>
@@ -116,6 +165,26 @@
       <p class="muted small">
         {#if dpi === 150}快速扫描，适合在屏幕上阅读。{:else if dpi === 300}适合文档和复印。{:else}适合照片，耗时较长。只有当前浏览器接收，请保持此页面打开。{/if}
       </p>
+    </div>
+    <div class="field">
+      <span class="label">色彩</span>
+      <div class="seg">
+        <button class:on={!gray} onclick={() => (gray = false)} disabled={scanning}>彩色</button>
+        <button class:on={gray} onclick={() => (gray = true)} disabled={scanning}>黑白</button>
+      </div>
+      {#if gray}
+        <p class="muted small">单通道灰度 JPEG，体积更小、传输更快。</p>
+      {/if}
+    </div>
+    <div class="field">
+      <span class="label">原稿增强</span>
+      <div class="seg">
+        <button class:on={!clean} onclick={() => (clean = false)} disabled={scanning}>原样</button>
+        <button class:on={clean} onclick={() => (clean = true)} disabled={scanning}>文档白底</button>
+      </div>
+      {#if clean}
+        <p class="muted small">自动提白灰底并加深文字，保留红章与签名色彩。</p>
+      {/if}
     </div>
     <div class="go">
       {#if scanning}
@@ -172,6 +241,7 @@
         {@const f = scanUi.lastFile}
         <div class="row wrap actions">
           <button class="btn primary" onclick={() => openPrint(f)}><Printer size={17} /> 打印副本</button>
+          <button class="btn" onclick={scanNext}><Plus size={17} /> 连扫下一页</button>
           <button
             class="btn"
             onclick={async () => {
@@ -184,6 +254,38 @@
       {/if}
     </div>
   </section>
+
+  {#if batch.length}
+    <section class="card card-pad batch">
+      <div class="row wrap">
+        <div class="grow">
+          <h2>多页连扫合集（{batch.length} 页）</h2>
+          <p class="muted small">依次放置下一张原稿点击「继续扫下一页」，最后一键合并为 PDF。</p>
+        </div>
+        <div class="row wrap">
+          <button class="btn" onclick={scanNext} disabled={scanning || starting}><Plus size={17} /> 继续扫下一页</button>
+          <button class="btn primary" onclick={mergeBatchPdf} disabled={merging}>
+            {#if merging}<LoaderCircle size={17} class="spin" />{:else}<FileDown size={17} />{/if} 合并为 PDF
+          </button>
+          <button
+            class="btn"
+            onclick={async () => {
+              await addFilesToWork(batch);
+              toast(`已添加 ${batch.length} 页到文档处理`, 'ok', [{ label: '打开', run: () => go('process') }]);
+            }}><Layers size={17} /> 送入文档处理</button
+          >
+          <button class="btn ghost danger" onclick={() => (batch = [])} aria-label="清空合集"><Trash2 size={17} /></button>
+        </div>
+      </div>
+      <div class="strip">
+        {#each batch as f, i (f.id)}
+          <button class="thumb" onclick={() => openViewer(f)} title={`第 ${i + 1} 页 · ${f.name}`}>
+            <img src={thumbUrl(f)} alt={f.name} loading="lazy" />
+          </button>
+        {/each}
+      </div>
+    </section>
+  {/if}
 
   {#if recent.length}
     <section class="recent">
@@ -269,8 +371,12 @@
   .actions {
     margin-top: 4px;
   }
-  .recent {
+  .recent,
+  .batch {
     grid-column: 1 / -1;
+  }
+  .batch h2 {
+    margin-bottom: 4px;
   }
   .strip {
     display: flex;

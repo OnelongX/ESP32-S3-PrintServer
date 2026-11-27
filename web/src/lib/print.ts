@@ -25,42 +25,58 @@ export type Progress = (done: number, total: number) => void;
 export async function renderJob(src: Source, o: PrintOptions, progress: Progress, signal: AbortSignal): Promise<Blob> {
   const { w: W, h: H } = paperPixels(o.paper, o.dpi);
   const k = o.dpi / 72;
-  const band = Math.max(16, Math.floor(BAND_PIXELS / W));
+  const bandBudget = typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0 ? 1_500_000 : BAND_PIXELS;
+  const band = Math.max(16, Math.floor(bandBudget / W));
   const canvas = document.createElement('canvas');
   canvas.width = W;
   canvas.height = band;
   const ctx = canvas.getContext('2d', { willReadFrequently: true, alpha: false })!;
   const header = urfPageHeader({ width: W, height: H, dpi: o.dpi, gray: o.gray });
   const pages: Blob[] = [];
-  let done = 0;
-  for (const i of o.pages) {
-    const ps = src.pages[i];
-    const pl = place(ps.w, ps.h, o.paper, o.fit, o.orientation);
-    const top = Math.max(0, Math.floor(pl.y * k));
-    const bottom = Math.min(H, Math.ceil((pl.y + pl.h) * k));
-    const enc = new UrfLineEncoder(W, o.gray);
-    const parts: BlobPart[] = [header as BlobPart];
-    for (let y0 = 0; y0 < H; y0 += band) {
-      if (signal.aborted) throw new DOMException('canceled', 'AbortError');
-      const rows = Math.min(band, H - y0);
-      if (y0 + rows <= top || y0 >= bottom) {
-        enc.addWhite(rows);
-      } else {
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        ctx.fillStyle = '#fff';
-        ctx.fillRect(0, 0, W, band);
-        await src.draw(canvas, i, pl.rot, pl.scale * k, pl.x * k, pl.y * k - y0, true);
-        enc.addRows(ctx.getImageData(0, 0, W, rows).data, rows);
+  const pageCache = new Map<number, Blob>();
+  src.pin?.();
+  try {
+    let done = 0;
+    for (const i of o.pages) {
+      const cached = pageCache.get(i);
+      if (cached) {
+        pages.push(cached);
+        done++;
+        progress(done, o.pages.length);
+        continue;
       }
-      for (const c of enc.take()) parts.push(c as BlobPart);
-      progress(done + (y0 + rows) / H, o.pages.length);
-      await new Promise((r) => setTimeout(r)); // keep the page responsive
+      const ps = src.pages[i];
+      const pl = place(ps.w, ps.h, o.paper, o.fit, o.orientation);
+      const top = Math.max(0, Math.floor(pl.y * k));
+      const bottom = Math.min(H, Math.ceil((pl.y + pl.h) * k));
+      const enc = new UrfLineEncoder(W, o.gray);
+      const parts: BlobPart[] = [header as BlobPart];
+      for (let y0 = 0; y0 < H; y0 += band) {
+        if (signal.aborted) throw new DOMException('canceled', 'AbortError');
+        const rows = Math.min(band, H - y0);
+        if (y0 + rows <= top || y0 >= bottom) {
+          enc.addWhite(rows);
+        } else {
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.fillStyle = '#fff';
+          ctx.fillRect(0, 0, W, band);
+          await src.draw(canvas, i, pl.rot, pl.scale * k, pl.x * k, pl.y * k - y0, true);
+          enc.addRows(ctx.getImageData(0, 0, W, rows).data, rows);
+        }
+        for (const c of enc.take()) parts.push(c as BlobPart);
+        progress(done + (y0 + rows) / H, o.pages.length);
+        await new Promise((r) => setTimeout(r)); // keep the page responsive
+      }
+      for (const c of enc.finish()) parts.push(c as BlobPart);
+      const blob = new Blob(parts);
+      pageCache.set(i, blob);
+      pages.push(blob);
+      done++;
     }
-    for (const c of enc.finish()) parts.push(c as BlobPart);
-    pages.push(new Blob(parts));
-    done++;
+  } finally {
+    src.unpin?.();
+    canvas.width = canvas.height = 1;
   }
-  canvas.width = canvas.height = 1;
   const all: BlobPart[] = [urfFileHeader(o.pages.length * o.copies) as BlobPart];
   for (let c = 0; c < o.copies; c++) all.push(...pages);
   return new Blob(all);

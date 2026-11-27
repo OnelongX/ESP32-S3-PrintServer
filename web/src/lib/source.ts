@@ -4,6 +4,7 @@
 
 import type { PDFDocumentProxy } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { contentMatrix, PAPERS, type Rotation } from './layout';
+import { RefCountCache } from './source-cache';
 
 type PdfJs = typeof import('pdfjs-dist/legacy/build/pdf.mjs');
 let lib: Promise<PdfJs> | null = null;
@@ -32,6 +33,8 @@ export interface Source {
   // Draws a page rotated by rot, s pixels per point, its rotated top left at
   // (tx, ty) canvas pixels. PDF pages repaint the whole canvas white first.
   draw(canvas: HTMLCanvasElement, page: number, rot: Rotation, s: number, tx: number, ty: number, print?: boolean): Promise<void>;
+  pin?(): void;
+  unpin?(): void;
   close(): void;
 }
 
@@ -149,30 +152,49 @@ async function openImage(blob: Blob, dpi: number | null): Promise<Source> {
 }
 
 // A few open documents, by key (file id): reopening a big PDF is slow.
-const cache = new Map<string, Promise<Source>>();
+// Evicted entries stay open while any draw() or pin() lease is active.
+const cache = new RefCountCache<Source>(12);
 
 export function cachedSource(key: string, open: () => Promise<Source>): Promise<Source> {
-  let s = cache.get(key);
-  if (s) {
-    cache.delete(key);
-    cache.set(key, s); // most recent last
-    return s;
-  }
-  s = open();
-  s.catch(() => cache.delete(key));
-  cache.set(key, s);
-  while (cache.size > 3) {
-    const [k, old] = cache.entries().next().value!;
-    cache.delete(k);
-    old.then((o) => o.close()).catch(() => {});
-  }
-  return s;
+  return cache.get(key, open, (raw, hold) => {
+    const releases: (() => void)[] = [];
+    return {
+      kind: raw.kind,
+      pages: raw.pages,
+      dpi: raw.dpi,
+      async draw(canvas, page, rot, s, tx, ty, print) {
+        const release = hold();
+        try {
+          await raw.draw(canvas, page, rot, s, tx, ty, print);
+        } finally {
+          release();
+        }
+      },
+      pin() {
+        releases.push(hold());
+      },
+      unpin() {
+        releases.pop()?.();
+      },
+      close() {
+        // Cache manages the underlying handle once unpinned and idle.
+      },
+    };
+  });
 }
 
 export function forgetSource(key: string) {
-  const s = cache.get(key);
-  cache.delete(key);
-  s?.then((o) => o.close()).catch(() => {});
+  cache.forget(key);
+}
+
+export async function withSource<T>(p: Promise<Source>, fn: (src: Source) => Promise<T>): Promise<T> {
+  const src = await p;
+  src.pin?.();
+  try {
+    return await fn(src);
+  } finally {
+    src.unpin?.();
+  }
 }
 
 export function newCanvas(w: number, h: number): HTMLCanvasElement {

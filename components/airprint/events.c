@@ -67,15 +67,46 @@ size_t events_json_str(char *buf, size_t pos, size_t n, const char *s)
     if (pos + 1 >= n)
         return pos;
     buf[pos++] = '"';
-    for (; s && *s && pos + 8 < n; s++) {
+    for (; s && *s;) {
         unsigned char ch = (unsigned char)*s;
         if (ch == '"' || ch == '\\') {
+            if (pos + 3 >= n)
+                break;
             buf[pos++] = '\\';
             buf[pos++] = (char)ch;
+            s++;
         } else if (ch < 0x20) {
+            if (pos + 7 >= n)
+                break;
             pos += (size_t)snprintf(buf + pos, n - pos, "\\u%04x", ch);
+            s++;
+        } else if (ch >= 0x80) {
+            size_t seq = (ch & 0xe0) == 0xc0 ? 2 : (ch & 0xf0) == 0xe0 ? 3 : (ch & 0xf8) == 0xf0 ? 4 : 0;
+            if (!seq) {
+                s++;
+                continue;
+            }
+            bool valid = true;
+            for (size_t k = 1; k < seq; k++) {
+                if (((unsigned char)s[k] & 0xc0) != 0x80) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (!valid) {
+                s++;
+                continue;
+            }
+            if (pos + seq + 1 >= n)
+                break;
+            memcpy(buf + pos, s, seq);
+            pos += seq;
+            s += seq;
         } else {
+            if (pos + 2 >= n)
+                break;
             buf[pos++] = (char)ch;
+            s++;
         }
     }
     if (pos + 1 < n)
@@ -111,6 +142,26 @@ static void drop(int i)
     s_fd[i] = -1;
 }
 
+static bool send_chunks(int fd, const void *data, size_t len, int flags)
+{
+    const uint8_t *p = data;
+    uint8_t chunk[1460]; // copy PSRAM snapshots into stack internal RAM before lwIP send()
+    while (len) {
+        size_t piece = len < sizeof(chunk) ? len : sizeof(chunk);
+        memcpy(chunk, p, piece);
+        size_t off = 0;
+        while (off < piece) {
+            ssize_t k = send(fd, chunk + off, piece - off, flags);
+            if (k <= 0)
+                return false;
+            off += (size_t)k;
+        }
+        p += piece;
+        len -= piece;
+    }
+    return true;
+}
+
 // Sends to every listener without blocking; a listener that cannot take the
 // whole message is dropped (a partial event would corrupt its stream).
 static void broadcast(const char *msg, size_t len)
@@ -119,9 +170,8 @@ static void broadcast(const char *msg, size_t len)
     for (int i = 0; i < EVENTS_MAX_LISTENERS; i++) {
         if (s_fd[i] < 0)
             continue;
-        ssize_t k = send(s_fd[i], msg, len, MSG_DONTWAIT);
-        if (k != (ssize_t)len) {
-            LOGI("listener dropped (%s)", k < 0 ? strerror(errno) : "send buffer full");
+        if (!send_chunks(s_fd[i], msg, len, MSG_DONTWAIT)) {
+            LOGI("listener dropped (%s)", strerror(errno));
             drop(i);
         }
     }
@@ -223,19 +273,22 @@ static void subscribe(airprint_http_t *h)
     int fd = airprint_http_detach(h);
     // the first event goes out from here (blocking is fine on this thread);
     // retry: tells EventSource how soon to reconnect after a drop
+    struct timeval snd_tv = {.tv_sec = 5};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
     static const char hdr[] = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
                               "Connection: close\r\n\r\nretry: 2000\n\n";
-    char pre[32];
-    int pl = snprintf(pre, sizeof(pre), "event: state\ndata: ");
-    bool ok = send(fd, hdr, sizeof(hdr) - 1, 0) == (ssize_t)(sizeof(hdr) - 1) &&
-              send(fd, pre, (size_t)pl, 0) == pl && send(fd, snap, strlen(snap), 0) == (ssize_t)strlen(snap) &&
-              send(fd, "\n\n", 2, 0) == 2;
+    static const char pre[] = "event: state\ndata: ";
+    bool ok = send_chunks(fd, hdr, sizeof(hdr) - 1, 0) &&
+              send_chunks(fd, pre, sizeof(pre) - 1, 0) &&
+              send_chunks(fd, snap, strlen(snap), 0) &&
+              send_chunks(fd, "\n\n", 2, 0);
     free(snap);
     if (!ok) {
         close(fd);
         return;
     }
     struct timeval tv = {0};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     pthread_mutex_lock(&s_lock);
     int slot = -1;

@@ -36,6 +36,12 @@ static const printer_driver_t *configured_driver(void)
 
 // the driver of the last printer plugged in, NULL if it had none
 static _Atomic(const printer_driver_t *) s_attached;
+static atomic_bool s_start_answered;
+
+void print_job_reset_sync(void)
+{
+    atomic_store(&s_start_answered, false);
+}
 
 const printer_driver_t *print_job_driver(void)
 {
@@ -53,6 +59,7 @@ void print_job_set_printer(const usb_printer_info_t *info)
 {
     const printer_driver_t *d = printer_driver_match_usb(info->vid, info->pid, info->device_id, info->product);
     s_attached = d;
+    print_job_reset_sync();
     usb_diag_driver(info->vid, info->pid, d);
     if (d)
         ESP_LOGI(TAG, "printer %04x:%04x: driver %s (%s)", info->vid, info->pid, d->id, d->make_model);
@@ -74,16 +81,17 @@ int print_job_default_dpi(void)
 // back channel we do not know) is not waited for for minutes.
 int print_job_sync(const char *what)
 {
-    static bool s_start_answered;
     if (usb_printer_flush() != ESP_OK)
         return -1;
     if (!what)
         return 0;
     bool end = strcmp(what, "EndJob") == 0;
-    uint32_t timeout = !end ? 5000 : s_start_answered ? 180000 : 5000;
+    uint32_t timeout = !end ? 5000 : atomic_load(&s_start_answered) ? 180000 : 5000;
     esp_err_t err = usb_printer_wait_response(what, timeout);
     if (strcmp(what, "StartJob") == 0)
-        s_start_answered = err == ESP_OK;
+        atomic_store(&s_start_answered, err == ESP_OK);
+    else if (end)
+        atomic_store(&s_start_answered, false);
     if (err == ESP_OK)
         ESP_LOGI(TAG, "%s acknowledged", what);
     else if (err == ESP_ERR_TIMEOUT)
@@ -163,6 +171,7 @@ esp_err_t print_job_test_page(bool dry_run, int dpi, print_stats_t *stats)
             usb_printer_job_end(false);
             return ESP_ERR_NOT_SUPPORTED;
         }
+        print_job_reset_sync();
         if (!printer_driver_has_dpi(d, dpi))
             dpi = d->resolutions[0];
     }

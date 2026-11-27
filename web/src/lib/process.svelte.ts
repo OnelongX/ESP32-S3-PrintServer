@@ -1,6 +1,7 @@
 // The Process tab: a list of pages put together from Files (rotated,
 // cropped) and ID card copies, exported as one PDF.
 
+import { enhanceDocument } from './autocrop';
 import * as db from './db';
 import { CARD_MM, MM, PAPERS, type PaperId, type Rotation } from './layout';
 import { buildPdf, type PdfImage, type PdfPage } from './pdfwriter';
@@ -19,6 +20,7 @@ export interface PageRef {
   page: number;
   rot: Rotation;
   crop: Crop | null;
+  enhance?: boolean;
 }
 
 export type Item =
@@ -112,13 +114,36 @@ export async function renderRef(r: PageRef, s: number, maxPx = 6000): Promise<HT
   const c = r.crop || { x: 0, y: 0, w: 1, h: 1 };
   const [fw, fh] = r.rot % 180 ? [ps.h, ps.w] : [ps.w, ps.h];
   s = Math.min(s, maxPx / (fw * c.w), maxPx / (fh * c.h));
-  // render the whole page, then cut (fine for pages and scans)
-  const full = await renderPage(st.src, r.page, r.rot, s);
-  if (!r.crop) return full;
-  const out = newCanvas(fw * c.w * s, fh * c.h * s);
-  out.getContext('2d')!.drawImage(full, c.x * full.width, c.y * full.height, c.w * full.width, c.h * full.height, 0, 0, out.width, out.height);
-  full.width = full.height = 1;
-  return out;
+  st.src.pin?.();
+  try {
+    // render the whole page, then cut (fine for pages and scans)
+    const full = await renderPage(st.src, r.page, r.rot, s);
+    let out = full;
+    if (r.crop) {
+      out = newCanvas(fw * c.w * s, fh * c.h * s);
+      out.getContext('2d', { willReadFrequently: true })!.drawImage(
+        full,
+        c.x * full.width,
+        c.y * full.height,
+        c.w * full.width,
+        c.h * full.height,
+        0,
+        0,
+        out.width,
+        out.height,
+      );
+      full.width = full.height = 1;
+    }
+    if (r.enhance) {
+      const ctx = out.getContext('2d', { willReadFrequently: true })!;
+      const img = ctx.getImageData(0, 0, out.width, out.height);
+      enhanceDocument(img.data, out.width, out.height);
+      ctx.putImageData(img, 0, 0);
+    }
+    return out;
+  } finally {
+    st.src.unpin?.();
+  }
 }
 
 export type ExportPaper = PaperId | 'original';

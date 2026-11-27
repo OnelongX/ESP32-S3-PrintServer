@@ -19,6 +19,7 @@ echo "== host unit tests"
 make -C host -s
 host/bjl_host selftest
 host/scan_host selftest 2>/dev/null | tail -1
+host/airprint_host selftest
 host/oled_host selftest
 host/raw9100_host
 host/wifi_setup_host

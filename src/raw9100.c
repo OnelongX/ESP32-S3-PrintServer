@@ -108,16 +108,40 @@ static void listener(void *arg)
     }
 }
 
-esp_err_t raw9100_start(const raw9100_backend_t *backend)
+static int open_raw_listener(void)
 {
-    const struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(RAW_PORT),
-                                     .sin_addr.s_addr = htonl(INADDR_ANY)};
+    int one = 1;
+#if defined(AF_INET6) && defined(IPV6_V6ONLY)
+    int fd6 = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+    if (fd6 >= 0) {
+        int off = 0;
+        setsockopt(fd6, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (setsockopt(fd6, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off)) == 0) {
+            struct sockaddr_in6 addr6 = {.sin6_family = AF_INET6, .sin6_port = htons(RAW_PORT), .sin6_addr = in6addr_any};
+            if (bind(fd6, (const struct sockaddr *)&addr6, sizeof(addr6)) == 0 && listen(fd6, 1) == 0)
+                return fd6;
+        }
+        close(fd6);
+    }
+#endif
     int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (fd < 0)
-        return ESP_FAIL;
+        return -1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    const struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(RAW_PORT),
+                                     .sin_addr.s_addr = htonl(INADDR_ANY)};
     if (bind(fd, (const struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 1) != 0) {
-        ESP_LOGE(TAG, "listen on TCP %d failed (errno %d)", RAW_PORT, errno);
         close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+esp_err_t raw9100_start(const raw9100_backend_t *backend)
+{
+    int fd = open_raw_listener();
+    if (fd < 0) {
+        ESP_LOGE(TAG, "listen on TCP %d failed (errno %d)", RAW_PORT, errno);
         return ESP_FAIL;
     }
     s_backend = backend ? *backend : (raw9100_backend_t){

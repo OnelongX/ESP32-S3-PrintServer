@@ -5,7 +5,8 @@
 <br/>
 
 [![Target](https://img.shields.io/badge/Target-ESP32--S3--N16R8-E7352C?style=for-the-badge&logo=espressif&logoColor=white)](sdkconfig.defaults)
-[![Version](https://img.shields.io/badge/Firmware-v0.3.20--workbench-0EA5E9?style=for-the-badge)](CMakeLists.txt)
+[![Version](https://img.shields.io/badge/Firmware-v0.3.21--workbench-0EA5E9?style=for-the-badge)](CMakeLists.txt)
+[![CI](https://img.shields.io/github/actions/workflow/status/OnelongX/ESP32-S3-PrintServer/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/OnelongX/ESP32-S3-PrintServer/actions/workflows/ci.yml)
 [![Protocols](https://img.shields.io/badge/Protocols-AirPrint%20%7C%20AirScan%20%7C%20RAW%209100-14B8A6?style=for-the-badge)](#protocol--feature-matrix)
 [![OTA](https://img.shields.io/badge/OTA-ECDSA%20P--256%20Signed-8B5CF6?style=for-the-badge)](#firmware-updates-ota)
 [![Web UI](https://img.shields.io/badge/Web%20UI-Svelte%20%2B%20PDF.js-F59E0B?style=for-the-badge)](web)
@@ -50,10 +51,10 @@ Plug an ESP32-S3-N16R8 board into your printer's USB port, join Wi-Fi, and print
 
 | Capability | Client Usage | USB Printer / MFP Requirements |
 | :--- | :--- | :--- |
-| **AirPrint / Mopria (IPP)** | Zero-driver printing from iPhone, iPad, Mac, Android, and Linux | Firmware must recognize the attached device and include a matching raster/PDL encoder |
+| **AirPrint / Mopria (IPP)** | Zero-driver printing from iPhone, iPad, Mac, Android, and Linux (IPv4 + IPv6 link-local dual-stack mDNS) | Firmware must recognize the attached device and include a matching raster/PDL encoder |
 | **TCP 9100 (RAW / JetDirect)** | Add a Windows Standard TCP/IP port (`RAW`, port `9100`, SNMP status disabled) with the vendor's native driver | Requires USB Printer Class `7/1/1` or `7/1/2` (unidirectional output; `7/1/3`-only interfaces are not supported for RAW) |
-| **AirScan (eSCL) & Web Scan** | Scan from any browser at `http://<HOSTNAME>.local/`, or via macOS **Image Capture / Preview** | Supported Canon PIXMA flatbed (`eSCL` + Web Scan) or supported Brother flatbed (Web Scan only; no ADF / no Brother `eSCL`) |
-| **Web Workbench (`/`)** | Print PDFs & images, inspect status, save scans in IndexedDB, rotate/crop/compose ID card layouts into PDFs | Runs natively in the browser using bundled Svelte + `pdf.js`; tolerates `/events` SSE disconnects with automatic polling fallback |
+| **AirScan (eSCL) & Web Scan** | Color or 1-channel Grayscale JPEG (`cs=color,grayscale`) plus optional paper-whitening document enhancement, or scan via macOS **Image Capture / Preview** | Supported Canon PIXMA flatbed (`eSCL` + Web Scan) or supported Brother flatbed (Web Scan only; no ADF / no Brother `eSCL`) |
+| **Web Workbench (`/`)** | Print PDFs & images, batch multi-page scan-to-PDF, save scans in IndexedDB, rotate/crop/whiten/compose ID card layouts into PDFs | Runs natively in the browser using bundled Svelte + `pdf.js`; tolerates `/events` SSE disconnects with automatic polling fallback |
 | **Read-Only USB Diagnostics** | Open `/usb-diagnostics.html` or `GET /api/usb-diagnostics` on a trusted LAN | Records the last 32 USB enumeration, claimed interface, matched driver, and failure stage/endpoint events (never exposes secrets or documents) |
 | **ECDSA Signed OTA (`/update`)** | Upload `.espota` bundles zero-touch from the browser, `curl`, or `tools/signed_ota.py` | Verifies ESPSIGN1 header + P-256 signature + anti-downgrade version before switching OTA slots (plus 20 s health confirmation / 180 s rollback) |
 
@@ -154,6 +155,7 @@ PRINTER_NAME=ESP32 Print Bridge
 HOSTNAME=esp32-print-bridge
 MODE=normal   # normal | debug | dev
 RAW9100=1     # 1 = enable TCP 9100, 0 = disable
+LAN_TOKEN=    # optional token protecting /update* and scan actions
 ```
 
 ### Step 2: Build & Flash

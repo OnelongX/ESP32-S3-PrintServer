@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 from http.client import HTTPConnection, HTTPException
+import os
 from pathlib import Path
 import re
 import time
@@ -31,6 +32,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('host', help='board address, optionally with port')
     ap.add_argument('package', type=Path)
+    ap.add_argument('--token', default=os.environ.get('ESPPRINT_TOKEN', ''), help='optional LAN_TOKEN value')
     args = ap.parse_args()
     if not 140+4096 <= args.package.stat().st_size <= 140+4*1024*1024:
         raise SystemExit('invalid package size')
@@ -44,9 +46,12 @@ def main():
     if verify != 'valid' or guard == 'uploading' or number(target) <= number(before):
         raise SystemExit(f'not uploading: {before} {slot} {verify} {guard}, target {target}')
     print(f'{before} ({slot}) -> {target}: uploading once',flush=True)
+    headers={'Content-Type':'application/octet-stream','Connection':'close'}
+    if args.token:
+        headers['X-Print-Token']=args.token
     c = HTTPConnection(args.host, timeout=110)
     try:
-        c.request('POST','/update/signed',data,{'Content-Type':'application/octet-stream','Connection':'close'})
+        c.request('POST','/update/signed',data,headers)
         r=c.getresponse()
         msg=r.read(1024).decode('utf8',errors='replace')
         if r.status != 202:

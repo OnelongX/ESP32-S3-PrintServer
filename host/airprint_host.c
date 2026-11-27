@@ -6,6 +6,7 @@
 //   ./airprint_host [port]          (default 8631)
 //   FAKE_SCANNER_KBPS=800           emulated USB rate (0: no delays)
 //   SCAN_BUF_KB=7680                size of the shared buffer (the ESP32's PSRAM)
+#include <assert.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -133,8 +134,32 @@ static void on_usr1(int sig)
     s_button = 1;
 }
 
+static void run_selftest(void)
+{
+    assert(airprint_token_matches(NULL, NULL));
+    assert(airprint_token_matches("", "anything"));
+    assert(!airprint_token_matches("secret123", ""));
+    assert(!airprint_token_matches("secret123", NULL));
+    assert(!airprint_token_matches("secret123", "secret12"));
+    assert(!airprint_token_matches("secret123", "secret124"));
+    assert(airprint_token_matches("secret123", "secret123"));
+
+    // UTF-8 boundary truncation must never emit a split multi-byte sequence.
+    char buf[10];
+    size_t pos = events_json_str(buf, 0, sizeof(buf), "打印测试XYZ");
+    assert(pos < sizeof(buf) && buf[0] == '"' && buf[pos - 1] == '"' && buf[pos] == 0);
+    // "打" (3B) + "印" (3B) fit inside buf[10] with quotes ("打印" = 8 bytes + NUL);
+    // the 3rd Chinese char would overflow and must be cleanly omitted before its lead byte.
+    assert(strcmp(buf, "\"打印\"") == 0);
+    puts("PASS airprint token match and UTF-8 JSON escaping");
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "selftest")) {
+        run_selftest();
+        return 0;
+    }
     signal(SIGPIPE, SIG_IGN);
     static airprint_config_t cfg = {
         .name = "Canon MG2500 (host test)",

@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  host-and-web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install native host test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential python3-pil python3-numpy libjpeg-turbo-progs
+
+      - name: Check, test, and build Web Workbench
+        working-directory: web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run check
+          npm test
+          npm run build
+
+      - name: Run portable C host test suite (ASan + UBSan)
+        run: bash tools/run_tests.sh
+
+      - name: Run headless Playwright workbench E2E
+        working-directory: web
+        run: |
+          npx playwright install --with-deps chromium
+          BROWSER_EXE=$(node -e "import('playwright-core').then(p=>console.log(p.chromium.executablePath()))")
+          BROWSER_EXE="$BROWSER_EXE" node tests/workbench.mjs
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          retention-days: 3
+
+  firmware-esp32s3:
+    needs: host-and-web
+    runs-on: ubuntu-latest
+    container: espressif/idf:v6.1.1
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Generate config and packed web assets
+        run: |
+          touch web/dist/index.html
+          python3 tools/gen_local_config.py
+          python3 tools/gen_web.py
+
+      - name: Build ESP32-S3-N16R8 production firmware
+        run: idf.py -B build -DIDF_TARGET=esp32s3 -DCOMPONENTS=src build
+
+      - name: Build ESP32-S3 QEMU selftest firmware
+        run: |
+          idf.py -B build-qemu -DIDF_TARGET=esp32s3 -DCOMPONENTS=src \
+            -DPRINTSERVER_QEMU_SELFTEST=ON \
+            "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.qemu" build

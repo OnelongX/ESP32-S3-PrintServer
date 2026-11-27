@@ -37,6 +37,8 @@ export interface ScanState {
   phase?: string;
   usb_ep?: number;
   reconnect_usb?: boolean;
+  gray?: boolean;
+  clean?: boolean;
   state: 'idle' | 'scanning' | 'done' | 'failed' | 'canceled';
   mode: 'stream' | 'last';
   id: string;

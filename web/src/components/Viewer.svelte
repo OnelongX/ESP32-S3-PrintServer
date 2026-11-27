@@ -32,8 +32,10 @@
     if (!isPdf || !pagesEl) return;
     const el = pagesEl;
     (async () => {
+      let src: Awaited<ReturnType<typeof fileSource>> | null = null;
       try {
-        const src = await fileSource(file);
+        src = await fileSource(file);
+        src.pin?.();
         const width = Math.min(1600, (el.clientWidth || 600) * Math.min(2, devicePixelRatio || 1));
         for (let i = 0; i < src.pages.length && !cancelled; i++) {
           const c = await renderPage(src, i, 0, width / src.pages[i].w);
@@ -44,6 +46,8 @@
       } catch (e) {
         error = displayError(e, '无法预览该文件');
         loading = false;
+      } finally {
+        src?.unpin?.();
       }
     })();
   });

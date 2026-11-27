@@ -6,6 +6,7 @@
   import FileDown from '@lucide/svelte/icons/file-down';
   import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
   import RotateCw from '@lucide/svelte/icons/rotate-cw';
+  import WandSparkles from '@lucide/svelte/icons/wand-sparkles';
   import Crop from '@lucide/svelte/icons/crop';
   import ChevronLeft from '@lucide/svelte/icons/chevron-left';
   import ChevronRight from '@lucide/svelte/icons/chevron-right';
@@ -66,6 +67,14 @@
 
   function rotate(it: Item, by: 90 | -90) {
     if (it.kind === 'page') updateItem(it.id, (x) => ({ ...x, ref: rotateRef((x as typeof it).ref, by) }) as Item);
+  }
+
+  function toggleEnhance(it: Item) {
+    if (it.kind === 'page')
+      updateItem(it.id, (x) => {
+        const ref = (x as typeof it).ref;
+        return { ...x, ref: { ...ref, enhance: !ref.enhance } } as Item;
+      });
   }
 
   function moveItem(i: number, to: number) {
@@ -162,6 +171,14 @@
             <button class="icon-btn" onclick={() => rotate(it, -90)} title="向左旋转" aria-label="向左旋转"><RotateCcw size={17} /></button>
             <button class="icon-btn" onclick={() => rotate(it, 90)} title="向右旋转" aria-label="向右旋转"><RotateCw size={17} /></button>
             <button class="icon-btn" onclick={() => (cropping = it.id)} title="裁剪" aria-label="裁剪"><Crop size={17} /></button>
+            <button
+              class="icon-btn"
+              class:active={it.ref.enhance}
+              onclick={() => toggleEnhance(it)}
+              title="文档白底增强"
+              aria-label="文档白底增强"
+              aria-pressed={!!it.ref.enhance}><WandSparkles size={17} /></button
+            >
           {:else}
             <button class="icon-btn" onclick={() => (carding = it.id)} title="编辑" aria-label="编辑证件"><Pencil size={17} /></button>
           {/if}
@@ -281,6 +298,10 @@
   .tools .icon-btn {
     width: 32px;
     height: 32px;
+  }
+  .tools .icon-btn.active {
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
   }
   .export {
     display: flex;

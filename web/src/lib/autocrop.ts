@@ -85,3 +85,60 @@ export function fitAspect(b: Box, aspect: number, wImg: number, hImg: number): B
   const y = Math.min(Math.max(0, cy - h / 2), hImg - h);
   return { x: x / wImg, y: y / hImg, w: w / wImg, h: h / hImg };
 }
+
+// Whitens light-grey flatbed paper backgrounds and increases dark text contrast
+// while keeping colored stamps and signatures proportional in hue.
+export function enhanceDocument(px: Uint8ClampedArray, w: number, h: number): void {
+  const total = w * h;
+  if (total < 16) return;
+  const step = Math.max(1, Math.floor(total / 20000));
+  const hist = new Uint32Array(256);
+  let samples = 0;
+  for (let i = 0; i < total; i += step) {
+    const j = i * 4;
+    const lum = (77 * px[j] + 150 * px[j + 1] + 29 * px[j + 2]) >> 8;
+    hist[lum]++;
+    samples++;
+  }
+  const p02Target = Math.max(1, Math.floor(samples * 0.02));
+  const p90Target = Math.max(1, Math.floor(samples * 0.90));
+  let acc = 0;
+  let p02 = 0;
+  let p90 = 255;
+  for (let v = 0; v < 256; v++) {
+    acc += hist[v];
+    if (acc >= p02Target) {
+      p02 = v;
+      break;
+    }
+  }
+  acc = 0;
+  for (let v = 0; v < 256; v++) {
+    acc += hist[v];
+    if (acc >= p90Target) {
+      p90 = v;
+      break;
+    }
+  }
+  if (p90 - p02 < 20) return;
+  const white = Math.max(185, Math.min(248, p90));
+  const black = Math.min(white - 64, Math.max(12, p02));
+  const span = white - black;
+  for (let j = 0; j < total * 4; j += 4) {
+    const r = px[j],
+      g = px[j + 1],
+      b = px[j + 2];
+    const lum = (77 * r + 150 * g + 29 * b) >> 8;
+    if (lum >= white) {
+      px[j] = px[j + 1] = px[j + 2] = 255;
+    } else if (lum <= black || lum === 0) {
+      px[j] = px[j + 1] = px[j + 2] = 0;
+    } else {
+      const nl = ((lum - black) * 255) / span;
+      const k = nl / lum;
+      px[j] = Math.min(255, Math.round(r * k));
+      px[j + 1] = Math.min(255, Math.round(g * k));
+      px[j + 2] = Math.min(255, Math.round(b * k));
+    }
+  }
+}

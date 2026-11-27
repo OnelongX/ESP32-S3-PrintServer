@@ -11,6 +11,46 @@ import { toast } from './ui.svelte';
 
 export type ScanPaper = 'a4' | 'letter' | 'card';
 
+export interface ScanOptions {
+  gray?: boolean;
+  clean?: boolean;
+}
+
+function scanQuery(paper: ScanPaper, dpi: number, opts?: ScanOptions): string {
+  const q = new URLSearchParams({ paper, dpi: String(dpi) });
+  if (opts?.gray) q.set('gray', '1');
+  if (opts?.clean) q.set('clean', '1');
+  return q.toString();
+}
+
+function authHeaders(): Record<string, string> {
+  try {
+    const token = localStorage.getItem('lanToken');
+    return token ? { 'X-Print-Token': token } : {};
+  } catch {
+    return {};
+  }
+}
+
+async function fetchAuth(url: string, init: RequestInit): Promise<Response> {
+  let headers = { ...authHeaders(), ...(init.headers as Record<string, string> | undefined) };
+  let r = await fetch(url, { ...init, headers });
+  if (r.status === 401 && typeof window !== 'undefined' && typeof window.prompt === 'function') {
+    const entered = window.prompt('此打印桥已启用局域网访问口令，请输入口令：');
+    if (entered && entered.trim()) {
+      const clean = entered.trim();
+      try {
+        localStorage.setItem('lanToken', clean);
+      } catch {
+        /* ignore */
+      }
+      headers = { ...headers, 'X-Print-Token': clean };
+      r = await fetch(url, { ...init, headers });
+    }
+  }
+  return r;
+}
+
 class ScanUi {
   preview = $state(''); // object URL of the (partial) JPEG being shown
   previewId = $state('');
@@ -148,9 +188,9 @@ export function initScanSync() {
   return onState(() => { void check(device.scan); });
 }
 
-export async function startKept(paper: ScanPaper, dpi: number): Promise<string> {
+export async function startKept(paper: ScanPaper, dpi: number, opts?: ScanOptions): Promise<string> {
   scanUi.error = '';
-  const r = await fetch(`/scan/last?paper=${paper}&dpi=${dpi}`, { method: 'POST' });
+  const r = await fetchAuth(`/scan/last?${scanQuery(paper, dpi, opts)}`, { method: 'POST' });
   if (!r.ok) throw new Error(scanResponse(await r.text(), r.status));
   const js = await r.json();
   return js.id as string;
@@ -159,14 +199,17 @@ export async function startKept(paper: ScanPaper, dpi: number): Promise<string> 
 let streamAbort: AbortController | null = null;
 
 // 600 dpi: the JPEG comes straight to this page
-export async function startStream(paper: ScanPaper, dpi: number): Promise<StoredFile | null> {
+export async function startStream(paper: ScanPaper, dpi: number, opts?: ScanOptions): Promise<StoredFile | null> {
   scanUi.error = '';
   streamAbort = new AbortController();
   scanUi.streaming = true;
   const parts: BlobPart[] = [];
   let got = 0;
   try {
-    const r = await fetch(`/scan/stream.jpg?dpi=${dpi}&paper=${paper}`, { cache: 'no-store', signal: streamAbort.signal });
+    const r = await fetchAuth(`/scan/stream.jpg?${scanQuery(paper, dpi, opts)}`, {
+      cache: 'no-store',
+      signal: streamAbort.signal,
+    });
     if (!r.ok) throw new Error(scanResponse(await r.text(), r.status));
     const id = `stream-${Date.now().toString(36)}`;
     const rd = r.body!.getReader();
@@ -201,7 +244,7 @@ export async function cancelScan() {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 5000);
   try {
-    const r = await fetch('/scan/cancel', { method: 'POST', signal: controller.signal });
+    const r = await fetchAuth('/scan/cancel', { method: 'POST', signal: controller.signal });
     if (!r.ok) throw new Error(scanResponse(await r.text(), r.status));
     if ((await r.json()).ok !== true) throw new Error('打印桥未确认收到取消请求');
   } finally {

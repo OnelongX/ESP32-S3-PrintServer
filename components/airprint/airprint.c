@@ -98,6 +98,7 @@ struct airprint_http {
     char path[128];
     char host[96];
     char if_none_match[48];
+    char auth_token[64];
     char content_type[48];
     bool length_valid, transfer_encoding;
     bool keep_alive;
@@ -264,7 +265,7 @@ static void send_http_ex(conn_t *c, const char *status, const char *type, const 
         c->keep_alive = false;
         return;
     }
-    if (send_all(c->fd, hdr, n) == 0 && len)
+    if (send_all(c->fd, hdr, n) == 0 && len && strcmp(c->method, "HEAD") != 0)
         send_all(c->fd, body, len);
 }
 
@@ -337,6 +338,28 @@ const char *airprint_http_host(airprint_http_t *c)
 const char *airprint_http_if_none_match(airprint_http_t *c)
 {
     return c->if_none_match;
+}
+
+const char *airprint_http_auth_token(airprint_http_t *c)
+{
+    return c->auth_token;
+}
+
+bool airprint_token_matches(const char *expected, const char *actual)
+{
+    if (!expected || !expected[0])
+        return true;
+    if (!actual || !actual[0])
+        return false;
+    size_t el = strlen(expected), al = strlen(actual);
+    size_t max = el > al ? el : al;
+    unsigned diff = (unsigned)(el ^ al);
+    for (size_t i = 0; i < max; i++) {
+        unsigned a = i < el ? (unsigned char)expected[i] : 0;
+        unsigned b = i < al ? (unsigned char)actual[i] : 0;
+        diff |= a ^ b;
+    }
+    return diff == 0;
 }
 
 int airprint_http_stream_begin(airprint_http_t *c, const char *type, const char *extra_headers)
@@ -1626,12 +1649,17 @@ static void *conn_thread(void *arg)
         c->in_chunks = false;
         c->host[0] = 0;
         c->if_none_match[0] = 0;
+        c->auth_token[0] = 0;
         c->content_type[0] = 0;
         c->length_valid = false;
         c->transfer_encoding = false;
         bool expect_continue = false, has_length = false;
-        int hl;
+        int hl, nheaders = 0;
         while ((hl = read_line(c, line, sizeof(line))) > 0) {
+            if (++nheaders > 64) {
+                hl = -2;
+                break;
+            }
             char *v = strchr(line, ':');
             if (!v)
                 continue;
@@ -1662,7 +1690,21 @@ static void *conn_thread(void *arg)
                 snprintf(c->host, sizeof(c->host), "%s", v);
             } else if (!strcasecmp(line, "If-None-Match")) {
                 snprintf(c->if_none_match, sizeof(c->if_none_match), "%s", v);
+            } else if (!strcasecmp(line, "X-Print-Token")) {
+                if (strlen(v) < sizeof(c->auth_token))
+                    snprintf(c->auth_token, sizeof(c->auth_token), "%s", v);
+            } else if (!strcasecmp(line, "Authorization") && !c->auth_token[0] && !strncasecmp(v, "Bearer ", 7)) {
+                const char *tok = v + 7;
+                while (*tok == ' ')
+                    tok++;
+                if (strlen(tok) < sizeof(c->auth_token))
+                    snprintf(c->auth_token, sizeof(c->auth_token), "%s", tok);
             }
+        }
+        if (hl == -2) {
+            c->keep_alive = false;
+            send_http(c, "431 Request Header Fields Too Large", "text/plain", "", 0);
+            break;
         }
         if (hl < 0)
             break;
@@ -1702,14 +1744,39 @@ static void *conn_thread(void *arg)
     return NULL;
 }
 
+static int open_listen_socket(int port)
+{
+    int one = 1;
+#if defined(AF_INET6) && defined(IPV6_V6ONLY)
+    int ls6 = socket(AF_INET6, SOCK_STREAM, 0);
+    if (ls6 >= 0) {
+        int off = 0;
+        setsockopt(ls6, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (setsockopt(ls6, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off)) == 0) {
+            struct sockaddr_in6 addr6 = {.sin6_family = AF_INET6, .sin6_port = htons(port), .sin6_addr = in6addr_any};
+            if (bind(ls6, (struct sockaddr *)&addr6, sizeof(addr6)) == 0 && listen(ls6, 4) == 0)
+                return ls6;
+        }
+        close(ls6);
+    }
+#endif
+    int ls = socket(AF_INET, SOCK_STREAM, 0);
+    if (ls < 0)
+        return -1;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = INADDR_ANY};
+    if (bind(ls, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(ls, 4) != 0) {
+        close(ls);
+        return -1;
+    }
+    return ls;
+}
+
 static void *listen_thread(void *arg)
 {
     int port = (int)(intptr_t)arg;
-    int ls = socket(AF_INET, SOCK_STREAM, 0);
-    int one = 1;
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = INADDR_ANY};
-    if (ls < 0 || bind(ls, (struct sockaddr *)&addr, sizeof(addr)) || listen(ls, 4)) {
+    int ls = open_listen_socket(port);
+    if (ls < 0) {
         LOGW("cannot listen on port %d (errno %d)", port, errno);
         return NULL;
     }

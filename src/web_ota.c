@@ -1,6 +1,11 @@
 #include "web_ota.h"
+#include "local_config.h"
 #include "ota_signature.h"
 #include "psa/crypto.h"
+
+#ifndef LAN_TOKEN
+#define LAN_TOKEN ""
+#endif
 
 #include <inttypes.h>
 #include <stdatomic.h>
@@ -157,6 +162,14 @@ static bool check_image(const uint8_t *p)
 
 static void update(airprint_http_t *h, bool signed_pkg)
 {
+    if (LAN_TOKEN[0] && !airprint_token_matches(LAN_TOKEN, airprint_http_auth_token(h))) {
+        airprint_http_close_after_response(h);
+        static const char unauth[] = "访问口令无效或未提供。";
+        airprint_http_send_ex(h, "401 Unauthorized", "text/plain; charset=utf-8",
+                              "WWW-Authenticate: Bearer realm=\"ESPPrint\"\r\nCache-Control: no-store\r\n",
+                              unauth, sizeof(unauth) - 1);
+        return;
+    }
     if (strcmp(airprint_http_content_type(h), "application/octet-stream")) {
         reply(h, "415 Unsupported Media Type", "请使用固件更新网页上传应用镜像。");
         return;
@@ -319,11 +332,12 @@ static const char script[] =
     "if(locked||(!signed()&&s[3]!=='armed')||s[2]==='pending'||s[3]==='uploading')return;previous=s[1];"
     "if(!confirm('确认上传并重启设备？'))return;locked=true;$('go').disabled=true;$('code').value='';"
     "$('bar').hidden=false;$('bar').value=0;$('result').textContent='正在上传…';"
-    "const x=new XMLHttpRequest();x.open('POST',pkg?'/update/signed':'/update');x.timeout=115000;x.setRequestHeader('Content-Type','application/octet-stream');"
+    "const sendPkg=tok=>{const x=new XMLHttpRequest();x.open('POST',pkg?'/update/signed':'/update');x.timeout=115000;"
+    "x.setRequestHeader('Content-Type','application/octet-stream');if(tok)x.setRequestHeader('X-Print-Token',tok);"
     "x.upload.onprogress=e=>{if(e.lengthComputable)$('bar').value=Math.round(e.loaded/e.total*100)};"
-    "x.onload=()=>{ $('result').textContent=/[一-龥]/.test(x.responseText)?x.responseText:'更新请求失败（HTTP '+x.status+'）'; if(x.status===202)reboot();else locked=false };"
+    "x.onload=()=>{if(x.status===401){const t=prompt('此设备已启用局域网访问口令，请输入口令：');if(t&&t.trim()){localStorage.setItem('lanToken',t.trim());sendPkg(t.trim());return}};$('result').textContent=/[一-龥]/.test(x.responseText)?x.responseText:'更新请求失败（HTTP '+x.status+'）';if(x.status===202)reboot();else locked=false};"
     "x.onerror=x.ontimeout=()=>{$('result').textContent='连接中断，刷新查看设备状态后再试。';locked=false};"
-    "x.send(pkg?f:new Blob([code,f]));};";
+    "x.send(pkg?f:new Blob([code,f]));};sendPkg(localStorage.getItem('lanToken')||'');};";
 
 bool web_ota_http(airprint_http_t *h, const char *method, const char *path)
 {

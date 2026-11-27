@@ -296,7 +296,44 @@ static void test_jpeg(void)
         free(m.data);
     }
     CHECK(!jpeg_enc_create(0, 10, 85, 0, mem_write, NULL), "jpeg: zero width accepted");
-    printf("jpeg odd sizes: ok\n");
+
+    // 1-channel baseline grayscale JPEG: smaller size, SOF0 Nf=1, SOI..EOI
+    {
+        int w = 67, h = 49;
+        mem_t gray_out = {0}, color_out = {0};
+        jpeg_enc_t *eg = jpeg_enc_create_ex(w, h, 85, 150, true, mem_write, &gray_out);
+        jpeg_enc_t *ec = jpeg_enc_create(w, h, 85, 150, mem_write, &color_out);
+        CHECK(eg && ec, "jpeg gray/color create failed");
+        if (eg && ec) {
+            uint8_t *line = malloc((size_t)w * 3);
+            for (int y = 0; y < h; y++) {
+                for (int x = 0; x < w; x++)
+                    fake_scanner_pixel(150, x * 3, y * 3, line + 3 * x);
+                jpeg_enc_add_line(eg, line);
+                jpeg_enc_add_line(ec, line);
+            }
+            CHECK(jpeg_enc_finish(eg) == 0 && jpeg_enc_finish(ec) == 0, "jpeg gray/color finish failed");
+            CHECK(gray_out.len > 20 && gray_out.data[0] == 0xff && gray_out.data[1] == 0xd8 &&
+                      gray_out.data[gray_out.len - 2] == 0xff && gray_out.data[gray_out.len - 1] == 0xd9,
+                  "jpeg gray missing SOI/EOI");
+            CHECK(gray_out.len < color_out.len, "jpeg gray (%zu) should be smaller than color (%zu)",
+                  gray_out.len, color_out.len);
+            bool found_sof0 = false;
+            for (size_t k = 2; k + 9 < gray_out.len; k++) {
+                if (gray_out.data[k] == 0xff && gray_out.data[k + 1] == 0xc0) {
+                    found_sof0 = gray_out.data[k + 9] == 1;
+                    break;
+                }
+            }
+            CHECK(found_sof0, "jpeg gray missing SOF0 with 1 component");
+            free(line);
+        }
+        jpeg_enc_free(eg);
+        jpeg_enc_free(ec);
+        free(gray_out.data);
+        free(color_out.data);
+    }
+    printf("jpeg odd sizes & grayscale: ok\n");
 }
 
 static FILE *open_ppm(const char *path, int w, int h)

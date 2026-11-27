@@ -27,6 +27,8 @@ const printer_driver_t *print_job_usb_driver(void);
 // A printer was plugged in: picks its driver (printer_driver_match). True if
 // print_job_driver() changed.
 void print_job_set_printer(const usb_printer_info_t *info);
+// Clear any latched handshake state between jobs or printer swaps.
+void print_job_reset_sync(void);
 // A driver's handshake point (printer_io_t.sync): sends what is buffered and
 // waits a while for the printer's reply to `what`; 0, or -1 if the printer is gone.
 int print_job_sync(const char *what);

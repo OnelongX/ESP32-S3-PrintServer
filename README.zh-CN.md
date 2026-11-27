@@ -5,7 +5,8 @@
 <br/>
 
 [![目标硬件](https://img.shields.io/badge/Hardware-ESP32--S3--N16R8-E7352C?style=for-the-badge&logo=espressif&logoColor=white)](sdkconfig.defaults)
-[![固件版本](https://img.shields.io/badge/Version-v0.3.20--workbench-0EA5E9?style=for-the-badge)](CMakeLists.txt)
+[![固件版本](https://img.shields.io/badge/Version-v0.3.21--workbench-0EA5E9?style=for-the-badge)](CMakeLists.txt)
+[![CI 状态](https://img.shields.io/github/actions/workflow/status/OnelongX/ESP32-S3-PrintServer/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/OnelongX/ESP32-S3-PrintServer/actions/workflows/ci.yml)
 [![支持协议](https://img.shields.io/badge/Protocols-AirPrint%20%7C%20RAW%209100%20%7C%20WebScan-14B8A6?style=for-the-badge)](#支持协议一览)
 [![安全升级](https://img.shields.io/badge/OTA-ECDSA%20P--256%20Signed-8B5CF6?style=for-the-badge)](#网页固件更新ota)
 [![License](https://img.shields.io/badge/License-MIT-22C55E?style=for-the-badge)](LICENSE)
@@ -43,8 +44,8 @@
 | 功能 | 客户端配置 | 对 USB 打印机的要求 |
 | :--- | :--- | :--- |
 | **RAW / JetDirect** | Windows：添加标准 TCP/IP 端口（填 ESP32 的 IP）、协议 **RAW**、端口 **9100**、关闭 SNMP 状态查询，选择打印机对应原厂驱动 | USB 打印机类 **`7/1/1`** 或 **`7/1/2`**；发送的是驱动生成的打印机数据，不是 PDF 或普通文档。只做单向输出，不转发打印机状态或响应 |
-| **AirPrint / IPP** | iPhone、iPad、Mac 在同一局域网直接选择 `ESP32 Print Bridge`（无须安装驱动） | 固件需识别机型且内置对应编码器；支持列表见 [兼容表](README.md#supported-printers)，并非支持所有 USB 打印机 |
-| **AirScan / eSCL、网页扫描** | 在 Mac「图像捕捉」选择扫描仪，或浏览器访问 `http://esp32-print-bridge.local/`（或设备 IP） | 需具备可用扫描驱动及 USB 扫描接口；Canon 支持网页和 AirScan；指定 Brother 型号支持网页扫描。均为**平板 JPEG**，暂不支持自动进纸器（ADF） |
+| **AirPrint / IPP** | iPhone、iPad、Mac 在同一局域网直接选择 `ESP32 Print Bridge`（IPv4/IPv6 Link-Local 双栈 mDNS，无须安装驱动） | 固件需识别机型且内置对应编码器；支持列表见 [兼容表](README.md#supported-printers)，并非支持所有 USB 打印机 |
+| **AirScan / eSCL、网页扫描** | 在 Mac「图像捕捉」选择扫描仪，或浏览器访问 `http://esp32-print-bridge.local/`；支持 **彩色 / 单通道黑白灰度 JPEG**、**纸底提白增强** 与 **多页连扫一键合并 PDF** | 需具备可用扫描驱动及 USB 扫描接口；Canon 支持网页和 AirScan；指定 Brother 型号支持网页扫描。均为**平板 JPEG**，暂不支持自动进纸器（ADF） |
 
 > [!NOTE]
 > 未知机型不会广播 AirPrint/AirScan，也不会通过 IPP 或板载测试页发送 Canon 数据。若其 USB 打印接口为 `7/1/1` 或 `7/1/2`，仍可尝试由电脑原厂驱动生成数据后走 **9100** 打印。上游实机验证的是 Canon **MG2550S**；兼容表中的其他机型标记不代表已经在本板完成真机验收。
@@ -55,10 +56,11 @@
 
 - **实机（Brother MFC-7360）**：A4 / 150 dpi 平板流式网页扫描在 `0.3.18-brother-tail` 实机测通；`0.3.19-zh-ui` 实机记录到一次 iPhone AirPrint 作业成功完成一页；`0.3.20-workbench` 已通过签名 OTA 在连接 MFC-7360 的 ESP32 上启动并确认（`ota_1` `valid`，页面与本地构建一致），未在 `0.3.20` 这次更新中重复发起实机出纸/扫图。**300/600 dpi 扫描、Windows 9100 实际出纸及先前偶发提示「打印机不再可用」的原因仍需独立验收。**
 - **待验证机型**：**Brother MFC-7470D** 已通过宿主机与 QEMU 仿真，尚待实机打印与扫描验收；**Canon MG2580S** 直连电脑可扫描，但 ESP32 当前实测在扫描初始化 `StartJob` 阶段失败；Brother 仅提供网页扫描，不发布 AirScan/eSCL。
-- **工作台核心特性（`0.3.20-workbench`）**：
-  - 上传解码与 IndexedDB 写入解耦——存储写入失败时仍可基于原始浏览器 Blob 预览并提交打印（同时诚实提示文件未保存，绝不虚报保存成功）；
-  - 严格区分 IPP 请求成功与作业终态（`completed`），非终态仅标未确认；取消扫描区分「已收到请求」与实际终态；PDF 导出遇到缺页或证件正反面缺失时直接拒绝而不是静默丢页；
-  - 浏览器仍需能原生解码所选图片格式（不支持 HEIC/HEIF 时请先转为 JPG 或 PNG）；当 `/events` SSE 推送中断时自动降级为轮询并在推送恢复后切回。
+- **工作台核心特性（`0.3.21-workbench`）**：
+  - 修复前端文档缓存引用计数竞态，多源文件并发缩略图渲染与 PDF 导出不再误报「源文件或页面不可用」；客户端 URF 分块降至 256 KiB 且同页不重复栅格化，降低手机端大图内存峰值；
+  - 新增**黑白单通道灰度 JPEG**、**文档白底增强**（网页实时流处理 + 文档处理单页后处理）与**多页连扫一键合并 PDF**；
+  - 支持在 `.env` 配置可选 **`LAN_TOKEN`** 口令（恒定时间校验），保护 `/update*` 与 `/scan/*` 操作，同时开启 IPv6 Link-Local + 双栈监听加快苹果设备 mDNS 解析；
+  - 上传解码与 IndexedDB 写入解耦——存储写入失败时仍可基于原始浏览器 Blob 预览并提交打印；严格区分 IPP 请求成功与作业终态，`/events` SSE 断线自动降级轮询并在恢复后切回。
 
 ---
 
@@ -173,7 +175,7 @@ curl.exe "$bridge/update/status"
 
 ## 构建与接线
 
-1. **环境与配置（`.env`）**：首次构建会自动从 `.env.example` 复制生成 `.env`。**Wi-Fi 字段可留空**直接用手机配网；`RAW9100=0` 可关闭 9100 端口；`MODE=dev` 可不接真实打印机在开发阶段模拟打印与扫图。
+1. **环境与配置（`.env`）**：首次构建会自动从 `.env.example` 复制生成 `.env`。**Wi-Fi 字段可留空**直接用手机配网；`RAW9100=0` 可关闭 9100 端口；`LAN_TOKEN=...` 可为 OTA 与扫描接口增加可选局域网口令；`MODE=dev` 可不接真实打印机在开发阶段模拟打印与扫图。
 2. **Windows N16R8 一键构建**（需已激活 ESP-IDF 环境）：
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build-n16r8.ps1

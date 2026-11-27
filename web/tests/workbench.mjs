@@ -112,6 +112,8 @@ try {
       assert.equal(printPosts,2);
     } else if (route==='scanner') {
       await main.getByRole('button',{name:'美式信纸'}).waitFor();
+      await main.getByRole('button',{name:'黑白',exact:true}).waitFor();
+      await main.getByRole('button',{name:'文档白底',exact:true}).waitFor();
       await push({...initial,scan:{...initial.scan,state:'failed',phase:'brother_read',error:'timeout',usb_ep:0x85}});
       await main.getByText('扫描失败：等待扫描仪超时').waitFor();
       await main.getByText(/扫描阶段：读取图像/).waitFor();
@@ -129,6 +131,8 @@ try {
       assert.equal(cancelPosts,2);
       await push(initial);
     } else if (route==='files') {
+      await main.getByRole('button',{name:'上传',exact:true}).waitFor();
+      assert.equal(await main.getByRole('button',{name:'Upload',exact:true}).count(),0);
       await main.getByText('验收样例.png', {exact:true}).waitFor();
       assert.equal(await main.getByText('损坏的照片.heic', {exact:true}).count(),0);
       assert.equal(await main.getByText('仅打印.png', {exact:true}).count(),0);
@@ -142,12 +146,19 @@ try {
       await card.getByRole('button',{name:'完成'}).click();
       await main.getByRole('button',{name:'移除',exact:true}).click();
       await main.locator('input[type=file]').setInputFiles([
-        {name:'保留.png',mimeType:'image/png',buffer:png}, {name:'要删除.png',mimeType:'image/png',buffer:png},
+        {name:'多页1.png',mimeType:'image/png',buffer:png},
+        {name:'多页2.png',mimeType:'image/png',buffer:png},
+        {name:'保留.png',mimeType:'image/png',buffer:png},
+        {name:'要删除.png',mimeType:'image/png',buffer:png},
       ]);
-      await main.getByRole('button',{name:'编辑第 2 页'}).locator('img').waitFor();
+      await main.getByRole('button',{name:'编辑第 4 页'}).locator('img').waitFor();
+      assert.equal(await main.getByText('源文件或页面不可用').count(),0);
+      await main.getByRole('button',{name:'文档白底增强'}).first().click();
       // A complete export works before deletion.
       await main.getByRole('button',{name:'保存为 PDF'}).click();
       await page.getByText(/已将「文档 .*保存到本地文件/).waitFor();
+      await main.getByRole('button',{name:'编辑第 1 页'}).locator('img').waitFor();
+      assert.equal(await main.getByText('源文件或页面不可用').count(),0);
       await page.evaluate(async()=>{
         // Simulate another tab deleting the source and broadcasting the change.
         await new Promise((resolve,reject)=>{
@@ -167,9 +178,9 @@ try {
         });
         const bc=new BroadcastChannel('printer-web-files');bc.postMessage('changed');bc.close();
       });
-      await main.getByRole('button',{name:'编辑第 2 页'}).getByText('源文件或页面不可用').waitFor();
+      await main.getByRole('button',{name:'编辑第 4 页'}).getByText('源文件或页面不可用').waitFor();
       await main.getByRole('button',{name:'保存为 PDF'}).click();
-      await page.getByText(/导出失败：第 2 页的源文件或原始页面已不存在/).waitFor();
+      await page.getByText(/导出失败：第 4 页的源文件或原始页面已不存在/).waitFor();
     }
     if(name==='mobile')await main.getByRole('link',{name:'返回工作台'}).click();else await page.getByRole('navigation').getByRole('link',{name:'工作台',exact:true}).click();
     await main.getByText('设备空闲').waitFor();

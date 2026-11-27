@@ -83,6 +83,10 @@ bool airprint_ipp_listening(void);
 const char *airprint_http_host(airprint_http_t *h);
 // The request's If-None-Match header ("" if none).
 const char *airprint_http_if_none_match(airprint_http_t *h);
+// The request's token from X-Print-Token or Authorization: Bearer ("" if none).
+const char *airprint_http_auth_token(airprint_http_t *h);
+// Constant-time comparison against expected token (true when expected is empty).
+bool airprint_token_matches(const char *expected, const char *actual);
 // A streamed 200 response of unknown length (chunked); extra_headers are
 // full "Name: value\r\n" lines or NULL. Calls return < 0 once the client is gone.
 int airprint_http_stream_begin(airprint_http_t *h, const char *type, const char *extra_headers);

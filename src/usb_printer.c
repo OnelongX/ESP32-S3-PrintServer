@@ -273,9 +273,11 @@ static esp_err_t ctrl_request(uint8_t bmRequestType, uint8_t bRequest, uint16_t 
             else
                 xSemaphoreTake(s_p.ctrl_sem, pdMS_TO_TICKS(100));
         }
-        if (atomic_load(&s_p.ctrl_inflight))
+        if (atomic_load(&s_p.ctrl_inflight)) {
             err = ESP_ERR_TIMEOUT;
-        else if (s_p.ctrl->status != USB_TRANSFER_STATUS_COMPLETED)
+            usb_diag_event(UD_TIMEOUT, 0, bRequest);
+            ESP_LOGW(TAG, "USB control transfer 0x%02x/0x%02x timed out", bmRequestType, bRequest);
+        } else if (s_p.ctrl->status != USB_TRANSFER_STATUS_COMPLETED)
             err = ESP_FAIL;
     } else {
         atomic_store(&s_p.ctrl_inflight, false);
@@ -541,10 +543,14 @@ static void open_device(uint8_t addr)
         s_p.scan_claimed = err == ESP_OK;
         usb_diag_event(s_p.scan_claimed ? UD_SCAN_IF : UD_SCAN_CLAIM_FAIL, s_p.scan_intf,
                        s_p.scan_claimed ? (s_p.scan_ep_out << 8) | s_p.scan_ep_in : err);
-        if (s_p.scan_claimed)
+        if (s_p.scan_claimed) {
             ESP_LOGI(TAG, "scanner interface %d, bulk OUT 0x%02x, bulk IN 0x%02x (max packet %d)", s_p.scan_intf,
                      s_p.scan_ep_out, s_p.scan_ep_in, s_p.scan_mps);
-        else
+            if (!s_p.scan_brother) {
+                usb_host_endpoint_clear(s_p.dev, s_p.scan_ep_out);
+                usb_host_endpoint_clear(s_p.dev, s_p.scan_ep_in);
+            }
+        } else
             ESP_LOGW(TAG, "cannot claim scanner interface %d: %s", s_p.scan_intf, esp_err_to_name(err));
         if (s_p.scan_claimed && s_p.scan_ep_intr)
             ESP_LOGI(TAG, "scanner interrupt IN 0x%02x (max packet %u)", s_p.scan_ep_intr, s_p.scan_intr_mps);
@@ -1020,6 +1026,14 @@ esp_err_t usb_scanner_begin(void)
         return ESP_ERR_INVALID_STATE;
     s_p.scan_last_ep = 0;
     s_p.scan_active = true;  // stop new printer status polling while allocating scanner URBs
+    // Wait for or abort any background printer IN poll so the shared ASIC is quiescent before scan StartJob.
+    for (int i = 0; i < 5 && s_p.in_inflight; i++)
+        vTaskDelay(pdMS_TO_TICKS(10));
+    if (s_p.in_inflight && !s_p.gone) {
+        abort_endpoint(s_p.ep_in);
+        for (int i = 0; i < 5 && s_p.in_inflight; i++)
+            vTaskDelay(pdMS_TO_TICKS(10));
+    }
     esp_err_t err = usb_host_transfer_alloc(SCAN_OUT_SIZE, 0, &s_p.scan_out);
     if (err == ESP_OK)
         err = usb_host_transfer_alloc(SCAN_IN_SIZE, 0, &s_p.scan_in);

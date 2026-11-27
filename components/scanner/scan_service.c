@@ -57,6 +57,7 @@ static const struct {
 typedef struct {
     int dpi, x, y, w, h;
     int paper;                  // index in PAPERS, -1 for any other area (eSCL)
+    bool gray, clean;
 } scan_area_t;
 
 static const char *paper_name(int i)
@@ -74,6 +75,7 @@ static IN_CORE_DUMP struct {
     bool producing;             // the encoder may still write
     scan_mode_t mode;
     int dpi, paper, x, y, width, height;
+    bool gray, clean;
     volatile int lines;
     volatile bool cancel;
     const char *phase;
@@ -171,10 +173,48 @@ static int sink(void *user, const uint8_t *data, size_t len)
     return r;
 }
 
+typedef struct {
+    jpeg_enc_t *enc;
+    uint8_t *clean;
+    int w;
+} line_ctx_t;
+
+// Document whitening: clip near-white flatbed paper backgrounds to pure white
+// and stretch dark text cleanly while preserving stamp/signature colors.
+static void clean_line_rgb(const uint8_t *src, uint8_t *dst, int w)
+{
+    const int black = 32, white = 220, span = white - black;
+    for (int i = 0; i < w; i++) {
+        const uint8_t *s = src + 3 * i;
+        uint8_t *d = dst + 3 * i;
+        int r = s[0], g = s[1], b = s[2];
+        int lum = (77 * r + 150 * g + 29 * b) >> 8;
+        if (lum >= white) {
+            d[0] = d[1] = d[2] = 255;
+        } else if (lum <= black || lum == 0) {
+            d[0] = d[1] = d[2] = 0;
+        } else {
+            int nl = (lum - black) * 255 / span;
+            int cr = (r * nl + lum / 2) / lum;
+            int cg = (g * nl + lum / 2) / lum;
+            int cb = (b * nl + lum / 2) / lum;
+            d[0] = cr > 255 ? 255 : (uint8_t)cr;
+            d[1] = cg > 255 ? 255 : (uint8_t)cg;
+            d[2] = cb > 255 ? 255 : (uint8_t)cb;
+        }
+    }
+}
+
 static int on_line(void *user, int y, const uint8_t *rgb)
 {
+    line_ctx_t *lc = user;
+    const uint8_t *in = rgb;
+    if (lc->clean) {
+        clean_line_rgb(rgb, lc->clean, lc->w);
+        in = lc->clean;
+    }
     int64_t t0 = now_us();
-    int r = jpeg_enc_add_line(user, rgb);
+    int r = jpeg_enc_add_line(lc->enc, in);
     S.enc_us += now_us() - t0;
     S.lines = y + 1;
 #ifdef ESP_PLATFORM
@@ -202,16 +242,18 @@ static void *scan_thread(void *arg)
 {
     if (s_cfg->state)
         s_cfg->state(s_cfg->ctx, true);
-    LOGI("%s scan: %s, %d dpi, %dx%d at (%d,%d)", S.mode == MODE_LAST ? "kept" : "streamed", paper_name(S.paper),
-         S.dpi, S.width, S.height, S.x, S.y);
+    LOGI("%s scan: %s, %d dpi, %dx%d at (%d,%d)%s%s", S.mode == MODE_LAST ? "kept" : "streamed", paper_name(S.paper),
+         S.dpi, S.width, S.height, S.x, S.y, S.gray ? ", gray" : "", S.clean ? ", clean" : "");
     int err = PIXMA_ENOMEM;
-    jpeg_enc_t *e = jpeg_enc_create(S.width, S.height, QUALITY, S.dpi, sink, NULL);
+    jpeg_enc_t *e = jpeg_enc_create_ex(S.width, S.height, QUALITY, S.dpi, S.gray, sink, NULL);
     if (e) {
+        line_ctx_t lc = {.enc = e, .clean = S.clean ? malloc((size_t)S.width * 3) : NULL, .w = S.width};
         pixma_params_t p = {.dpi = S.dpi, .x = S.x, .y = S.y, .w = S.width, .h = S.height, .calibrate = !S.calibrated};
         pixma_io_t io = s_cfg->io;
         io.phase = scan_phase;
-        err = s_cfg->acquire_rgb ? s_cfg->acquire_rgb(&io, &p, on_line, e, &S.cancel)
-                                 : pixma_scan(&io, &p, on_line, e, &S.cancel);
+        err = s_cfg->acquire_rgb ? s_cfg->acquire_rgb(&io, &p, on_line, &lc, &S.cancel)
+                                 : pixma_scan(&io, &p, on_line, &lc, &S.cancel);
+        free(lc.clean);
         // calibrating takes seconds: once, and again after a failure
         S.calibrated = err == PIXMA_OK || (err == PIXMA_ECANCELED && S.calibrated);
     }
@@ -299,6 +341,8 @@ static int start_scan(scan_mode_t mode, const scan_area_t *a, const char *source
     S.y = a->y;
     S.width = a->w;
     S.height = a->h;
+    S.gray = a->gray;
+    S.clean = a->clean;
     S.lines = 0;
     S.cancel = false;
     S.error[0] = 0;
@@ -383,10 +427,17 @@ static int parse_paper(const char *query)
     return v[0] ? -1 : 0;
 }
 
-static scan_area_t paper_area(int paper, int dpi)
+static bool parse_flag(const char *query, const char *key)
+{
+    char v[16];
+    query_get(query, key, v, sizeof(v));
+    return !strcmp(v, "1") || !strcmp(v, "true");
+}
+
+static scan_area_t paper_area(int paper, int dpi, bool gray, bool clean)
 {
     return (scan_area_t){.dpi = dpi, .w = PAPERS[paper].w * dpi / 600, .h = PAPERS[paper].h * dpi / 600,
-                         .paper = paper};
+                         .paper = paper, .gray = gray, .clean = clean};
 }
 
 // Sends the running stream scan to the client (the connection is the ring's
@@ -444,7 +495,7 @@ static void handle_stream(airprint_http_t *h, const char *query)
         return;
     }
     const char *why;
-    scan_area_t a = paper_area(paper, dpi);
+    scan_area_t a = paper_area(paper, dpi, parse_flag(query, "gray"), parse_flag(query, "clean"));
     int code = start_scan(MODE_STREAM, &a, "stream", &why);
     if (code) {
         send_text(h, code, why);
@@ -453,9 +504,9 @@ static void handle_stream(airprint_http_t *h, const char *query)
     send_stream(h, "image/jpeg", false);
 }
 
-static int start_kept(int paper, int dpi, const char *source, const char **why)
+static int start_kept(int paper, int dpi, bool gray, bool clean, const char *source, const char **why)
 {
-    scan_area_t a = paper_area(paper, dpi);
+    scan_area_t a = paper_area(paper, dpi, gray, clean);
     return start_scan(MODE_LAST, &a, source, why);
 }
 
@@ -471,7 +522,7 @@ static void handle_last(airprint_http_t *h, const char *query)
         return;
     }
     const char *why;
-    int code = start_kept(paper, dpi, "web", &why);
+    int code = start_kept(paper, dpi, parse_flag(query, "gray"), parse_flag(query, "clean"), "web", &why);
     if (code) {
         send_text(h, code, why);
         return;
@@ -537,20 +588,28 @@ int scan_service_status_json(void *ctx, char *js, size_t size)
     bool reconnect = false;
     if (s_cfg && s_cfg->usb_diag) s_cfg->usb_diag(&ep, &reconnect);
     if (S.phase_failed) ep = S.failure_ep;
-    int n = snprintf(js, size,
-                     "{\"scanner\":%s,\"state\":\"%s\",\"mode\":\"%s\",\"id\":\"%s\",\"source\":\"%s\",\"dpi\":%d,"
-                     "\"paper\":\"%s\",\"width\":%d,\"height\":%d,\"lines\":%d,\"bytes\":%llu,\"elapsed\":%.1f,"
-                     "\"recent\":%s,\"error\":\"%s\",\"last\":%u,\"last_id\":\"%s\",\"last_paper\":\"%s\","
-                     "\"phase\":\"%s\",\"usb_ep\":%u,\"reconnect_usb\":%s,\"last_dpi\":%d,\"button\":{\"dpi\":%d,\"paper\":\"%s\"}}",
-                     scanner ? "true" : "false", STATE_NAMES[S.state], S.mode == MODE_LAST ? "last" : "stream", S.id,
-                     S.source ? S.source : "", S.dpi, paper_name(S.paper), S.width, S.height, S.lines,
-                     (unsigned long long)S.wpos, S.t_start ? (end - S.t_start) / 1e6 : 0.0,
-                     S.t_end && !S.producing && now - S.t_end < RECENT_S * 1000000LL ? "true" : "false", S.error,
-                     (unsigned)(S.last_id[0] ? last : 0), S.last_id, paper_name(S.last_paper),
-                     S.phase ? S.phase : "", ep, reconnect ? "true" : "false", S.last_dpi,
-                     BUTTON_DPI, paper_name(0));
+    size_t p = 0;
+#define PUT(...) (p += (size_t)snprintf(js + p, p < size ? size - p : 0, __VA_ARGS__))
+#define STR(s) (p = events_json_str(js, p, size, (s)))
+    PUT("{\"scanner\":%s,\"state\":\"%s\",\"mode\":\"%s\",\"id\":\"%s\",\"source\":\"%s\",\"dpi\":%d,"
+        "\"paper\":\"%s\",\"width\":%d,\"height\":%d,\"lines\":%d,\"bytes\":%llu,\"elapsed\":%.1f,"
+        "\"recent\":%s,\"error\":",
+        scanner ? "true" : "false", STATE_NAMES[S.state], S.mode == MODE_LAST ? "last" : "stream", S.id,
+        S.source ? S.source : "", S.dpi, paper_name(S.paper), S.width, S.height, S.lines,
+        (unsigned long long)S.wpos, S.t_start ? (end - S.t_start) / 1e6 : 0.0,
+        S.t_end && !S.producing && now - S.t_end < RECENT_S * 1000000LL ? "true" : "false");
+    STR(S.error);
+    PUT(",\"last\":%u,\"last_id\":\"%s\",\"last_paper\":\"%s\",\"phase\":",
+        (unsigned)(S.last_id[0] ? last : 0), S.last_id, paper_name(S.last_paper));
+    STR(S.phase ? S.phase : "");
+    PUT(",\"usb_ep\":%u,\"reconnect_usb\":%s,\"last_dpi\":%d,\"gray\":%s,\"clean\":%s,"
+        "\"button\":{\"dpi\":%d,\"paper\":\"%s\"}}",
+        ep, reconnect ? "true" : "false", S.last_dpi, S.gray ? "true" : "false", S.clean ? "true" : "false",
+        BUTTON_DPI, paper_name(0));
+#undef PUT
+#undef STR
     pthread_mutex_unlock(&s_lock);
-    return n < (int)size ? n : -1;
+    return p < size ? (int)p : -1;
 }
 
 void scan_service_get_info(scan_info_t *info)
@@ -573,7 +632,7 @@ void scan_service_get_info(scan_info_t *info)
 
 static void handle_status(airprint_http_t *h)
 {
-    char js[640];
+    char js[768];
     int n = scan_service_status_json(NULL, js, sizeof(js));
     airprint_http_send_ex(h, "200 OK", "application/json", "Cache-Control: no-store\r\n", js, n > 0 ? (size_t)n : 0);
 }
@@ -586,7 +645,7 @@ int scan_service_start_button(const char **why)
     }
     int dpi = BUTTON_DPI, paper = 0;    // A4
     *why = "";
-    int code = start_kept(paper, dpi, "button", why);
+    int code = start_kept(paper, dpi, false, false, "button", why);
     if (!code)
         LOGI("button: kept scan, %s, %d dpi", paper_name(paper), dpi);
     return code;
@@ -673,10 +732,31 @@ static void send_xml(airprint_http_t *h, char *xml, int len)
     airprint_http_send(h, "200 OK", "text/xml", xml, (size_t)len);
 }
 
+static void xml_escape(char *out, size_t cap, const char *in)
+{
+    size_t j = 0;
+    for (const char *s = in ? in : ""; *s && j + 7 < cap; s++) {
+        const char *rep = *s == '&' ? "&amp;" : *s == '<' ? "&lt;" : *s == '>' ? "&gt;"
+                        : *s == '"' ? "&quot;" : *s == '\'' ? "&apos;" : NULL;
+        if (rep) {
+            size_t rl = strlen(rep);
+            memcpy(out + j, rep, rl);
+            j += rl;
+        } else {
+            out[j++] = *s;
+        }
+    }
+    if (cap)
+        out[j] = 0;
+}
+
 static void escl_capabilities(airprint_http_t *h)
 {
-    char base[128];
+    char base[128], make_model[192], serial[128], uuid[128];
     base_url(h, base, sizeof(base));
+    xml_escape(make_model, sizeof(make_model), s_cfg->make_model ? s_cfg->make_model : "Scanner");
+    xml_escape(serial, sizeof(serial), s_cfg->uuid ? s_cfg->uuid : "1");
+    xml_escape(uuid, sizeof(uuid), s_cfg->uuid ? s_cfg->uuid : "");
     char *x = malloc(4096);
     if (!x) {
         send_text(h, 500, "no memory");
@@ -697,11 +777,10 @@ static void escl_capabilities(airprint_http_t *h)
         "<scan:MaxPhysicalWidth>%d</scan:MaxPhysicalWidth><scan:MaxPhysicalHeight>%d</scan:MaxPhysicalHeight>\r\n"
         "<scan:MaxScanRegions>1</scan:MaxScanRegions>\r\n"
         "<scan:SettingProfiles><scan:SettingProfile name=\"0\">\r\n"
-        "<scan:ColorModes><scan:ColorMode>RGB24</scan:ColorMode></scan:ColorModes>\r\n"
+        "<scan:ColorModes><scan:ColorMode>RGB24</scan:ColorMode><scan:ColorMode>Grayscale8</scan:ColorMode></scan:ColorModes>\r\n"
         "<scan:ColorSpaces><scan:ColorSpace>RGB</scan:ColorSpace></scan:ColorSpaces>\r\n"
         "<scan:SupportedResolutions><scan:DiscreteResolutions>\r\n",
-        s_cfg->make_model ? s_cfg->make_model : "Scanner", s_cfg->uuid ? s_cfg->uuid : "1",
-        s_cfg->uuid ? s_cfg->uuid : "", base, base, ESCL_MIN_SIZE, ESCL_MAX_W, ESCL_MIN_SIZE, ESCL_MAX_H, ESCL_MAX_W,
+        make_model, serial, uuid, base, base, ESCL_MIN_SIZE, ESCL_MAX_W, ESCL_MIN_SIZE, ESCL_MAX_H, ESCL_MAX_W,
         ESCL_MAX_H);
     for (int dpi = 75; dpi <= PIXMA_MAX_DPI; dpi *= 2)
         n += snprintf(x + n, 4096 - n,
@@ -761,10 +840,17 @@ static void escl_status(airprint_http_t *h)
 // scan settings XML -> area, or an HTTP status
 static int parse_settings(const char *xml, scan_area_t *a)
 {
+    a->gray = false;
+    a->clean = false;
     char v[48];
     xml_get(xml, "InputSource", v, sizeof(v));
     if (v[0] && strcmp(v, "Platen") != 0)
         return 409;     // no document feeder
+    xml_get(xml, "ColorMode", v, sizeof(v));
+    if (!strcmp(v, "Grayscale8"))
+        a->gray = true;
+    else if (v[0] && strcmp(v, "RGB24") != 0)
+        return 409;
     xml_get(xml, "ContentRegionUnits", v, sizeof(v));
     if (v[0] && !strstr(v, "ThreeHundredthsOfInches"))
         return 409;
@@ -890,7 +976,7 @@ static void escl_image_info(airprint_http_t *h, const char *id)
                      "<scan:ActualWidth>%d</scan:ActualWidth><scan:ActualHeight>%d</scan:ActualHeight>\r\n"
                      "<scan:ActualBytesPerLine>%d</scan:ActualBytesPerLine>\r\n"
                      "</scan:ScanImageInfo>\r\n",
-                     id, id, a.w, a.h, a.w * 3);
+                     id, id, a.w, a.h, a.gray ? a.w : a.w * 3);
     send_xml(h, x, n);
 }
 

@@ -14,12 +14,13 @@
 #define OUT_BUF 1024
 
 struct jpeg_enc {
-    int w, h, pw;               // pw: width padded to a multiple of 16
+    int w, h, pw;               // pw: width padded to a multiple of 16 (color) or 8 (gray)
     int line;                   // lines added
-    int row;                    // row within the current strip (0..15)
-    uint8_t *y;                 // 16 x pw
-    uint8_t *cb, *cr;           // 8 x pw/2
-    int32_t *acc;               // pw/2 x (Cb, Cr): chroma sums of the even line, 16.16 fixed point
+    int row;                    // row within the current strip (0..15 or 0..7)
+    bool gray;
+    uint8_t *y;                 // 16 x pw (color) or 8 x pw (gray)
+    uint8_t *cb, *cr;           // 8 x pw/2 (color only)
+    int32_t *acc;               // pw/2 x (Cb, Cr): chroma sums of the even line (color only)
     uint32_t recip[2][64];      // quantisation reciprocals (natural order), 2^18 / (8 q)
     uint16_t dc_code[2][12], ac_code[2][256];
     uint8_t dc_size[2][12], ac_size[2][256];
@@ -166,7 +167,34 @@ static void write_headers(jpeg_enc_t *e, const uint8_t q[2][64], int dpi)
     put_byte(e, 0);                     // no thumbnail
     put_byte(e, 0);
 
-    put_u16(e, 0xffdb);                 // DQT, both tables, zigzag order
+    put_u16(e, 0xffdb);                 // DQT, zigzag order
+    if (e->gray) {
+        put_u16(e, 2 + 65);
+        put_byte(e, 0);
+        for (int k = 0; k < 64; k++)
+            put_byte(e, q[0][ZZ[k]]);
+
+        put_u16(e, 0xffc0);             // SOF0: baseline grayscale
+        put_u16(e, 11);
+        put_byte(e, 8);
+        put_u16(e, (unsigned)e->h);
+        put_u16(e, (unsigned)e->w);
+        put_byte(e, 1);
+        static const uint8_t gray_comp[3] = {1, 0x11, 0};
+        put_bytes(e, gray_comp, sizeof(gray_comp));
+
+        put_u16(e, 0xffc4);             // DHT, luma DC + AC
+        put_u16(e, 2 + 2 * 17 + 12 + 162);
+        write_dht(e, 0x00, DC_LUMA_BITS, DC_VALS);
+        write_dht(e, 0x10, AC_LUMA_BITS, AC_LUMA_VALS);
+
+        put_u16(e, 0xffda);             // SOS
+        put_u16(e, 8);
+        static const uint8_t gray_sos[6] = {1, 1, 0x00, 0, 63, 0};
+        put_bytes(e, gray_sos, sizeof(gray_sos));
+        return;
+    }
+
     put_u16(e, 2 + 2 * 65);
     for (int t = 0; t < 2; t++) {
         put_byte(e, (uint8_t)t);
@@ -321,6 +349,13 @@ static void encode_block(jpeg_enc_t *e, const uint8_t *src, int stride, int c)
 // Encodes the strip; rows beyond `rows` repeat the last one.
 static void encode_strip(jpeg_enc_t *e, int rows)
 {
+    if (e->gray) {
+        for (int r = rows; r < 8; r++)
+            memcpy(e->y + r * e->pw, e->y + (rows - 1) * e->pw, e->pw);
+        for (int mx = 0; mx < e->pw; mx += 8)
+            encode_block(e, e->y + mx, e->pw, 0);
+        return;
+    }
     int cw = e->pw / 2;
     for (int r = rows; r < 16; r++)
         memcpy(e->y + r * e->pw, e->y + (rows - 1) * e->pw, e->pw);
@@ -362,7 +397,7 @@ static void store_chroma(jpeg_enc_t *e, int lines)
 // ---------------------------------------------------------------------------
 // API
 
-jpeg_enc_t *jpeg_enc_create(int width, int height, int quality, int dpi, jpeg_write_fn write, void *user)
+jpeg_enc_t *jpeg_enc_create_ex(int width, int height, int quality, int dpi, bool gray, jpeg_write_fn write, void *user)
 {
     if (width <= 0 || height <= 0 || width > 65535 || height > 65535 || !write)
         return NULL;
@@ -371,14 +406,17 @@ jpeg_enc_t *jpeg_enc_create(int width, int height, int quality, int dpi, jpeg_wr
         return NULL;
     e->w = width;
     e->h = height;
-    e->pw = (width + 15) & ~15;
+    e->gray = gray;
+    e->pw = gray ? (width + 7) & ~7 : (width + 15) & ~15;
     e->write = write;
     e->user = user;
-    e->y = malloc((size_t)16 * e->pw);
-    e->cb = malloc((size_t)8 * e->pw / 2);
-    e->cr = malloc((size_t)8 * e->pw / 2);
-    e->acc = malloc(sizeof(int32_t) * e->pw);
-    if (!e->y || !e->cb || !e->cr || !e->acc) {
+    e->y = malloc((size_t)(gray ? 8 : 16) * e->pw);
+    if (!gray) {
+        e->cb = malloc((size_t)8 * e->pw / 2);
+        e->cr = malloc((size_t)8 * e->pw / 2);
+        e->acc = malloc(sizeof(int32_t) * e->pw);
+    }
+    if (!e->y || (!gray && (!e->cb || !e->cr || !e->acc))) {
         jpeg_enc_free(e);
         return NULL;
     }
@@ -411,6 +449,11 @@ jpeg_enc_t *jpeg_enc_create(int width, int height, int quality, int dpi, jpeg_wr
     return e;
 }
 
+jpeg_enc_t *jpeg_enc_create(int width, int height, int quality, int dpi, jpeg_write_fn write, void *user)
+{
+    return jpeg_enc_create_ex(width, height, quality, dpi, false, write, user);
+}
+
 int jpeg_enc_add_line(jpeg_enc_t *e, const uint8_t *rgb)
 {
     if (e->err)
@@ -418,6 +461,21 @@ int jpeg_enc_add_line(jpeg_enc_t *e, const uint8_t *rgb)
     if (e->line >= e->h)
         return 0;
     uint8_t *y = e->y + e->row * e->pw;
+    if (e->gray) {
+        int last = e->w - 1;
+        for (int x = 0; x < e->pw; x++) {
+            const uint8_t *p = rgb + 3 * (x < last ? x : last);
+            y[x] = (uint8_t)((19595 * p[0] + 38470 * p[1] + 7471 * p[2] + 32768) >> 16);
+        }
+        e->line++;
+        if (e->row == 7 || e->line == e->h) {
+            encode_strip(e, e->row + 1);
+            e->row = 0;
+        } else {
+            e->row++;
+        }
+        return e->err;
+    }
     bool odd = e->row & 1;
     int cw = e->pw / 2;
     int last = e->w - 1;

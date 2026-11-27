@@ -46,6 +46,14 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         ESP_LOGI(TAG, "connected, IP " IPSTR, IP2STR(&e->ip_info.ip));
         s_retries = 0;
         atomic_store(&s_link, true);
+#ifdef CONFIG_LWIP_IPV6
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
+        esp_netif_create_ip6_linklocal(s_netif);
+    } else if (base == IP_EVENT && id == IP_EVENT_GOT_IP6) {
+        const ip_event_got_ip6_t *e = data;
+        if (e->esp_netif == s_netif)
+            ESP_LOGI(TAG, "IPv6 link-local " IPV6STR, IPV62STR(e->ip6_info.ip));
+#endif
     }
 }
 
@@ -246,6 +254,9 @@ esp_err_t wifi_start(const char *hostname)
     ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_event, NULL), TAG, "wifi events");
     ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_event, NULL), TAG, "IP events");
     ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP, on_event, NULL), TAG, "IP lost events");
+#ifdef CONFIG_LWIP_IPV6
+    ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_GOT_IP6, on_event, NULL), TAG, "IPv6 events");
+#endif
     ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "mode");
     ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "start");
     // A sleeping station answers mDNS and IPP slowly.

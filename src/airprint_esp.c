@@ -121,6 +121,7 @@ static int job_open(void *ctx)
         usb_printer_job_end(false);
         return -1;
     }
+    print_job_reset_sync();
     s_job_running = true;
     return 0;
 }
@@ -240,8 +241,29 @@ static void dev_job_close(void *ctx, bool ok)
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 }
 
+#ifndef LAN_TOKEN
+#define LAN_TOKEN ""
+#endif
+
+static bool protected_scan_route(const char *method, const char *path)
+{
+    if (!LAN_TOKEN[0])
+        return false;
+    if (!strcmp(method, "POST") && (!strncmp(path, "/scan/last", 10) || !strncmp(path, "/scan/cancel", 12)))
+        return true;
+    if (!strcmp(method, "GET") && !strncmp(path, "/scan/stream.jpg", 16))
+        return true;
+    return false;
+}
+
 static bool web_http(airprint_http_t *h, const char *method, const char *path)
 {
+    if (protected_scan_route(method, path) && !airprint_token_matches(LAN_TOKEN, airprint_http_auth_token(h))) {
+        airprint_http_send_ex(h, "401 Unauthorized", "text/plain; charset=utf-8",
+                              "WWW-Authenticate: Bearer realm=\"ESPPrint\"\r\nCache-Control: no-store\r\n",
+                              "Unauthorized", 12);
+        return true;
+    }
     return usb_diag_http(h, method, path) || web_ota_http(h, method, path) || scan_service_http(h, method, path) ||
            events_http(h, method, path) || webui_http(h, method, path);
 }
@@ -452,7 +474,7 @@ static esp_err_t announce(const char *hostname)
         {"ty", s_cfg.make_model},
         {"note", ""},
         {"pdl", "image/jpeg"},
-        {"cs", "color"},
+        {"cs", "color,grayscale"},
         {"is", "platen"},
         {"duplex", "F"},
         {"UUID", s_uuid},

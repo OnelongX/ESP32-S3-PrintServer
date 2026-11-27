@@ -4,6 +4,7 @@
 // output is byte-identical on the ESP32 and in the host tests.
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -19,6 +20,8 @@ typedef struct jpeg_enc jpeg_enc_t;
 // Writes the headers. quality 1..100; dpi goes into the JFIF header (0 = none).
 // NULL on bad arguments, out of memory or a failed write.
 jpeg_enc_t *jpeg_enc_create(int width, int height, int quality, int dpi, jpeg_write_fn write, void *user);
+// Extended variant supporting 1-component baseline grayscale JPEG when `gray` is true.
+jpeg_enc_t *jpeg_enc_create_ex(int width, int height, int quality, int dpi, bool gray, jpeg_write_fn write, void *user);
 // The next line: width * 3 bytes of RGB. Lines beyond the height are ignored.
 // Returns 0, or < 0 once a write has failed.
 int jpeg_enc_add_line(jpeg_enc_t *e, const uint8_t *rgb);

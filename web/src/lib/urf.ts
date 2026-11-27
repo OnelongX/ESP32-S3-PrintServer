@@ -33,7 +33,7 @@ export function urfPageHeader(p: UrfPage): Uint8Array {
   return h;
 }
 
-const CHUNK = 1 << 20;
+const CHUNK = 1 << 18; // 256 KiB chunks reduce peak typed-array allocation while preserving identical output
 
 // Compresses the lines of one page, fed in bands of RGBA pixels (as
 // getImageData returns them; alpha is ignored).

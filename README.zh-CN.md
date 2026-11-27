@@ -28,11 +28,13 @@
   <img src="docs/IMG_3577.jpeg" alt="ESP32-S3 打印桥实物与外壳" width="84%" />
 </p>
 
-| 打印队列与选项 | 网页流式扫描 |
+| 工作台概览（`#/`） | 文件打印与作业队列（`#/printer`） |
 | :---: | :---: |
-| <img src="docs/screenshot-printer.png" alt="打印控制页面" width="100%" /> | <img src="docs/screenshot-scanned.png" alt="扫描结果页面" width="100%" /> |
-| **浏览器本地文件库** | **文档处理（裁剪 / 旋转 / 证件双面拼版）** |
-| <img src="docs/screenshot-files.png" alt="文件管理页面" width="100%" /> | <img src="docs/screenshot-process.png" alt="文档处理页面" width="100%" /> |
+| <img src="docs/screenshot-workbench.png" alt="工作台概览页面" width="100%" /> | <img src="docs/screenshot-printer.png" alt="打印控制页面" width="100%" /> |
+| **网页流式扫描（`#/scanner`）** | **浏览器本地文件库（`#/files`）** |
+| <img src="docs/screenshot-scanned.png" alt="扫描结果页面" width="100%" /> | <img src="docs/screenshot-files.png" alt="文件管理页面" width="100%" /> |
+| **文档处理与证件正反拼版（`#/process`）** | **独立只读 USB 诊断（`/usb-diagnostics.html`）** |
+| <img src="docs/screenshot-process.png" alt="文档处理页面" width="100%" /> | <img src="docs/screenshot-usb-diag.png" alt="USB 诊断独立页面" width="100%" /> |
 
 ---
 

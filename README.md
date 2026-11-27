@@ -36,11 +36,13 @@ Plug an ESP32-S3-N16R8 board into your printer's USB port, join Wi-Fi, and print
   <img src="docs/IMG_3577.jpeg" alt="ESP32-S3 wired to printer in 3D-printed case" width="84%" />
 </p>
 
-| Printer & Job Control | Browser Web Scan |
+| Workbench Home (`#/`) | Printer & Job Control (`#/printer`) |
 | :---: | :---: |
-| <img src="docs/screenshot-printer.png" alt="Web Workbench Printer View" width="100%" /> | <img src="docs/screenshot-scanned.png" alt="Web Workbench Scanner View" width="100%" /> |
-| **Local Browser File Library** | **Document Composer (Crop / Rotate / ID Card)** |
-| <img src="docs/screenshot-files.png" alt="Web Workbench Files View" width="100%" /> | <img src="docs/screenshot-process.png" alt="Web Workbench Document Processing" width="100%" /> |
+| <img src="docs/screenshot-workbench.png" alt="Web Workbench Home View" width="100%" /> | <img src="docs/screenshot-printer.png" alt="Web Workbench Printer View" width="100%" /> |
+| **Browser Web Scan (`#/scanner`)** | **Local Browser File Library (`#/files`)** |
+| <img src="docs/screenshot-scanned.png" alt="Web Workbench Scanner View" width="100%" /> | <img src="docs/screenshot-files.png" alt="Web Workbench Files View" width="100%" /> |
+| **Document & ID Card Composer (`#/process`)** | **Read-Only USB Diagnostics (`/usb-diagnostics.html`)** |
+| <img src="docs/screenshot-process.png" alt="Web Workbench Document Processing" width="100%" /> | <img src="docs/screenshot-usb-diag.png" alt="USB Diagnostics Standalone Page" width="100%" /> |
 
 ---
 

@@ -84,20 +84,27 @@ static bool valid_host_syntax(const char *host)
     size_t len = strlen(host);
     if (!len || len > 63)
         return false;
-    if (host[0] == '.' || host[0] == '-' || host[len - 1] == '.' || host[len - 1] == '-')
-        return false;
+    bool label_start = true;
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)host[i];
-        if (isalnum(c) || c == '-')
+        if (isalnum(c)) {
+            label_start = false;
             continue;
-        if (c == '.') {
-            if (host[i + 1] == '.')
+        }
+        if (c == '-') {
+            if (label_start || i + 1 == len || host[i + 1] == '.')
                 return false;
+            continue;
+        }
+        if (c == '.') {
+            if (label_start || i + 1 == len)
+                return false;
+            label_start = true;
             continue;
         }
         return false;
     }
-    return true;
+    return !label_start;
 }
 
 static bool forbidden_ipv4(const struct in_addr *in, bool allow_loopback)

@@ -70,6 +70,7 @@ static void test_validation(void)
         "192.168.1.50:9100",
         "-bad.local",
         "bad-.local",
+        "bad.-local",
         "bad..local",
         "0.0.0.0",
         "255.255.255.255",

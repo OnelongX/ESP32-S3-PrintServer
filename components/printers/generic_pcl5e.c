@@ -113,10 +113,10 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     j->stride = (j->width + 7) / 8;
     char hdr[320];
     int n = snprintf(hdr, sizeof(hdr),
-                     UEL "@PJL JOB NAME=\"ESP32 Print Bridge\"\r\n"
+                     "%s@PJL JOB NAME=\"ESP32 Print Bridge\"\r\n"
                      "@PJL ENTER LANGUAGE = PCL\r\n"
                      "\033E\033&l%dA\033&l0S\033&l0E\033&u%dD\033*t%dR",
-                     pcl_paper_codes[paper], dpi, dpi);
+                     UEL, pcl_paper_codes[paper], dpi, dpi);
     if (j->height < 1 || j->stride < 1 || j->stride > MAX_ROW_BYTES || n < 0 || (size_t)n >= sizeof(hdr) ||
         append(j, hdr, (size_t)n)) {
         free(j);

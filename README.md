@@ -51,7 +51,8 @@ Plug an ESP32-S3-N16R8 board into your printer's USB port, join Wi-Fi, and print
 
 | Capability | Client Usage | USB Printer / MFP Requirements |
 | :--- | :--- | :--- |
-| **AirPrint / Mopria (IPP)** | Zero-driver printing from iPhone, iPad, Mac, Android, and Linux (IPv4 + IPv6 link-local dual-stack mDNS) | Firmware must recognize the attached device and include a matching raster/PDL encoder |
+| **AirPrint / Mopria (IPP)** | Zero-driver printing from iPhone, iPad, Mac, Android, and Linux (IPv4 + IPv6 link-local dual-stack mDNS + `URF` / `pwg-raster`) | Firmware matches USB OTG printers automatically **or** forwards via LAN TCP `9100` (`generic-pcl5e`, `generic-ps`, Brother/Canon drivers) |
+| **Web Target Switching (`#/printer`)** | Switch live in the Web Workbench between **USB Direct (default)** and **Network Printer (`TCP 9100`)** with one-click port probe and NVS persistence | Turns legacy Ethernet/Wi-Fi printers without AirPrint/Mopria into wireless IPP devices without connecting a USB cable |
 | **TCP 9100 (RAW / JetDirect)** | Add a Windows Standard TCP/IP port (`RAW`, port `9100`, SNMP status disabled) with the vendor's native driver | Requires USB Printer Class `7/1/1` or `7/1/2` (unidirectional output; `7/1/3`-only interfaces are not supported for RAW) |
 | **AirScan (eSCL) & Web Scan** | Color or 1-channel Grayscale JPEG (`cs=color,grayscale`) plus optional paper-whitening document enhancement, or scan via macOS **Image Capture / Preview** | Supported Canon PIXMA flatbed (`eSCL` + Web Scan) or supported Brother flatbed (Web Scan only; no ADF / no Brother `eSCL`) |
 | **Web Workbench (`/`)** | Print PDFs & images, batch multi-page scan-to-PDF, save scans in IndexedDB, rotate/crop/whiten/compose ID card layouts into PDFs | Runs natively in the browser using bundled Svelte + `pdf.js`; tolerates `/events` SSE disconnects with automatic polling fallback |
@@ -65,7 +66,7 @@ Plug an ESP32-S3-N16R8 board into your printer's USB port, join Wi-Fi, and print
 
 ## Supported printers
 
-The firmware attaches to **one USB printer at a time** (`USB OTG`) and selects the matching driver automatically by `VID:PID` and IEEE-1284 `MFG`/`MDL`:
+The firmware defaults to **USB direct mode** (attaching to **one USB printer at a time** via `USB OTG` and auto-matching by `VID:PID` / IEEE-1284 `MFG`/`MDL`), and can also be switched in **`#/printer`** to **LAN TCP 9100 bridge mode** (`generic-pcl5e` monochrome laser, `generic-ps` Level 2 PostScript color/gray, or model-specific drivers) without rebooting:
 
 | Series | Models | Printing | Scan | Real-Hardware Status |
 | :--- | :--- | :--- | :--- | :--- |
@@ -75,6 +76,7 @@ The firmware attaches to **one USB printer at a time** (`USB OTG`) and selects t
 | **Canon PIXMA (Print Only)** | P200, iP2700 (`iP2700–2788`), iP2800 (`iP2810–2899`) | Canon BJL raster | No scanner | 🟡 Expected to work upstream; not physically validated here |
 | **Brother MFC-7360** | **MFC-7360**, MFC-7360N ([print notes](docs/brother-mfc7360.md)) | Monochrome single-sided (`HBP`), A4/Letter, 300/600 dpi | Flatbed JPEG Web Scan only (no eSCL; [scan notes](docs/brother-web-scan.md)) | 🧪 MFC-7360 physically passed **A4 / 150 dpi** flatbed streaming scan (`0.3.18`), signed LAN OTA (`0.3.20`), and one iPhone AirPrint job (`0.3.19`); 300/600 dpi scan, Windows 9100 output, and `7360N` still need validation |
 | **Brother MFC-7470D** | **MFC-7470D** | Monochrome single-sided (`BR-Script3` / PostScript Level 2), A4/Letter, 300/600 dpi | Flatbed JPEG Web Scan only (no eSCL; [notes](docs/brother-web-scan.md)) | 🧪 Verified in native host tests + QEMU emulation; pending real hardware output, USB, and scan testing |
+| **Generic Network Printers (`TCP 9100`)** | Legacy LAN lasers/MFPs supporting **PCL5e** (`generic-pcl5e`) or **PostScript Level 2** (`generic-ps`) | Bridged from AirPrint (URF) & Android Mopria (PWG Raster) -> LAN `:9100` (`300/600 dpi` PCL5e, `150/300/600 dpi` color/gray PS) | N/A in network mode (USB scan only) | 🧪 Verified in native host tests (`net_printer_host` loopback TCP 9100 + Web UI E2E); pending real LAN printer acceptance |
 
 - 🟢 Validated on real printer
 - 🟡 Expected to work upstream; not physically tested on this board yet

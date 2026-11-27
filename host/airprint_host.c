@@ -16,6 +16,7 @@
 #include "airprint.h"
 #include "events.h"
 #include "printer_driver.h"
+#include "printer_target.h"
 #include "fake_scanner.h"
 #include "oled_ui.h"
 #include "scan_service.h"
@@ -24,9 +25,28 @@
 
 static FILE *s_out;
 static int s_job;
+static bool s_job_is_net;
+static const printer_driver_t *s_usb_driver;
+static char s_usb_make_model[64];
+static char s_usb_device_id[128];
+static char s_net_device_id[128];
+
+static airprint_config_t cfg = {
+    .name = "Canon MG2500 (host test)",
+    .make_model = "Canon MG2500 series",
+    .uuid = "a4d1e9b2-0b6f-4c3e-9d2a-5e8f7c6b1a00",
+    .device_id = "MFG:Canon;MDL:MG2500 series;CMD:URF,PWG;",
+    .port = 8631,
+    .home_html = SCAN_HOME_HTML,
+};
 
 static void get_status(void *ctx, airprint_status_t *st)
 {
+    if (printer_target_is_net()) {
+        st->connected = true;
+        st->busy = net_printer_job_active();
+        return;
+    }
     st->connected = true;
     st->nsupplies = 2;
     st->supply[0].name = "Black";
@@ -40,11 +60,18 @@ static void get_status(void *ctx, airprint_status_t *st)
 
 static int job_open(void *ctx)
 {
+    if (printer_target_is_net()) {
+        if (scan_service_active() || net_printer_job_begin() != 0)
+            return -1;
+        s_job_is_net = true;
+        return 0;
+    }
     if (scan_service_active())
         return -1;      // the device is scanning
     char path[64];
     snprintf(path, sizeof(path), "out/job-%d.prn", ++s_job);
     s_out = fopen(path, "wb");
+    s_job_is_net = false;
     fprintf(stderr, "host: job output -> %s\n", path);
     return s_out ? 0 : -1;
 }
@@ -55,17 +82,26 @@ static int job_write(void *ctx, const uint8_t *data, size_t len)
 {
     if (s_slow_us)
         usleep(s_slow_us);
+    if (s_job_is_net)
+        return net_printer_write(data, len) == 0 ? 0 : -1;
     return fwrite(data, 1, len, s_out) == len ? 0 : -1;
 }
 
 static int job_sync(void *ctx, const char *what)
 {
+    if (s_job_is_net)
+        return net_printer_flush() == 0 ? 0 : -1;
     fprintf(stderr, "host: sync %s\n", what ? what : "flush only");
     return 0;
 }
 
 static void job_close(void *ctx, bool ok)
 {
+    if (s_job_is_net) {
+        net_printer_job_end(!ok);
+        s_job_is_net = false;
+        return;
+    }
     fclose(s_out);
     s_out = NULL;
     fprintf(stderr, "host: job closed (%s)\n", ok ? "ok" : "printer error");
@@ -117,6 +153,29 @@ static void send_oled(airprint_http_t *h)
     airprint_http_send(h, "200 OK", "image/x-portable-bitmap", pbm, (size_t)n);
 }
 
+static bool host_target_is_busy(void *ctx)
+{
+    (void)ctx;
+    return s_out != NULL || net_printer_job_active() || scan_service_active();
+}
+
+static void host_target_on_change(void *ctx)
+{
+    (void)ctx;
+    const printer_driver_t *net = printer_target_driver();
+    if (net) {
+        cfg.driver = net;
+        cfg.make_model = net->make_model;
+        snprintf(s_net_device_id, sizeof(s_net_device_id), "MFG:%s;MDL:%s;CMD:URF,PWG;", net->usb_mfg, net->usb_mdl);
+        cfg.device_id = s_net_device_id;
+    } else {
+        cfg.driver = s_usb_driver;
+        cfg.make_model = s_usb_make_model;
+        cfg.device_id = s_usb_device_id;
+    }
+    events_poke();
+}
+
 static bool http_handler(void *ctx, airprint_http_t *h, const char *method, const char *path)
 {
     fprintf(stderr, "host: %s %s (Host: %s)\n", method, path, airprint_http_host(h));
@@ -124,7 +183,8 @@ static bool http_handler(void *ctx, airprint_http_t *h, const char *method, cons
         send_oled(h);
         return true;
     }
-    return scan_service_http(h, method, path) || events_http(h, method, path) || webui_http(h, method, path);
+    return printer_target_http(h, method, path) || scan_service_http(h, method, path) ||
+           events_http(h, method, path) || webui_http(h, method, path);
 }
 
 static volatile sig_atomic_t s_button;
@@ -161,29 +221,36 @@ int main(int argc, char **argv)
         return 0;
     }
     signal(SIGPIPE, SIG_IGN);
-    static airprint_config_t cfg = {
-        .name = "Canon MG2500 (host test)",
-        .make_model = "Canon MG2500 series",
-        .uuid = "a4d1e9b2-0b6f-4c3e-9d2a-5e8f7c6b1a00",
-        .device_id = "MFG:Canon;MDL:MG2500 series;CMD:URF,PWG;",
-        .port = 8631,
-        .get_status = get_status,
-        .job_open = job_open,
-        .job_write = job_write,
-        .job_sync = job_sync,
-        .job_close = job_close,
-        .identify = identify,
-        .http_handler = http_handler,
-        .home_html = SCAN_HOME_HTML,
-    };
+    cfg.get_status = get_status;
+    cfg.job_open = job_open;
+    cfg.job_write = job_write;
+    cfg.job_sync = job_sync;
+    cfg.job_close = job_close;
+    cfg.identify = identify;
+    cfg.http_handler = http_handler;
     if (argc > 1)
         cfg.port = atoi(argv[1]);
     // PRINTER_DRIVER=<id> picks another driver (components/printers/printers.c)
-    cfg.driver = printer_driver_find(getenv("PRINTER_DRIVER") ? getenv("PRINTER_DRIVER") : "canon-mg2500");
-    if (!cfg.driver) {
+    s_usb_driver = printer_driver_find(getenv("PRINTER_DRIVER") ? getenv("PRINTER_DRIVER") : "canon-mg2500");
+    if (!s_usb_driver) {
         fprintf(stderr, "unknown PRINTER_DRIVER\n");
         return 1;
     }
+    cfg.driver = s_usb_driver;
+    snprintf(s_usb_make_model, sizeof(s_usb_make_model), "%s", s_usb_driver->make_model);
+    snprintf(s_usb_device_id, sizeof(s_usb_device_id), "MFG:%s;MDL:%s;CMD:URF,PWG;", s_usb_driver->usb_mfg, s_usb_driver->usb_mdl);
+    cfg.make_model = s_usb_make_model;
+    cfg.device_id = s_usb_device_id;
+
+    printer_target_config_t tcfg;
+    printer_target_defaults(&tcfg);
+    static const printer_target_hooks_t thooks = {
+        .is_busy = host_target_is_busy,
+        .on_change = host_target_on_change,
+        .allow_loopback = true,
+    };
+    printer_target_init(&tcfg, &thooks);
+
     if (getenv("AIRPRINT_HOST_SLOW_US"))
         s_slow_us = atoi(getenv("AIRPRINT_HOST_SLOW_US"));
     unsigned kbps = getenv("FAKE_SCANNER_KBPS") ? (unsigned)atoi(getenv("FAKE_SCANNER_KBPS")) : 800;
@@ -198,6 +265,7 @@ int main(int argc, char **argv)
     fprintf(stderr, "host: scanner emulated at %u KB/s, %u KB buffer\n", kbps, (unsigned)buf_kb);
     events_add_source("printer", airprint_status_json, NULL);
     events_add_source("scan", scan_service_status_json, NULL);
+    events_add_source("target", printer_target_status_json, NULL);
     if (airprint_start(&cfg) != 0 || events_start() != 0)
         return 1;
     signal(SIGUSR1, on_usr1);

@@ -30,6 +30,7 @@
 #include "local_config.h"
 #include "oled.h"
 #include "print_job.h"
+#include "printer_target.h"
 #include "raw9100.h"
 #include "scan_service.h"
 #include "sdkconfig.h"
@@ -51,7 +52,7 @@ static atomic_bool s_confirming;
 
 static bool jobs_active(void)
 {
-    return s_busy || s_airprint_busy || scan_service_active() || usb_printer_job_active();
+    return s_busy || s_airprint_busy || scan_service_active() || usb_printer_job_active() || net_printer_job_active();
 }
 
 static bool services_healthy(void)
@@ -74,7 +75,7 @@ static void led_state_task(void *arg)
             .error = status_led_recent_error() || scan_failed || (web && airprint_recent_failure(3)),
             .setup = wifi_setup_active(),
             .online = services_healthy(),
-            .printer = usb_printer_connected(),
+            .printer = print_job_printer_ready(),
         }));
         vTaskDelay(pdMS_TO_TICKS(100));
     }
@@ -137,7 +138,7 @@ static void on_double_press(void)
         ESP_LOGI(TAG, "busy; hold BOOT for 2 s to cancel");
         return;
     }
-    bool dry_run = !usb_printer_connected();
+    bool dry_run = !print_job_printer_ready();
     if (dry_run && !usb_printer_maintenance_begin()) return;
     if (dry_run)
         ESP_LOGI(TAG, "no printer attached: dry run (generate the job, discard it, log its CRC)");
@@ -261,6 +262,7 @@ static void button_task(void *arg)
                 setup_blocked = true;
                 ESP_LOGW(TAG, "cancel requested");
                 usb_printer_cancel();
+                net_printer_cancel();
                 scan_service_cancel();
             }
         }

@@ -59,6 +59,15 @@ export interface ScanState {
   button: { dpi: number; paper: string };
 }
 
+export interface PrinterTargetState {
+  mode: 'usb' | 'net';
+  host: string;
+  port: number;
+  driver: string;
+  probe: 'idle' | 'ok' | 'failed';
+  error: string;
+}
+
 export const device = $state({
   online: false, // a snapshot is available via SSE or the HTTP fallback
   polling: false,
@@ -66,9 +75,10 @@ export const device = $state({
   loaded: false,
   printer: null as PrinterState | null,
   scan: null as ScanState | null,
+  target: null as PrinterTargetState | null,
 });
 
-type Listener = (prev: { printer: PrinterState | null; scan: ScanState | null }) => void;
+type Listener = (prev: { printer: PrinterState | null; scan: ScanState | null; target: PrinterTargetState | null }) => void;
 const listeners: Listener[] = [];
 
 // called after every snapshot with the previous one
@@ -80,10 +90,11 @@ export function onState(fn: Listener): () => void {
   };
 }
 
-function apply(js: { printer?: PrinterState; scan?: ScanState }) {
-  const prev = { printer: device.printer, scan: device.scan };
+function apply(js: { printer?: PrinterState; scan?: ScanState; target?: PrinterTargetState }) {
+  const prev = { printer: device.printer, scan: device.scan, target: device.target };
   device.printer = js.printer ?? null;
   device.scan = js.scan ?? null;
+  device.target = js.target ?? prev.target;
   device.loaded = true;
   for (const fn of [...listeners]) fn(prev);
 }

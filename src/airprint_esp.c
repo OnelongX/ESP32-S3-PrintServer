@@ -1,5 +1,7 @@
 #include "airprint_esp.h"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +12,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_netif.h"
 #include "esp_timer.h"
 #include "brother_scan.h"
 #include "events.h"
@@ -21,6 +24,8 @@
 #include "mdns.h"
 #include "print_job.h"
 #include "printer_driver.h"
+#include "printer_target.h"
+#include "printer_target_store.h"
 #include "scan_service.h"
 #include "shared_buf.h"
 #include "status_led.h"
@@ -46,6 +51,7 @@ static int s_device_id_cur;
 static void (*s_on_job_state)(bool);
 static esp_timer_handle_t s_cancel_timer;
 static volatile bool s_job_running;
+static volatile bool s_job_is_net;
 
 // The shared buffer takes all the PSRAM but this much, left for everything
 // else (encoder strips, raster buffers, ...)
@@ -75,6 +81,12 @@ static void add_reason(airprint_status_t *st, const char *reason)
 
 static void get_status(void *ctx, airprint_status_t *st)
 {
+    if (printer_target_is_net()) {
+        const printer_driver_t *drv = print_job_active_driver();
+        st->connected = drv && drv == s_cfg.driver;
+        st->busy = net_printer_job_active() && !s_job_running;
+        return;
+    }
     const printer_driver_t *drv = print_job_usb_driver();
     st->connected = drv && drv == s_cfg.driver;
     if (!st->connected)
@@ -111,6 +123,20 @@ static void get_status(void *ctx, airprint_status_t *st)
 
 static int job_open(void *ctx)
 {
+    if (printer_target_is_net()) {
+        if (net_printer_job_begin() != 0) {
+            ESP_LOGW(TAG, "network printer not reachable");
+            return -1;
+        }
+        const printer_driver_t *drv = print_job_active_driver();
+        if (!drv || drv != s_cfg.driver) {
+            net_printer_job_end(false);
+            return -1;
+        }
+        s_job_is_net = true;
+        s_job_running = true;
+        return 0;
+    }
     esp_err_t err = usb_printer_job_begin();
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "printer not available: %s", esp_err_to_name(err));
@@ -122,34 +148,47 @@ static int job_open(void *ctx)
         return -1;
     }
     print_job_reset_sync();
+    s_job_is_net = false;
     s_job_running = true;
     return 0;
 }
 
 static int job_write(void *ctx, const uint8_t *data, size_t len)
 {
+    if (s_job_is_net)
+        return net_printer_write(data, len) == 0 ? 0 : -1;
     return usb_printer_write(data, len) == ESP_OK ? 0 : -1;
 }
 
 static int job_sync(void *ctx, const char *what)
 {
+    if (s_job_is_net)
+        return net_printer_flush() == 0 ? 0 : -1;
     return print_job_sync(what);
 }
 
 static void job_close(void *ctx, bool ok)
 {
-    if (!ok && usb_printer_connected())
-        ESP_LOGW(TAG, "job failed, resetting printer");
-    usb_printer_job_end(!ok);   // a cancel may still need the timer while the last bytes are sent
+    if (s_job_is_net) {
+        net_printer_job_end(!ok);
+    } else {
+        if (!ok && usb_printer_connected())
+            ESP_LOGW(TAG, "job failed, resetting printer");
+        usb_printer_job_end(!ok);   // a cancel may still need the timer while the last bytes are sent
+    }
     esp_timer_stop(s_cancel_timer);
     s_job_running = false;
+    s_job_is_net = false;
 }
 
 static void cancel_timeout(void *arg)
 {
     if (s_job_running) {
         ESP_LOGW(TAG, "job did not stop, aborting the transfer");
-        usb_printer_cancel();
+        if (s_job_is_net)
+            net_printer_cancel();
+        else
+            usb_printer_cancel();
     }
 }
 
@@ -264,7 +303,8 @@ static bool web_http(airprint_http_t *h, const char *method, const char *path)
                               "Unauthorized", 12);
         return true;
     }
-    return usb_diag_http(h, method, path) || web_ota_http(h, method, path) || scan_service_http(h, method, path) ||
+    return printer_target_http(h, method, path) || usb_diag_http(h, method, path) ||
+           web_ota_http(h, method, path) || scan_service_http(h, method, path) ||
            events_http(h, method, path) || webui_http(h, method, path);
 }
 
@@ -307,6 +347,8 @@ static void dev_scan_close(void *ctx)
 
 static bool scan_available(void *ctx)
 {
+    if (printer_target_is_net())
+        return false;
     const printer_driver_t *drv = print_job_usb_driver();
     return drv && drv->scanner && usb_scanner_present();
 }
@@ -421,7 +463,8 @@ static esp_err_t announce(const char *hostname)
 {
     esp_err_t err;
     const printer_driver_t *drv = s_cfg.driver;
-    bool scan = drv->scanner && (strcmp(MODE, "dev") == 0 || (usb_scanner_present() && scan_escl_available(NULL)));
+    bool scan = !printer_target_is_net() && drv->scanner &&
+                (strcmp(MODE, "dev") == 0 || (usb_scanner_present() && scan_escl_available(NULL)));
     char adminurl[96], product[64], urf[64];
     snprintf(adminurl, sizeof(adminurl), "http://%s.local/", hostname);
     snprintf(product, sizeof(product), "(%s)", drv->usb_mdl);
@@ -525,10 +568,60 @@ void airprint_esp_driver_changed(void)
     }
     if (strcmp(MODE, "dev") != 0) {
         mdns_service_remove_all();
-        if (print_job_usb_driver())
+        if (print_job_active_driver())
             announce(s_hostname);
     }
     xSemaphoreGive(s_identity_lock);
+}
+
+static bool target_is_busy(void *ctx)
+{
+    (void)ctx;
+    return s_job_running || usb_printer_job_active() || net_printer_job_active() || scan_service_active() ||
+           web_ota_busy();
+}
+
+static int target_save(void *ctx, const printer_target_config_t *cfg)
+{
+    (void)ctx;
+    return printer_target_store_save(cfg) == ESP_OK ? 0 : -1;
+}
+
+static void target_on_change(void *ctx)
+{
+    (void)ctx;
+    airprint_esp_driver_changed();
+    events_poke();
+}
+
+static bool target_is_self_addr(void *ctx, const struct sockaddr *sa, socklen_t len)
+{
+    (void)ctx;
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    esp_netif_ip_info_t info;
+    if (!netif || esp_netif_get_ip_info(netif, &info) != ESP_OK || !info.ip.addr)
+        return false;
+    if (sa->sa_family == AF_INET && len >= (socklen_t)sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *in4 = (const struct sockaddr_in *)sa;
+        return in4->sin_addr.s_addr == info.ip.addr;
+    }
+#ifdef AF_INET6
+    if (sa->sa_family == AF_INET6 && len >= (socklen_t)sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)sa;
+        if (IN6_IS_ADDR_V4MAPPED(&in6->sin6_addr)) {
+            uint32_t addr = 0;
+            memcpy(&addr, &in6->sin6_addr.s6_addr[12], 4);
+            return addr == info.ip.addr;
+        }
+    }
+#endif
+    return false;
+}
+
+static bool target_authorize(void *ctx, const char *token)
+{
+    (void)ctx;
+    return airprint_token_matches(LAN_TOKEN, token);
 }
 
 esp_err_t airprint_esp_start(const char *hostname, void (*on_job_state)(bool printing))
@@ -545,6 +638,18 @@ esp_err_t airprint_esp_start(const char *hostname, void (*on_job_state)(bool pri
 
     const esp_timer_create_args_t targs = {.callback = cancel_timeout, .name = "ipp_cancel"};
     esp_timer_create(&targs, &s_cancel_timer);
+
+    printer_target_config_t tcfg;
+    printer_target_store_load(&tcfg);
+    static const printer_target_hooks_t thooks = {
+        .is_busy = target_is_busy,
+        .save = target_save,
+        .on_change = target_on_change,
+        .is_self_addr = target_is_self_addr,
+        .authorize = target_authorize,
+        .allow_loopback = false,
+    };
+    printer_target_init(&tcfg, &thooks);
 
     const printer_driver_t *drv = print_job_driver();
     ESP_LOGI(TAG, "printer driver: %s (%s)", drv->id, drv->make_model);
@@ -604,6 +709,7 @@ esp_err_t airprint_esp_start(const char *hostname, void (*on_job_state)(bool pri
     // live state for the web UI (GET /events)
     events_add_source("printer", airprint_status_json, NULL);
     events_add_source("scan", scan_service_status_json, NULL);
+    events_add_source("target", printer_target_status_json, NULL);
     if (airprint_start(&s_cfg) != 0 || events_start() != 0)
         return ESP_FAIL;
     esp_err_t err = start_mdns(hostname);
@@ -615,7 +721,7 @@ esp_err_t airprint_esp_start(const char *hostname, void (*on_job_state)(bool pri
     if (s_cfg.driver != print_job_driver())
         set_identity(print_job_driver());
     s_identity_ready = true;
-    if (strcmp(MODE, "dev") == 0 || print_job_usb_driver())
+    if (strcmp(MODE, "dev") == 0 || print_job_active_driver())
         err = announce(hostname);
     xSemaphoreGive(s_identity_lock);
     return err;

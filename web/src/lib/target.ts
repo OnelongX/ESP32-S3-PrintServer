@@ -1,0 +1,119 @@
+import type { PrinterTargetState } from './device.svelte';
+
+export interface TargetDriver {
+  id: string;
+  model: string;
+  color: boolean;
+}
+
+export interface TargetConfigResponse extends PrinterTargetState {
+  drivers: TargetDriver[];
+}
+
+export interface TargetProbeResult {
+  ok: boolean;
+  host: string;
+  port: number;
+  error: string;
+}
+
+export const DEFAULT_TARGET_DRIVERS: TargetDriver[] = [
+  { id: 'generic-pcl5e', model: 'Generic PCL5e Laser', color: false },
+  { id: 'generic-ps', model: 'Generic PostScript Printer', color: true },
+  { id: 'brother-mfc7360', model: 'Brother MFC-7360 series', color: false },
+  { id: 'brother-mfc7470d', model: 'Brother MFC-7470D', color: false },
+  { id: 'canon-mg2500', model: 'Canon MG2500 series', color: true },
+];
+
+const DRIVER_LABELS: Record<string, string> = {
+  'generic-pcl5e': '通用黑白激光（PCL5e · 推荐多数网口机）',
+  'generic-ps': '通用 PostScript（彩色/黑白 · Level 2）',
+  'brother-mfc7360': 'Brother MFC-7360 / 7360N（HBP PCL）',
+  'brother-mfc7470d': 'Brother MFC-7470D（BR-Script3）',
+  'canon-mg2500': 'Canon PIXMA MG2500 / MG2580S',
+};
+
+export function driverLabel(id: string, fallback = ''): string {
+  return DRIVER_LABELS[id] ?? (fallback || id);
+}
+
+const HOST_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$/;
+
+export function validateNetTarget(rawHost: string, port: number): string | null {
+  const host = rawHost.trim();
+  if (!host) return '请输入网络打印机的 IP 地址或主机名';
+  if (host.length > 63 || !HOST_RE.test(host)) return '主机名或 IP 格式无效（请勿包含 http:// 或端口号）';
+  const low = host.toLowerCase();
+  if (low === 'localhost' || low === 'localhost.localdomain') return '不能使用 localhost 本机回环地址';
+  if (/^\d+(?:\.\d+){3}$/.test(host)) {
+    const octets = host.split('.').map(Number);
+    if (octets.some((o) => o < 0 || o > 255)) return 'IPv4 地址格式无效';
+    if (octets[0] === 127 || host === '0.0.0.0' || host === '255.255.255.255' || (octets[0] >= 224 && octets[0] <= 239)) {
+      return '不能使用本机回环、广播或组播 IP';
+    }
+  }
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return '端口必须在 1 到 65535 之间';
+  return null;
+}
+
+function authHeaders(): Record<string, string> {
+  try {
+    const token = localStorage.getItem('lanToken');
+    return token ? { 'X-Print-Token': token } : {};
+  } catch {
+    return {};
+  }
+}
+
+async function fetchAuth(url: string, init: RequestInit): Promise<Response> {
+  let headers = { ...authHeaders(), ...(init.headers as Record<string, string> | undefined) };
+  let r = await fetch(url, { ...init, headers });
+  if (r.status === 401 && typeof window !== 'undefined' && typeof window.prompt === 'function') {
+    const entered = window.prompt('此打印桥已启用局域网访问口令，请输入口令：');
+    if (entered && entered.trim()) {
+      const clean = entered.trim();
+      try {
+        localStorage.setItem('lanToken', clean);
+      } catch {
+        /* ignore */
+      }
+      headers = { ...headers, 'X-Print-Token': clean };
+      r = await fetch(url, { ...init, headers });
+    }
+  }
+  return r;
+}
+
+export async function fetchTargetConfig(): Promise<TargetConfigResponse> {
+  const r = await fetch('/api/printer-target', { cache: 'no-store' });
+  const js = await r.json().catch(() => null);
+  if (!r.ok || !js) throw new Error(js?.error || `读取连接配置失败（HTTP ${r.status}）`);
+  return js as TargetConfigResponse;
+}
+
+export async function saveTargetConfig(payload: {
+  mode: 'usb' | 'net';
+  host: string;
+  port: number;
+  driver: string;
+}): Promise<PrinterTargetState> {
+  const r = await fetchAuth('/api/printer-target', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const js = await r.json().catch(() => null);
+  if (!r.ok || !js) throw new Error(js?.error || `保存配置失败（HTTP ${r.status}）`);
+  return js as PrinterTargetState;
+}
+
+export async function testTargetConnection(host: string, port: number): Promise<TargetProbeResult> {
+  const r = await fetchAuth('/api/printer-target/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host, port }),
+  });
+  const js = await r.json().catch(() => null);
+  if (!r.ok || !js) throw new Error(js?.error || `连接测试失败（HTTP ${r.status}）`);
+  return js as TargetProbeResult;
+}

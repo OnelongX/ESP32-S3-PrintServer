@@ -22,6 +22,7 @@ host/scan_host selftest 2>/dev/null | tail -1
 host/airprint_host selftest
 host/oled_host selftest
 host/raw9100_host
+host/net_printer_host
 host/wifi_setup_host
 host/status_led_host
 host/brother_host "$OUT"

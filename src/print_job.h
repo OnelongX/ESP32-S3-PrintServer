@@ -24,6 +24,10 @@ typedef struct {
 const printer_driver_t *print_job_driver(void);
 // No fallback: NULL for disconnected or unsupported hardware.
 const printer_driver_t *print_job_usb_driver(void);
+// Active target driver (network driver when in net mode, else matched USB driver).
+const printer_driver_t *print_job_active_driver(void);
+// True when the currently configured backend (USB or net) can accept a job.
+bool print_job_printer_ready(void);
 // A printer was plugged in: picks its driver (printer_driver_match). True if
 // print_job_driver() changed.
 void print_job_set_printer(const usb_printer_info_t *info);

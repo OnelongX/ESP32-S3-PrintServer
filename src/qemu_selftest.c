@@ -30,6 +30,7 @@
 #include "oled.h"
 #include "nvs_flash.h"
 #include "print_job.h"
+#include "printer_target.h"
 #include "raw9100.h"
 #include "scan_service.h"
 #include "shared_buf.h"
@@ -265,7 +266,9 @@ static bool http_handler(void *ctx, airprint_http_t *h, const char *method, cons
         airprint_http_send(h, web_ota_arm() ? "204 No Content" : "409 Conflict", "text/plain", "", 0);
         return true;
     }
-    return usb_diag_http(h, method, path) || web_ota_http(h, method, path) || scan_service_http(h, method, path) || events_http(h, method, path) || webui_http(h, method, path);
+    return printer_target_http(h, method, path) || usb_diag_http(h, method, path) ||
+           web_ota_http(h, method, path) || scan_service_http(h, method, path) ||
+           events_http(h, method, path) || webui_http(h, method, path);
 }
 
 static bool net_up(void)
@@ -433,8 +436,13 @@ void app_main(void)
     cfg.driver = drv;
     cfg.make_model = drv->make_model;
     cfg.device_id = ieee_id;
+    printer_target_config_t tcfg;
+    printer_target_defaults(&tcfg);
+    static const printer_target_hooks_t thooks = {.allow_loopback = true};
+    printer_target_init(&tcfg, &thooks);
     events_add_source("printer", airprint_status_json, NULL);
     events_add_source("scan", scan_service_status_json, NULL);
+    events_add_source("target", printer_target_status_json, NULL);
     web_ota_init(ota_enter, ota_leave);
     airprint_start(&cfg);
     events_start();

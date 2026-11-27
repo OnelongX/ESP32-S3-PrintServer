@@ -1,0 +1,25 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { driverLabel, validateNetTarget } from '../src/lib/target.ts';
+
+test('validateNetTarget accepts LAN IPs/hostnames and rejects unsafe targets', () => {
+  assert.equal(validateNetTarget('192.168.1.50', 9100), null);
+  assert.equal(validateNetTarget('brother-7360n.local', 9100), null);
+  assert.equal(validateNetTarget('printer.internal', 631), null);
+
+  assert.ok(validateNetTarget('', 9100));
+  assert.ok(validateNetTarget('http://192.168.1.50', 9100));
+  assert.ok(validateNetTarget('192.168.1.50:9100', 9100));
+  assert.ok(validateNetTarget('localhost', 9100));
+  assert.ok(validateNetTarget('127.0.0.1', 9100));
+  assert.ok(validateNetTarget('0.0.0.0', 9100));
+  assert.ok(validateNetTarget('224.0.0.1', 9100));
+  assert.ok(validateNetTarget('192.168.1.50', 0));
+  assert.ok(validateNetTarget('192.168.1.50', 70000));
+});
+
+test('driverLabel formats generic and known drivers', () => {
+  assert.match(driverLabel('generic-pcl5e'), /PCL5e/);
+  assert.match(driverLabel('generic-ps'), /PostScript/);
+  assert.equal(driverLabel('custom-id', 'Custom Model'), 'Custom Model');
+});

@@ -51,6 +51,26 @@ const SCAN_HTTP: Labels = {
 };
 export const scanResponse = (body: string, status: number) => label(SCAN_HTTP, body.trim(), `扫描请求失败（HTTP ${status}）`);
 
+const TARGET_ERRORS: Labels = {
+  'printer or scan job active': '当前有打印、扫描或更新任务正在进行，请稍后切换',
+  'busy': '设备忙，请稍后切换',
+  'host required for network mode': '请输入网络打印机的 IP 地址或主机名',
+  'invalid host': '主机名或 IP 格式无效（勿包含 http:// 或端口号）',
+  'localhost not allowed': '不能使用 localhost 本机回环地址',
+  'disallowed ip': '不能使用本机回环、广播或组播 IP',
+  'disallowed address': '不能使用受限网络地址',
+  'cannot target bridge itself': '不能指向打印桥自身的局域网 IP',
+  'invalid port': '端口必须在 1 到 65535 之间（默认 9100）',
+  'unknown printer driver': '不支持所选打印协议驱动',
+  'host resolution failed': '无法解析该主机名，请确认在同一局域网或改填 IP',
+  'connection refused': '连接被拒绝，请确认打印机已开启并启用 RAW 9100 端口',
+  'connect timeout': '连接超时，请检查打印机电源与局域网 IP',
+  'connect failed': '无法连接到网络打印机',
+  'failed to persist config': '设备保存配置失败',
+  'Unauthorized': '局域网访问口令无效或未填写',
+};
+export const targetError = (key: string, fallback = '配置或连接失败，请检查参数') => (key ? label(TARGET_ERRORS, key.trim(), fallback) : '');
+
 export function displayError(error: unknown, fallback: string): string {
   const msg = error instanceof Error ? error.message : '';
   // Low-level browser/PDF/IndexedDB exceptions are not stable or localized.

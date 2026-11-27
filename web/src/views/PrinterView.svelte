@@ -1,19 +1,72 @@
 <script lang="ts">
-  import { displayError, jobName, jobUser, printerMessage, printerReason, supplyName } from '../lib/zh';
+  import { onMount } from 'svelte';
+  import { displayError, jobName, jobUser, printerMessage, printerReason, supplyName, targetError } from '../lib/zh';
   import Printer from '@lucide/svelte/icons/printer';
   import Upload from '@lucide/svelte/icons/upload';
   import FolderOpen from '@lucide/svelte/icons/folder-open';
   import Lightbulb from '@lucide/svelte/icons/lightbulb';
   import CircleStop from '@lucide/svelte/icons/circle-stop';
   import CircleAlert from '@lucide/svelte/icons/circle-alert';
+  import PlugZap from '@lucide/svelte/icons/plug-zap';
   import { device, type Job, type Supply } from '../lib/device.svelte';
   import { cancelJob, identifyPrinter, statusOk, statusText } from '../lib/ipp';
   import { formatSize, isSupported, prepareFile, saveFile } from '../lib/files.svelte';
+  import {
+    DEFAULT_TARGET_DRIVERS,
+    driverLabel,
+    fetchTargetConfig,
+    saveTargetConfig,
+    testTargetConnection,
+    validateNetTarget,
+    type TargetDriver,
+  } from '../lib/target';
   import { openPrint, pickFiles, toast } from '../lib/ui.svelte';
 
   const p = $derived(device.printer);
+  const t = $derived(device.target);
   const active = $derived(p?.jobs.find((j) => j.id === p.active && (j.state === 'processing' || j.state === 'pending')));
   let input: HTMLInputElement;
+
+  let drivers = $state<TargetDriver[]>(DEFAULT_TARGET_DRIVERS);
+  let formMode = $state<'usb' | 'net'>('usb');
+  let formHost = $state('');
+  let formPort = $state(9100);
+  let formDriver = $state('generic-pcl5e');
+  let dirty = $state(false);
+  let savingTarget = $state(false);
+  let probingTarget = $state(false);
+  let targetHint = $state<{ tone: 'ok' | 'err' | ''; text: string } | null>(null);
+
+  onMount(() => {
+    void fetchTargetConfig()
+      .then((cfg) => {
+        if (cfg.drivers?.length) drivers = cfg.drivers;
+        device.target = {
+          mode: cfg.mode,
+          host: cfg.host,
+          port: cfg.port,
+          driver: cfg.driver,
+          probe: cfg.probe,
+          error: cfg.error,
+        };
+        if (!dirty) {
+          formMode = cfg.mode;
+          formHost = cfg.host;
+          formPort = cfg.port || 9100;
+          formDriver = cfg.driver || 'generic-pcl5e';
+        }
+      })
+      .catch(() => {});
+  });
+
+  $effect(() => {
+    if (t && !dirty) {
+      formMode = t.mode;
+      formHost = t.host;
+      formPort = t.port || 9100;
+      formDriver = t.driver || 'generic-pcl5e';
+    }
+  });
 
   const status = $derived.by(() => {
     if (device.reconnecting) return { text: '正在重连', tone: 'warn' };
@@ -94,6 +147,85 @@
       toast(`取消失败：${displayError(e, '请重试')}`, 'error');
     }
   }
+
+  function pickMode(mode: 'usb' | 'net') {
+    formMode = mode;
+    dirty = true;
+    targetHint = null;
+  }
+
+  function formatTargetError(e: unknown, fallback: string): string {
+    const raw = e instanceof Error ? e.message : '';
+    const fb = displayError(e, fallback);
+    return raw ? targetError(raw, fb) || fb : fb;
+  }
+
+  async function probeNet() {
+    const port = Number(formPort) || 0;
+    const err = validateNetTarget(formHost, port);
+    if (err) {
+      targetHint = { tone: 'err', text: err };
+      return toast(err, 'error');
+    }
+    probingTarget = true;
+    targetHint = { tone: '', text: '正在探测 TCP 9100 端口…' };
+    try {
+      const res = await testTargetConnection(formHost.trim(), port);
+      if (res.ok) {
+        targetHint = { tone: 'ok', text: `连通正常（${res.host}:${res.port}）` };
+        toast(`连通正常：${res.host}:${res.port}`, 'ok');
+      } else {
+        const msg = targetError(res.error || 'connect failed');
+        targetHint = { tone: 'err', text: msg };
+        toast(msg, 'error');
+      }
+    } catch (e) {
+      const msg = formatTargetError(e, '连接测试失败');
+      targetHint = { tone: 'err', text: msg };
+      toast(msg, 'error');
+    } finally {
+      probingTarget = false;
+    }
+  }
+
+  async function saveTarget() {
+    const port = formMode === 'net' ? Number(formPort) || 0 : Number(formPort) || 9100;
+    if (formMode === 'net') {
+      const err = validateNetTarget(formHost, port);
+      if (err) {
+        targetHint = { tone: 'err', text: err };
+        return toast(err, 'error');
+      }
+    }
+    savingTarget = true;
+    try {
+      const saved = await saveTargetConfig({
+        mode: formMode,
+        host: formMode === 'net' ? formHost.trim() : formHost.trim(),
+        port,
+        driver: formDriver,
+      });
+      device.target = saved;
+      dirty = false;
+      if (saved.mode === 'usb') {
+        targetHint = { tone: 'ok', text: '已切换为 USB 直连模式' };
+        toast('已切换为 USB 直连（默认）', 'ok');
+      } else if (saved.probe === 'ok') {
+        targetHint = { tone: 'ok', text: `已生效并连通：${saved.host}:${saved.port}` };
+        toast(`网络打印已生效（${saved.host}:${saved.port}）`, 'ok');
+      } else {
+        const warn = targetError(saved.error || 'connect failed');
+        targetHint = { tone: 'err', text: `已保存配置，但当前探测未通：${warn}` };
+        toast(`配置已保存，但暂未连上：${warn}`);
+      }
+    } catch (e) {
+      const msg = formatTargetError(e, '保存配置失败');
+      targetHint = { tone: 'err', text: msg };
+      toast(msg, 'error');
+    } finally {
+      savingTarget = false;
+    }
+  }
 </script>
 
 <div class="grid">
@@ -104,7 +236,7 @@
         <h1 class="ellipsis">{p?.name || '打印机'}</h1>
         <span class="pill {status.tone}"><span class="dot"></span>{status.text}</span>
       </div>
-      <p class="muted">{#if device.online && p?.connected}{p.model}{p.message && printerMessage(p.message) !== status.text ? ` · ${printerMessage(p.message)}` : ''}{/if}</p>
+      <p class="muted">{#if device.online && p?.connected}{p.model}{t?.mode === 'net' ? ` · 网络 ${t.host}:${t.port}` : ''}{p.message && printerMessage(p.message) !== status.text ? ` · ${printerMessage(p.message)}` : ''}{/if}</p>
       <div class="actions row wrap">
         <button class="btn primary" onclick={() => input.click()} disabled={!device.online || !p?.connected || device.scan?.reconnect_usb}>
           <Upload size={17} /> 上传并打印
@@ -184,10 +316,87 @@
     {/if}
   </section>
 
+  <section class="card card-pad target">
+    <div class="row wrap">
+      <div class="row grow">
+        <PlugZap size={18} />
+        <h2>打印机连接方式</h2>
+      </div>
+      {#if t}
+        <span class="pill {t.mode === 'usb' ? 'ok' : t.probe === 'ok' ? 'ok' : t.probe === 'failed' ? 'warn' : ''}">
+          {t.mode === 'usb' ? '当前：USB 直连' : `当前：网络 ${t.host}:${t.port}`}
+        </span>
+      {/if}
+    </div>
+    <div class="seg target-seg" role="group" aria-label="打印机连接方式">
+      <button type="button" class:on={formMode === 'usb'} onclick={() => pickMode('usb')}>USB 直连（默认）</button>
+      <button type="button" class:on={formMode === 'net'} onclick={() => pickMode('net')}>网络打印机（TCP 9100）</button>
+    </div>
+
+    {#if formMode === 'net'}
+      <div class="target-fields">
+        <label class="field">
+          <span class="label">打印机 IP / 主机名</span>
+          <input
+            class="input"
+            type="text"
+            placeholder="例如 192.168.1.50 或 printer.local"
+            bind:value={formHost}
+            oninput={() => (dirty = true)}
+          />
+        </label>
+        <label class="field">
+          <span class="label">TCP 端口</span>
+          <input
+            class="input"
+            type="number"
+            min="1"
+            max="65535"
+            bind:value={formPort}
+            oninput={() => (dirty = true)}
+          />
+        </label>
+        <label class="field">
+          <span class="label">打印语言 / 驱动</span>
+          <select class="input" bind:value={formDriver} onchange={() => (dirty = true)}>
+            {#each drivers as d (d.id)}
+              <option value={d.id}>{driverLabel(d.id, d.model)}</option>
+            {/each}
+          </select>
+        </label>
+      </div>
+      <div class="row wrap">
+        <button type="button" class="btn" onclick={probeNet} disabled={probingTarget || savingTarget}>
+          {probingTarget ? '正在测试…' : '测试连接'}
+        </button>
+        <button type="button" class="btn primary" onclick={saveTarget} disabled={savingTarget || probingTarget}>
+          {savingTarget ? '保存中…' : '保存并生效'}
+        </button>
+      </div>
+      <p class="muted small">
+        适用于自带网口或老 Wi-Fi、监听 RAW 9100 端口的打印机；开启后即可通过 iPhone AirPrint、Android 系统打印或本工作台无线打印（网络模式不提供 USB 扫描）。
+      </p>
+    {:else}
+      <p class="muted small">默认自动识别插入开发板 USB OTG 接口的打印机与扫描仪；无需任何额外配置。</p>
+      {#if dirty || t?.mode === 'net'}
+        <div class="row wrap">
+          <button type="button" class="btn primary" onclick={saveTarget} disabled={savingTarget}>
+            {savingTarget ? '保存中…' : '保存并切换为 USB'}
+          </button>
+        </div>
+      {/if}
+    {/if}
+
+    {#if targetHint}
+      <p class="small {targetHint.tone === 'err' ? 'err' : targetHint.tone === 'ok' ? 'ok-note' : 'muted'}">{targetHint.text}</p>
+    {/if}
+  </section>
+
   <section class="card card-pad tips">
     <h2>其他打印方式</h2>
     <p class="muted small">
-      iPhone、iPad 和 Mac 可通过 AirPrint 打印，Android 可尝试系统打印服务。
+      iPhone、iPad 和 Mac 可通过 AirPrint 打印，Android 可通过系统「默认打印服务（Mopria）」打印；
+      若手头打印机只带老式网口/无 AirPrint，可直接在上方切换为「网络打印机（TCP 9100）」转发。
       短按打印桥扫描按键可扫描一页，双击打印测试页，长按可取消作业。
     </p>
   </section>
@@ -201,8 +410,39 @@
   }
   .hero,
   .alerts,
-  .job {
+  .job,
+  .target,
+  .tips {
     grid-column: 1 / -1;
+  }
+  .target {
+    display: grid;
+    gap: 14px;
+  }
+  .target h2 {
+    margin: 0;
+  }
+  .target-seg {
+    justify-self: start;
+  }
+  .target-fields {
+    display: grid;
+    grid-template-columns: minmax(180px, 1.4fr) minmax(100px, 0.55fr) minmax(200px, 1.4fr);
+    gap: 12px;
+  }
+  .ok-note {
+    color: var(--ok);
+  }
+  .tips h2 {
+    margin-bottom: 6px;
+  }
+  @media (max-width: 900px) {
+    .grid {
+      grid-template-columns: 1fr;
+    }
+    .target-fields {
+      grid-template-columns: 1fr;
+    }
   }
   .hero {
     display: flex;
@@ -281,16 +521,7 @@
     border-top: 0;
     padding-top: 0;
   }
-  .tips {
-    grid-column: 1 / -1;
-  }
-  .tips h2 {
-    margin-bottom: 6px;
-  }
   @media (max-width: 900px) {
-    .grid {
-      grid-template-columns: 1fr;
-    }
     .hero {
       flex-direction: column;
       align-items: flex-start;

@@ -10,6 +10,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "printer_target.h"
 #include "sdkconfig.h"
 #include "usb_printer.h"
 
@@ -45,6 +46,9 @@ void print_job_reset_sync(void)
 
 const printer_driver_t *print_job_driver(void)
 {
+    const printer_driver_t *net = printer_target_driver();
+    if (net)
+        return net;
     const printer_driver_t *d = s_attached;
     return d ? d : configured_driver();
 }
@@ -53,6 +57,20 @@ const printer_driver_t *print_job_usb_driver(void)
 {
     usb_printer_info_t info;
     return usb_printer_get_info(&info) ? printer_driver_match_usb(info.vid, info.pid, info.device_id, info.product) : NULL;
+}
+
+const printer_driver_t *print_job_active_driver(void)
+{
+    if (printer_target_is_net())
+        return printer_target_driver();
+    return print_job_usb_driver();
+}
+
+bool print_job_printer_ready(void)
+{
+    if (printer_target_is_net())
+        return net_printer_configured();
+    return usb_printer_connected();
 }
 
 void print_job_set_printer(const usb_printer_info_t *info)
@@ -103,6 +121,7 @@ int print_job_sync(const char *what)
 
 typedef struct {
     bool dry_run;
+    bool net;
     uint32_t crc, bytes;
 } test_out_t;
 
@@ -114,11 +133,16 @@ static int test_write(void *ctx, const uint8_t *data, size_t len)
         o->crc = bjl_crc32(o->crc, data, len);
         return 0;
     }
+    if (o->net)
+        return net_printer_write(data, len) == 0 ? 0 : -1;
     return usb_printer_write(data, len) == ESP_OK ? 0 : -1;
 }
 
 static int test_sync(void *ctx, const char *what)
 {
+    test_out_t *o = ctx;
+    if (o->net)
+        return net_printer_flush() == 0 ? 0 : -1;
     return print_job_sync(what);
 }
 
@@ -160,12 +184,29 @@ esp_err_t print_job_test_page(bool dry_run, int dpi, print_stats_t *stats)
     memset(stats, 0, sizeof(*stats));
     if (!d->test_page)
         return ESP_ERR_NOT_SUPPORTED;
+    bool use_net = !dry_run && printer_target_is_net();
     esp_err_t err;
-    if (!dry_run && (err = usb_printer_job_begin()) != ESP_OK) {
-        ESP_LOGE(TAG, "printer not ready: %s", esp_err_to_name(err));
-        return err;
-    }
-    if (!dry_run) {
+    char label[96];
+    if (use_net) {
+        if (net_printer_job_begin() != 0) {
+            ESP_LOGE(TAG, "network printer not reachable");
+            return ESP_FAIL;
+        }
+        d = printer_target_driver();
+        if (!d || !d->test_page) {
+            net_printer_job_end(false);
+            return ESP_ERR_NOT_SUPPORTED;
+        }
+        if (!printer_driver_has_dpi(d, dpi))
+            dpi = d->resolutions[0];
+        printer_target_config_t cfg;
+        printer_target_get(&cfg);
+        snprintf(label, sizeof(label), "NET: %s:%u", cfg.host, (unsigned)cfg.port);
+    } else if (!dry_run) {
+        if ((err = usb_printer_job_begin()) != ESP_OK) {
+            ESP_LOGE(TAG, "printer not ready: %s", esp_err_to_name(err));
+            return err;
+        }
         d = print_job_usb_driver();
         if (!d || !d->test_page) {
             usb_printer_job_end(false);
@@ -174,18 +215,18 @@ esp_err_t print_job_test_page(bool dry_run, int dpi, print_stats_t *stats)
         print_job_reset_sync();
         if (!printer_driver_has_dpi(d, dpi))
             dpi = d->resolutions[0];
-    }
-    char label[64];
-    if (dry_run)
-        snprintf(label, sizeof(label), "DRY RUN");      // = TESTPAGE_DRYRUN_INFO, as the host harness
-    else
         printer_label(label, sizeof(label));
+    } else {
+        snprintf(label, sizeof(label), "DRY RUN");      // = TESTPAGE_DRYRUN_INFO, as the host harness
+    }
     ESP_LOGI(TAG, "%s: %s test page at %d dpi, free heap %lu", dry_run ? "dry run" : "printing", d->id, dpi,
              (unsigned long)esp_get_free_heap_size());
-    test_out_t out = {.dry_run = dry_run};
+    test_out_t out = {.dry_run = dry_run, .net = use_net};
     printer_io_t io = {.write = test_write, .sync = dry_run ? NULL : test_sync, .progress = test_progress, .ctx = &out};
     err = d->test_page(d, &io, dpi, label) == 0 ? ESP_OK : ESP_FAIL;
-    if (!dry_run) {
+    if (use_net) {
+        net_printer_job_end(err != ESP_OK);
+    } else if (!dry_run) {
         if (err != ESP_OK && usb_printer_connected())
             ESP_LOGW(TAG, "job aborted, resetting printer");
         usb_printer_job_end(err != ESP_OK);

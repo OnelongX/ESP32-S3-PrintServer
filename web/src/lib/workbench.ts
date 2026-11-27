@@ -1,9 +1,28 @@
 import { printerMessage, scanPhase } from './zh';
-import type { PrinterState, ScanState } from './device.svelte';
+import type { PrinterState, PrinterTargetState, ScanState } from './device.svelte';
 
-type Snapshot = { online: boolean; reconnecting: boolean; printer: PrinterState | null; scan: ScanState | null };
-export function overview({ online, reconnecting, printer: p, scan: s }: Snapshot) {
+type Snapshot = {
+  online: boolean;
+  reconnecting: boolean;
+  printer: PrinterState | null;
+  scan: ScanState | null;
+  target?: PrinterTargetState | null;
+};
+
+export function overview({ online, reconnecting, printer: p, scan: s, target }: Snapshot) {
   const bridge = online ? '在线' : reconnecting ? '正在重连' : '连接中';
+  if (target?.mode === 'net') {
+    const usb = !online || !p ? '待确认' : target.probe === 'failed' ? `网络未通 · ${target.host}` : `网络 ${target.host}:${target.port}`;
+    const model = online && p?.connected ? p.model || '网络打印机' : '网络打印机';
+    let activity: string;
+    if (!online) activity = reconnecting ? '暂时收不到设备状态，请确认手机或电脑仍在同一局域网。' : '正在读取打印桥状态…';
+    else if (!p) activity = '暂未收到打印机状态。';
+    else if (p.state === 'processing') activity = '正在打印，可在「文件打印」查看作业。';
+    else if (target.probe === 'failed') activity = '已配置网络打印机，最近一次连通测试未通过，可在「文件打印」检查 IP。';
+    else activity = '设备空闲（网络打印模式）';
+    const scanner = !online ? '待确认' : '网络模式未启用';
+    return { bridge, usb, model, activity, scanner };
+  }
   const usb = !online || !p ? '待确认' : p.connected ? '已匹配' : '未匹配';
   const model = online && p?.connected ? p.model || 'USB 打印机' : 'USB 打印机';
   let activity: string;

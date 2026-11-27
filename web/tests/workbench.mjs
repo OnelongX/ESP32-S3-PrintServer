@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { encodeRequest, OP } from '../src/lib/ipp.ts';
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEUlEQVR4nGNQMnYJTStngFAAFtUDl8OfiBsAAAAASUVORK5CYII=', 'base64');
 const browser = await chromium.launch(process.env.BROWSER_EXE ? { executablePath: process.env.BROWSER_EXE } : {channel:'chrome'});
-const initial = { printer:{name:'演示打印桥', model:'Brother MFC-7360', connected:true, state:'idle', message:'Ready', jobs:[], reasons:[], supplies:[]}, scan:{ scanner:true,state:'idle',recent:false,last:0 } };
+const initial = { printer:{name:'演示打印桥', model:'Brother MFC-7360', connected:true, state:'idle', message:'Ready', jobs:[], reasons:[], supplies:[]}, scan:{ scanner:true,state:'idle',recent:false,last:0 }, target:{ mode:'usb', host:'', port:9100, driver:'generic-pcl5e', probe:'idle', error:'' } };
 try {
  for (const [name,width,height] of [['mobile',390,844],['desktop',1280,830]]) {
   const page = await browser.newPage({viewport:{width,height},colorScheme:'light',locale:'en-US'});
@@ -18,6 +18,12 @@ try {
   const unexpected=[];
   let diagFail=false;
   let pollReply=null, polls=0, ippState=7, printPosts=0, cancelStatus=503, cancelPosts=0;
+  let targetCfg={mode:'usb',host:'',port:9100,driver:'generic-pcl5e',probe:'idle',error:''};
+  const targetDrivers=[
+    {id:'generic-pcl5e',model:'Generic PCL5e Laser',color:false},
+    {id:'generic-ps',model:'Generic PostScript Printer',color:true},
+    {id:'brother-mfc7360',model:'Brother MFC-7360 series',color:false},
+  ];
   const diag={capacity:32,overwritten:2,claimed:true,vid:0x04f9,pid:0x1234,driver:'example-7360',events:[
     {s:75,kind:'scan_failed',a:-2,b:0x88,label:'StartJob'},
     {s:76,kind:'brother_wait',a:425,b:425,label:'trailer_marker',missing:1,planes:0,zlp:250,polls:0,bed_max:1753,bed_mm:297},
@@ -42,8 +48,18 @@ try {
         cancelPosts++;
         return route.fulfill({status:cancelStatus, json:cancelStatus===200?{ok:true}:{ok:false}});
       }
+      if (path==='/api/printer-target/test') {
+        const body=JSON.parse(req.postData()||'{}');
+        return route.fulfill({status:200, json:{ok:true, host:body.host||targetCfg.host, port:body.port||targetCfg.port, error:''}});
+      }
+      if (path==='/api/printer-target') {
+        const body=JSON.parse(req.postData()||'{}');
+        targetCfg={mode:body.mode==='net'?'net':'usb', host:body.host||'', port:body.port||9100, driver:body.driver||'generic-pcl5e', probe:body.mode==='net'?'ok':'idle', error:''};
+        return route.fulfill({status:200, json:targetCfg});
+      }
     }
     if (u.origin==='http://workbench.test' && req.method()==='GET') {
+      if(path==='/api/printer-target') return route.fulfill({status:200, json:{...targetCfg, drivers:targetDrivers}});
       if(path==='/api/state') { polls++; return route.fulfill({status:pollReply?200:503,json:pollReply||{}}); }
       if(path==='/update/status') return route.fulfill({contentType:'text/plain',body:'test\ntest\ntest\ntest'});
       if(path==='/' || /^\/assets\/[\w.-]+\.(m?js|css)$/.test(path)) return route.fulfill({contentType:path==='/'?'text/html; charset=utf-8':path.endsWith('.css')?'text/css':'text/javascript',body:await readFile(new URL('../dist'+(path==='/'?'/index.html':path),import.meta.url))});
@@ -110,6 +126,17 @@ try {
         if (state===7) assert.equal(await page.getByText(/已打印 1 页/).count(),0);
       }
       assert.equal(printPosts,2);
+      // Configurable printer target switching: default USB -> Net TCP 9100 -> back to USB.
+      await main.getByText('当前：USB 直连').waitFor();
+      await main.getByRole('button',{name:'网络打印机（TCP 9100）'}).click();
+      await main.getByPlaceholder(/192\.168\.1\.50/).fill('192.168.1.88');
+      await main.getByRole('button',{name:'测试连接'}).click();
+      await page.getByText(/连通正常（192\.168\.1\.88:9100）/).waitFor();
+      await main.getByRole('button',{name:'保存并生效'}).click();
+      await main.getByText('当前：网络 192.168.1.88:9100').waitFor();
+      await main.getByRole('button',{name:'USB 直连（默认）'}).click();
+      await main.getByRole('button',{name:'保存并切换为 USB'}).click();
+      await main.getByText('当前：USB 直连').waitFor();
     } else if (route==='scanner') {
       await main.getByRole('button',{name:'美式信纸'}).waitFor();
       await main.getByRole('button',{name:'黑白',exact:true}).waitFor();
@@ -186,6 +213,10 @@ try {
     await main.getByText('设备空闲').waitFor();
   }
   await push({...initial,printer:{...initial.printer,connected:false}});await main.getByText('未匹配',{exact:true}).waitFor();assert.equal(await main.getByText(initial.printer.model).count(),0);
+  await push({...initial,printer:{...initial.printer,model:'Generic PCL5e Laser'},scan:{...initial.scan,scanner:false},target:{mode:'net',host:'192.168.1.88',port:9100,driver:'generic-pcl5e',probe:'ok',error:''}});
+  await main.getByText('网络 192.168.1.88:9100',{exact:true}).waitFor();
+  await main.getByText('网络模式未启用',{exact:true}).waitFor();
+  await main.getByText('设备空闲（网络打印模式）').waitFor();
   await push({...initial,scan:{...initial.scan,reconnect_usb:true,scanner:false}});await main.getByText(/USB 传输未结束/).waitFor();
   await push({...initial,scan:{...initial.scan,state:'failed',phase:'StartJob'}});await main.getByText(/上次扫描失败（初始化扫描作业）/).waitFor();
   await page.evaluate(()=>window.stream.onerror());await main.getByText('打印桥正在重连').waitFor();assert.equal(await main.getByText(initial.printer.model).count(),0);

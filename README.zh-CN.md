@@ -44,7 +44,7 @@
 | 功能 | 客户端配置 | 对 USB 打印机的要求 |
 | :--- | :--- | :--- |
 | **RAW / JetDirect** | Windows：添加标准 TCP/IP 端口（填 ESP32 的 IP）、协议 **RAW**、端口 **9100**、关闭 SNMP 状态查询，选择打印机对应原厂驱动 | USB 打印机类 **`7/1/1`** 或 **`7/1/2`**；发送的是驱动生成的打印机数据，不是 PDF 或普通文档。只做单向输出，不转发打印机状态或响应 |
-| **AirPrint / IPP** | iPhone、iPad、Mac 在同一局域网直接选择 `ESP32 Print Bridge`（IPv4/IPv6 Link-Local 双栈 mDNS，无须安装驱动） | 固件需识别机型且内置对应编码器；支持列表见 [兼容表](README.md#supported-printers)，并非支持所有 USB 打印机 |
+| **AirPrint / IPP / 安卓 Mopria** | iPhone、iPad、Mac 及 Android 系统原生打印服务直接发现 `ESP32 Print Bridge`（IPv4/IPv6 Link-Local 双栈 mDNS + `URF` / `pwg-raster`） | 支持自动识别 **USB 直连（默认）**，也支持在网页后台切换为 **局域网 TCP 9100 桥接**，让老网口/老 Wi-Fi 打印机秒获 AirPrint 与安卓打印能力（见下文） |
 | **AirScan / eSCL、网页扫描** | 在 Mac「图像捕捉」选择扫描仪，或浏览器访问 `http://esp32-print-bridge.local/`；支持 **彩色 / 单通道黑白灰度 JPEG**、**纸底提白增强** 与 **多页连扫一键合并 PDF** | 需具备可用扫描驱动及 USB 扫描接口；Canon 支持网页和 AirScan；指定 Brother 型号支持网页扫描。均为**平板 JPEG**，暂不支持自动进纸器（ADF） |
 
 > [!NOTE]
@@ -55,8 +55,9 @@
 ## 当前状态与已知问题
 
 - **实机（Brother MFC-7360）**：A4 / 150 dpi 平板流式网页扫描在 `0.3.18-brother-tail` 实机测通；`0.3.19-zh-ui` 实机记录到一次 iPhone AirPrint 作业成功完成一页；`0.3.20-workbench` 已通过签名 OTA 在连接 MFC-7360 的 ESP32 上启动并确认（`ota_1` `valid`，页面与本地构建一致），未在 `0.3.20` 这次更新中重复发起实机出纸/扫图。**300/600 dpi 扫描、Windows 9100 实际出纸及先前偶发提示「打印机不再可用」的原因仍需独立验收。**
-- **待验证机型**：**Brother MFC-7470D** 已通过宿主机与 QEMU 仿真，尚待实机打印与扫描验收；**Canon MG2580S** 直连电脑可扫描，但 ESP32 当前实测在扫描初始化 `StartJob` 阶段失败；Brother 仅提供网页扫描，不发布 AirScan/eSCL。
+- **待验证机型**：**Brother MFC-7470D** 已通过宿主机与 QEMU 仿真，尚待实机打印与扫描验收；**Canon MG2580S** 直连电脑可扫描，但 ESP32 当前实测在扫描初始化 `StartJob` 阶段失败；**网络打印机转发（TCP 9100，`generic-pcl5e` / `generic-ps`）** 已通过宿主机回环 9100 与浏览器配置切换 E2E 验证，待实机网络打印机出纸验收；Brother 仅提供网页扫描，不发布 AirScan/eSCL。
 - **工作台核心特性（`0.3.21-workbench`）**：
+  - 支持在 **`#/printer`「打印机连接方式」** 免重启切换 **USB 直连（默认）** 与 **网络打印机（TCP 9100）**，支持端口连通探测与 NVS 掉电保存，并提供通用黑白激光 **`generic-pcl5e`** 与彩色/黑白 **`generic-ps`** 驱动；
   - 修复前端文档缓存引用计数竞态，多源文件并发缩略图渲染与 PDF 导出不再误报「源文件或页面不可用」；客户端 URF 分块降至 256 KiB 且同页不重复栅格化，降低手机端大图内存峰值；
   - 新增**黑白单通道灰度 JPEG**、**文档白底增强**（网页实时流处理 + 文档处理单页后处理）与**多页连扫一键合并 PDF**；
   - 支持在 `.env` 配置可选 **`LAN_TOKEN`** 口令（恒定时间校验），保护 `/update*` 与 `/scan/*` 操作，同时开启 IPv6 Link-Local + 双栈监听加快苹果设备 mDNS 解析；

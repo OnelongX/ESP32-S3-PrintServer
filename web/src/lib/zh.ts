@@ -1,0 +1,60 @@
+// Translate device tokens at the display boundary, not in JSON/IPP/eSCL.
+type Labels = Readonly<Record<string, string>>;
+const label = (labels: Labels, key: string, fallback: string) => Object.prototype.hasOwnProperty.call(labels, key) ? labels[key] : fallback;
+
+const PRINTER: Labels = {
+  'Ready': '就绪', 'Scanning': '正在扫描', 'Printing': '正在打印',
+  'Printer not connected': '未连接打印机', 'Printer is busy': '打印机忙',
+  'Out of paper': '缺纸', 'Paper jam': '卡纸', 'Cover open': '机盖未关',
+  'Ink low': '墨量不足', 'Ink cartridge empty or missing': '墨盒已用尽或未安装',
+  'Reconnect printer USB after scan timeout': '扫描超时，请拔插打印机 USB 线',
+  'Dev mode: jobs are not printed': '开发模式：不向打印机发送作业',
+};
+export const printerMessage = (key: string) => label(PRINTER, key, '请查看打印机面板');
+
+const REASONS: Labels = {
+  'none': '无异常', 'marker-supply-low-warning': '墨量不足',
+  'marker-supply-empty-error': '墨盒已用尽或未安装',
+  'media-empty-error': '缺纸，请装入纸张', 'media-jam-error': '卡纸',
+  'cover-open-error': '机盖未关', 'offline-report': '未连接打印机',
+};
+export const printerReason = (key: string) => label(REASONS, key, '打印机状态异常，请查看面板');
+export const supplyName = (key: string) => label({Black:'黑色', Color:'彩色', Toner:'碳粉'}, key, '耗材');
+export const jobName = (key: string) => !key || key === 'Untitled' ? '未命名作业' : key;
+export const jobUser = (key: string) => key === 'Web browser' ? '网页' : key;
+
+const PHASES: Labels = {
+  acquire:'获取设备', StartJob:'初始化扫描作业', ModeShift:'切换扫描模式', interrupt:'等待设备就绪',
+  session:'建立扫描会话', gamma:'设置色调曲线', parameters:'设置扫描参数', start_scan:'启动扫描',
+  calibration:'校准扫描仪', read_image:'读取图像', close_session:'关闭扫描会话', EndJob:'结束扫描作业',
+  brother_open:'打开扫描会话', brother_geometry:'查询扫描范围', brother_start:'启动扫描',
+  brother_read:'读取图像', brother_close:'关闭扫描会话',
+};
+export const scanPhase = (key: string) => label(PHASES, key, '未知阶段');
+
+const SCAN_ERRORS: Labels = {
+  'I/O error':'扫描通信或图像处理错误', timeout:'等待扫描仪超时', 'protocol error':'扫描协议错误',
+  'scanner busy':'扫描仪忙', canceled:'扫描已取消', 'out of memory':'内存不足',
+  'invalid parameters':'扫描参数无效', 'the image does not fit in memory':'图像超出设备内存，可降低分辨率后重试',
+  'cannot start the scan thread':'无法启动扫描任务',
+};
+export const scanError = (key: string) => label(SCAN_ERRORS, key, '请查看 USB 诊断');
+
+// Legacy web scan response bodies. Keep the protocol and status codes intact.
+const SCAN_HTTP: Labels = {
+  'A scan is already running':'已有扫描作业正在进行', 'No scanner connected':'未连接扫描仪',
+  'The memory is in use (a print job or a download)':'正在打印或下载，请稍后再扫描',
+  'The printer is busy':'打印机忙，请稍后再扫描', 'Cannot start the scan':'无法启动扫描',
+  'dpi must be 150, 300 or 600, paper a4, letter or card':'请选择支持的纸张和分辨率',
+  'dpi must be 75, 150, 300 or 600, paper a4, letter or card':'请选择支持的纸张和分辨率',
+};
+export const scanResponse = (body: string, status: number) => label(SCAN_HTTP, body.trim(), `扫描请求失败（HTTP ${status}）`);
+
+export function displayError(error: unknown, fallback: string): string {
+  const msg = error instanceof Error ? error.message : '';
+  // Low-level browser/PDF/IndexedDB exceptions are not stable or localized.
+  if (msg && /[\u3400-\u9fff]/.test(msg)) return msg;
+  if (error instanceof TypeError && /fetch|network|load failed/i.test(msg)) return '连接中断，请检查网络后重试';
+  if (error instanceof DOMException && error.name === 'QuotaExceededError') return '浏览器存储空间不足';
+  return fallback;
+}

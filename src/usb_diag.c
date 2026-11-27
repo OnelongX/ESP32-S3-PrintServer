@@ -1,0 +1,128 @@
+#include "usb_diag.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CAP 32
+static const char *const kinds[UD_COUNT] = {
+    "host", "attach", "ids", "open_failed", "no_print", "setup_failed", "print_if",
+    "scan_if", "no_scan", "scan_claim_failed", "driver", "detach", "transfer", "timeout",
+    "reconnect", "scan_failed", "ignored", "brother_reject", "brother_wait"
+};
+typedef struct { unsigned sec; usb_diag_kind_t kind; int a, b; const char *label; int row, header, declared;
+    struct { uint16_t missing, planes, zlp, polls, bed_max, bed_mm; } tail;
+} entry_t;
+static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
+static struct {
+    entry_t ring[CAP];
+    unsigned write, count, overwritten;
+    // Only a claimed, driver-evaluated printer is current. An unsupported
+    // device may already have been closed; it belongs in history, not here.
+    bool claimed;
+    unsigned vid, pid;
+    const char *driver;
+} logbuf;
+
+static void store(entry_t e)
+{
+    if ((unsigned)e.kind >= UD_COUNT) return;
+    portENTER_CRITICAL(&lock);
+    e.sec = (unsigned)(esp_timer_get_time()/1000000);
+    logbuf.ring[logbuf.write] = e;
+    logbuf.write = (logbuf.write + 1) % CAP;
+    if (logbuf.count < CAP) logbuf.count++; else logbuf.overwritten++;
+    if (e.kind == UD_DRIVER) {
+        logbuf.claimed = true; logbuf.vid = e.a; logbuf.pid = e.b; logbuf.driver = e.label;
+    } else if (e.kind == UD_DETACH) {
+        logbuf.claimed = false; logbuf.vid = logbuf.pid = 0; logbuf.driver = NULL;
+    }
+    portEXIT_CRITICAL(&lock);
+}
+static void record(usb_diag_kind_t k, int a, int b, const char *label)
+{
+    store((entry_t){.kind=k, .a=a, .b=b, .label=label});
+}
+void usb_diag_brother_wait(const brother_wait_t *d)
+{
+    static const char *const fields[BR_FIELD_COUNT]={
+        "header","length","wrapper","inner_length","payload","trailer_length","trailer_status","trailer_marker"
+    };
+    if ((unsigned)d->field >= BR_FIELD_COUNT) return;
+    entry_t e = {.kind=UD_BROTHER_WAIT,.label=fields[d->field],.a=d->row,.b=d->goal,
+        .tail={.missing=d->missing,.planes=d->planes,.zlp=d->zlp,.polls=d->polls,
+               .bed_max=d->bed_max,.bed_mm=d->bed_mm}};
+    store(e);
+}
+void usb_diag_brother_rejected(const brother_rejection_t *d)
+{
+    static const char *const names[BR_REJECT_COUNT] = {
+        [BR_USB_SIZE]="usb_size", [BR_RECORD_LIMIT]="record_limit", [BR_WHITE_PLANES]="white_planes",
+        [BR_PACKET_SIZE]="packet_size", [BR_KIND]="record_kind", [BR_MIXED]="mixed", [BR_PACKBITS]="packbits",
+        [BR_ROW_CAP]="row_cap", [BR_RGB_SIZE]="rgb_size", [BR_WIDTH]="width", [BR_DUP_PLANE]="dup_plane",
+        [BR_PLANE_WIDTH]="plane_width", [BR_END_PLANES]="end_planes", [BR_SHORT_PAGE]="short_page",
+        [BR_WRAPPER_SIZE]="wrapper_size", [BR_TRAILER_SIZE]="trailer_size",
+        [BR_TRAILER_STATUS]="trailer_status", [BR_TRAILER_END]="trailer_marker"
+    };
+    if ((unsigned)d->reason >= BR_REJECT_COUNT) return;
+    store((entry_t){.kind=UD_BROTHER_REJECT, .label=names[d->reason], .a=d->actual, .b=d->expected,
+                    .row=d->row, .header=d->header, .declared=d->declared});
+}
+void usb_diag_event(usb_diag_kind_t k, int a, int b) { record(k, a, b, NULL); }
+void usb_diag_driver(uint16_t vid, uint16_t pid, const printer_driver_t *driver)
+{
+    const char *id = NULL;
+    for (int i = 0; printer_drivers[i]; i++)
+        if (printer_drivers[i] == driver) id = printer_drivers[i]->id; // built-in static identifier only
+    record(UD_DRIVER, vid, pid, id);
+}
+void usb_diag_scan_failed(const char *phase, int error, unsigned ep)
+{
+    static const char *const phases[] = {"acquire", "StartJob", "ModeShift", "interrupt", "session", "gamma",
+        "parameters", "start_scan", "calibration", "read_image", "close_session", "EndJob", "brother_open", "brother_geometry",
+        "brother_start", "brother_read", "brother_close"};
+    const char *safe = "unknown";
+    for (size_t i=0; phase && i<sizeof(phases)/sizeof(phases[0]); i++)
+        if (!strcmp(phase, phases[i])) {safe = phases[i]; break;}
+    record(UD_SCAN_FAILED, error, ep, safe);
+}
+
+bool usb_diag_http(airprint_http_t *h, const char *method, const char *path)
+{
+    if (strcmp(path, "/api/usb-diagnostics")) return false;
+    if (strcmp(method, "GET")) {
+        airprint_http_send_ex(h,"405 Method Not Allowed","text/plain","Allow: GET\r\n", "",0);
+        return true;
+    }
+    // Snapshot under lock. Format and send with no lock held; one bounded
+    // response per reader, never call USB from an HTTP request.
+    entry_t entries[CAP]; unsigned n, overwritten, vid, pid; bool claimed; const char *driver;
+    portENTER_CRITICAL(&lock);
+    n=logbuf.count; overwritten=logbuf.overwritten; vid=logbuf.vid; pid=logbuf.pid;
+    claimed=logbuf.claimed; driver=logbuf.driver;
+    for(unsigned i=0;i<n;i++) entries[i]=logbuf.ring[(logbuf.write+CAP-1-i)%CAP];
+    portEXIT_CRITICAL(&lock);
+    size_t cap=256+n*256, used=0;
+    char *buf=malloc(cap);
+    if (!buf) goto unavailable;
+#define ADD(...) do { int z=snprintf(buf+used,cap-used,__VA_ARGS__); if(z<0 || (size_t)z>=cap-used) goto unavailable; used+=(size_t)z; } while(0)
+    ADD("{\"capacity\":%d,\"overwritten\":%u,\"claimed\":%s,\"vid\":%u,\"pid\":%u,\"driver\":\"%s\",\"events\":[",
+        CAP,overwritten,claimed?"true":"false",vid,pid,driver?driver:"");
+    for(unsigned i=0;i<n;i++) {
+        const entry_t *e=&entries[i];
+        ADD("%s{\"s\":%u,\"kind\":\"%s\",\"a\":%d,\"b\":%d,\"label\":\"%s\"", i?",":"",e->sec,kinds[e->kind],e->a,e->b,e->label?e->label:"");
+        if (e->kind == UD_BROTHER_REJECT)
+            ADD(",\"row\":%d,\"header\":%d,\"declared\":%d", e->row, e->header, e->declared);
+        if (e->kind == UD_BROTHER_WAIT)
+            ADD(",\"missing\":%u,\"planes\":%u,\"zlp\":%u,\"polls\":%u,\"bed_max\":%u,\"bed_mm\":%u",
+                e->tail.missing,e->tail.planes,e->tail.zlp,e->tail.polls,e->tail.bed_max,e->tail.bed_mm);
+        ADD("}");
+    }
+    ADD("]}");
+#undef ADD
+    airprint_http_send_ex(h,"200 OK","application/json","Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n",buf,used);
+    free(buf); return true;
+unavailable:
+    free(buf); airprint_http_send(h,"503 Service Unavailable","text/plain","",0); return true;
+}

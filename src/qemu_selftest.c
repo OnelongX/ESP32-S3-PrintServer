@@ -1,0 +1,448 @@
+// Self test for the emulated ESP32-S3 (`pio run -e qemu`, tools/qemu_selftest.sh):
+//  1. dry-run test page jobs, logging the stream CRC per mode
+//  2. the AirPrint/IPP server on QEMU's emulated Ethernet (OpenEth), with a
+//     fake printer that logs the CRC of every job it receives, and the scan
+//     service with the emulated scanner
+//  3. the debug server (log, info, OTA updates with rollback), as in MODE=debug
+// QEMU has no USB OTG controller, WiFi or WS2812, so those are left out.
+#ifdef PRINTSERVER_QEMU_SELFTEST
+
+#include <stdio.h>
+#include <stdatomic.h>
+#include <string.h>
+
+#include "airprint.h"
+#include "canon_bjl.h"
+#include "debug.h"
+#include "esp_eth.h"
+#include "esp_event.h"
+#include "esp_heap_caps.h"
+#include "esp_idf_version.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_system.h"
+#include "events.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "fake_scanner.h"
+#include "fake_brother_scanner.h"
+#include "oled.h"
+#include "nvs_flash.h"
+#include "print_job.h"
+#include "raw9100.h"
+#include "scan_service.h"
+#include "shared_buf.h"
+#include "webui.h"
+#include "usb_diag.h"
+#include "web_ota.h"
+#include "wifi_portal.h"
+#include "wifi_setup_store.h"
+
+// No PSRAM in QEMU: a small buffer in internal RAM (a bigger one starves the
+// network during the 600 dpi print test). Streams wrap it many times; a kept
+// scan does not fit and must fail cleanly.
+#define SCAN_BUF_SIZE (48 * 1024)
+
+static const char *TAG = "selftest";
+
+static SemaphoreHandle_t s_got_ip;
+static volatile bool s_net_up;
+static uint32_t s_crc, s_bytes;
+static SemaphoreHandle_t s_device;
+
+static void on_got_ip(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    const ip_event_got_ip_t *e = data;
+    ESP_LOGI(TAG, "ethernet up, IP " IPSTR, IP2STR(&e->ip_info.ip));
+    s_net_up = true;
+    xSemaphoreGive(s_got_ip);
+}
+
+static esp_netif_t *start_openeth(void)
+{
+    s_got_ip = xSemaphoreCreateBinary();
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    esp_netif_config_t ncfg = ESP_NETIF_DEFAULT_ETH();
+    esp_netif_t *netif = esp_netif_new(&ncfg);
+    eth_mac_config_t mac_cfg = ETH_MAC_DEFAULT_CONFIG();
+    eth_phy_config_t phy_cfg = ETH_PHY_DEFAULT_CONFIG();
+    phy_cfg.phy_addr = 1;
+    phy_cfg.reset_gpio_num = -1;
+    phy_cfg.autonego_timeout_ms = 100;
+    esp_eth_mac_t *mac = esp_eth_mac_new_openeth(&mac_cfg);
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    esp_eth_phy_t *phy = esp_eth_phy_new_generic(&phy_cfg);
+#else
+    esp_eth_phy_t *phy = esp_eth_phy_new_dp83848(&phy_cfg);
+#endif
+    esp_eth_config_t cfg = ETH_DEFAULT_CONFIG(mac, phy);
+    esp_eth_handle_t eth;
+    ESP_ERROR_CHECK(esp_eth_driver_install(&cfg, &eth));
+    ESP_ERROR_CHECK(esp_netif_attach(netif, esp_eth_new_netif_glue(eth)));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, on_got_ip, NULL));
+    ESP_ERROR_CHECK(esp_eth_start(eth));
+    return netif;
+}
+
+// fake printer: checksum of the Canon stream
+static void get_status(void *ctx, airprint_status_t *st)
+{
+    st->connected = true;
+}
+
+static int job_open(void *ctx)
+{
+    if (xSemaphoreTake(s_device, 0) != pdTRUE)
+        return -1;
+    s_crc = 0;
+    s_bytes = 0;
+    return 0;
+}
+
+static int job_write(void *ctx, const uint8_t *data, size_t len)
+{
+    s_crc = bjl_crc32(s_crc, data, len);
+    s_bytes += len;
+    return 0;
+}
+
+static void job_close(void *ctx, bool ok)
+{
+    // runs on the IPP connection thread: how much of its stack was used?
+    ESP_LOGI(TAG, "QEMU_JOB bytes=%lu crc32=%08lx ok=%d stack_free_min=%u heap_min=%lu", (unsigned long)s_bytes,
+             (unsigned long)s_crc, ok, (unsigned)uxTaskGetStackHighWaterMark(NULL),
+             (unsigned long)esp_get_minimum_free_heap_size());
+    xSemaphoreGive(s_device);
+}
+
+static esp_err_t raw_begin(uint32_t stall_ms)
+{
+    if (job_open(NULL) != 0)
+        return ESP_ERR_INVALID_STATE;
+    ESP_LOGI(TAG, "QEMU_RAW begin");
+    return ESP_OK;
+}
+
+static bool raw_ready(void)
+{
+    return true;
+}
+
+static esp_err_t raw_write(const uint8_t *data, size_t len)
+{
+    return job_write(NULL, data, len);
+}
+
+static esp_err_t raw_flush(void)
+{
+    return ESP_OK;
+}
+
+static void raw_end(bool abort_job)
+{
+    ESP_LOGI(TAG, "QEMU_RAW bytes=%lu crc32=%08lx abort=%d", (unsigned long)s_bytes, (unsigned long)s_crc, abort_job);
+    xSemaphoreGive(s_device);
+}
+
+// emulated scanner, as fast as it goes
+static bool s_can_scan;
+#if defined(PRINTSERVER_QEMU_BROTHER) || defined(PRINTSERVER_QEMU_BROTHER_7470D)
+#define QEMU_BROTHER_SCAN 1
+static atomic_bool s_bad_record, s_stall_payload, s_missing_marker;
+static const uint8_t short_tail[] = {0x82,3,0,1,0,0x84,0x80};
+static fake_brother_t s_brother = {.fragment = 257, .broad_bands = true, .wrapped = true};
+
+static bool brother_escl_unavailable(void *ctx)
+{
+    return false;
+}
+
+static int qemu_brother_scan(const pixma_io_t *io, const pixma_params_t *params, pixma_line_fn line,
+                            void *user, volatile bool *cancel)
+{
+    brother_scan_io_t br = fake_brother_io(&s_brother);
+    s_brother.malformed = atomic_exchange(&s_bad_record, false);
+    s_brother.stall_payload = atomic_exchange(&s_stall_payload, false);
+    s_brother.trailer = short_tail;
+    s_brother.trailer_size = sizeof(short_tail) - (atomic_exchange(&s_missing_marker,false) ? 1 : 0);
+    br.rejected = usb_diag_brother_rejected;
+    br.stalled = usb_diag_brother_wait;
+    br.bulk.phase = io->phase; // scan_service stage callback is context-independent
+    return brother_scan(&br, params, line, user, cancel);
+}
+#else
+static fake_scanner_t s_scanner;
+// This one-shot failure never touches the emulated printer state. Exercise
+// the real worker/HTTP cancellation and terminal diagnostics, not the HCD.
+static atomic_bool s_no_start_reply;
+static atomic_uint s_fault_ep;
+static int fault_write(void *ctx, const uint8_t *data, size_t len, int ms)
+{
+    s_fault_ep = 0x07;
+    return (int)len;
+}
+static int fault_read(void *ctx, uint8_t *buf, size_t len, int ms)
+{
+    s_fault_ep = 0x88;
+    vTaskDelay(pdMS_TO_TICKS(150));
+    return PIXMA_ETIMEDOUT;
+}
+static void qemu_usb_diag(unsigned *ep, bool *reconnect)
+{
+    *ep = s_fault_ep;
+    *reconnect = false; // no real URB or DMA buffer in QEMU
+}
+static int qemu_canon_scan(const pixma_io_t *io, const pixma_params_t *params,
+                           pixma_line_fn line, void *user, volatile bool *cancel)
+{
+    pixma_io_t transport = *io;
+    s_fault_ep = 0;
+    if (atomic_exchange(&s_no_start_reply, false)) {
+        transport.write = fault_write;
+        transport.read = fault_read;
+    }
+    return pixma_scan(&transport, params, line, user, cancel);
+}
+
+#endif
+
+static bool scan_available(void *ctx)
+{
+    return s_can_scan;
+}
+
+static int scan_open(void *ctx)
+{
+    return xSemaphoreTake(s_device, 0) == pdTRUE ? 0 : -1;
+}
+
+static void scan_close(void *ctx)
+{
+#ifdef QEMU_BROTHER_SCAN
+    ESP_LOGI(TAG, "QEMU_BROTHER_SCAN violations=%d closed=%d", s_brother.errors, s_brother.closes);
+#else
+    ESP_LOGI(TAG, "QEMU_SCAN violations=%d stack_free_min=%u heap_min=%lu %s", s_scanner.errors,
+             (unsigned)uxTaskGetStackHighWaterMark(NULL), (unsigned long)esp_get_minimum_free_heap_size(),
+             s_scanner.error);
+#endif
+    xSemaphoreGive(s_device);
+}
+
+static bool ota_enter(void)
+{
+    return xSemaphoreTake(s_device, 0) == pdTRUE;
+}
+
+static void ota_leave(void)
+{
+    xSemaphoreGive(s_device);
+}
+
+static bool http_handler(void *ctx, airprint_http_t *h, const char *method, const char *path)
+{
+#ifdef QEMU_BROTHER_SCAN
+    if (!strcmp(method,"POST") && !strcmp(path,"/test/scan-missing-marker")) {
+        s_missing_marker=true; airprint_http_send(h,"204 No Content","text/plain","",0); return true;
+    }
+    if (!strcmp(method,"POST") && !strcmp(path,"/test/scan-stall-payload")) {
+        s_stall_payload=true; airprint_http_send(h,"204 No Content","text/plain","",0); return true;
+    }
+    if (!strcmp(method, "POST") && !strcmp(path, "/test/scan-bad-record")) {
+        s_bad_record = true;
+        airprint_http_send(h, "204 No Content", "text/plain", "", 0);
+        return true;
+    }
+#else
+    if (!strcmp(method, "POST") && !strcmp(path, "/test/scan-no-start-reply")) {
+        s_no_start_reply = true;
+        airprint_http_send(h, "204 No Content", "text/plain", "", 0);
+        return true;
+    }
+#endif
+    if (!strcmp(method, "POST") && !strcmp(path, "/test/ota-arm")) {
+        airprint_http_send(h, web_ota_arm() ? "204 No Content" : "409 Conflict", "text/plain", "", 0);
+        return true;
+    }
+    return usb_diag_http(h, method, path) || web_ota_http(h, method, path) || scan_service_http(h, method, path) || events_http(h, method, path) || webui_http(h, method, path);
+}
+
+static bool net_up(void)
+{
+    return s_net_up && airprint_web_listening() && airprint_ipp_listening();
+}
+
+// long settle time: the test reboots an update before it confirms itself
+static void ota_confirm_task(void *arg)
+{
+    debug_ota_confirm(net_up, 30, 300);
+    vTaskDelete(NULL);
+}
+
+#ifdef PRINTSERVER_QEMU_PROVISIONING
+// Ethernet emulation has no radio. Exercise the same bounded list, rendering
+// and retry lifecycle as the AP, without pretending to test RF scanning.
+static esp_err_t qemu_wifi_scan(setup_networks_t *list)
+{
+    static unsigned round;
+    round++;
+    if (round == 2) return ESP_OK; // empty area
+    if (round == 3) return ESP_FAIL;
+    wifi_portal_add_network(list, "QEMU & WiFi", -84, true);
+    wifi_portal_add_network(list, "Cafe <Guest>", -71, false);
+    wifi_portal_add_network(list, "QEMU & WiFi", -42, true);
+    wifi_portal_add_network(list, "Studio \"2F\"", -80, true);
+    wifi_portal_add_network(list, "", -30, false);
+    return ESP_OK;
+}
+
+static void provision_over_ethernet(esp_netif_t *netif)
+{
+    ESP_ERROR_CHECK(nvs_flash_init());
+    bool requested;
+    ESP_ERROR_CHECK(wifi_setup_request_next_boot());
+    ESP_ERROR_CHECK(wifi_setup_take_request(&requested));
+    ESP_ERROR_CHECK(requested ? ESP_OK : ESP_FAIL);
+    ESP_ERROR_CHECK(wifi_setup_take_request(&requested));
+    ESP_ERROR_CHECK(!requested ? ESP_OK : ESP_FAIL);
+    ESP_LOGI(TAG, "QEMU_SETUP one-shot request consumed");
+    ESP_ERROR_CHECK(wifi_portal_start(netif, NULL));
+    ESP_LOGI(TAG, "QEMU_SETUP ready");
+    while (1) {
+        wifi_setup_credentials_t cfg;
+        if (!wifi_portal_take(&cfg)) {
+            wifi_portal_poll_scan(qemu_wifi_scan);
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+        bool ok = !strcmp(cfg.ssid, "QEMU & WiFi") && !strcmp(cfg.password, "test+pass");
+        if (ok) {
+            ESP_ERROR_CHECK(wifi_setup_save(&cfg));
+            wifi_setup_credentials_t stored;
+            ESP_ERROR_CHECK(wifi_setup_load(&stored) && !memcmp(&cfg, &stored, sizeof(cfg)) ? ESP_OK : ESP_FAIL);
+            wifi_setup_clear(&stored, sizeof(stored));
+            ESP_LOGI(TAG, "QEMU_SETUP saved and read from NVS");
+        } else {
+            wifi_setup_credentials_t stored;
+            ESP_ERROR_CHECK(!wifi_setup_load(&stored) ? ESP_OK : ESP_FAIL);
+        }
+        wifi_setup_clear(&cfg, sizeof(cfg));
+        vTaskDelay(pdMS_TO_TICKS(500));
+        wifi_portal_result(ok, "10.0.2.15");
+        if (ok) {
+            vTaskDelay(pdMS_TO_TICKS(5000));
+            ESP_ERROR_CHECK(wifi_portal_stop());
+            return;
+        }
+    }
+}
+#endif
+
+void app_main(void)
+{
+    debug_log_start(16 * 1024);
+    xTaskCreate(ota_confirm_task, "ota_confirm", 3072, NULL, 2, NULL);
+    oled_start("qemu");     // no display on the emulated I2C bus: must just say so
+#if defined(PRINTSERVER_QEMU_BROTHER_7470D)
+    const printer_driver_t *drv = printer_driver_match(0x04f9, 0x0271, NULL);
+    ESP_ERROR_CHECK(drv && !strcmp(drv->id, "brother-mfc7470d") ? ESP_OK : ESP_ERR_NOT_FOUND);
+#elif defined(PRINTSERVER_QEMU_BROTHER)
+    const printer_driver_t *drv = printer_driver_match(0x04f9, 0, "MFG:Brother;CMD:PJL,HBP;MDL:MFC-7360;");
+    ESP_ERROR_CHECK(drv ? ESP_OK : ESP_ERR_NOT_FOUND);
+#elif defined(PRINTSERVER_QEMU_PROVISIONING)
+    const printer_driver_t *drv = printer_driver_match_usb(0x04a9, 0, NULL, "Canon PIXMA MG2580S");
+    ESP_ERROR_CHECK(drv && !strcmp(drv->id, "canon-mg2500") && drv->scanner ? ESP_OK : ESP_ERR_NOT_FOUND);
+    ESP_LOGI(TAG, "QEMU_MG2580S matched %s", drv->id);
+#else
+    const printer_driver_t *drv = print_job_driver();
+#endif
+    // Synthetic lifecycle (QEMU has no USB OTG controller). Exercise rollover,
+    // rejected devices, detach, and a new matched device before HTTP starts.
+    for (int i=0; i<34; i++) usb_diag_event(UD_ATTACH, i+1, 0);
+    usb_diag_event(UD_NO_PRINT,0,0);
+    usb_diag_driver(1,2,NULL);
+    usb_diag_event(UD_DETACH,0,0);
+    usb_diag_event(UD_ATTACH,2,0);
+    usb_diag_event(UD_IDS,drv->usb_vid,drv->usb_pid);
+    usb_diag_driver(drv->usb_vid,drv->usb_pid,drv);
+    s_can_scan = drv->scanner;
+#if !defined(PRINTSERVER_QEMU_BROTHER) && !defined(PRINTSERVER_QEMU_BROTHER_7470D)
+    for (int i = 0; i < drv->nresolutions; i++) {
+        print_stats_t st;
+        int dpi = drv->resolutions[i];
+        esp_err_t err = print_job_test_page(true, dpi, &st);
+        ESP_LOGI(TAG, "QEMU_SELFTEST mode=%dx%ddpi bytes=%lu crc32=%08lx err=%s heap_min=%lu", dpi, dpi,
+                 (unsigned long)st.bytes, (unsigned long)st.crc32, esp_err_to_name(err),
+                 (unsigned long)esp_get_minimum_free_heap_size());
+    }
+
+#endif  // the Brother test prints a fixture via IPP instead
+
+    esp_netif_t *netif = start_openeth();
+    (void)netif;
+    if (xSemaphoreTake(s_got_ip, pdMS_TO_TICKS(20000)) != pdTRUE) {
+        ESP_LOGE(TAG, "no IP address");
+        return;
+    }
+#ifdef PRINTSERVER_QEMU_PROVISIONING
+    provision_over_ethernet(netif);
+#endif
+    // The scan request acquires it; the scan worker releases it.
+    s_device = xSemaphoreCreateBinary();
+    ESP_ERROR_CHECK(s_device ? ESP_OK : ESP_ERR_NO_MEM);
+    xSemaphoreGive(s_device);
+#ifndef QEMU_BROTHER_SCAN
+    if (s_can_scan) {
+        fake_scanner_init(&s_scanner, 0);
+        s_scanner.ready_on_interrupt = true;
+    }
+#endif
+    sbuf_init(s_can_scan ? heap_caps_malloc(SCAN_BUF_SIZE, MALLOC_CAP_8BIT) : NULL, s_can_scan ? SCAN_BUF_SIZE : 0);
+    ESP_LOGI(TAG, "shared buffer %s, free heap %lu (largest block %u)", sbuf_size() ? "allocated" : "MISSING",
+             (unsigned long)esp_get_free_heap_size(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    static scan_config_t scfg = {.available = scan_available, .open = scan_open, .close = scan_close,
+                                 .uuid = "a4d1e9b2-0b6f-4c3e-9d2a-000000000000"};
+    scfg.make_model = drv->make_model;
+    scfg.failed = usb_diag_scan_failed;
+#ifdef QEMU_BROTHER_SCAN
+    scfg.acquire_rgb = qemu_brother_scan;
+    scfg.escl_available = brother_escl_unavailable;
+#else
+    if (s_can_scan) {
+        scfg.io = fake_scanner_io(&s_scanner);
+        scfg.acquire_rgb = qemu_canon_scan;
+        scfg.usb_diag = qemu_usb_diag;
+    }
+#endif
+    scan_service_init(&scfg);
+    static airprint_config_t cfg = {
+        .name = "ESP32 Print Bridge (QEMU)",
+        .uuid = "a4d1e9b2-0b6f-4c3e-9d2a-000000000000",
+        .port = 631,
+        .web_port = 80,
+        .get_status = get_status,
+        .job_open = job_open,
+        .job_write = job_write,
+        .job_close = job_close,
+        .http_handler = http_handler,
+        .home_html = SCAN_HOME_HTML,
+    };
+    static char ieee_id[128];
+    snprintf(ieee_id, sizeof(ieee_id), "MFG:%s;MDL:%s;CMD:URF,PWG;CLS:PRINTER;", drv->usb_mfg, drv->usb_mdl);
+    cfg.driver = drv;
+    cfg.make_model = drv->make_model;
+    cfg.device_id = ieee_id;
+    events_add_source("printer", airprint_status_json, NULL);
+    events_add_source("scan", scan_service_status_json, NULL);
+    web_ota_init(ota_enter, ota_leave);
+    airprint_start(&cfg);
+    events_start();
+    debug_server_start(NULL);
+    const raw9100_backend_t raw = {raw_begin, raw_ready, raw_write, raw_flush, raw_end};
+    ESP_ERROR_CHECK(raw9100_start(&raw));
+    vTaskDelay(pdMS_TO_TICKS(500));
+    ESP_LOGI(TAG, "QEMU_SELFTEST ipp ready");
+}
+
+#endif

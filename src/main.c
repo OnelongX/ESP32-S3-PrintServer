@@ -1,0 +1,347 @@
+// ESP32-S3 print server for the Canon PIXMA MG2500 series.
+//
+// LED: network, printer/scan activity, recent errors and OTA (see README).
+// BOOT button (and a second one on GPIO4, the same): press = scan an A4 page
+//      at 150 dpi (kept on the device: every open web page shows it and saves
+//      it to its Files), double press = print an A4 colour test page (dry run
+//      without a printer), hold 2 s while printing or scanning = cancel. While
+//      the screen is off, a press only turns it on.
+// User button (GPIO5): wired and debounced, but does nothing yet: a free
+//      button for your own feature (on_user_button below).
+// While idle, release BOOT after 3-6 s for OTA or after 6 s for Wi-Fi setup.
+// AirPrint: uses provisioned Wi-Fi and serves IPP on port 631; the web UI
+//      is at http://<host>/ (port 80, and 631).
+// Screen: an optional I2C OLED shows the IP address, the printer and what it
+//      is doing (oled.h); it sleeps when nothing changes, a press wakes it.
+// MODE=debug: also the remote log, crash dumps and firmware updates over
+//      WiFi (debug.h, tools/remote.py).
+#include <stdbool.h>
+#include <stdatomic.h>
+#include <string.h>
+
+#include "driver/gpio.h"
+#include "esp_log.h"
+#include "esp_ota_ops.h"
+#include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "airprint_esp.h"
+#include "debug.h"
+#include "local_config.h"
+#include "oled.h"
+#include "print_job.h"
+#include "raw9100.h"
+#include "scan_service.h"
+#include "sdkconfig.h"
+#include "status_led.h"
+#include "usb_printer.h"
+#include "wifi.h"
+#include "web_ota.h"
+
+static const char *TAG = "main";
+
+#define LONG_PRESS_MS 2000
+#define OTA_PRESS_MS 3000
+#define SETUP_PRESS_MS 6000
+#define DOUBLE_PRESS_MS 400     // a second press within this is a double press
+static atomic_bool s_busy;           // local test page task running
+static atomic_bool s_airprint_busy;  // IPP/scan job callback
+static atomic_bool s_services_up;
+static atomic_bool s_confirming;
+
+static bool jobs_active(void)
+{
+    return s_busy || s_airprint_busy || scan_service_active() || usb_printer_job_active();
+}
+
+static bool services_healthy(void)
+{
+    return wifi_connected() && s_services_up && airprint_web_listening() && airprint_ipp_listening();
+}
+
+static void led_state_task(void *arg)
+{
+    for (;;) {
+        bool web = airprint_web_listening();
+        scan_info_t scan;
+        if (web) scan_service_get_info(&scan);
+        bool scan_failed = web && scan.ended_ago >= 0 && scan.ended_ago < 3 && !strcmp(scan.state, "failed");
+        status_led_set(led_state_choose((led_inputs_t){
+            .updating = web_ota_busy() || s_confirming,
+            .armed = web_ota_armed(),
+            .scanning = usb_scanner_active() || scan_service_active(),
+            .printing = jobs_active(),
+            .error = status_led_recent_error() || scan_failed || (web && airprint_recent_failure(3)),
+            .setup = wifi_setup_active(),
+            .online = services_healthy(),
+            .printer = usb_printer_connected(),
+        }));
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+
+static void on_printer(bool connected, const usb_printer_info_t *info)
+{
+    if (connected) {
+        ESP_LOGI(TAG, "printer ready: %s %s", info->manufacturer, info->product);
+        print_job_set_printer(info);
+        scan_service_recalibrate();     // maybe powered off and on: calibrate again
+    }
+    airprint_esp_driver_changed();    // refresh Bonjour even when the model has not changed
+}
+
+static void on_airprint_job(bool printing)
+{
+    s_airprint_busy = printing;
+}
+
+static void print_task(void *arg)
+{
+    bool dry_run = (bool)(intptr_t)arg;
+    print_stats_t st;
+    esp_err_t err = print_job_test_page(dry_run, print_job_default_dpi(), &st);
+    if (dry_run)
+        ESP_LOGI(TAG, "dry run done: %lu bytes, crc32 %08lx, %lu ms (%s)", (unsigned long)st.bytes,
+                 (unsigned long)st.crc32, (unsigned long)st.ms, esp_err_to_name(err));
+    else
+        ESP_LOGI(TAG, "print job finished: %s, %lu bytes in %lu ms", esp_err_to_name(err), (unsigned long)st.bytes,
+                 (unsigned long)st.ms);
+    if (err != ESP_OK)
+        status_led_report_error();
+    s_busy = false;
+    if (dry_run)
+        usb_printer_maintenance_end();
+    vTaskDelete(NULL);
+}
+
+static void on_press(void)
+{
+    if (web_ota_busy()) return;
+    if (jobs_active()) {
+        ESP_LOGI(TAG, "busy; hold BOOT for 2 s to cancel");
+        return;
+    }
+    const char *why;
+    if (scan_service_start_button(&why) == 0) {
+        ESP_LOGI(TAG, "button: scanning; the web pages receive the scan");
+        return;
+    }
+    ESP_LOGW(TAG, "button: cannot scan: %s", why);
+    status_led_report_error();
+}
+
+static void on_double_press(void)
+{
+    if (web_ota_busy()) return;
+    if (jobs_active()) {
+        ESP_LOGI(TAG, "busy; hold BOOT for 2 s to cancel");
+        return;
+    }
+    bool dry_run = !usb_printer_connected();
+    if (dry_run && !usb_printer_maintenance_begin()) return;
+    if (dry_run)
+        ESP_LOGI(TAG, "no printer attached: dry run (generate the job, discard it, log its CRC)");
+    s_busy = true;
+    // lower priority than the USB tasks; rendering is CPU heavy
+    if (xTaskCreatePinnedToCore(print_task, "print", 8192, (void *)(intptr_t)dry_run, 4, NULL, 1) != pdPASS) {
+        ESP_LOGE(TAG, "cannot start print task");
+        status_led_report_error();
+        s_busy = false;
+        if (dry_run) usb_printer_maintenance_end();
+    }
+}
+
+// The second button (GPIO5): free for whatever you want it to do. Called once
+// per press (debounced), on the button task: start long work in a task of its
+// own. The press has already turned the screen on.
+static void on_user_button(void)
+{
+    ESP_LOGI(TAG, "user button (GPIO%d) pressed: no action assigned", CONFIG_USER_BUTTON_GPIO);
+}
+
+static void input_pullup(int pin)
+{
+    if (pin < 0)
+        return;
+    gpio_config_t io = {
+        .pin_bit_mask = 1ULL << pin,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+    };
+    gpio_config(&io);
+}
+
+static bool is_down(int pin)
+{
+    return pin >= 0 && gpio_get_level(pin) == 0;   // active low
+}
+
+// 30 ms of the same level; true when the stable state changes
+static bool debounce(bool down, bool *stable, int *same)
+{
+    if (down == *stable) {
+        *same = 0;
+        return false;
+    }
+    if (++*same < 3)
+        return false;
+    *stable = down;
+    *same = 0;
+    return true;
+}
+
+static void button_task(void *arg)
+{
+    input_pullup(CONFIG_PRINT_BUTTON_GPIO);
+    input_pullup(CONFIG_PRINT_BUTTON2_GPIO);
+    input_pullup(CONFIG_USER_BUTTON_GPIO);
+
+    // the print buttons (BOOT and its twin): one button for the logic below
+    bool down = false;
+    int same = 0;
+    TickType_t pressed_at = 0, released_at = 0;
+    bool long_fired = false;
+    bool setup_blocked = false;  // a cancellation press never enters Wi-Fi setup
+    bool pending = false;       // a press waiting to see whether a second one follows
+    bool waking = false;        // this press turned the screen on: it does nothing else
+    // the user button
+    bool user_down = false;
+    int user_same = 0;
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+        if (debounce(is_down(CONFIG_PRINT_BUTTON_GPIO) || is_down(CONFIG_PRINT_BUTTON2_GPIO), &down, &same)) {
+            if (down) {
+                pressed_at = xTaskGetTickCount();
+                long_fired = false;
+                setup_blocked = web_ota_busy() || s_confirming;
+                waking = oled_wake();
+                if (waking)
+                    pending = false;
+            } else if (!waking && !setup_blocked && !web_ota_busy()) {
+                TickType_t held = xTaskGetTickCount() - pressed_at;
+                if (held >= pdMS_TO_TICKS(OTA_PRESS_MS)) {
+                    pending = false;
+                    if (!jobs_active()) {
+                        if (held >= pdMS_TO_TICKS(SETUP_PRESS_MS)) {
+                            // Reserve the same gate as OTA; a job or upload can't race the reboot.
+                            if (usb_printer_maintenance_begin()) {
+                                esp_err_t err = wifi_request_setup();
+                                if (err == ESP_OK) {
+                                    ESP_LOGI(TAG, "button: restarting into Wi-Fi setup");
+                                    esp_restart();
+                                }
+                                usb_printer_maintenance_end();
+                                if (err != ESP_ERR_INVALID_STATE)
+                                    ESP_LOGW(TAG, "cannot request Wi-Fi setup: %s", esp_err_to_name(err));
+                            }
+                        } else if (!services_healthy() || !web_ota_arm()) {
+                            ESP_LOGW(TAG, "OTA unavailable: device must be online and fully started");
+                        }
+                    }
+                    continue;
+                }
+                if (long_fired || held >= pdMS_TO_TICKS(LONG_PRESS_MS)) continue;
+                if (pending) {
+                    pending = false;
+                    on_double_press();
+                } else {
+                    pending = true;
+                    released_at = xTaskGetTickCount();
+                }
+            }
+        }
+        if (pending && !down && xTaskGetTickCount() - released_at >= pdMS_TO_TICKS(DOUBLE_PRESS_MS)) {
+            pending = false;
+            on_press();
+        }
+        if (down && !long_fired && !waking && xTaskGetTickCount() - pressed_at >= pdMS_TO_TICKS(LONG_PRESS_MS)) {
+            long_fired = true;
+            pending = false;
+            if (jobs_active() && !web_ota_busy()) {
+                setup_blocked = true;
+                ESP_LOGW(TAG, "cancel requested");
+                usb_printer_cancel();
+                scan_service_cancel();
+            }
+        }
+
+        if (debounce(is_down(CONFIG_USER_BUTTON_GPIO), &user_down, &user_same) && user_down && !oled_wake())
+            on_user_button();
+    }
+}
+
+static atomic_bool s_debug_server_up;
+
+static bool device_busy(void)
+{
+    return jobs_active() || web_ota_busy();
+}
+
+// a freshly updated firmware is kept once the WiFi (and in debug mode the
+// debug server, the way to fix things) has worked for a while
+static bool healthy(void)
+{
+    return services_healthy() && (strcmp(MODE, "debug") != 0 || s_debug_server_up);
+}
+
+static void ota_confirm_task(void *arg)
+{
+    debug_ota_confirm(healthy, 20, 180);
+    s_confirming = false;
+    vTaskDelete(NULL);
+}
+
+#ifdef PRINTSERVER_QEMU_SELFTEST
+// app_main is in qemu_selftest.c
+void main_unused(void)
+{
+    (void)button_task;
+    (void)led_state_task;
+    (void)on_printer;
+    (void)on_airprint_job;
+    (void)ota_confirm_task;
+    (void)device_busy;
+}
+#else
+static void network_task(void *arg)
+{
+    bool debug = (bool)(intptr_t)arg;
+    if (wifi_start(HOSTNAME) == ESP_OK) {
+        bool raw_ok = strcmp(MODE, "dev") == 0 || strcmp(RAW9100, "1") != 0 || raw9100_start(NULL) == ESP_OK;
+        if (!raw_ok)
+            ESP_LOGE(TAG, "RAW 9100 failed to start");
+        bool web_ok = airprint_esp_start(HOSTNAME, on_airprint_job) == ESP_OK;
+        if (!web_ok)
+            ESP_LOGE(TAG, "AirPrint failed to start");
+        s_services_up = raw_ok && web_ok;
+        if (debug)
+            s_debug_server_up = debug_server_start(device_busy) == ESP_OK;
+    } else {
+        ESP_LOGE(TAG, "Wi-Fi startup failed; network services were not started");
+    }
+    vTaskDelete(NULL);
+}
+
+void app_main(void)
+{
+    bool debug = strcmp(MODE, "debug") == 0;
+    if (debug)
+        debug_log_start(64 * 1024);
+    ESP_ERROR_CHECK(status_led_init());
+    status_led_set(LED_CONNECTING);
+    oled_start(HOSTNAME);
+    ESP_ERROR_CHECK(usb_printer_start(on_printer));
+    if (strcmp(MODE, "dev") != 0)
+        web_ota_init(usb_printer_maintenance_begin, usb_printer_maintenance_end);
+    esp_ota_img_states_t state;
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    s_confirming = run && esp_ota_get_state_partition(run, &state) == ESP_OK && state == ESP_OTA_IMG_PENDING_VERIFY;
+    ESP_ERROR_CHECK(xTaskCreate(led_state_task, "led_state", 3072, NULL, 2, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTaskCreate(button_task, "button", 3072, NULL, 5, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_LOGI(TAG, "ready: press BOOT (or GPIO%d) to scan, twice for a test page", CONFIG_PRINT_BUTTON2_GPIO);
+
+    ESP_ERROR_CHECK(xTaskCreate(ota_confirm_task, "ota_confirm", 3072, NULL, 2, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    if (xTaskCreate(network_task, "network", 6144, (void *)(intptr_t)debug, 4, NULL) != pdPASS)
+        ESP_LOGE(TAG, "cannot start network task");
+}
+#endif

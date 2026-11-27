@@ -32,25 +32,26 @@ jobs:
       - name: Run portable C host test suite (ASan + UBSan)
         env:
           SKIP_FIRMWARE_BUILD: '1'
+        shell: bash
         run: |
           set -o pipefail
           if ! bash tools/run_tests.sh 2>&1 | tee /tmp/host-tests.log; then
-            rc=$?
-            msg=$(tail -n 30 /tmp/host-tests.log | tr '\n' ' ' | sed 's/  */ /g')
-            echo "::error::host-tests failed: ${msg: -900}"
-            exit $rc
+            TAIL=$(tail -n 30 /tmp/host-tests.log | tr '\n' ' ' | cut -c1-1800 || true)
+            echo "::error title=Host Tests Failed::${TAIL}"
+            exit 1
           fi
 
       - name: Run headless Playwright workbench E2E
         working-directory: web
+        shell: bash
         run: |
           npx playwright install --with-deps chromium
           BROWSER_EXE=$(node -e "import('playwright-core').then(p=>console.log(p.chromium.executablePath()))")
+          set -o pipefail
           if ! BROWSER_EXE="$BROWSER_EXE" node tests/workbench.mjs 2>&1 | tee /tmp/workbench.log; then
-            rc=$?
-            msg=$(tail -n 25 /tmp/workbench.log | tr '\n' ' ' | sed 's/  */ /g')
-            echo "::error::workbench failed: ${msg: -900}"
-            exit $rc
+            TAIL=$(tail -n 25 /tmp/workbench.log | tr '\n' ' ' | cut -c1-1800 || true)
+            echo "::error title=Workbench E2E Failed::${TAIL}"
+            exit 1
           fi
 
       - uses: actions/upload-artifact@v4
@@ -62,7 +63,8 @@ jobs:
   firmware-esp32s3:
     needs: host-and-web
     runs-on: ubuntu-latest
-    container: espressif/idf:v6.1.1
+    container:
+      image: espressif/idf:v6.1.1
     steps:
       - uses: actions/checkout@v4
 
@@ -72,22 +74,24 @@ jobs:
           path: web/dist
 
       - name: Generate config and packed web assets
+        shell: bash
         run: |
           touch web/dist/index.html
           python3 tools/gen_local_config.py
           python3 tools/gen_web.py
 
       - name: Build ESP32-S3-N16R8 production & QEMU selftest firmware
+        shell: bash
         run: |
-          set -o pipefail
           . /opt/esp/idf/export.sh
+          set -o pipefail
           if ! (
             idf.py -B build -DIDF_TARGET=esp32s3 -DCOMPONENTS=src "-DSDKCONFIG=$PWD/build/sdkconfig" build &&
             idf.py -B build-qemu -DIDF_TARGET=esp32s3 -DCOMPONENTS=src "-DSDKCONFIG=$PWD/build-qemu/sdkconfig" \
               -DPRINTSERVER_QEMU_SELFTEST=ON "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.qemu" build
           ) 2>&1 | tee /tmp/idf.log; then
-            rc=$?
-            msg=$(tail -n 35 /tmp/idf.log | tr '\n' ' ' | sed 's/  */ /g')
-            echo "::error::idf build failed: ${msg: -900}"
-            exit $rc
+            ERRS=$(grep -E "CMake Error|: error:|fatal error:|undefined reference|overflowed|multiple definition|collect2:" /tmp/idf.log | tail -n 20 | tr '\n' ' ' | cut -c1-1800 || true)
+            TAIL=$(tail -n 25 /tmp/idf.log | tr '\n' ' ' | cut -c1-1800 || true)
+            echo "::error title=IDF Build Errors::${ERRS:-$TAIL}"
+            exit 1
           fi

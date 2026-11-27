@@ -1753,7 +1753,9 @@ static int open_listen_socket(int port)
         int off = 0;
         setsockopt(ls6, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
         if (setsockopt(ls6, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off)) == 0) {
-            struct sockaddr_in6 addr6 = {.sin6_family = AF_INET6, .sin6_port = htons(port), .sin6_addr = in6addr_any};
+            struct sockaddr_in6 addr6 = {0};
+            addr6.sin6_family = AF_INET6;
+            addr6.sin6_port = htons(port);
             if (bind(ls6, (struct sockaddr *)&addr6, sizeof(addr6)) == 0 && listen(ls6, 4) == 0)
                 return ls6;
         }

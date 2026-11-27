@@ -117,7 +117,9 @@ static int open_raw_listener(void)
         int off = 0;
         setsockopt(fd6, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
         if (setsockopt(fd6, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off)) == 0) {
-            struct sockaddr_in6 addr6 = {.sin6_family = AF_INET6, .sin6_port = htons(RAW_PORT), .sin6_addr = in6addr_any};
+            struct sockaddr_in6 addr6 = {0};
+            addr6.sin6_family = AF_INET6;
+            addr6.sin6_port = htons(RAW_PORT);
             if (bind(fd6, (const struct sockaddr *)&addr6, sizeof(addr6)) == 0 && listen(fd6, 1) == 0)
                 return fd6;
         }

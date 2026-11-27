@@ -1,137 +1,270 @@
-# ESP32-S3 Print Server
+<div align="center">
 
-[中文使用说明 / N16R8 构建](README.zh-CN.md)
+<img src="docs/banner.svg" alt="ESP32-S3 Print &amp; Scan Server Banner" width="100%" />
 
-A fork of [ngxson/esp32-usb-to-airprint](https://github.com/ngxson/esp32-usb-to-airprint) (base commit in `UPSTREAM_REVISION`). Adds TCP 9100 (RAW/JetDirect), Wi-Fi provisioning, a Chinese web workbench, signed OTA and Brother drivers alongside AirPrint and, on supported Canon devices, AirScan. See the [current hardware test status and known issues](README.zh-CN.md#当前状态与已知问题) before installing.
+<br/>
+
+[![Target](https://img.shields.io/badge/Target-ESP32--S3--N16R8-E7352C?style=for-the-badge&logo=espressif&logoColor=white)](sdkconfig.defaults)
+[![Version](https://img.shields.io/badge/Firmware-v0.3.20--workbench-0EA5E9?style=for-the-badge)](CMakeLists.txt)
+[![Protocols](https://img.shields.io/badge/Protocols-AirPrint%20%7C%20AirScan%20%7C%20RAW%209100-14B8A6?style=for-the-badge)](#protocol--feature-matrix)
+[![OTA](https://img.shields.io/badge/OTA-ECDSA%20P--256%20Signed-8B5CF6?style=for-the-badge)](#firmware-updates-ota)
+[![Web UI](https://img.shields.io/badge/Web%20UI-Svelte%20%2B%20PDF.js-F59E0B?style=for-the-badge)](web)
+[![License](https://img.shields.io/badge/License-MIT-22C55E?style=for-the-badge)](LICENSE)
+
+**Turn supported USB-only printers and MFPs into wireless AirPrint, TCP 9100, and browser-scan network devices using an ESP32-S3.**
+
+English | **[简体中文完整指南（N16R8 构建 / 实机状态 / 签名 OTA）](README.zh-CN.md)**
+
+[Features](#protocol--feature-matrix) · [Supported Printers](#supported-printers) · [Hardware & Controls](#hardware--controls) · [Setup & Wi-Fi](#setup--wi-fi-provisioning) · [Signed OTA](#firmware-updates-ota) · [Dev & Testing](#development-emulator--qemu-verification) · [Adding a Printer](#adding-a-printer)
+
+</div>
+
+---
+
+A fork of [ngxson/esp32-usb-to-airprint](https://github.com/ngxson/esp32-usb-to-airprint) (base commit in [`UPSTREAM_REVISION`](UPSTREAM_REVISION)). On top of Canon **AirPrint (IPP)** and **AirScan (eSCL)**, this fork adds **TCP 9100 (RAW/JetDirect)**, **browser-based WPA2 Wi-Fi provisioning**, a **Simplified Chinese Svelte + PDF.js Web Workbench**, **read-only USB diagnostics**, **ECDSA P-256 signed LAN OTA**, and **Brother MFC-7360 / MFC-7470D** support.
 
 > [!IMPORTANT]
-> This project is actively looking for contributors to add support for more printers. Most importantly, you need to really own the printer you add: every driver must be tested on the real hardware, not only in emulation. See [Adding a printer](#adding-a-printer) to get started.
+> **Before flashing**, check the honest [hardware validation status and known issues](README.zh-CN.md#当前状态与已知问题). This project welcomes PRs for additional printers—every new driver should be verified on **real printer hardware**, not only in emulation (see [Adding a printer](#adding-a-printer)).
 
+---
 
-Turns supported USB-only printers into a wireless printer and, where supported, a scanner. An ESP32-S3 board plugs into the printer's USB port and joins your WiFi:
+## Gallery
 
-- **Print** from iPhone, iPad and Mac (AirPrint), Android (Mopria) and Linux, with no drivers or apps.
-- **Scan** from any browser, from Image Capture and Preview on a Mac, or with the button on the board.
-- **A web app** on your phone or computer: print PDFs and pictures, scan, keep the files in the browser, and put pages together (rotate, crop, ID card copies) into a PDF.
+Plug an ESP32-S3-N16R8 board into your printer's USB port, join Wi-Fi, and print or scan without installing vendor cloud bloat:
 
-![](./docs/IMG_3577.jpeg)
+<p align="center">
+  <img src="docs/IMG_3577.jpeg" alt="ESP32-S3 wired to printer in 3D-printed case" width="84%" />
+</p>
 
-| | |
-|---|---|
-| ![](./docs/screenshot-printer.png) | ![](./docs/screenshot-scanned.png) |
-| ![](./docs/screenshot-files.png) | ![](./docs/screenshot-process.png) |
+| Printer & Job Control | Browser Web Scan |
+| :---: | :---: |
+| <img src="docs/screenshot-printer.png" alt="Web Workbench Printer View" width="100%" /> | <img src="docs/screenshot-scanned.png" alt="Web Workbench Scanner View" width="100%" /> |
+| **Local Browser File Library** | **Document Composer (Crop / Rotate / ID Card)** |
+| <img src="docs/screenshot-files.png" alt="Web Workbench Files View" width="100%" /> | <img src="docs/screenshot-process.png" alt="Web Workbench Document Processing" width="100%" /> |
+
+---
+
+## Protocol & Feature Matrix
+
+| Capability | Client Usage | USB Printer / MFP Requirements |
+| :--- | :--- | :--- |
+| **AirPrint / Mopria (IPP)** | Zero-driver printing from iPhone, iPad, Mac, Android, and Linux | Firmware must recognize the attached device and include a matching raster/PDL encoder |
+| **TCP 9100 (RAW / JetDirect)** | Add a Windows Standard TCP/IP port (`RAW`, port `9100`, SNMP status disabled) with the vendor's native driver | Requires USB Printer Class `7/1/1` or `7/1/2` (unidirectional output; `7/1/3`-only interfaces are not supported for RAW) |
+| **AirScan (eSCL) & Web Scan** | Scan from any browser at `http://<HOSTNAME>.local/`, or via macOS **Image Capture / Preview** | Supported Canon PIXMA flatbed (`eSCL` + Web Scan) or supported Brother flatbed (Web Scan only; no ADF / no Brother `eSCL`) |
+| **Web Workbench (`/`)** | Print PDFs & images, inspect status, save scans in IndexedDB, rotate/crop/compose ID card layouts into PDFs | Runs natively in the browser using bundled Svelte + `pdf.js`; tolerates `/events` SSE disconnects with automatic polling fallback |
+| **Read-Only USB Diagnostics** | Open `/usb-diagnostics.html` or `GET /api/usb-diagnostics` on a trusted LAN | Records the last 32 USB enumeration, claimed interface, matched driver, and failure stage/endpoint events (never exposes secrets or documents) |
+| **ECDSA Signed OTA (`/update`)** | Upload `.espota` bundles zero-touch from the browser, `curl`, or `tools/signed_ota.py` | Verifies ESPSIGN1 header + P-256 signature + anti-downgrade version before switching OTA slots (plus 20 s health confirmation / 180 s rollback) |
+
+> [!WARNING]
+> **Trusted LAN Only**: TCP 9100, IPP, eSCL, USB diagnostics, and `/update` have no per-client authentication on your home/office Wi-Fi. **Never expose or port-forward this device to the public internet.**
+
+---
 
 ## Supported printers
 
-| Series | Models | Scan |
-|---|---|---|
-| 🟢 MG2500 | MG2550S | yes |
-| 🟡 MG2400 | MG2410 to MG2490 | yes |
-| 🟡 MG2500 | MG2510 to MG2590, including the PIXMA MG2580S alias | yes (flatbed) |
-| 🟡 P200 | P200 | no scanner |
-| 🟡 MG2900 | MG2910 to MG2990 | yes |
-| 🟡 MG3000 | MG3010 to MG3090 | yes |
-| 🟡 E470 | E470 to E478 | yes |
-| 🟡 E460 | E460 to E468 | yes |
-| 🟡 iP2800 | iP2810 to iP2899 | no scanner |
-| 🟡 E3100 | E3170 to E3195 | yes |
-| 🟡 TS3100 | TS3110 to TS3195 | yes |
-| 🟡 MP230 | MP230 to MP237 | yes |
-| 🟡 iP2700 | iP2700 to iP2788 | no scanner |
-| 🟡 MP250, MP270, MP280 | MP250 to MP288 | yes |
-| 🟡 MP490, MP493, MP495 | MP490 to MP499 | yes |
-| 🟡 MX340, MX350 | MX340 to MX358 | yes (glass only) |
-| 🟡 MX360, MX410, MX420 | MX360 to MX428 | yes (glass only) |
-| 🧪 Brother MFC-7360 series | MFC-7360, MFC-7360N; experimental monochrome printing ([notes](docs/brother-mfc7360.md)) | experimental flatbed web scan ([notes](docs/brother-web-scan.md)); no eSCL |
-| 🧪 Brother MFC-7470D | MFC-7470D; experimental monochrome single-sided printing via BR-Script3 | experimental flatbed web scan ([notes](docs/brother-web-scan.md)); no eSCL |
+The firmware attaches to **one USB printer at a time** (`USB OTG`) and selects the matching driver automatically by `VID:PID` and IEEE-1284 `MFG`/`MDL`:
+
+| Series | Models | Printing | Scan | Real-Hardware Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **Canon MG2500** | **MG2550S** | Color, AirPrint/IPP + RAW | Flatbed (eSCL + Web) | 🟢 Validated upstream on real hardware |
+| **Canon MG2500** | MG2510–MG2590 (**MG2580S** alias) | Maps to MG2500 (`RAW` needs USB `7/1/1` or `7/1/2`) | Flatbed (eSCL + Web) | 🟡 Unverified on ESP32; MG2580S currently fails at `StartJob` scan init |
+| **Canon PIXMA (Flatbed Scan)** | MG2400 (`MG2410–2490`), MG2900 (`MG2910–2990`), MG3000 (`MG3010–3090`), E460 (`E460–468`), E470 (`E470–478`), E3100 (`E3170–3195`), TS3100 (`TS3110–3195`), MP230 (`MP230–237`), MP250/270/280 (`MP250–288`), MP490/493/495 (`MP490–499`), MX340/350/360/410/420 (`MX340–428`, glass only) | Canon BJL raster | Yes (glass/flatbed) | 🟡 Expected to work upstream; not physically validated here |
+| **Canon PIXMA (Print Only)** | P200, iP2700 (`iP2700–2788`), iP2800 (`iP2810–2899`) | Canon BJL raster | No scanner | 🟡 Expected to work upstream; not physically validated here |
+| **Brother MFC-7360** | **MFC-7360**, MFC-7360N ([print notes](docs/brother-mfc7360.md)) | Monochrome single-sided (`HBP`), A4/Letter, 300/600 dpi | Flatbed JPEG Web Scan only (no eSCL; [scan notes](docs/brother-web-scan.md)) | 🧪 MFC-7360 physically passed **A4 / 150 dpi** flatbed streaming scan (`0.3.18`), signed LAN OTA (`0.3.20`), and one iPhone AirPrint job (`0.3.19`); 300/600 dpi scan, Windows 9100 output, and `7360N` still need validation |
+| **Brother MFC-7470D** | **MFC-7470D** | Monochrome single-sided (`BR-Script3` / PostScript Level 2), A4/Letter, 300/600 dpi | Flatbed JPEG Web Scan only (no eSCL; [notes](docs/brother-web-scan.md)) | 🧪 Verified in native host tests + QEMU emulation; pending real hardware output, USB, and scan testing |
 
 - 🟢 Validated on real printer
-- 🟡 Expected to work, not tested on real hardware yet.
-- 🧪 Experimental: printing and scanning paths tested without hardware; USB, Bonjour, paper output and real scans still need validation.
+- 🟡 Expected to work upstream; not physically tested on this board yet
+- 🧪 Experimental: host/QEMU covered (`MFC-7360` has partial real-hardware scan/OTA/AirPrint verification as noted above; full print/DPI matrix still pending)
 
-The same firmware recognizes one attached USB printer at a time. RAW 9100 requires USB printer protocol 1 or 2 and printer-ready data from the matching client driver. Check that interface on the MG2580S before relying on RAW; protocol 3 alone is not supported for RAW. Other printers? Please open an issue or a PR.
+---
 
-## What you need
+## Hardware & Controls
 
-Just one thing: An ESP32-S3 dev board with two USB-C ports:
+### Board & USB Wiring
 
-![](./docs/amazon.png)
+You need an **ESP32-S3-N16R8** (16 MB Flash, 8 MB Octal PSRAM) development board with **two USB-C ports**:
 
-Optionally: a SSD1315 OLED screen and a 3D-printed case, see later in this tutorial
+<p align="center">
+  <img src="docs/amazon.png" alt="Dual USB-C ESP32-S3 board" width="46%" />
+  &nbsp;&nbsp;
+  <img src="docs/IMG_3538.jpeg" alt="Connecting to the COM UART port" width="46%" />
+</p>
 
-## Setup
+1. **Computer / Flashing (`COM`)**: Connect your PC to the port labeled **`COM`** (UART) for flashing and 115200-baud serial logs.
+2. **Printer (`USB`)**: Plug the USB printer/MFP into the port labeled **`USB`** (native USB OTG).
+3. **OTG 5 V VBUS**: Many ESP32-S3 dev boards require bridging the **`USB-OTG`** solder jumper (or supplying VBUS per your board's schematic) so the printer detects 5 V plug presence. Follow your board's schematic—do not blindly short pads.
 
-**Step 1: Hardware.** Plug the ESP32-S3 into your computer via the COM port on the ESP32 board (NOT the port labelled "USB")
+### Button Gestures (`BOOT` / `GPIO4`)
 
-![](./docs/IMG_3538.jpeg)
+| Gesture | Device State | Action |
+| :--- | :--- | :--- |
+| **Single press** | Normal (OLED sleeping) | Wakes the optional OLED screen without triggering an action |
+| **Single press** | Idle (OLED awake / none) | Starts a scan |
+| **Double press** | Idle | Prints the built-in test page |
+| **Hold ~2 s** | Printing or scanning | Cancels the active job |
+| **Hold 3–5 s & release** | Idle | Unlocks legacy bare-`.bin` OTA for 2 minutes and prints an 8-digit one-time code to UART |
+| **Hold ≥ 6 s & release** | Idle | Reboots into the Wi-Fi setup hotspot (keeps saved Wi-Fi unless a new one succeeds) |
 
-**Step 2: Settings.** Build once (`pio run`): this creates the optional `.env`. To use browser setup, leave the Wi-Fi fields empty. Other settings can still be changed before building:
-   ```
-   PRINTER_NAME=Canon MG2500 (ESP32)
-   HOSTNAME=canon-mg2500
-   MODE=debug
-   ```
-   `MODE=debug` lets you update the board over WiFi later (see below); `MODE=normal` does without. Legacy Wi-Fi values in `.env` are still accepted as initial defaults; values saved by setup take priority.
+### Onboard Status LED (`GPIO48` WS2812 RGB)
 
-**Step 3: Flash.** Connect the board's **COM** port to your computer and run `pio run -t upload`. PlatformIO finds the board's serial port; if several are connected, add `--upload-port /dev/cu.usbmodem…`.
+The RGB LED on `GPIO48` is independent of the board's red power LED:
 
-**Step 4: Wi-Fi setup.** On an unconfigured board, join `ESPPrint-Setup-XXXXXX` using the initial WPA2 password `12345678` and open `http://192.168.4.1/`. Use the Hotspot Management link (`/manage`) to replace the initial password. The new password takes effect the next time the hotspot starts and does not change the router credentials. Enter your 2.4 GHz network credentials. The bridge only saves them after it obtains an IPv4 address, and starts printing services after closing the setup hotspot. To change the network, hold BOOT for six seconds and release while the device is idle. See [中文配网说明](README.zh-CN.md#手机热点配网).
+| Color & Pattern | Meaning |
+| :--- | :--- |
+| 🔵 **Slow blue blink** | Connecting to saved Wi-Fi or waiting for network services |
+| 🔵 **Solid blue** | Setup hotspot (`ESPPrint-Setup-XXXXXX`) is active |
+| 🟡 **Solid yellow** | Online on Wi-Fi, no supported USB printer attached |
+| 🟢 **Solid green** | Online and USB printer ready |
+| 🟢 **Green blink** | Actively printing (IPP, TCP 9100, or test page) |
+| 🩵 **Cyan blink** | Actively scanning (Web, eSCL, or button) |
+| 🟣 **Slow purple blink** | Legacy bare-`.bin` OTA armed — waiting for upload |
+| 🟣 **Fast purple blink** | Writing OTA partition or verifying new boot — **do not power off** |
+| 🔴 **Fast red blink** | Recent job or OTA failure (auto-clears after ~3 s) |
+| ⚪ **White flash** | Idle AirPrint "Identify Printer" request received |
 
-## Using it
+### Optional SSD1315 OLED & External Buttons
 
-Plug the printer to the port labelled "USB"
+Connect an SSD1315 I2C OLED **before powering on** (detected at boot only) and optional momentary buttons wired to `GND`:
 
-NOTE: You may also need to bridge the "USB-OTG" solder join on the board, so that it supplies 5V to the printer. While the printer doesn't actively use 5V, it sense the USB plug using this signal.
+| Peripheral | Pin Mapping | Function |
+| :--- | :--- | :--- |
+| **SSD1315 OLED** | `VCC -> 3V3`, `GND -> GND`, `SCL -> GPIO41`, `SDA -> GPIO42` | Displays IP, setup portal URL, and printer/scan status |
+| **Button 1** | `GPIO4 <-> GND` | Mirrors `BOOT` gestures (scan, test page, cancel) |
+| **Button 2** | `GPIO5 <-> GND` | User hook in `on_user_button()` (`src/main.c`) |
 
-- **The web app:** open `http://canon-mg2500.local/` (your `HOSTNAME`) on your phone or computer.
-- **The button on the board** (BOOT, or one on GPIO4): press to scan, press twice for a test page, hold 2 s to cancel.
-- **Print from a phone or a Mac:** on an iPhone, Share → Print and pick the printer. On a Mac, add it in System Settings → Printers & Scanners.
-- **Scan on a Mac:** open Image Capture (or Preview → File → Import from Scanner) and pick the printer.
+<p align="center">
+  <img src="docs/IMG_3568.jpeg" alt="Optional SSD1315 OLED wiring and status screen" width="76%" />
+</p>
 
-## RGB status and firmware updates
+---
 
-The GPIO48 RGB LED is independent of the board's power LED. Blue slow blink means connecting; solid blue is the setup hotspot. Solid yellow is online without a USB printer, solid green is ready, green blink is printing, and cyan blink is scanning. Red fast blink indicates a recent failure. Purple slow blink means OTA is unlocked; purple fast blink means updating or verifying the new boot. A white burst identifies the printer on request while idle.
+## Setup & Wi-Fi Provisioning
 
-Once this version is installed, open **固件更新 / OTA firmware update** (`/update`) on the device. With the bridge idle and the 115200-baud UART log open, hold BOOT for about 3–5 seconds and release (six seconds or more is Wi-Fi setup). Use the one-time code printed on UART within two minutes and upload the **real board application** `build/usb_host_probe.bin`, not a merged flash image or a QEMU binary. The update writes the inactive slot without changing NVS and rolls back if the new boot fails to confirm. Keep power connected until the page reports success. Use only on a trusted LAN: this is HTTP, not HTTPS or signed firmware. [中文步骤](README.zh-CN.md#网页固件更新ota)
+### Step 1: Optional Configuration (`.env`)
 
-## Adding OLED screen and buttons
+On first build, `.env.example` is copied to `.env` (git-ignored) and baked into `src/local_config.h`. Leave `WIFI_SSID` / `WIFI_PASSWORD` blank to configure Wi-Fi from your phone:
 
-This step is **optional**, you can connect a SSD1315 OLED screen with the pinout below:
+```ini
+WIFI_SSID=
+WIFI_PASSWORD=
+PRINTER_NAME=ESP32 Print Bridge
+HOSTNAME=esp32-print-bridge
+MODE=normal   # normal | debug | dev
+RAW9100=1     # 1 = enable TCP 9100, 0 = disable
+```
 
-| OLED | ESP32-S3 |
-|---|---|
-| VCC | 3V3 |
-| GND | GND |
-| SCL | GPIO41 |
-| SDA | GPIO42 |
+### Step 2: Build & Flash
 
-Connect it before powering on: the board only looks for it at startup.
+- **Windows ESP-IDF (`ESP32-S3-N16R8`)**:
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build-n16r8.ps1
+  ```
+  Outputs app binary `build/usb_host_probe.bin`, `build/flash_args`, and full merged image `build/esp32-print-bridge-n16r8.bin`.
+- **PlatformIO**:
+  ```bash
+  pio run -t upload
+  # If multiple serial devices are attached:
+  pio run -t upload --upload-port /dev/cu.usbmodem...
+  ```
 
-![](./docs/IMG_3568.jpeg)
+> [!CAUTION]
+> Flashing the `0x0` merged image (`build/esp32-print-bridge-n16r8.bin`) overwrites the **NVS** partition (erasing saved Wi-Fi & hotspot passwords). For upgrades on already-configured boards, use **OTA** or flash only the app/bootloader offsets from `build/flash_args`.
 
-For buttons, wire each one between a pin and GND:
+### Step 3: Browser Wi-Fi Provisioning (`http://192.168.4.1/`)
 
-| Button | ESP32-S3 | Action |
-|---|---|---|
-| 1 | GPIO4 | Same as BOOT (scan, test page, cancel) |
-| 2 | GPIO5 | Not assigned: add your own in `on_user_button()` (`src/main.c`) |
+1. On a fresh board (or after holding `BOOT` for ≥ 6 s while idle, or ~30 s Wi-Fi failure), connect your phone/PC to the **`ESPPrint-Setup-XXXXXX`** hotspot using the initial WPA2 password **`12345678`**.
+2. Open **`http://192.168.4.1/`** (plain HTTP). Pick your **2.4 GHz** Wi-Fi network (or enter hidden network credentials) and submit. The bridge validates DHCP IPv4 before saving to NVS, then closes the setup hotspot and launches print/scan services.
+3. Click **`/manage`** at the bottom of the portal to change the default `12345678` hotspot password immediately after initial setup.
+4. Rejoin your main Wi-Fi and open **`http://esp32-print-bridge.local/`** (or the board's IP).
 
-While the screen is off, a press only wakes it up.
+---
 
-## Development
+## Firmware Updates (OTA)
 
-Set `MODE=dev` and flash: print jobs are processed but not printed, and scans show a built-in test page.
+### Option A: Zero-Touch Signed LAN OTA (`.espota`, Recommended)
 
-On the computer, without the board: `make -C host && cd host && ./airprint_host`, then open http://localhost:8631/ (an emulated printer and scanner). To work on the web app with live reloading: `cd web && npm run dev` (it talks to that server; `DEVICE=http://<board IP> npm run dev` talks to the board).
+Starting from `0.3.13-ota-base`, firmware signed with the maintainer's **ECDSA P-256** key (`tools/sign_ota.ps1`) updates seamlessly over Wi-Fi—no `BOOT` button or UART cable needed, and NVS credentials are preserved:
 
-Technical details are in [AGENTS.md](AGENTS.md).
+- **Browser UI**: Open **`/update`** on the device workbench and upload `next.espota`.
+- **CLI (`tools/signed_ota.py` or `curl`)**:
+  ```powershell
+  python tools/signed_ota.py esp32-print-bridge.local next.espota
+  # Or directly:
+  curl.exe --fail-with-body -H "Content-Type: application/octet-stream" --data-binary "@next.espota" "http://esp32-print-bridge.local/update/signed"
+  curl.exe "http://esp32-print-bridge.local/update/status"
+  ```
+- Firmware enforces strictly higher `MAJOR.MINOR.PATCH` versions (anti-rollback), writes the inactive OTA slot, and confirms boot once Wi-Fi, IPP, and HTTP stay healthy for 20 s (auto-rolling back after 180 s on crash).
+
+### Option B: Legacy Bare `.bin` OTA (UART One-Time Code)
+
+1. Connect the UART monitor (`115200` baud). With the bridge idle, hold **`BOOT` for 3–5 s** and release (LED blinks slow purple).
+2. Copy the 8-digit code from UART (valid for 120 s, max 5 tries) and upload **`build/usb_host_probe.bin`** at `/update` (**never** upload a merged flash image or QEMU binary).
+
+---
+
+## Development, Emulator & QEMU Verification
+
+```bash
+# 1. Run native host unit/protocol emulator tests & launch mock printer/scanner on :8631
+make -C host && cd host && ./airprint_host
+
+# 2. Develop Svelte Web Workbench with hot reload against mock host or real board
+cd web && npm install && npm run dev
+# Or target real hardware:
+DEVICE=http://<board-ip> npm run dev
+
+# 3. Flash with MODE=dev (simulates printing & returns built-in scan test page without hardware)
+```
+
+For full QEMU integration tests (`ESP32-S3` emulated Ethernet, provisioning, signed OTA rollback, and Brother MFC-7470D checks):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build-n16r8.ps1 -Qemu
+python tools/qemu_bridge_smoke.py <path-to-qemu-system-xtensa> --check-timeout
+```
+
+See [`AGENTS.md`](AGENTS.md) for the complete architecture, protocol internals, host tests (`tools/run_tests.sh`), and QEMU test flags (`-Provisioning`, `-Brother`, `-Brother7470D`, `--ota`).
+
+<details>
+<summary><b>Repository Layout</b></summary>
+
+```text
+ESP32-S3-PrintServer/
+├── components/
+│   ├── airprint/      # IPP / AirPrint & eSCL / AirScan protocol core
+│   ├── canon_bjl/     # Canon BJL command encoding & test-page renderer
+│   ├── oled/          # Optional SSD1315 I2C status UI
+│   ├── printers/      # Model drivers (Canon PIXMA series, Brother MFC-7360/7470D)
+│   ├── scanner/       # Canon & Brother USB scan drivers, JPEG encoder, scan service
+│   └── webui/         # Embedded static web server asset wrapper
+├── docs/              # Hardware photos, UI screenshots, banner, Brother notes
+├── host/              # Native POSIX/host unit tests & local AirPrint/eSCL simulator
+├── src/               # ESP-IDF application: USB host, Wi-Fi/AP portal, 9100, OTA, LED, OLED
+├── tools/             # N16R8 build scripts, QEMU smoke suite, P-256 OTA signing & checks
+├── web/               # Svelte + PDF.js Web Workbench source & Playwright/Node tests
+├── AGENTS.md          # Engineering record & strict verification rules
+├── platformio.ini     # PlatformIO build configuration
+└── sdkconfig.defaults # ESP32-S3-N16R8 PSRAM, cache, LwIP, rollback & coredump defaults
+```
+
+</details>
+
+---
 
 ## Adding a printer
 
-Each printer model is a driver in `components/printers/`, listed in `printers.c`; the firmware picks the one of the printer that is plugged in. A Canon PIXMA whose stream is close to the MG2500's is one line in `canon_pixma.c`; another printer is a new file in the same folder. See [AGENTS.md](AGENTS.md) for details.
+Each printer profile lives in `components/printers/` and is registered in `components/printers/printers.c` (`printer_drivers[]`, matched automatically via `VID:PID` and USB `MFG`/`MDL`).
+
+- A **Canon PIXMA** whose BJL stream matches the MG2500 series is typically one entry in `components/printers/canon_pixma.c`.
+- Other protocols/vendors (such as HBP or BR-Script3) add a new driver file under `components/printers/` plus `CMakeLists.txt` and `host/Makefile` entries, backed by native host tests and real-printer verification. See [`AGENTS.md`](AGENTS.md) for full details.
+
+---
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT License — see [`LICENSE`](LICENSE).
 
-The printer and scanner protocols follow [Gutenprint](https://gimp-print.sourceforge.io/) and [SANE](http://www.sane-project.org/)'s pixma backend. The JPEG encoder's DCT is a translation of libjpeg's `jfdctint.c`: this software is based in part on the work of the Independent JPEG Group. The web UI bundles [Svelte](https://svelte.dev/) (MIT) and [pdf.js](https://mozilla.github.io/pdf.js/) (Apache-2.0).
+- Printer and scanner protocols reference [Gutenprint](https://gimp-print.sourceforge.io/) and [SANE](http://www.sane-project.org/) (`pixma` backend).
+- Embedded JPEG DCT is adapted from Independent JPEG Group's `jfdctint.c`.
+- Web Workbench bundles [Svelte](https://svelte.dev/) (MIT) and [pdf.js](https://mozilla.github.io/pdf.js/) (Apache-2.0).

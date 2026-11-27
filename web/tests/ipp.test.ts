@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { decodeResponse, encodeRequest, OP } from '../src/lib/ipp.ts';
+import { decodeResponse, encodeRequest, OP, printJobOutcome } from '../src/lib/ipp.ts';
 import { imageDpi } from '../src/lib/imageinfo.ts';
 import { detectContent } from '../src/lib/autocrop.ts';
 
@@ -13,6 +13,16 @@ test('request layout', () => {
   const d = decodeResponse(r.buffer as ArrayBuffer);
   assert.deepEqual(d.attrs['attributes-charset'], ['utf-8']);
   assert.deepEqual(d.attrs['job-id'], [258]);
+});
+
+test('Print-Job status and job-state are independent', () => {
+  const response = (state?: number, status = 0) => ({ status, attrs: state === undefined ? {} : { 'job-state': [state] } });
+  assert.equal(printJobOutcome(response(9)), 'completed');
+  assert.equal(printJobOutcome(response(7)), 'canceled');
+  assert.equal(printJobOutcome(response(5)), 'unconfirmed');
+  assert.equal(printJobOutcome(response()), 'unconfirmed');
+  assert.throws(() => printJobOutcome(response(8)), /异常终止/);
+  assert.throws(() => printJobOutcome(response(9, 0x0507)), /打印机忙/);
 });
 
 test('JFIF dpi', () => {

@@ -92,6 +92,7 @@
     const opts = { paper, fit, orientation, pageIdx, gray };
     if (!s || !previewEl) return;
     const token = ++previewToken;
+    loadError = '';
     const P = PAPERS[opts.paper];
     const box = previewEl.getBoundingClientRect();
     const scale = Math.min((box.width || 300) / P.w, (box.height || 420) / P.h) * Math.min(2, devicePixelRatio || 1);
@@ -99,7 +100,7 @@
     const pl = place(ps.w, ps.h, opts.paper, opts.fit, opts.orientation);
     const c = whiteCanvas(P.w * scale, P.h * scale);
     s.draw(c, opts.pageIdx, pl.rot, pl.scale * scale, pl.x * scale, pl.y * scale).then(() => {
-      if (token !== previewToken) return;
+      if (token !== previewToken || closed) return;
       if (opts.gray) {
         const ctx = c.getContext('2d')!;
         ctx.globalCompositeOperation = 'saturation';
@@ -109,6 +110,11 @@
       c.className = 'sheet';
       previewEl.querySelector('canvas')?.remove();
       previewEl.prepend(c);
+    }).catch((e) => {
+      if (token === previewToken && !closed) {
+        previewEl.querySelector('canvas')?.remove();
+        loadError = displayError(e, '无法生成打印预览');
+      }
     });
   });
 
@@ -133,7 +139,7 @@
       phase = 'send';
       frac = 0;
       detail = '正在发送给打印机';
-      await sendJob(
+      const outcome = await sendJob(
         doc,
         name,
         (f) => {
@@ -145,11 +151,13 @@
         },
         signal,
       );
-      toast(`「${name}」已打印 ${sheets} 页`, 'ok');
+      if (outcome === 'completed') toast(`「${name}」已打印 ${sheets} 页`, 'ok');
+      else if (outcome === 'canceled') toast('打印已取消；已出纸的页面不会撤回。');
+      else toast('已发送作业，未确认是否完成。请查看「最近的打印作业」，不要重复提交。');
       if (!closed) onclose();
     } catch (e) {
       if ((e as Error).name === 'AbortError') {
-        toast('打印已取消');
+        toast(phase === 'render' ? '已取消，未提交打印作业。' : '已停止发送，请在「最近的打印作业」确认设备端结果。');
       } else {
         toast(`打印失败：${displayError(e, '请检查打印机')}`, 'error', [], 9000);
       }
@@ -276,7 +284,7 @@
       {/if}
     </div>
     <button class="btn" onclick={close}>{phase === 'setup' ? '取消' : '隐藏'}</button>
-    <button class="btn primary" onclick={print} disabled={!src || !selected?.length || !!blocker || phase !== 'setup'}>
+    <button class="btn primary" onclick={print} disabled={!src || !!loadError || !selected?.length || !!blocker || phase !== 'setup'}>
       <Printer size={17} /> 打印 {selected && selected.length * copies > 1 ? `${selected.length * copies} 页` : ''}
     </button>
   {/snippet}

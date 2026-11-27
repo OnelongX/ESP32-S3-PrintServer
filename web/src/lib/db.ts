@@ -57,18 +57,28 @@ export async function getFile(id: string): Promise<StoredFile | undefined> {
   return req((await store('files', 'readonly')).get(id) as IDBRequest<StoredFile | undefined>);
 }
 
+async function write(name: 'files' | 'kv', run: (store: IDBObjectStore) => IDBRequest): Promise<void> {
+  const tx = (await open()).transaction(name, 'readwrite');
+  await new Promise<void>((resolve, reject) => {
+    // A request can succeed and its transaction can still roll back.
+    tx.oncomplete = () => resolve();
+    const request = run(tx.objectStore(name));
+    tx.onabort = () => reject(request.error || tx.error || new Error('文件库写入未完成'));
+  });
+}
+
 // add: fails (ConstraintError) if the id exists, which deduplicates scans
 // imported by several tabs at once
 export async function addFile(f: StoredFile): Promise<void> {
-  await req((await store('files', 'readwrite')).add(f));
+  await write('files', (s) => s.add(f));
 }
 
 export async function putFile(f: StoredFile): Promise<void> {
-  await req((await store('files', 'readwrite')).put(f));
+  await write('files', (s) => s.put(f));
 }
 
 export async function deleteFile(id: string): Promise<void> {
-  await req((await store('files', 'readwrite')).delete(id));
+  await write('files', (s) => s.delete(id));
 }
 
 export async function kvGet<T>(key: string): Promise<T | undefined> {
@@ -76,7 +86,7 @@ export async function kvGet<T>(key: string): Promise<T | undefined> {
 }
 
 export async function kvSet<T>(key: string, value: T): Promise<void> {
-  await req((await store('kv', 'readwrite')).put(value, key));
+  await write('kv', (s) => s.put(value, key));
 }
 
 export function newId(prefix = 'f'): string {

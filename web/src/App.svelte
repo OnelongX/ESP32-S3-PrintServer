@@ -32,11 +32,11 @@
     }).catch(() => {});
     const onHash = () => { hash = location.hash; main.scrollTop = 0; main.focus({preventScroll:true}); };
     addEventListener('hashchange', onHash);
-    initScanSync();
-    connect();
+    const stopScanSync = initScanSync();
+    const disconnect = connect();
     loadFiles();
     loadWork();
-    return () => { controller.abort(); removeEventListener('hashchange', onHash); };
+    return () => { controller.abort(); disconnect(); stopScanSync(); removeEventListener('hashchange', onHash); };
   });
 
   $effect(() => {

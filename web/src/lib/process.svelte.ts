@@ -93,7 +93,8 @@ export async function refSource(r: PageRef): Promise<{ src: Source; file: Stored
 export async function refSize(r: PageRef): Promise<{ w: number; h: number; known: boolean } | null> {
   const s = await refSource(r);
   if (!s) return null;
-  const ps = s.src.pages[r.page] || s.src.pages[0];
+  const ps = s.src.pages[r.page];
+  if (!ps) return null;
   let [w, h] = r.rot % 180 ? [ps.h, ps.w] : [ps.w, ps.h];
   if (r.crop) {
     w *= r.crop.w;
@@ -106,12 +107,13 @@ export async function refSize(r: PageRef): Promise<{ w: number; h: number; known
 export async function renderRef(r: PageRef, s: number, maxPx = 6000): Promise<HTMLCanvasElement | null> {
   const st = await refSource(r);
   if (!st) return null;
-  const ps = st.src.pages[r.page] || st.src.pages[0];
+  const ps = st.src.pages[r.page];
+  if (!ps) return null;
   const c = r.crop || { x: 0, y: 0, w: 1, h: 1 };
   const [fw, fh] = r.rot % 180 ? [ps.h, ps.w] : [ps.w, ps.h];
   s = Math.min(s, maxPx / (fw * c.w), maxPx / (fh * c.h));
   // render the whole page, then cut (fine for pages and scans)
-  const full = await renderPage(st.src, Math.min(r.page, st.src.pages.length - 1), r.rot, s);
+  const full = await renderPage(st.src, r.page, r.rot, s);
   if (!r.crop) return full;
   const out = newCanvas(fw * c.w * s, fh * c.h * s);
   out.getContext('2d')!.drawImage(full, c.x * full.width, c.y * full.height, c.w * full.width, c.h * full.height, 0, 0, out.width, out.height);
@@ -138,8 +140,9 @@ export async function layoutItem(it: Item, paper: ExportPaper, fallback: PaperId
       [it.front, P.h / 4],
       [it.back, (3 * P.h) / 4],
     ] as const) {
-      const sz = ref && (await refSize(ref));
-      if (!ref || !sz) continue;
+      if (!ref) continue; // an intentionally empty side is allowed
+      const sz = await refSize(ref);
+      if (!sz) return null;
       // the crop has the card's shape; anything else is fitted into it
       const s = Math.min(cw / sz.w, ch / sz.h);
       const w = sz.w * s,
@@ -185,23 +188,24 @@ export async function exportPdf(
   progress: (done: number, total: number) => void,
 ): Promise<StoredFile> {
   const pages: PdfPage[] = [];
-  let done = 0;
-  for (const it of items) {
+  for (const [i, it] of items.entries()) {
+    const missing = () => new Error(`第 ${i + 1} 页的源文件或原始页面已不存在，请移除该页面或重新添加源文件后再导出。`);
     const sheet = await layoutItem(it, opts.paper, opts.fallback);
-    if (!sheet) continue;
+    if (!sheet) throw missing();
+    if (!sheet.parts.length) throw new Error(`第 ${i + 1} 页是空白证件页，请添加至少一面或移除该页。`);
     const images: PdfImage[] = [];
     for (const p of sheet.parts) {
       // the part's size on paper decides its resolution
       const sz = await refSize(p.ref);
-      if (!sz) continue;
+      if (!sz) throw missing();
       const img = await renderRef(p.ref, (opts.dpi / 72) * (p.w / sz.w));
-      if (!img) continue;
+      if (!img) throw missing();
       const jpeg = new Uint8Array(await (await canvasBlob(img, 'image/jpeg', 0.88)).arrayBuffer());
       images.push({ jpeg, px: img.width, py: img.height, x: p.x, y: p.y, w: p.w, h: p.h });
       img.width = img.height = 1;
     }
     pages.push({ w: sheet.w, h: sheet.h, images });
-    progress(++done, items.length);
+    progress(i + 1, items.length);
   }
   if (!pages.length) throw new Error('没有可导出的页面');
   const name = `文档 ${stamp()}.pdf`;

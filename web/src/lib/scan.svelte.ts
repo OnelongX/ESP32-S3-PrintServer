@@ -129,9 +129,15 @@ async function follow(id: string) {
 async function check(st: ScanState | null) {
   if (!st) return;
   if (st.mode === 'last' && st.id && (st.state === 'scanning' || (st.state === 'done' && st.last_id === st.id))) {
-    if (st.state === 'scanning' || !(await imported()).includes(st.id)) {
-      if (st.state === 'done' && !st.recent) return; // older: offered, not saved by itself
-      follow(st.id);
+    if (st.state === 'scanning') {
+      void follow(st.id);
+    } else if (st.recent) {
+      try {
+        if (!(await imported()).includes(st.id)) void follow(st.id);
+      } catch (e) {
+        scanUi.error = `无法保存扫描件：${displayError(e, '浏览器存储不可用')}`;
+        settle(st.id, null);
+      }
     }
   } else if (st.mode === 'last' && st.id && st.state !== 'scanning') {
     settle(st.id, null); // failed or canceled
@@ -139,7 +145,7 @@ async function check(st: ScanState | null) {
 }
 
 export function initScanSync() {
-  onState(() => check(device.scan));
+  return onState(() => { void check(device.scan); });
 }
 
 export async function startKept(paper: ScanPaper, dpi: number): Promise<string> {
@@ -192,7 +198,15 @@ export async function startStream(paper: ScanPaper, dpi: number): Promise<Stored
 }
 
 export async function cancelScan() {
-  await fetch('/scan/cancel', { method: 'POST' }).catch(() => {});
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  try {
+    const r = await fetch('/scan/cancel', { method: 'POST', signal: controller.signal });
+    if (!r.ok) throw new Error(scanResponse(await r.text(), r.status));
+    if ((await r.json()).ok !== true) throw new Error('打印桥未确认收到取消请求');
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 export function scanProgress(st: ScanState | null): number {

@@ -107,6 +107,17 @@ export function decodeResponse(buf: ArrayBuffer): IppResponse {
   return { status, attrs };
 }
 
+// Print-Job can return successful-ok even for a job canceled by another client.
+export function printJobOutcome(r: IppResponse): 'completed' | 'canceled' | 'unconfirmed' {
+  if (!statusOk(r.status)) throw new Error(statusText(r));
+  switch (r.attrs['job-state']?.[0]) {
+    case 7: return 'canceled';
+    case 8: throw new Error('打印作业异常终止，请查看打印机面板');
+    case 9: return 'completed';
+    default: return 'unconfirmed';
+  }
+}
+
 export function statusOk(status: number): boolean {
   return status < 0x100;
 }

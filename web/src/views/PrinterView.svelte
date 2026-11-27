@@ -8,7 +8,7 @@
   import CircleAlert from '@lucide/svelte/icons/circle-alert';
   import { device, type Job, type Supply } from '../lib/device.svelte';
   import { cancelJob, identifyPrinter, statusOk, statusText } from '../lib/ipp';
-  import { addFile, formatSize, isSupported } from '../lib/files.svelte';
+  import { formatSize, isSupported, prepareFile, saveFile } from '../lib/files.svelte';
   import { openPrint, pickFiles, toast } from '../lib/ui.svelte';
 
   const p = $derived(device.printer);
@@ -64,7 +64,11 @@
     if (!file) return;
     if (!isSupported(file.type, file.name)) return toast('请选择 PDF 或图片', 'error');
     try {
-      const f = await addFile({ name: file.name, blob: file, source: 'upload' });
+      const f = await prepareFile({ name: file.name, blob: file, source: 'upload' });
+      // Don't make printer access depend on the availability of browser storage.
+      void saveFile(f).catch((err) => {
+        toast(`未保存到本地文件：${displayError(err, '浏览器存储不可用')}。仍可打印。`);
+      });
       openPrint(f);
     } catch (err) {
       toast(`无法打开「${file.name}」：${displayError(err, '无法读取文件')}`, 'error');

@@ -4,6 +4,8 @@ import { chromium } from 'playwright-core';
 import assert from 'node:assert/strict';
 import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { encodeRequest, OP } from '../src/lib/ipp.ts';
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEUlEQVR4nGNQMnYJTStngFAAFtUDl8OfiBsAAAAASUVORK5CYII=', 'base64');
 const browser = await chromium.launch(process.env.BROWSER_EXE ? { executablePath: process.env.BROWSER_EXE } : {channel:'chrome'});
 const initial = { printer:{name:'演示打印桥', model:'Brother MFC-7360', connected:true, state:'idle', message:'Ready', jobs:[], reasons:[], supplies:[]}, scan:{ scanner:true,state:'idle',recent:false,last:0 } };
 try {
@@ -15,6 +17,7 @@ try {
   });
   const unexpected=[];
   let diagFail=false;
+  let pollReply=null, polls=0, ippState=7, printPosts=0, cancelStatus=503, cancelPosts=0;
   const diag={capacity:32,overwritten:2,claimed:true,vid:0x04f9,pid:0x1234,driver:'example-7360',events:[
     {s:75,kind:'scan_failed',a:-2,b:0x88,label:'StartJob'},
     {s:76,kind:'brother_wait',a:425,b:425,label:'trailer_marker',missing:1,planes:0,zlp:250,polls:0,bed_max:1753,bed_mm:297},
@@ -25,9 +28,25 @@ try {
     {s:8,kind:'ids',a:0x04f9,b:0x1234,label:''}]};
   await page.context().route('**/*',async route=>{
     const req=route.request(),u=new URL(req.url()),path=u.pathname;
+    if (u.origin==='http://workbench.test' && req.method()==='POST') {
+      if (path==='/ipp/print') {
+        printPosts++;
+        const request = req.postDataBuffer();
+        assert.equal(request.readUInt16BE(2), OP.PRINT_JOB);
+        assert.ok(request.includes(Buffer.from('UNIRAST')));
+        return route.fulfill({contentType:'application/ipp',body:Buffer.from(encodeRequest(0, [], [
+          ['job-id',{tag:0x21,value:printPosts}], ['job-state',{tag:0x23,value:ippState}],
+        ]))});
+      }
+      if (path==='/scan/cancel') {
+        cancelPosts++;
+        return route.fulfill({status:cancelStatus, json:cancelStatus===200?{ok:true}:{ok:false}});
+      }
+    }
     if (u.origin==='http://workbench.test' && req.method()==='GET') {
+      if(path==='/api/state') { polls++; return route.fulfill({status:pollReply?200:503,json:pollReply||{}}); }
       if(path==='/update/status') return route.fulfill({contentType:'text/plain',body:'test\ntest\ntest\ntest'});
-      if(path==='/' || /^\/assets\/[\w.-]+\.(js|css)$/.test(path)) return route.fulfill({contentType:path==='/'?'text/html; charset=utf-8':path.endsWith('.css')?'text/css':'text/javascript',body:await readFile(new URL('../dist'+(path==='/'?'/index.html':path),import.meta.url))});
+      if(path==='/' || /^\/assets\/[\w.-]+\.(m?js|css)$/.test(path)) return route.fulfill({contentType:path==='/'?'text/html; charset=utf-8':path.endsWith('.css')?'text/css':'text/javascript',body:await readFile(new URL('../dist'+(path==='/'?'/index.html':path),import.meta.url))});
       if(path==='/api/usb-diagnostics') return route.fulfill({status:diagFail?503:200,contentType:'application/json',body:JSON.stringify(diag)});
       if(path==='/usb-diagnostics.html') return route.fulfill({contentType:'text/html; charset=utf-8',body:await readFile(new URL('../dist/usb-diagnostics.html',import.meta.url))});
       if(path==='/icon.png') return route.fulfill({status:204});
@@ -58,8 +77,7 @@ try {
       await page.getByRole('dialog',{name:'选择要打印的文件'}).getByText('暂无文件，请先上传。').waitFor();
       await page.getByRole('button',{name:'关闭',exact:true}).click();
       await push(initial);
-      await main.locator('input[type=file]').setInputFiles({name:'验收样例.png',mimeType:name==='mobile'?'application/octet-stream':'image/png',buffer:Buffer.from(
-        'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEUlEQVR4nGNQMnYJTStngFAAFtUDl8OfiBsAAAAASUVORK5CYII=','base64')});
+      await main.locator('input[type=file]').setInputFiles({name:'验收样例.png',mimeType:name==='mobile'?'application/octet-stream':'image/png',buffer:png});
       const dialog=page.getByRole('dialog',{name:'打印：验收样例.png'});
       await dialog.getByRole('button',{name:'适合页面'}).waitFor();
       await dialog.getByRole('button',{name:'黑白',exact:true}).waitFor();
@@ -69,15 +87,51 @@ try {
       await main.locator('input[type=file]').setInputFiles({name:'损坏的照片.heic',mimeType:'application/octet-stream',buffer:Buffer.from('not an image')});
       await page.getByText(/无法读取这张 HEIC\/HEIF 照片/).waitFor();
       assert.equal(await page.getByRole('dialog').count(),0);
+      // Abort *after* add succeeds to exercise the transaction rollback path.
+      await page.evaluate(()=>{
+        const add = IDBObjectStore.prototype.add;
+        IDBObjectStore.prototype.add = function(...args) {
+          const req = add.apply(this, args);
+          if (args[0]?.name === '仅打印.png') req.addEventListener('success', () => this.transaction.abort());
+          return req;
+        };
+      });
+      for (const [state,expected] of [[7,/打印已取消/],[9,/「仅打印.png」已打印 1 页/]]) {
+        ippState=state;
+        await main.locator('input[type=file]').setInputFiles({name:'仅打印.png',mimeType:'image/png',buffer:png});
+        const transient=page.getByRole('dialog',{name:'打印：仅打印.png'});
+        await transient.locator('canvas.sheet').waitFor();
+        await page.getByText(/未保存到本地文件/).first().waitFor();
+        await transient.getByRole('button',{name:'快速 · 300 dpi'}).click();
+        await transient.getByRole('button',{name:'黑白',exact:true}).click();
+        await transient.getByRole('button',{name:'打印',exact:true}).click();
+        await page.getByText(expected).waitFor();
+        await transient.waitFor({state:'hidden'});
+        if (state===7) assert.equal(await page.getByText(/已打印 1 页/).count(),0);
+      }
+      assert.equal(printPosts,2);
     } else if (route==='scanner') {
       await main.getByRole('button',{name:'美式信纸'}).waitFor();
       await push({...initial,scan:{...initial.scan,state:'failed',phase:'brother_read',error:'timeout',usb_ep:0x85}});
       await main.getByText('扫描失败：等待扫描仪超时').waitFor();
       await main.getByText(/扫描阶段：读取图像/).waitFor();
+      await push({...initial,scan:{...initial.scan,state:'scanning'}});
+      const cancel=main.getByRole('button',{name:'取消扫描',exact:true});
+      await cancel.click();
+      await page.getByText(/取消扫描未获确认.*503/).waitFor();
+      assert.equal(await cancel.isEnabled(),true);
+      cancelStatus=200;
+      await cancel.click();
+      await page.getByText('已发送取消请求，请等待扫描停止。').waitFor();
+      assert.equal(await cancel.isVisible(),true); // HTTP success isn't a canceled job
+      await push({...initial,scan:{...initial.scan,state:'canceled'}});
+      await cancel.waitFor({state:'hidden'});
+      assert.equal(cancelPosts,2);
       await push(initial);
     } else if (route==='files') {
       await main.getByText('验收样例.png', {exact:true}).waitFor();
       assert.equal(await main.getByText('损坏的照片.heic', {exact:true}).count(),0);
+      assert.equal(await main.getByText('仅打印.png', {exact:true}).count(),0);
       await main.getByRole('heading',{name:/今天/}).waitFor();
     } else {
       await main.getByText('尚未添加页面').waitFor();
@@ -86,6 +140,36 @@ try {
       await card.getByRole('button',{name:'扫描正面'}).waitFor();
       await card.getByRole('button',{name:'扫描反面'}).waitFor();
       await card.getByRole('button',{name:'完成'}).click();
+      await main.getByRole('button',{name:'移除',exact:true}).click();
+      await main.locator('input[type=file]').setInputFiles([
+        {name:'保留.png',mimeType:'image/png',buffer:png}, {name:'要删除.png',mimeType:'image/png',buffer:png},
+      ]);
+      await main.getByRole('button',{name:'编辑第 2 页'}).locator('img').waitFor();
+      // A complete export works before deletion.
+      await main.getByRole('button',{name:'保存为 PDF'}).click();
+      await page.getByText(/已将「文档 .*保存到本地文件/).waitFor();
+      await page.evaluate(async()=>{
+        // Simulate another tab deleting the source and broadcasting the change.
+        await new Promise((resolve,reject)=>{
+          const r=indexedDB.open('printer-web');
+          r.onerror=()=>reject(r.error);
+          r.onsuccess=()=>{
+            const tx=r.result.transaction('files','readwrite');
+            tx.oncomplete=()=>{r.result.close();resolve();};
+            tx.onabort=()=>reject(tx.error);
+            const cursor=tx.objectStore('files').openCursor();
+            cursor.onsuccess=()=>{
+              const item=cursor.result;
+              if (item?.value.name==='要删除.png') item.delete();
+              else item?.continue();
+            };
+          };
+        });
+        const bc=new BroadcastChannel('printer-web-files');bc.postMessage('changed');bc.close();
+      });
+      await main.getByRole('button',{name:'编辑第 2 页'}).getByText('源文件或页面不可用').waitFor();
+      await main.getByRole('button',{name:'保存为 PDF'}).click();
+      await page.getByText(/导出失败：第 2 页的源文件或原始页面已不存在/).waitFor();
     }
     if(name==='mobile')await main.getByRole('link',{name:'返回工作台'}).click();else await page.getByRole('navigation').getByRole('link',{name:'工作台',exact:true}).click();
     await main.getByText('设备空闲').waitFor();
@@ -94,7 +178,13 @@ try {
   await push({...initial,scan:{...initial.scan,reconnect_usb:true,scanner:false}});await main.getByText(/USB 传输未结束/).waitFor();
   await push({...initial,scan:{...initial.scan,state:'failed',phase:'StartJob'}});await main.getByText(/上次扫描失败（初始化扫描作业）/).waitFor();
   await page.evaluate(()=>window.stream.onerror());await main.getByText('打印桥正在重连').waitFor();assert.equal(await main.getByText(initial.printer.model).count(),0);
+  pollReply={...initial,printer:{...initial.printer,model:'轮询状态样例'}};
+  await main.getByRole('heading',{name:'轮询状态样例'}).waitFor();
+  const pollCount=polls;
   await push(initial);await main.getByText('设备空闲').waitFor();
+  await main.getByRole('heading',{name:initial.printer.model}).waitFor();
+  await page.waitForTimeout(2700);
+  assert.equal(polls,pollCount,'polling stops once SSE is restored');
   const originalUrl=page.url();
   await page.evaluate(()=>window.originMarker='scan-tab-still-alive');
   const link=name==='desktop'?page.getByRole('navigation').getByRole('link',{name:/USB 诊断/}):main.getByRole('link',{name:/USB 诊断/});

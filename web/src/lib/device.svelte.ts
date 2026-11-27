@@ -58,7 +58,8 @@ export interface ScanState {
 }
 
 export const device = $state({
-  online: false, // the event stream is up
+  online: false, // a snapshot is available via SSE or the HTTP fallback
+  polling: false,
   reconnecting: false,
   loaded: false,
   printer: null as PrinterState | null,
@@ -71,7 +72,10 @@ const listeners: Listener[] = [];
 // called after every snapshot with the previous one
 export function onState(fn: Listener): () => void {
   listeners.push(fn);
-  return () => listeners.splice(listeners.indexOf(fn), 1);
+  return () => {
+    const index = listeners.indexOf(fn);
+    if (index >= 0) listeners.splice(index, 1);
+  };
 }
 
 function apply(js: { printer?: PrinterState; scan?: ScanState }) {
@@ -82,43 +86,121 @@ function apply(js: { printer?: PrinterState; scan?: ScanState }) {
   for (const fn of [...listeners]) fn(prev);
 }
 
-let es: EventSource | null = null;
-let retry: ReturnType<typeof setTimeout> | undefined;
+function parseSnapshot(text: string): Parameters<typeof apply>[0] {
+  const js = JSON.parse(text);
+  if (!js || (typeof js.printer?.connected !== 'boolean' && typeof js.scan?.scanner !== 'boolean')) {
+    throw new Error('missing device state');
+  }
+  return js;
+}
 
-export function connect() {
-  clearTimeout(retry);
-  es?.close();
-  es = new EventSource('/events');
-  es.addEventListener('state', (e) => {
+export function connect(): () => void {
+  let es: EventSource | null = null;
+  let hasStream = false;
+  let stopped = false;
+  let poll: ReturnType<typeof setTimeout> | undefined;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  let inFlight: AbortController | null = null;
+  const visible = () => document.visibilityState === 'visible';
+
+  function schedulePoll(ms: number) {
+    if (!stopped && !hasStream && visible() && !poll && !inFlight) {
+      poll = setTimeout(() => {
+        poll = undefined;
+        void readState();
+      }, ms);
+    }
+  }
+
+  async function readState() {
+    const request = new AbortController();
+    inFlight = request;
+    const timeout = setTimeout(() => request.abort(), 4000);
     try {
-      const snapshot = JSON.parse((e as MessageEvent).data);
+      const r = await fetch('/api/state', { cache: 'no-store', signal: request.signal });
+      if (!r.ok) throw new Error('state request failed');
+      const snapshot = parseSnapshot(await r.text());
+      if (stopped || hasStream || !visible() || request.signal.aborted) return;
+      device.polling = true;
       device.online = true;
       device.reconnecting = false;
       apply(snapshot);
     } catch {
-      /* a corrupt event: the next one fixes it */
+      if (!stopped && !hasStream && visible()) {
+        device.online = false;
+        device.reconnecting = true;
+      }
+    } finally {
+      clearTimeout(timeout);
+      inFlight = null;
+      schedulePoll(2500);
     }
-  });
-  es.onerror = () => {
-    device.online = false;
-    device.reconnecting = true;
-    // EventSource retries by itself unless the server refused the stream
-    if (es?.readyState === EventSource.CLOSED) retry = setTimeout(connect, 3000);
-  };
-}
-
-// a phone page coming back from the background may have lost the stream
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && (!es || es.readyState === EventSource.CLOSED)) connect();
-});
-
-export async function refresh() {
-  try {
-    const r = await fetch('/api/state', { cache: 'no-store' });
-    if (r.ok) apply(await r.json());
-  } catch {
-    /* offline */
   }
+
+  function openStream() {
+    clearTimeout(retry);
+    retry = undefined;
+    es?.close();
+    try {
+      const source = new EventSource('/events');
+      es = source;
+      source.addEventListener('state', (e) => {
+        if (stopped || source !== es) return;
+        let snapshot: Parameters<typeof apply>[0];
+        try { snapshot = parseSnapshot((e as MessageEvent).data); }
+        catch { return; }
+        hasStream = true;
+        clearTimeout(poll);
+        poll = undefined;
+        inFlight?.abort();
+        device.polling = false;
+        device.online = true;
+        device.reconnecting = false;
+        apply(snapshot);
+      });
+      source.onerror = () => {
+        if (stopped || source !== es) return;
+        hasStream = false;
+        if (!device.polling) {
+          device.online = false;
+          device.reconnecting = true;
+        }
+        clearTimeout(poll);
+        poll = undefined;
+        schedulePoll(0);
+        // A refused stream doesn't auto-reconnect; retry slowly while visible.
+        if (source.readyState === EventSource.CLOSED && visible() && !retry) retry = setTimeout(openStream, 15000);
+      };
+    } catch {
+      // Older browsers, or browsers where EventSource is disabled.
+      es = null;
+    }
+    schedulePoll(1500);
+  }
+
+  function onVisibility() {
+    if (!visible()) {
+      clearTimeout(poll);
+      clearTimeout(retry);
+      poll = retry = undefined;
+      inFlight?.abort();
+    } else if (!es || es.readyState === EventSource.CLOSED) {
+      openStream();
+    } else {
+      schedulePoll(0);
+    }
+  }
+
+  document.addEventListener('visibilitychange', onVisibility);
+  openStream();
+  return () => {
+    stopped = true;
+    document.removeEventListener('visibilitychange', onVisibility);
+    clearTimeout(poll);
+    clearTimeout(retry);
+    inFlight?.abort();
+    es?.close();
+  };
 }
 
 export function inkSummary(p: PrinterState | null): string {

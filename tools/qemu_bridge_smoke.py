@@ -172,6 +172,11 @@ def test(raw, air, web, wait_for, check_timeout, expected_prn, model, language):
     assert http(web, 'POST', url, b'')[0] == 405 and http(web, 'GET', url)[2] == raw_diag
     assert http(web, 'GET', '/usb-diagnostics.html')[0] == 200
     print('PASS read-only USB diagnostics: UI, bounded history, driver, detach, POST rejected')
+    status, headers, raw_state = http(web, 'GET', '/api/state')
+    assert status == 200 and headers.get('Cache-Control') == 'no-store'
+    snapshot = json.loads(raw_state)
+    assert snapshot['printer']['connected'] is True and snapshot['scan']['scanner'] is True
+    print('PASS HTTP state snapshot for polling fallback')
     status, attrs = ipp(air, 0x000b)
     assert status == 0 and b'image/urf' in attrs, status
     if expected_prn is not None:
@@ -223,8 +228,9 @@ def test(raw, air, web, wait_for, check_timeout, expected_prn, model, language):
     assert log.count('QEMU_RAW begin') == 1, 'empty probe must not acquire the backend'
     print('PASS RAW 9100: empty probe, binary transfer and USB job exclusion')
 
-    status, _ = ipp(air, 2, doc)
+    status, attrs = ipp(air, 2, doc)
     assert status == 0, f'IPP Print-Job returned {status:#06x}'
+    assert b'\x23\x00\x09job-state\x00\x04\x00\x00\x00\x09' in attrs, 'missing completed job-state'
     wait_for('QEMU_JOB bytes=', 10)
     print('PASS AirPrint/IPP: get attributes and print a URF page after RAW releases the device')
 

@@ -31,6 +31,7 @@ export async function loadFiles() {
     const all = await db.allFiles();
     all.sort((a, b) => b.created - a.created);
     files.list = all;
+    files.error = '';
   } catch (e) {
     files.error = `无法打开本地文件库：${displayError(e, '请检查浏览器存储权限')}`;
   }
@@ -59,9 +60,8 @@ export interface NewFile {
   scanId?: string;
 }
 
-// Reads the file (size, pages, dpi), makes its thumbnail and stores it.
-// Throws if the browser cannot read it, or (ConstraintError) if the id exists.
-export async function addFile(n: NewFile): Promise<StoredFile> {
+// Decode before persistence so valid files are usable even without IndexedDB.
+export async function prepareFile(n: NewFile): Promise<StoredFile> {
   const type = fileType(n.blob.type, n.name);
   if (!type) throw new Error('请选择 PDF 或图片');
   // Preserve the bytes, but supply the inferred type to the image decoder.
@@ -69,9 +69,12 @@ export async function addFile(n: NewFile): Promise<StoredFile> {
   const dpi = type === 'application/pdf' ? null : imageDpi(await blob.slice(0, 65536).arrayBuffer());
   const src = await openSource(blob, type, dpi);
   try {
-    const thumb = await canvasBlob(await renderThumb(src, 0, THUMB), 'image/jpeg', 0.8);
+    // A thumbnail is optional, including when browser canvas limits prevent encoding it.
+    const thumb = await renderThumb(src, 0, THUMB)
+      .then((canvas) => canvasBlob(canvas, 'image/jpeg', 0.8))
+      .catch(() => undefined);
     const first = src.pages[0];
-    const f: StoredFile = {
+    return {
       id: n.id || db.newId(n.source === 'scan' ? 'scan' : 'f'),
       name: n.name,
       type,
@@ -86,13 +89,21 @@ export async function addFile(n: NewFile): Promise<StoredFile> {
       dpi,
       scanId: n.scanId,
     };
-    await db.addFile(f);
-    files.list = [f, ...files.list.filter((x) => x.id !== f.id)];
-    changed();
-    return f;
   } finally {
     src.close();
   }
+}
+
+export async function saveFile(f: StoredFile): Promise<void> {
+  await db.addFile(f);
+  files.list = [f, ...files.list.filter((x) => x.id !== f.id)];
+  changed();
+}
+
+export async function addFile(n: NewFile): Promise<StoredFile> {
+  const f = await prepareFile(n);
+  await saveFile(f);
+  return f;
 }
 
 export async function removeFile(id: string) {

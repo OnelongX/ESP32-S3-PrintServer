@@ -27,6 +27,10 @@
       if (!alive) return;
       missing = !c;
       busy = false;
+      if (!c && url) {
+        URL.revokeObjectURL(url);
+        url = '';
+      }
       if (c) {
         c.toBlob((b) => {
           if (!alive || !b) return;
@@ -36,6 +40,9 @@
         }, 'image/jpeg', 0.85);
       }
     })().catch(() => {
+      if (!alive) return;
+      if (url) URL.revokeObjectURL(url);
+      url = '';
       missing = true;
       busy = false;
     });
@@ -53,7 +60,7 @@
   {#if url}
     <img src={url} alt="" />
   {:else if missing}
-    <span class="muted small">文件已删除</span>
+    <span class="muted small">源文件或页面不可用</span>
   {:else if busy}
     <LoaderCircle class="spin" />
   {/if}

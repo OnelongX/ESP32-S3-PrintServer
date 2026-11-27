@@ -11,6 +11,14 @@ User-facing setup is in README.md. This file is the technical record: how the fi
 - **Optimisations must not change output.** Pure speed changes must keep the reference CRCs below unchanged.
 - **Don't edit a script while it runs.** bash reads scripts as it goes; an edit during `qemu_selftest.sh` broke a run with a syntax error.
 
+## 0.3.20 workbench fixes
+
+- Physical MFC-7360 bridge: a single signed LAN OTA from `0.3.19-zh-ui` (`ota_0`) returned HTTP 202. `0.3.20-workbench` booted in `ota_1` and reached `valid`. The served HTML and JavaScript match the local build; USB printer and scanner are present and idle. No physical print or scan was requested.
+
+- Decode uploads independently of IndexedDB. Printing can proceed with the original browser Blob if the file transaction fails; only a committed write enters Files. Thumbnail encoding failure is not a document read failure. Never claim that a failed write was saved.
+- Distinguish IPP operation success from the returned job state. Missing or nonterminal job state is unconfirmed, not printed. Scan Cancel acknowledges the request, not the final state. PDF export rejects missing source pages or card sides that were set but are no longer available, rather than dropping them.
+- A visible tab polls `/api/state` if `/events` isn't delivering snapshots. Stop polling on valid SSE recovery, and discard superseded responses. The device and its print/scan protocols are unchanged.
+
 ## 0.3.19 Simplified Chinese web review
 
 - Localized print/scan/files/process pages, their dialogs, status/reason/phase labels, firmware update display, provisioning error pages and the built-in fallback status page. UI labels are separate from scan/diagnostic JSON, signed OTA status values, IPP and eSCL. File/SSID/model names and diagnostic IDs may intentionally be non-Chinese. Device logs and the optional OLED were not localized.

@@ -2,7 +2,7 @@
 // time (phones limit the canvas size), compressed to URF and sent to the
 // device as an IPP Print-Job, which streams them straight to the printer.
 
-import { decodeResponse, printJobRequest, statusOk, statusText } from './ipp';
+import { decodeResponse, printJobOutcome, printJobRequest } from './ipp';
 import { paperPixels, place, type Fit, type Orientation, type PaperId } from './layout';
 import type { Source } from './source';
 import { UrfLineEncoder, urfFileHeader, urfPageHeader } from './urf';
@@ -66,10 +66,6 @@ export async function renderJob(src: Source, o: PrintOptions, progress: Progress
   return new Blob(all);
 }
 
-export interface SendResult {
-  jobId: number;
-}
-
 // POSTs the job; upload(fraction) follows the transfer, which runs at the
 // printer's pace (the server prints while it receives). Resolves when the
 // server is done with it.
@@ -78,8 +74,10 @@ export function sendJob(
   name: string,
   upload: (fraction: number) => void,
   signal: AbortSignal,
-): Promise<SendResult> {
+): Promise<ReturnType<typeof printJobOutcome>> {
   return new Promise((resolve, reject) => {
+    const canceled = () => new DOMException('canceled', 'AbortError');
+    if (signal.aborted) return reject(canceled());
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/ipp/print');
     xhr.setRequestHeader('Content-Type', 'application/ipp');
@@ -88,16 +86,16 @@ export function sendJob(
     xhr.onload = () => {
       if (xhr.status !== 200) return reject(new Error(`打印请求失败（HTTP ${xhr.status}）`));
       try {
-        const r = decodeResponse(xhr.response);
-        if (!statusOk(r.status)) return reject(new Error(statusText(r)));
-        resolve({ jobId: Number(r.attrs['job-id']?.[0] || 0) });
+        resolve(printJobOutcome(decodeResponse(xhr.response)));
       } catch (e) {
         reject(e);
       }
     };
     xhr.onerror = () => reject(new Error('与打印桥的连接已中断'));
-    xhr.onabort = () => reject(new DOMException('canceled', 'AbortError'));
-    signal.addEventListener('abort', () => xhr.abort());
+    xhr.onabort = () => reject(canceled());
+    const abort = () => xhr.abort();
+    xhr.onloadend = () => signal.removeEventListener('abort', abort);
+    signal.addEventListener('abort', abort, { once: true });
     xhr.send(new Blob([printJobRequest(name, 'image/urf') as BlobPart, doc]));
   });
 }

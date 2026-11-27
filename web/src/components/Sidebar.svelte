@@ -16,7 +16,7 @@
   <a href="/usb-diagnostics.html" target="_blank" rel="noopener noreferrer" title="在新标签页打开 USB 诊断"><Usb size={19}/>USB 诊断</a>
   <div class="foot">
     {#if hasUpdate}<a href="/update"><Upload size={17}/>固件更新</a>{/if}
-    <p><span class="dot"></span>{device.online ? '打印桥在线' : device.reconnecting ? '打印桥正在重连' : '正在连接打印桥'}</p>
+    <p><span class="dot"></span>{device.online ? (device.polling ? '打印桥在线 · 定时刷新' : '打印桥在线') : device.reconnecting ? '打印桥正在重连' : '正在连接打印桥'}</p>
   </div>
 </nav>
 <style>

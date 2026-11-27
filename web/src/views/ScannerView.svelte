@@ -31,6 +31,7 @@
   let paper = $state<ScanPaper>(saved.paper || defaultPaper());
   let dpi = $state<number>(saved.dpi || 150);
   let starting = $state(false);
+  let canceling = $state(false);
 
   $effect(() => {
     try {
@@ -59,6 +60,19 @@
     if (st.state === 'done') return `扫描完成：${st.width} × ${st.height} 像素 · ${st.dpi} dpi · ${Math.round(st.elapsed)} 秒`;
     return '';
   });
+
+  async function requestCancel() {
+    if (canceling) return;
+    canceling = true;
+    try {
+      await cancelScan();
+      toast('已发送取消请求，请等待扫描停止。');
+    } catch (e) {
+      toast(`取消扫描未获确认：${displayError(e, '请检查连接和扫描状态后重试')}`, 'error');
+    } finally {
+      canceling = false;
+    }
+  }
 
   async function scan() {
     starting = true;
@@ -105,7 +119,7 @@
     </div>
     <div class="go">
       {#if scanning}
-        <button class="btn big danger" onclick={cancelScan}><CircleStop size={18} /> 取消扫描</button>
+        <button class="btn big danger" onclick={requestCancel} disabled={canceling}><CircleStop size={18} /> {canceling ? '正在请求取消…' : '取消扫描'}</button>
       {:else}
         <button
           class="btn primary big"

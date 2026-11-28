@@ -642,6 +642,12 @@ static int target_save(void *ctx, const printer_target_config_t *cfg)
     return printer_target_store_save(cfg) == ESP_OK ? 0 : -1;
 }
 
+static int scan_target_save(void *ctx, const scan_target_config_t *cfg)
+{
+    (void)ctx;
+    return scan_target_store_save(cfg) == ESP_OK ? 0 : -1;
+}
+
 static void target_on_change(void *ctx)
 {
     (void)ctx;
@@ -710,7 +716,7 @@ esp_err_t airprint_esp_start(const char *hostname, void (*on_job_state)(bool pri
     scan_target_store_load(&stcfg);
     static const scan_target_hooks_t shooks = {
         .is_busy = scan_target_is_busy,
-        .save = scan_target_store_save,
+        .save = scan_target_save,
         .on_change = target_on_change,
         .is_self_addr = target_is_self_addr,
         .authorize = target_authorize,

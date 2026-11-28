@@ -18,6 +18,7 @@ typedef struct {
     char serial[48];
     char device_id[384];        // IEEE 1284 Device ID, e.g. "MFG:Canon;CMD:...;MDL:MG2500 series;..."
     bool bidirectional;         // has a bulk IN endpoint
+    bool ipp_usb;               // USB class 7/1/4 (IPP-over-USB)
 } usb_printer_info_t;
 
 // Last status the printer reported on the back channel (IVEC GetStatusResponse)

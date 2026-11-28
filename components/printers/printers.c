@@ -16,7 +16,8 @@ extern const printer_driver_t canon_mg2500_driver, canon_mg2400_driver, canon_p2
 
 extern const printer_driver_t brother_7360_driver, generic_brlaser_driver, brother_7470d_driver,
     generic_pcl5e_driver, generic_pclxl_driver, generic_pclxl_color_driver, generic_ps_driver, generic_pclm_driver,
-    thermal_escpos_80_driver, thermal_escpos_58_driver, thermal_tspl_driver, thermal_zpl_driver;
+    generic_ipp_pwg_driver, thermal_escpos_80_driver, thermal_escpos_58_driver, thermal_tspl_driver,
+    thermal_zpl_driver;
 
 const printer_driver_t *const printer_drivers[] = {
     &canon_mg2500_driver, &canon_mg2400_driver, &canon_p200_driver, &canon_mg2900_driver, &canon_mg3000_driver,
@@ -26,8 +27,8 @@ const printer_driver_t *const printer_drivers[] = {
     &canon_mx360_driver, &canon_mx410_driver, &canon_mx420_driver,
     &brother_7360_driver, &generic_brlaser_driver, &brother_7470d_driver,
     &generic_pcl5e_driver, &generic_pclxl_driver, &generic_pclxl_color_driver, &generic_ps_driver,
-    &generic_pclm_driver, &thermal_escpos_80_driver, &thermal_escpos_58_driver, &thermal_tspl_driver,
-    &thermal_zpl_driver,
+    &generic_pclm_driver, &generic_ipp_pwg_driver, &thermal_escpos_80_driver, &thermal_escpos_58_driver,
+    &thermal_tspl_driver, &thermal_zpl_driver,
     NULL,
 };
 

@@ -24,6 +24,7 @@ test('driverLabel formats generic and known drivers', () => {
   assert.match(driverLabel('generic-pclxl-color'), /PCL 6 Color/);
   assert.match(driverLabel('generic-ps'), /PostScript/);
   assert.match(driverLabel('generic-pclm'), /PCLm/);
+  assert.match(driverLabel('generic-ipp-pwg'), /IPP.*PWG/);
   assert.match(driverLabel('generic-brlaser'), /Brother/);
   assert.match(driverLabel('thermal-tspl'), /TSPL/);
   assert.match(driverLabel('thermal-zpl'), /ZPL/);

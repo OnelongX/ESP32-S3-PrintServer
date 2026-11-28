@@ -1,0 +1,406 @@
+// Generic IPP 2.0 + PWG Raster (5102.4) driver for USB 7/1/4 (IPP-over-USB) and
+// network IPP printers (TCP port 631). Emits HTTP/1.1 chunked POST /ipp/print
+// containing IPP 2.0 Print-Job + streaming PWG Raster PackBits pages.
+#include "printer_driver.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define MARGIN_PT 12
+#define MARGIN_HMM 423
+#define PWG_HEADER_SIZE 1796
+
+static const printer_paper_t papers[] = {
+    {"A4", "iso_a4_210x297mm", 21000, 29700},
+    {"Letter", "na_letter_8.5x11in", 21590, 27940},
+};
+static const int paper_points[][2] = {{595, 842}, {612, 792}};
+
+typedef struct {
+    printer_io_t io;
+    int dpi, paper, margin, width, height;
+    int src_w, src_h, bpp, next_y, lines;
+    bool open, failed, have_prev;
+    int repeat_count;
+    size_t row_bytes;
+    uint8_t *cur_row, *prev_row;
+    uint8_t buf[4096];
+    size_t used;
+} ipp_pwg_job_t;
+
+static int dots(int hundredth_mm, int dpi)
+{
+    return (hundredth_mm * dpi + 1270) / 2540;
+}
+
+static void put_be16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+}
+
+static void put_be32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+static int raw_write(ipp_pwg_job_t *j, const void *data, size_t len)
+{
+    if (!j->failed && len && j->io.write(j->io.ctx, data, len) < 0)
+        j->failed = true;
+    return j->failed ? -1 : 0;
+}
+
+static int chunk_flush(ipp_pwg_job_t *j)
+{
+    if (j->failed || j->used == 0)
+        return j->failed ? -1 : 0;
+    char hdr[24];
+    int n = snprintf(hdr, sizeof(hdr), "%zx\r\n", j->used);
+    if (n < 0 || (size_t)n >= sizeof(hdr) || raw_write(j, hdr, (size_t)n) ||
+        raw_write(j, j->buf, j->used) || raw_write(j, "\r\n", 2))
+        return -1;
+    j->used = 0;
+    return 0;
+}
+
+static int chunk_append(ipp_pwg_job_t *j, const void *data, size_t size)
+{
+    if (j->failed)
+        return -1;
+    const uint8_t *p = data;
+    while (size) {
+        if (j->used == sizeof(j->buf) && chunk_flush(j))
+            return -1;
+        size_t take = sizeof(j->buf) - j->used;
+        if (take > size)
+            take = size;
+        memcpy(j->buf + j->used, p, take);
+        j->used += take;
+        p += take;
+        size -= take;
+    }
+    return 0;
+}
+
+static int chunk_byte(ipp_pwg_job_t *j, uint8_t b)
+{
+    return chunk_append(j, &b, 1);
+}
+
+static int ipp_str_attr(ipp_pwg_job_t *j, uint8_t tag, const char *name, const char *val)
+{
+    uint16_t nl = (uint16_t)strlen(name), vl = (uint16_t)strlen(val);
+    uint8_t b[2];
+    if (chunk_byte(j, tag))
+        return -1;
+    put_be16(b, nl);
+    if (chunk_append(j, b, 2) || chunk_append(j, name, nl))
+        return -1;
+    put_be16(b, vl);
+    return chunk_append(j, b, 2) || chunk_append(j, val, vl) ? -1 : 0;
+}
+
+static bool px_eq(const uint8_t *a, const uint8_t *b, int bpp)
+{
+    return bpp == 1 ? a[0] == b[0] : (a[0] == b[0] && a[1] == b[1] && a[2] == b[2]);
+}
+
+static bool px_white(const uint8_t *a, int bpp)
+{
+    return bpp == 1 ? a[0] == 0xff : (a[0] == 0xff && a[1] == 0xff && a[2] == 0xff);
+}
+
+static bool rest_all_white(const uint8_t *row, int start_px, int width, int bpp)
+{
+    for (int x = start_px; x < width; ++x)
+        if (!px_white(row + (size_t)x * (size_t)bpp, bpp))
+            return false;
+    return true;
+}
+
+static int encode_pwg_row(ipp_pwg_job_t *j, const uint8_t *row, int repeat)
+{
+    const int bpp = j->bpp;
+    if (chunk_byte(j, (uint8_t)repeat))
+        return -1;
+    for (int x = 0; x < j->width;) {
+        if (rest_all_white(row, x, j->width, bpp))
+            return chunk_byte(j, 128);
+        int max_run = j->width - x;
+        if (max_run > 128)
+            max_run = 128;
+        int run = 1;
+        while (run < max_run && px_eq(row + (size_t)x * (size_t)bpp,
+                                      row + (size_t)(x + run) * (size_t)bpp, bpp))
+            run++;
+        if (run >= 2) {
+            if (chunk_byte(j, (uint8_t)(run - 1)) ||
+                chunk_append(j, row + (size_t)x * (size_t)bpp, (size_t)bpp))
+                return -1;
+            x += run;
+            continue;
+        }
+        int lit = 1;
+        while (lit < max_run) {
+            int nx = x + lit;
+            if (rest_all_white(row, nx, j->width, bpp))
+                break;
+            if (nx + 1 < j->width && px_eq(row + (size_t)nx * (size_t)bpp,
+                                           row + (size_t)(nx + 1) * (size_t)bpp, bpp))
+                break;
+            lit++;
+        }
+        if (lit == 1) {
+            if (chunk_byte(j, 0) || chunk_append(j, row + (size_t)x * (size_t)bpp, (size_t)bpp))
+                return -1;
+        } else {
+            if (chunk_byte(j, (uint8_t)(257 - lit)) ||
+                chunk_append(j, row + (size_t)x * (size_t)bpp, (size_t)lit * (size_t)bpp))
+                return -1;
+        }
+        x += lit;
+    }
+    return 0;
+}
+
+static int submit_row(ipp_pwg_job_t *j)
+{
+    if (j->have_prev && j->repeat_count < 255 &&
+        memcmp(j->cur_row, j->prev_row, j->row_bytes) == 0) {
+        j->repeat_count++;
+        return 0;
+    }
+    if (j->have_prev && encode_pwg_row(j, j->prev_row, j->repeat_count))
+        return -1;
+    uint8_t *tmp = j->prev_row;
+    j->prev_row = j->cur_row;
+    j->cur_row = tmp;
+    j->have_prev = true;
+    j->repeat_count = 0;
+    return 0;
+}
+
+static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dpi, int paper)
+{
+    if (!io || !io->write || !printer_driver_has_dpi(d, dpi) || paper < 0 || paper >= d->npapers)
+        return NULL;
+    ipp_pwg_job_t *j = calloc(1, sizeof(*j));
+    if (!j)
+        return NULL;
+    j->io = *io;
+    j->dpi = dpi;
+    j->paper = paper;
+    j->margin = MARGIN_PT * dpi / 72;
+    j->width = dots(d->papers[paper].width, dpi);
+    j->height = dots(d->papers[paper].height, dpi);
+    if (j->width < 1 || j->height < 1) {
+        free(j);
+        return NULL;
+    }
+    size_t max_row = (size_t)j->width * 3u;
+    j->cur_row = malloc(max_row);
+    j->prev_row = malloc(max_row);
+    if (!j->cur_row || !j->prev_row) {
+        free(j->cur_row);
+        free(j->prev_row);
+        free(j);
+        return NULL;
+    }
+
+    static const char http_hdr[] =
+        "POST /ipp/print HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Content-Type: application/ipp\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Connection: close\r\n\r\n";
+    static const uint8_t ipp_hdr[9] = {0x02, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x01};
+    if (raw_write(j, http_hdr, sizeof(http_hdr) - 1) || chunk_append(j, ipp_hdr, sizeof(ipp_hdr)) ||
+        ipp_str_attr(j, 0x47, "attributes-charset", "utf-8") ||
+        ipp_str_attr(j, 0x48, "attributes-natural-language", "en") ||
+        ipp_str_attr(j, 0x45, "printer-uri", "ipp://localhost/ipp/print") ||
+        ipp_str_attr(j, 0x42, "requesting-user-name", "ESP32") ||
+        ipp_str_attr(j, 0x42, "job-name", "ESP32 Print Bridge") ||
+        ipp_str_attr(j, 0x49, "document-format", "image/pwg-raster") ||
+        chunk_byte(j, 0x02) ||
+        ipp_str_attr(j, 0x44, "media", d->papers[paper].pwg) ||
+        chunk_byte(j, 0x03) || chunk_append(j, "RaS2", 4)) {
+        free(j->cur_row);
+        free(j->prev_row);
+        free(j);
+        return NULL;
+    }
+    return j;
+}
+
+static int page_begin(void *job, int src_w, int src_h, int bpp)
+{
+    ipp_pwg_job_t *j = job;
+    if (j->open || j->failed || src_w < 1 || src_w > 20000 || src_h < 1 || src_h > 30000 || (bpp != 1 && bpp != 3))
+        return -1;
+    uint8_t *hdr = calloc(1, PWG_HEADER_SIZE);
+    if (!hdr) {
+        j->failed = true;
+        return -1;
+    }
+    memcpy(hdr, "PwgRaster", 9);
+    put_be32(hdr + 276, (uint32_t)j->dpi);
+    put_be32(hdr + 280, (uint32_t)j->dpi);
+    put_be32(hdr + 340, 1);
+    put_be32(hdr + 352, (uint32_t)paper_points[j->paper][0]);
+    put_be32(hdr + 356, (uint32_t)paper_points[j->paper][1]);
+    put_be32(hdr + 372, (uint32_t)j->width);
+    put_be32(hdr + 376, (uint32_t)j->height);
+    put_be32(hdr + 384, 8);
+    put_be32(hdr + 388, (uint32_t)(bpp * 8));
+    put_be32(hdr + 392, (uint32_t)(j->width * bpp));
+    put_be32(hdr + 396, 0);
+    put_be32(hdr + 400, bpp == 3 ? 19u : 18u);
+    put_be32(hdr + 420, (uint32_t)bpp);
+    put_be32(hdr + 428, 1);
+    put_be32(hdr + 432, 1);
+    put_be32(hdr + 444, (uint32_t)j->width);
+    put_be32(hdr + 448, (uint32_t)j->height);
+    put_be32(hdr + 452, 0x00ffffffu);
+    put_be32(hdr + 456, 4);
+    int rc = chunk_append(j, hdr, PWG_HEADER_SIZE);
+    free(hdr);
+    if (rc)
+        return -1;
+
+    j->open = true;
+    j->src_w = src_w;
+    j->src_h = src_h;
+    j->bpp = bpp;
+    j->row_bytes = (size_t)j->width * (size_t)bpp;
+    j->next_y = j->lines = 0;
+    j->have_prev = false;
+    j->repeat_count = 0;
+    return 0;
+}
+
+static int page_line(void *job, int y, const uint8_t *px)
+{
+    ipp_pwg_job_t *j = job;
+    if (!j->open || j->failed || y != j->next_y || y >= j->src_h)
+        return -1;
+    j->next_y++;
+    if (j->lines >= j->height)
+        return 0;
+    memset(j->cur_row, 0xff, j->row_bytes);
+    if (px) {
+        int copy_w = j->src_w < j->width ? j->src_w : j->width;
+        memcpy(j->cur_row, px, (size_t)copy_w * (size_t)j->bpp);
+    }
+    j->lines++;
+    return submit_row(j);
+}
+
+static int page_end(void *job)
+{
+    ipp_pwg_job_t *j = job;
+    if (!j->open || j->failed)
+        return -1;
+    while (j->lines < j->height) {
+        memset(j->cur_row, 0xff, j->row_bytes);
+        j->lines++;
+        if (submit_row(j))
+            return -1;
+    }
+    if (j->have_prev) {
+        j->have_prev = false;
+        if (encode_pwg_row(j, j->prev_row, j->repeat_count))
+            return -1;
+    }
+    j->open = false;
+    return 0;
+}
+
+static int job_end(void *job)
+{
+    ipp_pwg_job_t *j = job;
+    if (j->open && page_end(j))
+        j->failed = true;
+    if (!j->failed) {
+        if (chunk_flush(j) || raw_write(j, "0\r\n\r\n", 5) || (j->io.sync && j->io.sync(j->io.ctx, NULL) < 0))
+            j->failed = true;
+    }
+    int rc = j->failed ? -1 : 0;
+    free(j->cur_row);
+    free(j->prev_row);
+    free(j);
+    return rc;
+}
+
+static int test_page(const printer_driver_t *d, const printer_io_t *io, int dpi, const char *label)
+{
+    (void)label;
+    if (!printer_driver_has_dpi(d, dpi))
+        return -1;
+    int w = dots(d->papers[0].width, dpi), h = dots(d->papers[0].height, dpi);
+    uint8_t *row = malloc((size_t)w * 3u);
+    if (!row)
+        return -1;
+    void *j = job_begin(d, io, dpi, 0);
+    if (!j) {
+        free(row);
+        return -1;
+    }
+    int rc = page_begin(j, w, h, 3);
+    for (int y = 0; y < h && !rc; ++y) {
+        const uint8_t *px = NULL;
+        if (y >= h / 4 && y < 3 * h / 4) {
+            memset(row, 255, (size_t)w * 3u);
+            for (int x = w / 8; x < w - w / 8; ++x) {
+                uint8_t r = 255, g = 255, b = 255;
+                if (y < h / 4 + dpi / 16 || y >= 3 * h / 4 - dpi / 16 || x < w / 8 + dpi / 16 ||
+                    x >= w - w / 8 - dpi / 16) {
+                    r = g = b = 0;
+                } else if (y > h / 2 && y < h / 2 + dpi / 3) {
+                    r = (uint8_t)((x - w / 8) * 255 / (w - 2 * (w / 8)));
+                    g = 48;
+                    b = (uint8_t)(255 - r);
+                }
+                row[x * 3 + 0] = r;
+                row[x * 3 + 1] = g;
+                row[x * 3 + 2] = b;
+            }
+            px = row;
+        }
+        rc = page_line(j, y, px);
+        if (io->progress && y % 64 == 0)
+            io->progress(io->ctx, y, h);
+    }
+    if (!rc)
+        rc = page_end(j);
+    free(row);
+    int end = job_end(j);
+    return rc || end ? -1 : 0;
+}
+
+const printer_driver_t generic_ipp_pwg_driver = {
+    .id = "generic-ipp-pwg",
+    .make_model = "Generic IPP / PWG Raster Printer",
+    .usb_mfg = "Generic",
+    .usb_mdl = "IPP PWG Raster",
+    .color = true,
+    .scanner = false,
+    .resolutions = {150, 300, 600},
+    .nresolutions = 3,
+    .papers = papers,
+    .npapers = 2,
+    .margin_left = MARGIN_HMM,
+    .margin_right = MARGIN_HMM,
+    .margin_top = MARGIN_HMM,
+    .margin_bottom = MARGIN_HMM,
+    .job_begin = job_begin,
+    .page_begin = page_begin,
+    .page_line = page_line,
+    .page_end = page_end,
+    .job_end = job_end,
+    .test_page = test_page,
+};

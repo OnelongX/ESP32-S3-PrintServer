@@ -53,10 +53,17 @@ const printer_driver_t *print_job_driver(void)
     return d ? d : configured_driver();
 }
 
+static const printer_driver_t *match_usb_info(const usb_printer_info_t *info)
+{
+    if (info->ipp_usb)
+        return printer_driver_find("generic-ipp-pwg");
+    return printer_driver_match_usb(info->vid, info->pid, info->device_id, info->product);
+}
+
 const printer_driver_t *print_job_usb_driver(void)
 {
     usb_printer_info_t info;
-    return usb_printer_get_info(&info) ? printer_driver_match_usb(info.vid, info.pid, info.device_id, info.product) : NULL;
+    return usb_printer_get_info(&info) ? match_usb_info(&info) : NULL;
 }
 
 const printer_driver_t *print_job_active_driver(void)
@@ -75,7 +82,7 @@ bool print_job_printer_ready(void)
 
 void print_job_set_printer(const usb_printer_info_t *info)
 {
-    const printer_driver_t *d = printer_driver_match_usb(info->vid, info->pid, info->device_id, info->product);
+    const printer_driver_t *d = match_usb_info(info);
     s_attached = d;
     print_job_reset_sync();
     usb_diag_driver(info->vid, info->pid, d);

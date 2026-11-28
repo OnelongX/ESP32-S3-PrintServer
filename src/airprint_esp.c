@@ -109,9 +109,11 @@ static void get_status(void *ctx, airprint_status_t *st)
     if (drv->status)
         drv->status(have ? cs.state : NULL, have ? cs.detail : NULL, have ? cs.data : NULL, st);
     const char *d = have ? cs.detail : "";
-    // USB printer class port status: paper empty
+    // USB printer class port status: paper empty (not defined for 7/1/4 IPP-over-USB)
+    usb_printer_info_t uinfo;
+    bool is_ipp_usb = usb_printer_get_info(&uinfo) && uinfo.ipp_usb;
     uint8_t port = 0;
-    if (!s_job_running && !scanning && usb_printer_port_status(&port) == ESP_OK && (port & 0x20) &&
+    if (!is_ipp_usb && !s_job_running && !scanning && usb_printer_port_status(&port) == ESP_OK && (port & 0x20) &&
         !strstr(d, "MediaEmpty")) {
         add_reason(st, "media-empty-error");
         snprintf(st->message, sizeof(st->message), "Out of paper");

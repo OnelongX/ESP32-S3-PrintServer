@@ -11,6 +11,7 @@
 #include "usb_diag.h"
 #include "usb_scan_wait.h"
 #include "brother_scan.h"
+#include "printer_driver.h"
 
 #include <stdatomic.h>
 #include <string.h>
@@ -121,7 +122,8 @@ static void out_cb(usb_transfer_t *xfer)
 
 static void in_submit(void)
 {
-    if (s_p.gone || s_p.scan_active || s_p.scan_stuck || s_p.info.vid != CANON_VID ||
+    if (s_p.gone || s_p.scan_active || s_p.scan_stuck ||
+        (s_p.info.vid != CANON_VID && s_p.protocol != 4) ||
         !s_p.ep_in || s_p.in_inflight || s_p.in_stopped)
         return;
     s_p.in->num_bytes = IN_XFER_SIZE;
@@ -198,6 +200,24 @@ static void in_cb(usb_transfer_t *xfer)
     s_p.in_last = xTaskGetTickCount();
     if (xfer->status == USB_TRANSFER_STATUS_COMPLETED && xfer->actual_num_bytes > 0) {
         size_t n = xfer->actual_num_bytes;
+        if (s_p.protocol == 4) {
+            if (s_p.msg_len == 0) {
+                char status_line[96];
+                size_t k = 0;
+                const char *buf = (const char *)xfer->data_buffer;
+                while (k < n && k + 1 < sizeof(status_line) && buf[k] != '\r' && buf[k] != '\n') {
+                    status_line[k] = (buf[k] >= 0x20 && buf[k] < 0x7f) ? buf[k] : ' ';
+                    k++;
+                }
+                status_line[k] = 0;
+                if (strncmp(status_line, "HTTP/1.", 7) == 0) {
+                    ESP_LOGI(TAG, "IPP-over-USB response: %s", status_line);
+                    s_p.msg_len = 1;
+                }
+            }
+            in_submit();
+            return;
+        }
         if (s_p.msg_len + n >= MSG_BUF_SIZE) {
             ESP_LOGW(TAG, "back-channel message too long, dropped");
             s_p.msg_len = 0;
@@ -349,6 +369,7 @@ static void release_device(void)
         usb_host_device_close(s_p.client, s_p.dev);
     s_p.dev = NULL;
     s_p.ep_in = s_p.ep_out = 0;
+    s_p.intf = s_p.alt = s_p.protocol = 0;
 }
 
 // Ranks printer-class protocols: 2 = bidirectional (preferred), 1 =
@@ -405,6 +426,44 @@ static bool find_printer_interface(const usb_config_desc_t *cfg, bool canon_lega
     COMMIT();
     #undef COMMIT
     return best_rank >= 0;
+}
+
+static bool find_ipp_usb_interface(const usb_config_desc_t *cfg, uint8_t *out_intf, uint8_t *out_alt,
+                                   uint8_t *out_ep_out, uint8_t *out_ep_in)
+{
+    int offset = 0;
+    const usb_standard_desc_t *d = (const usb_standard_desc_t *)cfg;
+    bool in_ipp = false;
+    uint8_t cur_intf = 0, cur_alt = 0, cur_out = 0, cur_in = 0;
+    for (;;) {
+        d = usb_parse_next_descriptor(d, cfg->wTotalLength, &offset);
+        if (!d || d->bDescriptorType == USB_B_DESCRIPTOR_TYPE_INTERFACE) {
+            if (in_ipp && cur_out && cur_in) {
+                *out_intf = cur_intf;
+                *out_alt = cur_alt;
+                *out_ep_out = cur_out;
+                *out_ep_in = cur_in;
+                return true;
+            }
+            if (!d)
+                break;
+            const usb_intf_desc_t *intf = (const usb_intf_desc_t *)d;
+            in_ipp = intf->bInterfaceClass == USB_CLASS_PRINTER && intf->bInterfaceSubClass == 1 &&
+                     intf->bInterfaceProtocol == 4;
+            cur_intf = intf->bInterfaceNumber;
+            cur_alt = intf->bAlternateSetting;
+            cur_out = cur_in = 0;
+        } else if (in_ipp && d->bDescriptorType == USB_B_DESCRIPTOR_TYPE_ENDPOINT) {
+            const usb_ep_desc_t *ep = (const usb_ep_desc_t *)d;
+            if ((ep->bmAttributes & USB_BM_ATTRIBUTES_XFERTYPE_MASK) == USB_BM_ATTRIBUTES_XFER_BULK) {
+                if (ep->bEndpointAddress & USB_B_ENDPOINT_ADDRESS_EP_DIR_MASK)
+                    cur_in = ep->bEndpointAddress;
+                else
+                    cur_out = ep->bEndpointAddress;
+            }
+        }
+    }
+    return false;
 }
 
 // Logs every interface and endpoint (useful when a new device shows up).
@@ -510,35 +569,124 @@ static void open_device(uint8_t addr)
              info.serial);
 
     log_interfaces(cfg);
-    if (!find_printer_interface(cfg, info.vid == CANON_VID)) {
+    bool has_std = find_printer_interface(cfg, info.vid == CANON_VID);
+    uint8_t ipp_intf = 0, ipp_alt = 0, ipp_out = 0, ipp_in = 0;
+    bool has_ipp = find_ipp_usb_interface(cfg, &ipp_intf, &ipp_alt, &ipp_out, &ipp_in);
+    if (!has_std && !has_ipp) {
         usb_diag_event(UD_NO_PRINT, 0, 0);
         ESP_LOGW(TAG, "not a printer (no printer-class interface with a bulk OUT endpoint), ignoring");
         usb_host_device_close(s_p.client, s_p.dev);
         s_p.dev = NULL;
         return;
     }
-    info.bidirectional = s_p.ep_in != 0;
-    ESP_LOGI(TAG, "printer interface %d alt %d, bulk OUT 0x%02x, bulk IN 0x%02x", s_p.intf, s_p.alt, s_p.ep_out,
-             s_p.ep_in);
 
     err = usb_host_transfer_alloc(CTRL_XFER_SIZE, 0, &s_p.ctrl);
     for (int i = 0; i < OUT_XFER_COUNT && err == ESP_OK; i++)
         err = usb_host_transfer_alloc(OUT_XFER_SIZE, 0, &s_p.out[i]);
     if (err == ESP_OK)
         err = usb_host_transfer_alloc(IN_XFER_SIZE, 0, &s_p.in);
-    if (err == ESP_OK)
-        err = usb_host_interface_claim(s_p.client, s_p.dev, s_p.intf, s_p.alt);
     if (err != ESP_OK) {
-        usb_diag_event(UD_SETUP_FAIL, s_p.intf, err);
-        ESP_LOGE(TAG, "setup failed: %s", esp_err_to_name(err));
+        usb_diag_event(UD_SETUP_FAIL, has_std ? s_p.intf : ipp_intf, err);
+        ESP_LOGE(TAG, "transfer alloc failed: %s", esp_err_to_name(err));
         release_device();
         return;
     }
-    s_p.claimed = true;
+    s_p.ctrl->callback = ctrl_cb;
+
+    static uint8_t idbuf[1024];
+    if (has_std) {
+        err = usb_host_interface_claim(s_p.client, s_p.dev, s_p.intf, s_p.alt);
+        if (err != ESP_OK) {
+            usb_diag_event(UD_SETUP_FAIL, s_p.intf, err);
+            ESP_LOGE(TAG, "setup failed: %s", esp_err_to_name(err));
+            release_device();
+            return;
+        }
+        s_p.claimed = true;
+        if (s_p.alt != 0) {
+            uint8_t sreq = USB_BM_REQUEST_TYPE_DIR_OUT | USB_BM_REQUEST_TYPE_TYPE_STANDARD |
+                           USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
+            if (ctrl_request(sreq, USB_B_REQUEST_SET_INTERFACE, s_p.alt, s_p.intf, 0, NULL, NULL) != ESP_OK)
+                ESP_LOGW(TAG, "SET_INTERFACE alt %d failed", s_p.alt);
+        }
+        size_t got = 0;
+        uint8_t req = USB_BM_REQUEST_TYPE_DIR_IN | USB_BM_REQUEST_TYPE_TYPE_CLASS | USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
+        if (ctrl_request(req, PRN_REQ_GET_DEVICE_ID, cfg->bConfigurationValue - 1, (s_p.intf << 8) | s_p.alt,
+                         sizeof(idbuf) - 1, idbuf, &got) == ESP_OK && got > 2) {
+            size_t len = ((size_t)idbuf[0] << 8 | idbuf[1]);
+            if (len < 2 || len > got)
+                len = got;
+            len -= 2;
+            if (len >= sizeof(info.device_id))
+                len = sizeof(info.device_id) - 1;
+            memcpy(info.device_id, idbuf + 2, len);
+            info.device_id[len] = 0;
+            ESP_LOGI(TAG, "IEEE 1284 ID: %s", info.device_id);
+        } else {
+            ESP_LOGW(TAG, "GET_DEVICE_ID failed");
+        }
+        if (!printer_driver_match_usb(info.vid, info.pid, info.device_id, info.product) && has_ipp) {
+            ESP_LOGI(TAG, "no legacy driver for %04x:%04x; switching to IPP-over-USB 7/1/4 (interface %d)",
+                     info.vid, info.pid, ipp_intf);
+            usb_host_interface_release(s_p.client, s_p.dev, s_p.intf);
+            s_p.claimed = false;
+            s_p.intf = ipp_intf;
+            s_p.alt = ipp_alt;
+            s_p.protocol = 4;
+            s_p.ep_out = ipp_out;
+            s_p.ep_in = ipp_in;
+            info.ipp_usb = true;
+        }
+    } else {
+        s_p.intf = ipp_intf;
+        s_p.alt = ipp_alt;
+        s_p.protocol = 4;
+        s_p.ep_out = ipp_out;
+        s_p.ep_in = ipp_in;
+        info.ipp_usb = true;
+    }
+
+    if (!s_p.claimed) {
+        err = usb_host_interface_claim(s_p.client, s_p.dev, s_p.intf, s_p.alt);
+        if (err != ESP_OK) {
+            usb_diag_event(UD_SETUP_FAIL, s_p.intf, err);
+            ESP_LOGE(TAG, "IPP-over-USB claim failed: %s", esp_err_to_name(err));
+            release_device();
+            return;
+        }
+        s_p.claimed = true;
+        if (s_p.alt != 0) {
+            uint8_t sreq = USB_BM_REQUEST_TYPE_DIR_OUT | USB_BM_REQUEST_TYPE_TYPE_STANDARD |
+                           USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
+            if (ctrl_request(sreq, USB_B_REQUEST_SET_INTERFACE, s_p.alt, s_p.intf, 0, NULL, NULL) != ESP_OK)
+                ESP_LOGW(TAG, "SET_INTERFACE alt %d failed", s_p.alt);
+        }
+        if (!info.device_id[0]) {
+            size_t got = 0;
+            uint8_t req = USB_BM_REQUEST_TYPE_DIR_IN | USB_BM_REQUEST_TYPE_TYPE_CLASS | USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
+            if (ctrl_request(req, PRN_REQ_GET_DEVICE_ID, cfg->bConfigurationValue - 1, (s_p.intf << 8) | s_p.alt,
+                             sizeof(idbuf) - 1, idbuf, &got) == ESP_OK && got > 2) {
+                size_t len = ((size_t)idbuf[0] << 8 | idbuf[1]);
+                if (len < 2 || len > got)
+                    len = got;
+                len -= 2;
+                if (len >= sizeof(info.device_id))
+                    len = sizeof(info.device_id) - 1;
+                memcpy(info.device_id, idbuf + 2, len);
+                info.device_id[len] = 0;
+                ESP_LOGI(TAG, "IEEE 1284 ID: %s", info.device_id);
+            }
+        }
+    }
+
+    info.bidirectional = s_p.ep_in != 0;
+    ESP_LOGI(TAG, "printer interface %d alt %d proto %d, bulk OUT 0x%02x, bulk IN 0x%02x%s",
+             s_p.intf, s_p.alt, s_p.protocol, s_p.ep_out, s_p.ep_in, info.ipp_usb ? " (IPP-over-USB)" : "");
     usb_diag_event(UD_PRINT_IF, s_p.intf, (s_p.ep_out << 8) | s_p.ep_in);
     s_p.scan_stuck = false;
     s_p.scan_brother = brother_scan_model(info.vid, info.pid);
-    if ((info.vid == CANON_VID || s_p.scan_brother) && find_scanner_interface(cfg, s_p.scan_brother)) {
+    if (s_p.protocol != 4 && (info.vid == CANON_VID || s_p.scan_brother) &&
+        find_scanner_interface(cfg, s_p.scan_brother)) {
         err = usb_host_interface_claim(s_p.client, s_p.dev, s_p.scan_intf, 0);
         s_p.scan_claimed = err == ESP_OK;
         usb_diag_event(s_p.scan_claimed ? UD_SCAN_IF : UD_SCAN_CLAIM_FAIL, s_p.scan_intf,
@@ -558,7 +706,6 @@ static void open_device(uint8_t addr)
         usb_diag_event(UD_NO_SCAN, 0, 0);
         ESP_LOGI(TAG, "no scanner interface");
     }
-    s_p.ctrl->callback = ctrl_cb;
     for (int i = 0; i < OUT_XFER_COUNT; i++) {
         s_p.out[i]->device_handle = s_p.dev;
         s_p.out[i]->bEndpointAddress = s_p.ep_out;
@@ -569,33 +716,8 @@ static void open_device(uint8_t addr)
     s_p.in->bEndpointAddress = s_p.ep_in;
     s_p.in->callback = in_cb;
 
-    if (s_p.alt != 0) {
-        uint8_t req = USB_BM_REQUEST_TYPE_DIR_OUT | USB_BM_REQUEST_TYPE_TYPE_STANDARD |
-                      USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
-        if (ctrl_request(req, USB_B_REQUEST_SET_INTERFACE, s_p.alt, s_p.intf, 0, NULL, NULL) != ESP_OK)
-            ESP_LOGW(TAG, "SET_INTERFACE alt %d failed", s_p.alt);
-    }
-
-    // IEEE 1284 Device ID: 2-byte big-endian length (including itself) + text
-    static uint8_t idbuf[1024];
-    size_t got = 0;
-    uint8_t req = USB_BM_REQUEST_TYPE_DIR_IN | USB_BM_REQUEST_TYPE_TYPE_CLASS | USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
-    if (ctrl_request(req, PRN_REQ_GET_DEVICE_ID, cfg->bConfigurationValue - 1, (s_p.intf << 8) | s_p.alt,
-                     sizeof(idbuf) - 1, idbuf, &got) == ESP_OK && got > 2) {
-        size_t len = ((size_t)idbuf[0] << 8 | idbuf[1]);
-        if (len < 2 || len > got)
-            len = got;
-        len -= 2;
-        if (len >= sizeof(info.device_id))
-            len = sizeof(info.device_id) - 1;
-        memcpy(info.device_id, idbuf + 2, len);
-        info.device_id[len] = 0;
-        ESP_LOGI(TAG, "IEEE 1284 ID: %s", info.device_id);
-    } else {
-        ESP_LOGW(TAG, "GET_DEVICE_ID failed");
-    }
     uint8_t st;
-    if (usb_printer_port_status(&st) == ESP_OK)
+    if (s_p.protocol != 4 && usb_printer_port_status(&st) == ESP_OK)
         ESP_LOGI(TAG, "port status 0x%02x (%s%s%s)", st, (st & 0x20) ? "paper empty " : "",
                  (st & 0x10) ? "selected " : "", (st & 0x08) ? "no error" : "ERROR");
 
@@ -816,6 +938,7 @@ static esp_err_t begin_print(bool raw, uint32_t stall_ms)
     s_p.resp_len = 0;
     s_p.resp[0] = 0;
     xSemaphoreGive(s_p.lock);
+    s_p.msg_len = 0;
     return ESP_OK;
 }
 
@@ -963,7 +1086,7 @@ void usb_printer_job_end(bool reset)
     if (s_p.cancel && atomic_load(&s_p.out_inflight) > 0 && !s_p.gone)
         abort_endpoint(s_p.ep_out);
     // Keep ownership until after a failed IPP/test job resets the printer.
-    if (reset && usb_printer_connected())
+    if (reset && s_p.protocol != 4 && usb_printer_connected())
         usb_printer_soft_reset();
     s_p.job_active = false;
 }
@@ -978,12 +1101,16 @@ void usb_printer_cancel(void)
 
 esp_err_t usb_printer_soft_reset(void)
 {
+    if (s_p.protocol == 4)
+        return ESP_ERR_NOT_SUPPORTED;
     uint8_t req = USB_BM_REQUEST_TYPE_DIR_OUT | USB_BM_REQUEST_TYPE_TYPE_CLASS | USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
     return ctrl_request(req, PRN_REQ_SOFT_RESET, 0, s_p.intf, 0, NULL, NULL);
 }
 
 esp_err_t usb_printer_port_status(uint8_t *status)
 {
+    if (s_p.protocol == 4)
+        return ESP_ERR_NOT_SUPPORTED;
     uint8_t req = USB_BM_REQUEST_TYPE_DIR_IN | USB_BM_REQUEST_TYPE_TYPE_CLASS | USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
     size_t got = 0;
     esp_err_t err = ctrl_request(req, PRN_REQ_GET_PORT_STATUS, 0, s_p.intf, 1, status, &got);

@@ -9,8 +9,10 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "ipp.h"
 #include "printer_driver.h"
 #include "printer_target.h"
+#include "raster.h"
 
 typedef struct {
     uint8_t *data;
@@ -188,7 +190,7 @@ static void test_ps_driver(void)
 
 typedef struct {
     int listen_fd;
-    mem_buf_t rx[4];
+    mem_buf_t rx[5];
     size_t probe_bytes;
 } server_ctx_t;
 
@@ -215,8 +217,8 @@ static void *mock_9100_server(void *arg)
     s->probe_bytes = pbuf.len;
     free(pbuf.data);
 
-    // Conn 1..4: actual print jobs.
-    for (int i = 0; i < 4; i++) {
+    // Conn 1..5: actual print jobs.
+    for (int i = 0; i < 5; i++) {
         int c = accept(s->listen_fd, NULL, NULL);
         assert(c >= 0);
         read_conn(c, &s->rx[i]);
@@ -873,6 +875,169 @@ static void test_snmp_detect(void)
     puts("PASS loopback SNMP v1 auto-detection (DeviceID + Printer-MIB)");
 }
 
+typedef struct {
+    const uint8_t *data;
+    size_t len, pos;
+} buf_reader_t;
+
+static int buf_read_cb(void *ctx, uint8_t *dst, size_t n)
+{
+    buf_reader_t *r = ctx;
+    size_t left = r->len - r->pos;
+    if (!left)
+        return 0;
+    size_t take = left < n ? left : n;
+    memcpy(dst, r->data + r->pos, take);
+    r->pos += take;
+    return (int)take;
+}
+
+typedef struct {
+    int pages;
+    const uint8_t *rgb_want;
+    size_t rgb_bytes;
+    const uint8_t *gray_want;
+    size_t gray_bytes;
+} pwg_check_t;
+
+static int pwg_chk_begin(void *user, const raster_page_t *pg)
+{
+    pwg_check_t *c = user;
+    c->pages++;
+    assert(pg->dpi == 150);
+    assert(pg->width == 1240 && pg->height == 1754);
+    assert(pg->bytes_pp == (pg->page == 1 ? 3 : 1));
+    return 0;
+}
+
+static int pwg_chk_line(void *user, int y, const uint8_t *px)
+{
+    pwg_check_t *c = user;
+    if (c->pages == 1) {
+        if (y >= 10 && y < 22) {
+            assert(px != NULL && memcmp(px, c->rgb_want, c->rgb_bytes) == 0);
+        } else {
+            assert(px == NULL);
+        }
+    } else if (c->pages == 2) {
+        if (y >= 5 && y < 12) {
+            assert(px != NULL && memcmp(px, c->gray_want, c->gray_bytes) == 0);
+        } else {
+            assert(px == NULL);
+        }
+    }
+    return 0;
+}
+
+static void test_ipp_pwg_driver(void)
+{
+    const printer_driver_t *d = printer_driver_find("generic-ipp-pwg");
+    assert(d != NULL && d->color && !d->scanner);
+
+    mem_buf_t wire = {0};
+    printer_io_t io = {.write = mem_write, .ctx = &wire};
+    void *j = d->job_begin(d, &io, 150, 0); // A4 @ 150 dpi => 1240 x 1754
+    assert(j != NULL);
+
+    // Page 1: RGB24 covering repeated runs, single literal pixels, multi-literals, consecutive identical rows, and trailing white
+    assert(d->page_begin(j, 1240, 40, 3) == 0);
+    uint8_t *rgb = malloc(1240 * 3u);
+    assert(rgb != NULL);
+    for (int x = 0; x < 1240; x++) {
+        uint8_t r = 255, g = 255, b = 255;
+        if (x < 30) { r = 10; g = 20; b = 30; }          // repeated run (30)
+        else if (x == 30) { r = 99; g = 1; b = 2; }       // single literal between two runs
+        else if (x < 60) { r = 40; g = 50; b = 60; }      // repeated run (29)
+        else if (x < 100) { r = (uint8_t)x; g = 128; b = (uint8_t)(255 - x); } // distinct literal run (40)
+        rgb[x * 3 + 0] = r; rgb[x * 3 + 1] = g; rgb[x * 3 + 2] = b;
+    }
+    for (int y = 0; y < 40; y++)
+        assert(d->page_line(j, y, (y >= 10 && y < 22) ? rgb : NULL) == 0);
+    assert(d->page_end(j) == 0);
+
+    // Page 2: Gray8 with partial source height
+    assert(d->page_begin(j, 1240, 20, 1) == 0);
+    uint8_t *gray = malloc(1240);
+    assert(gray != NULL);
+    memset(gray, 0xff, 1240);
+    for (int x = 0; x < 120; x++)
+        gray[x] = (x < 20) ? 0x11 : (x == 20) ? 0x22 : (x < 40) ? 0x33 : (uint8_t)(x + 40);
+    for (int y = 0; y < 20; y++)
+        assert(d->page_line(j, y, (y >= 5 && y < 12) ? gray : NULL) == 0);
+    assert(d->page_end(j) == 0);
+    assert(d->job_end(j) == 0);
+
+    // 1. Parse HTTP/1.1 header + de-chunk body
+    const char *hdr_end = NULL;
+    for (size_t i = 0; i + 4 <= wire.len; i++) {
+        if (memcmp(wire.data + i, "\r\n\r\n", 4) == 0) {
+            hdr_end = (const char *)wire.data + i;
+            break;
+        }
+    }
+    assert(hdr_end != NULL);
+    assert(has_bytes(&wire, "POST /ipp/print HTTP/1.1\r\n", 26));
+    assert(has_bytes(&wire, "Host: localhost\r\n", 17));
+    assert(has_bytes(&wire, "Content-Type: application/ipp\r\n", 31));
+    assert(has_bytes(&wire, "Transfer-Encoding: chunked\r\n", 28));
+
+    mem_buf_t body = {0};
+    const uint8_t *cp = (const uint8_t *)(hdr_end + 4);
+    const uint8_t *wend = wire.data + wire.len;
+    bool saw_zero = false;
+    while (cp < wend) {
+        const uint8_t *crlf = NULL;
+        for (const uint8_t *q = cp; q + 1 < wend; q++) {
+            if (q[0] == '\r' && q[1] == '\n') { crlf = q; break; }
+        }
+        assert(crlf != NULL);
+        char hex[24];
+        size_t hl = (size_t)(crlf - cp);
+        assert(hl > 0 && hl < sizeof(hex));
+        memcpy(hex, cp, hl);
+        hex[hl] = 0;
+        size_t clen = (size_t)strtoull(hex, NULL, 16);
+        cp = crlf + 2;
+        if (clen == 0) {
+            assert(cp + 2 == wend && cp[0] == '\r' && cp[1] == '\n');
+            saw_zero = true;
+            break;
+        }
+        assert(cp + clen + 2 <= wend);
+        mem_write(&body, cp, clen);
+        cp += clen;
+        assert(cp[0] == '\r' && cp[1] == '\n');
+        cp += 2;
+    }
+    assert(saw_zero);
+
+    // 2. Parse IPP 2.0 Print-Job request via ipp_request_read()
+    buf_reader_t br = {.data = body.data, .len = body.len, .pos = 0};
+    ipp_request_t req;
+    assert(ipp_request_read(&req, buf_read_cb, &br) == 0);
+    assert(req.major == 2 && req.minor == 0 && req.op == IPP_OP_PRINT_JOB);
+    char val[128];
+    assert(strcmp(ipp_attr_str(ipp_find(&req, IPP_TAG_OPERATION, "document-format"), val, sizeof(val)),
+                  "image/pwg-raster") == 0);
+    assert(strcmp(ipp_attr_str(ipp_find(&req, IPP_TAG_OPERATION, "printer-uri"), val, sizeof(val)),
+                  "ipp://localhost/ipp/print") == 0);
+    assert(strcmp(ipp_attr_str(ipp_find(&req, IPP_TAG_JOB, "media"), val, sizeof(val)),
+                  "iso_a4_210x297mm") == 0);
+    ipp_request_free(&req);
+
+    // 3. Decode remaining PWG Raster payload via raster_decode() and verify pixel equality
+    pwg_check_t chk = {.rgb_want = rgb, .rgb_bytes = 1240 * 3u, .gray_want = gray, .gray_bytes = 1240};
+    raster_cb_t rcb = {.page_begin = pwg_chk_begin, .line = pwg_chk_line};
+    int npages = raster_decode(buf_read_cb, &br, &rcb, &chk);
+    assert(npages == 2 && chk.pages == 2);
+
+    free(rgb);
+    free(gray);
+    free(body.data);
+    free(wire.data);
+    puts("PASS generic-ipp-pwg HTTP chunked + IPP 2.0 + PWG Raster round-trip");
+}
+
 static int tcp_write_cb(void *ctx, const uint8_t *data, size_t len)
 {
     (void)ctx;
@@ -989,6 +1154,19 @@ static void test_loopback_tcp9100(void)
     assert(pclm->test_page(pclm, &tio, 150, "REF") == 0);
     net_printer_job_end(false);
 
+    // Job 5: Generic IPP/PWG Raster stream over loopback TCP.
+    snprintf(cfg.driver_id, sizeof(cfg.driver_id), "generic-ipp-pwg");
+    printer_target_init(&cfg, &hooks);
+    const printer_driver_t *ipp = printer_target_driver();
+    assert(ipp != NULL);
+    mem_buf_t ref5 = {0};
+    printer_io_t rio5 = {.write = mem_write, .ctx = &ref5};
+    assert(ipp->test_page(ipp, &rio5, 150, "REF") == 0);
+
+    assert(net_printer_job_begin() == 0);
+    assert(ipp->test_page(ipp, &tio, 150, "REF") == 0);
+    net_printer_job_end(false);
+
     pthread_join(th, NULL);
     close(lfd);
 
@@ -997,14 +1175,17 @@ static void test_loopback_tcp9100(void)
     assert(srv.rx[1].len == ref2.len && memcmp(srv.rx[1].data, ref2.data, ref2.len) == 0);
     assert(srv.rx[2].len == ref3.len && memcmp(srv.rx[2].data, ref3.data, ref3.len) == 0);
     assert(srv.rx[3].len == ref4.len && memcmp(srv.rx[3].data, ref4.data, ref4.len) == 0);
+    assert(srv.rx[4].len == ref5.len && memcmp(srv.rx[4].data, ref5.data, ref5.len) == 0);
     free(ref1.data);
     free(ref2.data);
     free(ref3.data);
     free(ref4.data);
+    free(ref5.data);
     free(srv.rx[0].data);
     free(srv.rx[1].data);
     free(srv.rx[2].data);
     free(srv.rx[3].data);
+    free(srv.rx[4].data);
     puts("PASS loopback TCP 9100 probe & exact stream delivery");
 }
 
@@ -1016,6 +1197,7 @@ int main(void)
     test_pclxl_driver();
     test_brlaser_driver();
     test_pclm_driver();
+    test_ipp_pwg_driver();
     test_thermal_escpos_driver();
     test_thermal_tspl_driver();
     test_thermal_zpl_driver();

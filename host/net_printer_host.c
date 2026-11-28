@@ -1550,6 +1550,379 @@ static void test_zjstream_driver(void)
     puts("PASS hp-zjstream JBIG1 (LRLTWO+TPBON) & ZjStream framing verification");
 }
 
+typedef struct {
+    const uint8_t *in;
+    size_t len, bitpos;
+} hiscoa_dec_t;
+
+static int hs_dec_bit(hiscoa_dec_t *d)
+{
+    size_t byte_i = d->bitpos >> 3;
+    assert(byte_i < d->len);
+    uint8_t b = (uint8_t)(d->in[byte_i] ^ 0x43u);
+    int bit = (b >> (7u - (d->bitpos & 7u))) & 1u;
+    d->bitpos++;
+    return bit;
+}
+
+static unsigned hs_dec_bits(hiscoa_dec_t *d, unsigned n)
+{
+    unsigned v = 0;
+    for (unsigned i = 0; i < n; i++)
+        v = (v << 1) | (unsigned)hs_dec_bit(d);
+    return v;
+}
+
+static unsigned hs_dec_elias(hiscoa_dec_t *d)
+{
+    unsigned ones = 0;
+    while (ones < 6 && hs_dec_bit(d) == 1)
+        ones++;
+    if (ones == 6)
+        return 0;
+    if (ones == 0) {
+        if (hs_dec_bit(d) == 0)
+            return 1;
+        return hs_dec_bit(d) ? 2u : 3u;
+    }
+    unsigned raw = hs_dec_bits(d, ones + 1u);
+    return (1u << (ones + 2u)) - 1u - raw;
+}
+
+static size_t hiscoa_decompress_band(const uint8_t *in, size_t in_len, size_t *consumed, uint8_t *out,
+                                     size_t out_cap, unsigned line_size)
+{
+    hiscoa_dec_t d = {.in = in, .len = in_len, .bitpos = 0};
+    unsigned origin[6] = {line_size, 0, line_size - 7u, 1u, 0, 4u};
+    uint8_t stash[16] = {0};
+    unsigned nstash = 0, prefix = 0;
+    size_t out_pos = 0;
+
+    for (;;) {
+        unsigned ones = 0;
+        while (ones < 7 && hs_dec_bit(&d) == 1)
+            ones++;
+        if (ones == 7) {
+            assert(hs_dec_bit(&d) == 0); // END = 11111110
+            unsigned eob = hs_dec_bits(&d, 2);
+            assert(eob == 0);
+            break;
+        }
+
+        int rep_cmd = -1;
+        if (ones == 0) {
+            rep_cmd = 0;
+        } else if (ones == 1) {
+            assert(prefix == 0);
+            unsigned idx = hs_dec_bits(&d, 4);
+            unsigned si = (15u - idx) & 0x0Fu;
+            assert(si < nstash);
+            uint8_t val = stash[si];
+            for (unsigned k = si; k > 0; k--)
+                stash[k] = stash[k - 1];
+            stash[0] = val;
+            assert(out_pos < out_cap);
+            out[out_pos++] = val;
+            continue;
+        } else if (ones == 2) {
+            if (hs_dec_bit(&d) == 1) {
+                assert(prefix == 0);
+                uint8_t val = (uint8_t)hs_dec_bits(&d, 8);
+                if (nstash < 16u)
+                    nstash++;
+                for (unsigned k = nstash - 1u; k > 0; k--)
+                    stash[k] = stash[k - 1];
+                stash[0] = val;
+                assert(out_pos < out_cap);
+                out[out_pos++] = val;
+                continue;
+            }
+            rep_cmd = 2;
+        } else if (ones == 3 || ones == 4 || ones == 5) {
+            rep_cmd = (int)ones;
+        } else if (ones == 6) {
+            if (hs_dec_bit(&d) == 1) {
+                assert(prefix == 0);
+                if (nstash < 16u)
+                    nstash++;
+                for (unsigned k = nstash - 1u; k > 0; k--)
+                    stash[k] = stash[k - 1];
+                stash[0] = 0x00;
+                assert(out_pos < out_cap);
+                out[out_pos++] = 0x00;
+                continue;
+            }
+            assert(prefix == 0);
+            unsigned k = hs_dec_bits(&d, 2);
+            unsigned raw = hs_dec_bits(&d, k);
+            prefix = 128u * ((2u << k) - 1u - raw);
+            continue;
+        }
+
+        assert(rep_cmd >= 0 && rep_cmd < 6 && origin[rep_cmd] > 0);
+        unsigned count = prefix + hs_dec_elias(&d);
+        prefix = 0;
+        unsigned dist = origin[rep_cmd];
+        assert(out_pos >= dist && out_pos + count <= out_cap);
+        for (unsigned c = 0; c < count; c++) {
+            uint8_t v = out[out_pos - dist];
+            out[out_pos++] = v;
+        }
+        if (rep_cmd == 2) {
+            unsigned t = origin[2];
+            origin[2] = origin[0];
+            origin[0] = t;
+        } else if (rep_cmd == 5) {
+            unsigned t = origin[5];
+            origin[5] = origin[3];
+            origin[3] = t;
+        }
+    }
+
+    size_t aligned_bits = (d.bitpos + 31u) & ~(size_t)31u;
+    *consumed = aligned_bits >> 3;
+    return out_pos;
+}
+
+typedef struct {
+    mem_buf_t rx_accum;
+    mem_buf_t tx_queue;
+    size_t tx_pos;
+    mem_buf_t print_data;
+    bool initialized;
+    bool got_data_end;
+    bool fired;
+    bool saw_ident, saw_job_begin, saw_job_setup1, saw_job_setup2, saw_job_setup6, saw_job_setup4;
+    bool saw_start1, saw_start2, saw_start3, saw_upload2, saw_parms, saw_job_end;
+    uint16_t page_decoding, page_received, page_out, page_completed;
+    int status_polls;
+} capt_mock_t;
+
+static void capt_mock_push_reply(capt_mock_t *m, uint16_t cmd, const uint8_t *payload, size_t plen)
+{
+    size_t total = 4u + (plen < 2u ? 2u : plen);
+    uint8_t pkt[128] = {0};
+    assert(total <= sizeof(pkt));
+    pkt[0] = (uint8_t)cmd;
+    pkt[1] = (uint8_t)(cmd >> 8);
+    pkt[2] = (uint8_t)total;
+    pkt[3] = (uint8_t)(total >> 8);
+    if (payload && plen)
+        memcpy(pkt + 4, payload, plen);
+    mem_write(&m->tx_queue, pkt, total);
+}
+
+static void capt_mock_handle_pkt(capt_mock_t *m, uint16_t cmd, const uint8_t *pay, size_t plen)
+{
+    if (cmd == 0xA1A1) { // CAPT_IDENT
+        m->saw_ident = true;
+        uint8_t id[2] = {0x00, 0x00};
+        capt_mock_push_reply(m, cmd, id, sizeof(id));
+    } else if (cmd == 0xA3A2) { // CAPT_START_0
+        capt_mock_push_reply(m, cmd, NULL, 0);
+    } else if (cmd == 0xA2A0) { // CAPT_JOB_BEGIN
+        assert(plen == 8 && pay[2] == 0x1E);
+        m->saw_job_begin = true;
+        uint8_t r[4] = {0x00, 0x00, 0x42, 0x00}; // assigned job_id = 0x0042
+        capt_mock_push_reply(m, cmd, r, sizeof(r));
+    } else if (cmd == 0xE1A2 || cmd == 0xE0A3 || cmd == 0xE0A2 || cmd == 0xE0A4) { // GPIO / START_1..3
+        if (cmd == 0xE0A3) m->saw_start1 = true;
+        if (cmd == 0xE0A2) m->saw_start2 = true;
+        if (cmd == 0xE0A4) m->saw_start3 = true;
+        capt_mock_push_reply(m, cmd, NULL, 0);
+    } else if (cmd == 0xE0A5) { // CAPT_UPLOAD_2
+        assert(plen == 16 && pay[0] == 0xEE && pay[1] == 0xDB && pay[2] == 0xEA && pay[3] == 0xAD);
+        m->saw_upload2 = true;
+        m->initialized = true;
+        capt_mock_push_reply(m, cmd, NULL, 0);
+    } else if (cmd == 0xE1A1) { // CAPT_JOB_SETUP
+        assert(plen == 72 && rd_u16le(pay + 18) == 0x0042);
+        if (pay[16] == 1) m->saw_job_setup1 = true;
+        else if (pay[16] == 2) m->saw_job_setup2 = true;
+        else if (pay[16] == 6) m->saw_job_setup6 = true;
+        else if (pay[16] == 4) m->saw_job_setup4 = true;
+        capt_mock_push_reply(m, cmd, NULL, 0);
+    } else if (cmd == 0xD0A9) { // CAPT_SET_PARMS
+        assert(plen >= 48);
+        assert(rd_u16le(pay) == 0xD0A0 && rd_u16le(pay + 2) == 44);
+        assert(pay[8] == 0x02 && rd_u16le(pay + 30) == 592 && rd_u16le(pay + 32) == 6780);
+        m->saw_parms = true;
+    } else if (cmd == 0xC0A0) { // CAPT_PRINT_DATA
+        assert(plen > 0);
+        mem_write(&m->print_data, pay, plen);
+        m->page_decoding = 1;
+    } else if (cmd == 0xC0A4) { // CAPT_PRINT_DATA_END
+        assert(plen == 0);
+        m->got_data_end = true;
+        m->page_decoding = 1;
+    } else if (cmd == 0xE0A7) { // CAPT_FIRE
+        assert(plen == 2 && rd_u16le(pay) == 1);
+        m->fired = true;
+        capt_mock_push_reply(m, cmd, NULL, 0);
+    } else if (cmd == 0xE0A9) { // CAPT_JOB_END
+        assert(plen == 2 && rd_u16le(pay) == 0x0042);
+        m->saw_job_end = true;
+        capt_mock_push_reply(m, cmd, NULL, 0);
+    } else if (cmd == 0xE0A0 || cmd == 0xA0A8) { // CHKSTATUS / CHKXSTATUS
+        m->status_polls++;
+        if (m->got_data_end)
+            m->page_received = 1;
+        if (m->fired) {
+            m->page_out = 1;
+            m->page_completed = 1;
+        }
+        uint16_t st0 = (uint16_t)((m->initialized ? 0 : (1u << 5)) | (1u << 8));
+        if (cmd == 0xE0A0) {
+            // Test packed BCD quirk on status reply length (14 in BCD = 0x0014 -> 20, or plain 6)
+            uint8_t s[2] = {(uint8_t)st0, (uint8_t)(st0 >> 8)};
+            capt_mock_push_reply(m, cmd, s, sizeof(s));
+        } else {
+            uint8_t xs[84] = {0};
+            xs[0] = (uint8_t)st0;
+            xs[1] = (uint8_t)(st0 >> 8);
+            xs[14] = (uint8_t)m->page_decoding;
+            xs[18] = (uint8_t)m->page_out;
+            xs[20] = (uint8_t)m->page_completed;
+            xs[34] = (uint8_t)m->page_received;
+            capt_mock_push_reply(m, cmd, xs, sizeof(xs));
+        }
+    } else {
+        assert(0 && "unexpected CAPT command");
+    }
+}
+
+static int capt_mock_write(void *ctx, const uint8_t *data, size_t len)
+{
+    capt_mock_t *m = ctx;
+    mem_write(&m->rx_accum, data, len);
+    while (m->rx_accum.len >= 4) {
+        uint16_t cmd = rd_u16le(m->rx_accum.data);
+        uint16_t sz = rd_u16le(m->rx_accum.data + 2);
+        assert(sz >= 4);
+        if (m->rx_accum.len < sz)
+            break;
+        capt_mock_handle_pkt(m, cmd, m->rx_accum.data + 4, sz - 4u);
+        size_t rem = m->rx_accum.len - sz;
+        if (rem)
+            memmove(m->rx_accum.data, m->rx_accum.data + sz, rem);
+        m->rx_accum.len = rem;
+    }
+    return 0;
+}
+
+static int capt_mock_read(void *ctx, uint8_t *buf, size_t cap, uint32_t timeout_ms)
+{
+    (void)timeout_ms;
+    capt_mock_t *m = ctx;
+    if (m->tx_pos >= m->tx_queue.len)
+        return 0;
+    size_t avail = m->tx_queue.len - m->tx_pos;
+    // Simulate split 6-byte USB packet followed by payload remainder
+    size_t take = (avail > 6 && cap >= 6 && m->tx_pos == 0) ? 6 : avail;
+    if (take > cap)
+        take = cap;
+    memcpy(buf, m->tx_queue.data + m->tx_pos, take);
+    m->tx_pos += take;
+    if (m->tx_pos == m->tx_queue.len) {
+        m->tx_queue.len = 0;
+        m->tx_pos = 0;
+    }
+    return (int)take;
+}
+
+static void test_capt_driver(void)
+{
+    const printer_driver_t *d = printer_driver_find("canon-capt");
+    assert(d != NULL && !d->color && !d->scanner && d->usb_vid == 0x04a9 && d->usb_pid == 0x2676);
+
+    capt_mock_t mock = {0};
+    printer_io_t io = {.write = capt_mock_write, .read = capt_mock_read, .ctx = &mock};
+    void *j = d->job_begin(d, &io, 600, 0); // A4 @ 600 dpi
+    assert(j != NULL);
+
+    const int src_w = 4961, src_h = 7016;
+    const int margin = 118, line_bytes = 592, num_lines = 6780;
+    assert(d->page_begin(j, src_w, src_h, 1) == 0);
+
+    uint8_t *src_row = malloc(src_w);
+    uint8_t *expected_bmp = calloc((size_t)line_bytes * num_lines, 1);
+    assert(src_row != NULL && expected_bmp != NULL);
+
+    for (int y = 0; y < src_h; y++) {
+        const uint8_t *px = NULL;
+        int cy = y - margin;
+        if (y >= 130 && y < 146) { // solid black bar (>128 bytes -> LONGREP3 + PREFIX)
+            memset(src_row, 0xff, src_w);
+            memset(src_row + margin + 16, 0x00, 200 * 8);
+            px = src_row;
+        } else if (y >= 160 && y < 176) { // 4-byte repeating pattern (LONGREP5 + swap + REPBYTE)
+            memset(src_row, 0xff, src_w);
+            for (int b = 0; b < 64; b++) {
+                uint8_t pat = (b & 3) == 0 ? 0x55 : (b & 3) == 1 ? 0xAA : (b & 3) == 2 ? 0x33 : 0xCC;
+                for (int bit = 0; bit < 8; bit++) {
+                    if (pat & (0x80u >> bit))
+                        src_row[margin + (10 + b) * 8 + bit] = 0x00;
+                }
+            }
+            px = src_row;
+        } else if (y >= 200 && y < 232) { // diagonally shifted 7 bytes/line (LONGREP2 + swap)
+            memset(src_row, 0xff, src_w);
+            int start_b = 10 + (y - 200) * 7;
+            for (int bit = 0; bit < 16; bit++)
+                src_row[margin + start_b * 8 + bit] = 0x00;
+            px = src_row;
+        }
+        if (px && cy >= 0 && cy < num_lines) {
+            uint8_t *erow = expected_bmp + (size_t)cy * line_bytes;
+            for (int x = 0; x < line_bytes * 8; x++) {
+                if (px[margin + x] == 0x00)
+                    erow[x >> 3] |= (uint8_t)(0x80u >> (x & 7));
+            }
+        }
+        assert(d->page_line(j, y, px) == 0);
+    }
+    assert(d->page_end(j) == 0);
+    assert(d->job_end(j) == 0);
+    free(src_row);
+
+    assert(mock.rx_accum.len == 0);
+    assert(mock.saw_ident && mock.saw_job_begin && mock.saw_job_setup1 && mock.saw_start1 && mock.saw_start2 &&
+           mock.saw_start3 && mock.saw_upload2 && mock.saw_parms && mock.got_data_end && mock.saw_job_setup2 &&
+           mock.fired && mock.saw_job_setup6 && mock.saw_job_setup4 && mock.saw_job_end);
+
+    uint8_t *decoded_bmp = calloc((size_t)line_bytes * num_lines, 1);
+    assert(decoded_bmp != NULL);
+    size_t in_pos = 0, out_pos = 0;
+    int band_idx = 0;
+    while (in_pos < mock.print_data.len) {
+        size_t consumed = 0;
+        size_t got = hiscoa_decompress_band(mock.print_data.data + in_pos, mock.print_data.len - in_pos, &consumed,
+                                            decoded_bmp + out_pos, (size_t)line_bytes * num_lines - out_pos,
+                                            line_bytes);
+        unsigned expect_lines = (band_idx < num_lines / 70) ? 70u : (unsigned)(num_lines % 70);
+        assert(got == (size_t)line_bytes * expect_lines);
+        in_pos += consumed;
+        out_pos += got;
+        band_idx++;
+    }
+    assert(out_pos == (size_t)line_bytes * num_lines);
+    assert(memcmp(decoded_bmp, expected_bmp, (size_t)line_bytes * num_lines) == 0);
+
+    // Also verify unidirectional / dry-run mode (io.read == NULL) finishes cleanly
+    mem_buf_t dry_wire = {0};
+    printer_io_t dry_io = {.write = mem_write, .ctx = &dry_wire};
+    assert(d->test_page(d, &dry_io, 600, "CAPT") == 0);
+    assert(dry_wire.len > 4096);
+
+    free(dry_wire.data);
+    free(decoded_bmp);
+    free(expected_bmp);
+    free(mock.rx_accum.data);
+    free(mock.tx_queue.data);
+    free(mock.print_data.data);
+    puts("PASS canon-capt bidirectional handshake + Hi-SCoA decompression round-trip");
+}
+
 static int tcp_write_cb(void *ctx, const uint8_t *data, size_t len)
 {
     (void)ctx;
@@ -1761,6 +2134,7 @@ int main(void)
     test_escpr_driver();
     test_spl2_driver();
     test_zjstream_driver();
+    test_capt_driver();
     test_thermal_escpos_driver();
     test_thermal_tspl_driver();
     test_thermal_zpl_driver();

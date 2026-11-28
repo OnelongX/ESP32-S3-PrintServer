@@ -55,6 +55,10 @@ esp_err_t usb_printer_flush(void);
 // ESP_OK = found, ESP_ERR_TIMEOUT = not seen in time, ESP_ERR_NOT_SUPPORTED =
 // the printer has no bulk IN endpoint.
 esp_err_t usb_printer_wait_response(const char *needle, uint32_t timeout_ms);
+// Flushes buffered OUT data, then reads up to `cap` raw binary bytes from
+// the printer's bulk IN endpoint within `timeout_ms`.
+// Returns >0 bytes read, 0 on timeout, <0 on error/cancel/unsupported.
+int usb_printer_read(uint8_t *buf, size_t cap, uint32_t timeout_ms);
 void usb_printer_job_end(bool reset);
 
 // Abort a running job from any task: stops pending transfers and makes the

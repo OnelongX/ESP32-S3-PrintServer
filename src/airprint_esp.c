@@ -170,6 +170,11 @@ static int job_sync(void *ctx, const char *what)
     return print_job_sync(what);
 }
 
+static int job_read(void *ctx, uint8_t *buf, size_t cap, uint32_t timeout_ms)
+{
+    return s_job_is_net ? -1 : usb_printer_read(buf, cap, timeout_ms);
+}
+
 static void job_close(void *ctx, bool ok)
 {
     if (s_job_is_net) {
@@ -667,6 +672,7 @@ esp_err_t airprint_esp_start(const char *hostname, void (*on_job_state)(bool pri
         .job_open = job_open,
         .job_write = job_write,
         .job_sync = job_sync,
+        .job_read = job_read,
         .job_close = job_close,
         .job_cancel = job_cancel,
         .job_state = job_state,
@@ -696,6 +702,7 @@ esp_err_t airprint_esp_start(const char *hostname, void (*on_job_state)(bool pri
         s_cfg.job_open = dev_job_open;
         s_cfg.job_write = dev_job_write;
         s_cfg.job_sync = dev_job_sync;
+        s_cfg.job_read = NULL;
         s_cfg.job_close = dev_job_close;
         s_cfg.job_cancel = NULL;
         s_cfg.http_handler = dev_http;

@@ -32,6 +32,7 @@ static const char *TAG = "usb_printer";
 #define CTRL_XFER_SIZE (sizeof(usb_setup_packet_t) + 1024)
 #define RESP_BUF_SIZE 2048
 #define MSG_BUF_SIZE 4096       // reassembly of one XML reply (status is ~1 KB)
+#define BIN_RX_BUF_SIZE 1024    // binary back-channel ring buffer (Canon CAPT)
 #define IN_POLL_IDLE_MS 2000    // back-channel poll interval; every read returns
 #define IN_POLL_JOB_MS 250      // a fresh ~1 KB status, so don't read back-to-back
 
@@ -67,12 +68,16 @@ typedef struct {
     QueueHandle_t out_free;             // OUT transfers not in flight
     usb_transfer_t *fill;               // OUT transfer being filled by the job
     atomic_int out_inflight;            // OUT transfers submitted, not completed
-    volatile bool in_inflight;
+    atomic_bool in_inflight;
     bool in_stopped;                    // IN endpoint failed, stop polling
     TickType_t in_last;                 // when the last IN read completed
     atomic_bool ctrl_inflight;
     SemaphoreHandle_t ctrl_sem;
     SemaphoreHandle_t ctrl_mutex;
+    atomic_bool bin_rx_active;          // raw binary back-channel mode (Canon CAPT)
+    uint8_t bin_rx[BIN_RX_BUF_SIZE];    // circular buffer protected by s_p.lock
+    size_t bin_rx_head, bin_rx_len;
+    SemaphoreHandle_t bin_rx_sem;
 
     // scanner interface
     uint8_t scan_intf, scan_ep_out, scan_ep_in, scan_ep_intr;
@@ -121,16 +126,23 @@ static void out_cb(usb_transfer_t *xfer)
     xQueueSend(s_p.out_free, &xfer, 0);
 }
 
+static bool is_capt_printer(const usb_printer_info_t *info)
+{
+    return info->vid == CANON_VID &&
+           (info->pid == 0x2676 || info->pid == 0x266a || strstr(info->device_id, "CMD:CAPT") != NULL ||
+            strstr(info->device_id, "MDL:LBP2900") != NULL || strstr(info->device_id, "MDL:LBP3000") != NULL);
+}
+
 static void in_submit(void)
 {
-    if (s_p.gone || s_p.scan_active || s_p.scan_stuck ||
-        (s_p.info.vid != CANON_VID && s_p.protocol != 4) ||
-        !s_p.ep_in || s_p.in_inflight || s_p.in_stopped)
+    if (s_p.gone || s_p.scan_active || s_p.scan_stuck || atomic_load(&s_p.bin_rx_active) ||
+        is_capt_printer(&s_p.info) || (s_p.info.vid != CANON_VID && s_p.protocol != 4) ||
+        !s_p.ep_in || atomic_load(&s_p.in_inflight) || s_p.in_stopped)
         return;
     s_p.in->num_bytes = IN_XFER_SIZE;
-    s_p.in_inflight = true;
+    atomic_store(&s_p.in_inflight, true);
     if (usb_host_transfer_submit(s_p.in) != ESP_OK)
-        s_p.in_inflight = false;
+        atomic_store(&s_p.in_inflight, false);
 }
 
 // copies the text of <tag>...</tag> (first occurrence) into out
@@ -195,10 +207,57 @@ static void handle_reply(const char *msg)
     resp_append(line);
 }
 
+static void bin_rx_push(const uint8_t *src, size_t n)
+{
+    if (!n)
+        return;
+    xSemaphoreTake(s_p.lock, portMAX_DELAY);
+    if (n >= BIN_RX_BUF_SIZE) {
+        src += n - BIN_RX_BUF_SIZE;
+        n = BIN_RX_BUF_SIZE;
+        s_p.bin_rx_head = 0;
+        s_p.bin_rx_len = 0;
+    } else if (s_p.bin_rx_len + n > BIN_RX_BUF_SIZE) {
+        size_t drop = s_p.bin_rx_len + n - BIN_RX_BUF_SIZE;
+        s_p.bin_rx_head = (s_p.bin_rx_head + drop) % BIN_RX_BUF_SIZE;
+        s_p.bin_rx_len -= drop;
+    }
+    for (size_t i = 0; i < n; i++) {
+        size_t idx = (s_p.bin_rx_head + s_p.bin_rx_len) % BIN_RX_BUF_SIZE;
+        s_p.bin_rx[idx] = src[i];
+        s_p.bin_rx_len++;
+    }
+    xSemaphoreGive(s_p.lock);
+}
+
+static size_t bin_rx_pop(uint8_t *dst, size_t cap)
+{
+    xSemaphoreTake(s_p.lock, portMAX_DELAY);
+    size_t n = s_p.bin_rx_len < cap ? s_p.bin_rx_len : cap;
+    for (size_t i = 0; i < n; i++) {
+        dst[i] = s_p.bin_rx[s_p.bin_rx_head];
+        s_p.bin_rx_head = (s_p.bin_rx_head + 1) % BIN_RX_BUF_SIZE;
+        s_p.bin_rx_len--;
+    }
+    xSemaphoreGive(s_p.lock);
+    return n;
+}
+
 static void in_cb(usb_transfer_t *xfer)
 {
-    s_p.in_inflight = false;
+    atomic_store(&s_p.in_inflight, false);
     s_p.in_last = xTaskGetTickCount();
+    if (atomic_load(&s_p.bin_rx_active)) {
+        if (xfer->status == USB_TRANSFER_STATUS_COMPLETED && xfer->actual_num_bytes > 0) {
+            bin_rx_push(xfer->data_buffer, (size_t)xfer->actual_num_bytes);
+        } else if (xfer->status != USB_TRANSFER_STATUS_COMPLETED && xfer->status != USB_TRANSFER_STATUS_CANCELED &&
+                   xfer->status != USB_TRANSFER_STATUS_NO_DEVICE) {
+            ESP_LOGW(TAG, "bulk IN failed (status %d), binary back channel disabled", xfer->status);
+            s_p.in_stopped = true;
+        }
+        xSemaphoreGive(s_p.bin_rx_sem);
+        return;
+    }
     if (xfer->status == USB_TRANSFER_STATUS_COMPLETED && xfer->actual_num_bytes > 0) {
         size_t n = xfer->actual_num_bytes;
         if (s_p.protocol == 4) {
@@ -767,7 +826,8 @@ static void client_task(void *arg)
             s_p.pending_addr = 0;
             open_device(addr);
         }
-        if (s_p.connected && !s_p.gone && !s_p.in_inflight && !s_p.scan_active &&
+        if (s_p.connected && !s_p.gone && !atomic_load(&s_p.in_inflight) && !s_p.scan_active &&
+            !atomic_load(&s_p.bin_rx_active) && !is_capt_printer(&s_p.info) &&
             xTaskGetTickCount() - s_p.in_last >= pdMS_TO_TICKS(s_p.job_active ? IN_POLL_JOB_MS : IN_POLL_IDLE_MS))
             in_submit();
         if (s_p.gone && !teardown) {
@@ -785,7 +845,7 @@ static void client_task(void *arg)
         if (teardown && !s_p.job_active) {
             if (atomic_load(&s_p.out_inflight) > 0)
                 abort_endpoint(s_p.ep_out);
-            if (s_p.in_inflight)
+            if (atomic_load(&s_p.in_inflight))
                 abort_endpoint(s_p.ep_in);
             if (s_p.scan_intr_pending) {
                 if (xSemaphoreTake(s_p.scan_intr_sem, 0) == pdTRUE)
@@ -797,7 +857,8 @@ static void client_task(void *arg)
                 if (xSemaphoreTake(sem, 0) == pdTRUE)
                     scan_wait_complete(&s_p.scan_wait);
             }
-            if (!s_p.scan_wait.ep && !s_p.scan_intr_pending && atomic_load(&s_p.out_inflight) == 0 && !s_p.in_inflight &&
+            if (!s_p.scan_wait.ep && !s_p.scan_intr_pending && atomic_load(&s_p.out_inflight) == 0 &&
+                !atomic_load(&s_p.in_inflight) &&
                 !atomic_load(&s_p.ctrl_inflight) &&
                 xSemaphoreTake(s_p.ctrl_mutex, 0) == pdTRUE) {
                 release_device();
@@ -834,8 +895,9 @@ esp_err_t usb_printer_start(usb_printer_conn_cb_t cb)
     s_p.scan_out_sem = xSemaphoreCreateBinary();
     s_p.scan_in_sem = xSemaphoreCreateBinary();
     s_p.scan_intr_sem = xSemaphoreCreateBinary();
+    s_p.bin_rx_sem = xSemaphoreCreateBinary();
     if (!s_p.lock || !s_p.ctrl_mutex || !s_p.ctrl_sem || !s_p.out_free ||
-        !s_p.scan_out_sem || !s_p.scan_in_sem || !s_p.scan_intr_sem)
+        !s_p.scan_out_sem || !s_p.scan_in_sem || !s_p.scan_intr_sem || !s_p.bin_rx_sem)
         return ESP_ERR_NO_MEM;
 
     const usb_host_config_t host_cfg = {.skip_phy_setup = false, .intr_flags = ESP_INTR_FLAG_LEVEL1};
@@ -939,7 +1001,10 @@ static esp_err_t begin_print(bool raw, uint32_t stall_ms)
     xSemaphoreTake(s_p.lock, portMAX_DELAY);
     s_p.resp_len = 0;
     s_p.resp[0] = 0;
+    s_p.bin_rx_head = 0;
+    s_p.bin_rx_len = 0;
     xSemaphoreGive(s_p.lock);
+    atomic_store(&s_p.bin_rx_active, false);
     atomic_store(&s_p.ipp_resp_logged, false);
     return ESP_OK;
 }
@@ -1072,6 +1137,85 @@ esp_err_t usb_printer_wait_response(const char *needle, uint32_t timeout_ms)
     return ESP_ERR_TIMEOUT;
 }
 
+int usb_printer_read(uint8_t *buf, size_t cap, uint32_t timeout_ms)
+{
+    if (!buf || !cap)
+        return 0;
+    if (!s_p.ep_in || s_p.in_stopped || s_p.protocol == 4 || !s_p.in)
+        return -1;
+    if (job_check() != ESP_OK)
+        return -1;
+    if (usb_printer_flush() != ESP_OK)
+        return -1;
+
+    size_t queued = bin_rx_pop(buf, cap);
+    if (queued > 0)
+        return (int)queued;
+
+    atomic_store(&s_p.bin_rx_active, true);
+    for (int i = 0; i < 5 && atomic_load(&s_p.in_inflight); i++)
+        vTaskDelay(pdMS_TO_TICKS(10));
+    if (atomic_load(&s_p.in_inflight) && !s_p.gone) {
+        abort_endpoint(s_p.ep_in);
+        for (int i = 0; i < 5 && atomic_load(&s_p.in_inflight); i++)
+            vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (atomic_load(&s_p.in_inflight))
+        return -1;
+
+    queued = bin_rx_pop(buf, cap);
+    if (queued > 0)
+        return (int)queued;
+
+    TickType_t start = xTaskGetTickCount();
+    TickType_t budget = pdMS_TO_TICKS(timeout_ms);
+    for (;;) {
+        if (job_check() != ESP_OK || s_p.in_stopped)
+            return -1;
+        xSemaphoreTake(s_p.bin_rx_sem, 0);
+        s_p.in->num_bytes = IN_XFER_SIZE;
+        atomic_store(&s_p.in_inflight, true);
+        if (usb_host_transfer_submit(s_p.in) != ESP_OK) {
+            atomic_store(&s_p.in_inflight, false);
+            return -1;
+        }
+        bool got_cb = false;
+        while (xTaskGetTickCount() - start < budget) {
+            if (xSemaphoreTake(s_p.bin_rx_sem, pdMS_TO_TICKS(50)) == pdTRUE) {
+                got_cb = true;
+                break;
+            }
+            if (job_check() != ESP_OK || s_p.in_stopped) {
+                if (atomic_load(&s_p.in_inflight) && !s_p.gone) {
+                    abort_endpoint(s_p.ep_in);
+                    for (int i = 0; i < 5 && atomic_load(&s_p.in_inflight); i++)
+                        vTaskDelay(pdMS_TO_TICKS(10));
+                }
+                return -1;
+            }
+        }
+        if (!got_cb) {
+            if (atomic_load(&s_p.in_inflight) && !s_p.gone) {
+                abort_endpoint(s_p.ep_in);
+                for (int i = 0; i < 5 && atomic_load(&s_p.in_inflight); i++)
+                    vTaskDelay(pdMS_TO_TICKS(10));
+            }
+            queued = bin_rx_pop(buf, cap);
+            if (queued > 0)
+                return (int)queued;
+            return (job_check() != ESP_OK || s_p.in_stopped) ? -1 : 0;
+        }
+        queued = bin_rx_pop(buf, cap);
+        if (queued > 0)
+            return (int)queued;
+        if (job_check() != ESP_OK || s_p.in_stopped)
+            return -1;
+        if (xTaskGetTickCount() - start >= budget)
+            return 0;
+        vTaskDelay(pdMS_TO_TICKS(10)); // ZLP from printer: wait briefly before re-polling
+    }
+}
+
 void usb_printer_job_end(bool reset)
 {
     // the job's last bytes (end of page, end of job) are still in the
@@ -1083,6 +1227,14 @@ void usb_printer_job_end(bool reset)
         usb_transfer_t *x = s_p.fill;
         s_p.fill = NULL;
         xQueueSend(s_p.out_free, &x, 0);
+    }
+    if (atomic_load(&s_p.bin_rx_active)) {
+        if (atomic_load(&s_p.in_inflight) && !s_p.gone) {
+            abort_endpoint(s_p.ep_in);
+            for (int i = 0; i < 5 && atomic_load(&s_p.in_inflight); i++)
+                vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        atomic_store(&s_p.bin_rx_active, false);
     }
     // transfers still in flight after a cancel are reaped by abort_endpoint
     if (s_p.cancel && atomic_load(&s_p.out_inflight) > 0 && !s_p.gone)
@@ -1156,11 +1308,11 @@ esp_err_t usb_scanner_begin(void)
     s_p.scan_last_ep = 0;
     s_p.scan_active = true;  // stop new printer status polling while allocating scanner URBs
     // Wait for or abort any background printer IN poll so the shared ASIC is quiescent before scan StartJob.
-    for (int i = 0; i < 5 && s_p.in_inflight; i++)
+    for (int i = 0; i < 5 && atomic_load(&s_p.in_inflight); i++)
         vTaskDelay(pdMS_TO_TICKS(10));
-    if (s_p.in_inflight && !s_p.gone) {
+    if (atomic_load(&s_p.in_inflight) && !s_p.gone) {
         abort_endpoint(s_p.ep_in);
-        for (int i = 0; i < 5 && s_p.in_inflight; i++)
+        for (int i = 0; i < 5 && atomic_load(&s_p.in_inflight); i++)
             vTaskDelay(pdMS_TO_TICKS(10));
     }
     esp_err_t err = usb_host_transfer_alloc(SCAN_OUT_SIZE, 0, &s_p.scan_out);

@@ -1053,7 +1053,7 @@ static void handle_get_target(airprint_http_t *h)
 {
     static const char *const featured[] = {
         "generic-pcl5e", "generic-pclxl", "generic-pclxl-color", "generic-ps", "generic-pclm",
-        "generic-ipp-pwg", "generic-brlaser", "epson-escpr", "generic-spl2", "hp-zjstream",
+        "generic-ipp-pwg", "generic-brlaser", "epson-escpr", "generic-spl2", "hp-zjstream", "canon-capt",
         "thermal-tspl", "thermal-zpl", "thermal-escpos-80", "thermal-escpos-58",
         "brother-mfc7360", "brother-mfc7470d", "canon-mg2500",
     };

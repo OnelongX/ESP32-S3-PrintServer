@@ -28,6 +28,10 @@ typedef struct {
     // Canon's "StartJob"); < 0 = the printer is gone. Drivers carry on
     // without a reply. NULL means only flush, with no back-channel handshake.
     int (*sync)(void *ctx, const char *what);
+    // optional: flush OUT, then read up to `cap` raw back-channel bytes within
+    // `timeout_ms`. Returns >0 bytes read, 0 on timeout, <0 on error/unsupported.
+    // NULL when unidirectional or dry-run.
+    int (*read)(void *ctx, uint8_t *buf, size_t cap, uint32_t timeout_ms);
     // optional: called every 64 lines of a test page (yield, log progress)
     void (*progress)(void *ctx, int line, int lines);
     void *ctx;

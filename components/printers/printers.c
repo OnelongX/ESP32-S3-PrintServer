@@ -15,16 +15,16 @@ extern const printer_driver_t canon_mg2500_driver, canon_mg2400_driver, canon_p2
     canon_mx350_driver, canon_mx360_driver, canon_mx410_driver, canon_mx420_driver;
 
 extern const printer_driver_t brother_7360_driver, generic_brlaser_driver, brother_7470d_driver,
-    generic_pcl5e_driver, generic_pclxl_driver, generic_pclxl_color_driver, generic_ps_driver, generic_pclm_driver,
-    generic_ipp_pwg_driver, epson_escpr_driver, generic_spl2_driver, hp_zjstream_driver, thermal_escpos_80_driver,
-    thermal_escpos_58_driver, thermal_tspl_driver, thermal_zpl_driver;
+    canon_capt_driver, generic_pcl5e_driver, generic_pclxl_driver, generic_pclxl_color_driver, generic_ps_driver,
+    generic_pclm_driver, generic_ipp_pwg_driver, epson_escpr_driver, generic_spl2_driver, hp_zjstream_driver,
+    thermal_escpos_80_driver, thermal_escpos_58_driver, thermal_tspl_driver, thermal_zpl_driver;
 
 const printer_driver_t *const printer_drivers[] = {
     &canon_mg2500_driver, &canon_mg2400_driver, &canon_p200_driver, &canon_mg2900_driver, &canon_mg3000_driver,
     &canon_e470_driver, &canon_e460_driver, &canon_ip2800_driver, &canon_e3100_driver, &canon_ts3100_driver,
     &canon_mp230_driver, &canon_ip2700_driver, &canon_mp250_driver, &canon_mp270_driver, &canon_mp280_driver,
     &canon_mp490_driver, &canon_mp493_driver, &canon_mp495_driver, &canon_mx340_driver, &canon_mx350_driver,
-    &canon_mx360_driver, &canon_mx410_driver, &canon_mx420_driver,
+    &canon_mx360_driver, &canon_mx410_driver, &canon_mx420_driver, &canon_capt_driver,
     &brother_7360_driver, &generic_brlaser_driver, &brother_7470d_driver,
     &generic_pcl5e_driver, &generic_pclxl_driver, &generic_pclxl_color_driver, &generic_ps_driver,
     &generic_pclm_driver, &generic_ipp_pwg_driver, &epson_escpr_driver, &generic_spl2_driver,
@@ -158,6 +158,11 @@ static bool is_acl_tok(const char *t, size_t len)
     return tok_eq(t, len, "ACL");
 }
 
+static bool is_capt_tok(const char *t, size_t len)
+{
+    return tok_eq(t, len, "CAPT") || tok_pfx(t, len, "CAPT");
+}
+
 static bool cmd_has_token(const char *cmd, bool (*pred)(const char *t, size_t len))
 {
     for (const char *p = cmd; p && *p;) {
@@ -183,9 +188,13 @@ static const printer_driver_t *match_by_cmd(uint16_t vid, const char *mfg, const
                        (!vid && mfg[0] && !strncasecmp(mfg, "Samsung", 7));
     bool hp_mfg = (vid == 0x03f0 && (!mfg[0] || !strncasecmp(mfg, "Hewlett-Packard", 15) || !strncasecmp(mfg, "HP", 2))) ||
                   (!vid && mfg[0] && (!strncasecmp(mfg, "Hewlett-Packard", 15) || !strncasecmp(mfg, "HP", 2)));
+    bool canon_mfg = (vid == 0x04a9 && (!mfg[0] || !strncasecmp(mfg, "Canon", 5))) ||
+                     (!vid && mfg[0] && !strncasecmp(mfg, "Canon", 5));
     if (((vid == brother->usb_vid && (!mfg[0] || brother_mfg)) || (!vid && brother_mfg)) &&
         cmd_has_token(cmd, is_hbp_tok))
         return &generic_brlaser_driver;
+    if (canon_mfg && cmd_has_token(cmd, is_capt_tok))
+        return &canon_capt_driver;
     if (cmd_has_token(cmd, is_tspl_tok))
         return &thermal_tspl_driver;
     if (cmd_has_token(cmd, is_zpl_tok))
@@ -217,6 +226,8 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
     const printer_driver_t *canon = &canon_mg2500_driver;
     if (vid == brother->usb_vid && pid == 0x0270)  // MFC-7360N uses the same print profile
         return brother;
+    if (vid == 0x04a9 && (pid == 0x2676 || pid == 0x266a))
+        return &canon_capt_driver;
     if (vid == 0x03f0 && (pid == 0x2b17 || pid == 0x4117 || pid == 0x0517 || pid == 0x1317))
         return &hp_zjstream_driver;
     for (int i = 0; printer_drivers[i]; i++)
@@ -239,6 +250,9 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
         const char *name = mdl[0] ? mdl : vid == canon->usb_vid && usb_product ? usb_product : "";
         if (canon_mg2580s_model(name))
             return canon;
+        const char *lbp = without_prefix(name, "Canon ");
+        if (same_model(lbp, "LBP2900") || same_model(lbp, "LBP2900+") || same_model(lbp, "LBP3000"))
+            return &canon_capt_driver;
     }
     for (int i = 0; printer_drivers[i] && mdl[0]; i++) {
         const printer_driver_t *d = printer_drivers[i];

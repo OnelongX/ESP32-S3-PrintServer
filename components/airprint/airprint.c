@@ -978,6 +978,11 @@ static int pipe_sync(void *ctx, const char *what)
     return s_cfg->job_sync ? s_cfg->job_sync(s_cfg->ctx, what) : 0;
 }
 
+static int pipe_read(void *ctx, uint8_t *buf, size_t cap, uint32_t timeout_ms)
+{
+    return s_cfg->job_read ? s_cfg->job_read(s_cfg->ctx, buf, cap, timeout_ms) : -1;
+}
+
 static int pipe_page_begin(void *user, const raster_page_t *pg)
 {
     pipe_t *p = user;
@@ -995,7 +1000,12 @@ static int pipe_page_begin(void *user, const raster_page_t *pg)
     }
     if (!p->drv_job) {
         int paper = printer_driver_paper_for(d, pg->height, pg->dpi);
-        p->io = (printer_io_t){.write = pipe_write, .sync = pipe_sync, .ctx = p};
+        p->io = (printer_io_t){
+            .write = pipe_write,
+            .sync = pipe_sync,
+            .read = s_cfg->job_read ? pipe_read : NULL,
+            .ctx = p,
+        };
         p->dpi = pg->dpi;
         LOGI("job %d: %s %d dpi, %s", p->job->id, d->papers[paper].name, pg->dpi, pg->bytes_pp == 3 ? "color" : "gray");
         p->drv_job = d->job_begin(d, &p->io, pg->dpi, paper);

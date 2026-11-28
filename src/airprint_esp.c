@@ -28,6 +28,8 @@
 #include "printer_target.h"
 #include "printer_target_store.h"
 #include "scan_service.h"
+#include "scan_target.h"
+#include "scan_target_store.h"
 #include "shared_buf.h"
 #include "status_led.h"
 #include "usb_printer.h"
@@ -53,10 +55,11 @@ static void (*s_on_job_state)(bool);
 static esp_timer_handle_t s_cancel_timer;
 static volatile bool s_job_running;
 static volatile bool s_job_is_net;
+static atomic_bool s_scan_is_net;
 
 // The shared buffer takes all the PSRAM but this much, left for everything
 // else (encoder strips, raster buffers, ...)
-#define PSRAM_RESERVE (512 * 1024)
+#define PSRAM_RESERVE (768 * 1024)
 #define SHARED_BUF_MIN (1024 * 1024)
 
 // MODE=dev: no printer; jobs are converted, checksummed and kept in the
@@ -311,10 +314,10 @@ static bool web_http(airprint_http_t *h, const char *method, const char *path)
                               "Unauthorized", 12);
         return true;
     }
-    return printer_target_http(h, method, path) || printer_fw_http(h, method, path) ||
-           usb_diag_http(h, method, path) || web_ota_http(h, method, path) ||
-           scan_service_http(h, method, path) || events_http(h, method, path) ||
-           webui_http(h, method, path);
+    return printer_target_http(h, method, path) || scan_target_http(h, method, path) ||
+           printer_fw_http(h, method, path) || usb_diag_http(h, method, path) ||
+           web_ota_http(h, method, path) || scan_service_http(h, method, path) ||
+           events_http(h, method, path) || webui_http(h, method, path);
 }
 
 static bool dev_http(void *ctx, airprint_http_t *h, const char *method, const char *path)
@@ -356,20 +359,31 @@ static void dev_scan_close(void *ctx)
 
 static bool scan_available(void *ctx)
 {
-    if (printer_target_is_net())
-        return false;
+    if (scan_target_is_net())
+        return net_scan_configured();
     const printer_driver_t *drv = print_job_usb_driver();
     return drv && drv->scanner && usb_scanner_present();
 }
 
 static void scan_usb_diag(unsigned *ep, bool *reconnect)
 {
+    if (scan_target_is_net()) {
+        *ep = 0;
+        *reconnect = false;
+        return;
+    }
     *ep = usb_scanner_last_endpoint();
     *reconnect = usb_scanner_needs_reconnect();
 }
 
 static int scan_open(void *ctx)
 {
+    if (scan_target_is_net()) {
+        if (web_ota_busy() || !net_scan_configured())
+            return -1;
+        atomic_store(&s_scan_is_net, true);
+        return 0;
+    }
     if (!scan_available(ctx))
         return -1;
     esp_err_t err = usb_scanner_begin();
@@ -377,16 +391,19 @@ static int scan_open(void *ctx)
         ESP_LOGW(TAG, "scanner not available: %s", esp_err_to_name(err));
         return -1;
     }
-    // Re-check with the USB slot held, in case the device changed at open.
-    if (!scan_available(ctx)) {
+    // Re-check with the USB slot held, in case the device or mode changed at open.
+    if (scan_target_is_net() || !scan_available(ctx)) {
         usb_scanner_end();
         return -1;
     }
+    atomic_store(&s_scan_is_net, false);
     return 0;
 }
 
 static void scan_close(void *ctx)
 {
+    if (atomic_exchange(&s_scan_is_net, false))
+        return;
     usb_scanner_end();
 }
 
@@ -422,9 +439,24 @@ static int scan_brother_session(void *ctx, uint8_t request, uint8_t reply[5])
 
 static bool scan_escl_available(void *ctx)
 {
-    // The Brother USB path is provided in the web UI; do not advertise the
-    // Canon eSCL capabilities for it until those profiles are qualified.
-    return !usb_scanner_is_brother();
+    // The Brother USB path and external network eSCL scanners must not be
+    // advertised as a Canon eSCL AirScan bridge.
+    return !scan_target_is_net() && !usb_scanner_is_brother();
+}
+
+static bool scan_is_jpeg_source(void *ctx)
+{
+    (void)ctx;
+    return atomic_load(&s_scan_is_net);
+}
+
+static int scan_acquire_jpeg(void *ctx, const pixma_params_t *params, bool gray,
+                             int (*emit)(void *u, const uint8_t *data, size_t len), void *emit_u,
+                             void (*phase)(void *u, const char *name), void *phase_u,
+                             volatile bool *cancel)
+{
+    (void)ctx;
+    return net_scan_acquire_jpeg(params, gray, emit, emit_u, phase, phase_u, cancel);
 }
 
 static int scan_acquire_rgb(const pixma_io_t *io, const pixma_params_t *params, pixma_line_fn line,
@@ -470,52 +502,60 @@ static void alloc_shared_buf(void)
 // The printer and scanner services of the current driver
 static esp_err_t announce(const char *hostname)
 {
-    esp_err_t err;
+    esp_err_t err = ESP_OK;
     const printer_driver_t *drv = s_cfg.driver;
-    bool scan = !printer_target_is_net() && drv->scanner &&
-                (strcmp(MODE, "dev") == 0 || (usb_scanner_present() && scan_escl_available(NULL)));
-    char adminurl[96], product[64], urf[64];
+    bool has_printer = (strcmp(MODE, "dev") == 0) || (print_job_active_driver() != NULL);
+    bool scan = scan_available(NULL) && (strcmp(MODE, "dev") == 0 || scan_escl_available(NULL));
+    char adminurl[96];
     snprintf(adminurl, sizeof(adminurl), "http://%s.local/", hostname);
-    snprintf(product, sizeof(product), "(%s)", drv->usb_mdl);
-    printer_driver_urf(drv, urf, sizeof(urf));
-    // Bonjour Printing / AirPrint TXT record
-    mdns_txt_item_t txt[] = {
-        {"txtvers", "1"},
-        {"qtotal", "1"},
-        {"rp", "ipp/print"},
-        {"ty", s_cfg.make_model},
-        {"product", product},
-        {"note", ""},
-        {"adminurl", adminurl},
-        {"priority", "50"},
-        {"pdl", AIRPRINT_PDL},
-        {"URF", urf},
-        {"UUID", s_uuid},
-        {"Color", drv->color ? "T" : "F"},
-        {"Duplex", "F"},
-        {"Copies", "F"},
-        {"kind", "document"},
-        {"PaperMax", "<legal-A4"},     // up to A4
-        {"usb_MFG", drv->usb_mfg},
-        {"usb_MDL", drv->usb_mdl},
-        {"air", "none"},
-        {"Transparent", "T"},
-        {"Binary", "T"},
-        {"TBCP", "F"},
-        {"Scan", scan ? "T" : "F"},    // the eSCL scanner below, same UUID
-        {"Fax", "F"},
-    };
-    err = mdns_service_add(PRINTER_NAME, "_ipp", "_tcp", IPP_PORT, txt, sizeof(txt) / sizeof(txt[0]));
-    if (err != ESP_OK)
-        return err;
-    // "_universal" is what iOS looks for; "_print" is IPP Everywhere
-    mdns_service_subtype_add_for_host(PRINTER_NAME, "_ipp", "_tcp", NULL, "_universal");
-    mdns_service_subtype_add_for_host(PRINTER_NAME, "_ipp", "_tcp", NULL, "_print");
+    if (has_printer && drv) {
+        char product[64], urf[64];
+        snprintf(product, sizeof(product), "(%s)", drv->usb_mdl);
+        printer_driver_urf(drv, urf, sizeof(urf));
+        // Bonjour Printing / AirPrint TXT record
+        mdns_txt_item_t txt[] = {
+            {"txtvers", "1"},
+            {"qtotal", "1"},
+            {"rp", "ipp/print"},
+            {"ty", s_cfg.make_model},
+            {"product", product},
+            {"note", ""},
+            {"adminurl", adminurl},
+            {"priority", "50"},
+            {"pdl", AIRPRINT_PDL},
+            {"URF", urf},
+            {"UUID", s_uuid},
+            {"Color", drv->color ? "T" : "F"},
+            {"Duplex", "F"},
+            {"Copies", "F"},
+            {"kind", "document"},
+            {"PaperMax", "<legal-A4"},     // up to A4
+            {"usb_MFG", drv->usb_mfg},
+            {"usb_MDL", drv->usb_mdl},
+            {"air", "none"},
+            {"Transparent", "T"},
+            {"Binary", "T"},
+            {"TBCP", "F"},
+            {"Scan", scan ? "T" : "F"},    // the eSCL scanner below, same UUID
+            {"Fax", "F"},
+        };
+        err = mdns_service_add(PRINTER_NAME, "_ipp", "_tcp", IPP_PORT, txt, sizeof(txt) / sizeof(txt[0]));
+        if (err != ESP_OK)
+            return err;
+        // "_universal" is what iOS looks for; "_print" is IPP Everywhere
+        mdns_service_subtype_add_for_host(PRINTER_NAME, "_ipp", "_tcp", NULL, "_universal");
+        mdns_service_subtype_add_for_host(PRINTER_NAME, "_ipp", "_tcp", NULL, "_print");
+    }
 
     if (!scan) {
-        ESP_LOGI(TAG, "announced \"%s\" as %s.local:%d", PRINTER_NAME, hostname, IPP_PORT);
+        if (has_printer)
+            ESP_LOGI(TAG, "announced \"%s\" as %s.local:%d", PRINTER_NAME, hostname, IPP_PORT);
         return ESP_OK;
     }
+    const printer_driver_t *usb_drv = print_job_usb_driver();
+    const char *scan_model = (strcmp(MODE, "dev") != 0 && usb_drv && usb_drv->scanner)
+                                 ? usb_drv->make_model
+                                 : s_cfg.make_model;
     // eSCL scanner (AirScan): macOS Image Capture / Preview, sane-airscan, Windows
     char icon[96];
     snprintf(icon, sizeof(icon), "http://%s.local/icon.png", hostname);
@@ -523,7 +563,7 @@ static esp_err_t announce(const char *hostname)
         {"txtvers", "1"},
         {"vers", "2.0"},
         {"rs", "eSCL"},
-        {"ty", s_cfg.make_model},
+        {"ty", scan_model},
         {"note", ""},
         {"pdl", "image/jpeg"},
         {"cs", "color,grayscale"},
@@ -577,7 +617,7 @@ void airprint_esp_driver_changed(void)
     }
     if (strcmp(MODE, "dev") != 0) {
         mdns_service_remove_all();
-        if (print_job_active_driver())
+        if (print_job_active_driver() || scan_available(NULL))
             announce(s_hostname);
     }
     xSemaphoreGive(s_identity_lock);
@@ -586,8 +626,14 @@ void airprint_esp_driver_changed(void)
 static bool target_is_busy(void *ctx)
 {
     (void)ctx;
-    return s_job_running || usb_printer_job_active() || net_printer_job_active() || scan_service_active() ||
-           web_ota_busy();
+    return s_job_running || (usb_printer_job_active() && !usb_scanner_active()) ||
+           net_printer_job_active() || web_ota_busy();
+}
+
+static bool scan_target_is_busy(void *ctx)
+{
+    (void)ctx;
+    return scan_service_active() || web_ota_busy();
 }
 
 static int target_save(void *ctx, const printer_target_config_t *cfg)
@@ -660,6 +706,18 @@ esp_err_t airprint_esp_start(const char *hostname, void (*on_job_state)(bool pri
     };
     printer_target_init(&tcfg, &thooks);
 
+    scan_target_config_t stcfg;
+    scan_target_store_load(&stcfg);
+    static const scan_target_hooks_t shooks = {
+        .is_busy = scan_target_is_busy,
+        .save = scan_target_store_save,
+        .on_change = target_on_change,
+        .is_self_addr = target_is_self_addr,
+        .authorize = target_authorize,
+        .allow_loopback = false,
+    };
+    scan_target_init(&stcfg, &shooks);
+
     const printer_driver_t *drv = print_job_driver();
     ESP_LOGI(TAG, "printer driver: %s (%s)", drv->id, drv->make_model);
     snprintf(s_hostname, sizeof(s_hostname), "%s", hostname);
@@ -686,9 +744,11 @@ esp_err_t airprint_esp_start(const char *hostname, void (*on_job_state)(bool pri
         .failed = usb_diag_scan_failed,
         .close = scan_close,
         .acquire_rgb = scan_acquire_rgb,
+        .is_jpeg_source = scan_is_jpeg_source,
+        .acquire_jpeg = scan_acquire_jpeg,
         .escl_available = scan_escl_available,
         .io = {.write = scan_write, .read = scan_read, .sleep_ms = scan_sleep},
-        .state = job_state,
+        .state = NULL,
         .uuid = s_uuid,
     };
     xSemaphoreTake(s_identity_lock, portMAX_DELAY);
@@ -721,6 +781,7 @@ esp_err_t airprint_esp_start(const char *hostname, void (*on_job_state)(bool pri
     events_add_source("printer", airprint_status_json, NULL);
     events_add_source("scan", scan_service_status_json, NULL);
     events_add_source("target", printer_target_status_json, NULL);
+    events_add_source("scan_target", scan_target_status_json, NULL);
     if (airprint_start(&s_cfg) != 0 || events_start() != 0)
         return ESP_FAIL;
     esp_err_t err = start_mdns(hostname);
@@ -732,7 +793,7 @@ esp_err_t airprint_esp_start(const char *hostname, void (*on_job_state)(bool pri
     if (s_cfg.driver != print_job_driver())
         set_identity(print_job_driver());
     s_identity_ready = true;
-    if (strcmp(MODE, "dev") == 0 || print_job_active_driver())
+    if (strcmp(MODE, "dev") == 0 || print_job_active_driver() || scan_available(NULL))
         err = announce(hostname);
     xSemaphoreGive(s_identity_lock);
     return err;

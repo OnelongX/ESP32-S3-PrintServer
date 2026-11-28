@@ -68,6 +68,16 @@ export interface PrinterTargetState {
   error: string;
 }
 
+export interface ScanTargetState {
+  mode: 'usb' | 'net';
+  host: string;
+  port: number;
+  root: string;
+  probe: 'idle' | 'ok' | 'failed';
+  model: string;
+  error: string;
+}
+
 export const device = $state({
   online: false, // a snapshot is available via SSE or the HTTP fallback
   polling: false,
@@ -76,9 +86,15 @@ export const device = $state({
   printer: null as PrinterState | null,
   scan: null as ScanState | null,
   target: null as PrinterTargetState | null,
+  scan_target: null as ScanTargetState | null,
 });
 
-type Listener = (prev: { printer: PrinterState | null; scan: ScanState | null; target: PrinterTargetState | null }) => void;
+type Listener = (prev: {
+  printer: PrinterState | null;
+  scan: ScanState | null;
+  target: PrinterTargetState | null;
+  scan_target: ScanTargetState | null;
+}) => void;
 const listeners: Listener[] = [];
 
 // called after every snapshot with the previous one
@@ -90,11 +106,17 @@ export function onState(fn: Listener): () => void {
   };
 }
 
-function apply(js: { printer?: PrinterState; scan?: ScanState; target?: PrinterTargetState }) {
-  const prev = { printer: device.printer, scan: device.scan, target: device.target };
+function apply(js: {
+  printer?: PrinterState;
+  scan?: ScanState;
+  target?: PrinterTargetState;
+  scan_target?: ScanTargetState;
+}) {
+  const prev = { printer: device.printer, scan: device.scan, target: device.target, scan_target: device.scan_target };
   device.printer = js.printer ?? null;
   device.scan = js.scan ?? null;
   device.target = js.target ?? prev.target;
+  device.scan_target = js.scan_target ?? prev.scan_target;
   device.loaded = true;
   for (const fn of [...listeners]) fn(prev);
 }

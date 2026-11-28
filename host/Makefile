@@ -9,7 +9,7 @@ PRINTERS = ../components/printers/printers.c ../components/printers/canon_pixma.
 JPEG_ENC = ../components/scanner/jpeg_enc.c
 WEBUI = ../components/webui/webui.c ../components/webui/web_assets.c
 SCAN_CORE = ../components/scanner/pixma_scan.c $(JPEG_ENC) ../components/scanner/fake_scanner.c
-SCANNER = $(SCAN_CORE) ../components/scanner/shared_buf.c ../components/scanner/scan_service.c
+SCANNER = $(SCAN_CORE) ../components/scanner/shared_buf.c ../components/scanner/scan_service.c ../components/scanner/scan_target.c
 OLED = ../components/oled/oled_ui.c
 INC = -I../components/canon_bjl/include -I../components/airprint/include -I../components/airprint \
       -I../components/scanner/include -I../components/scanner -I../components/webui/include \
@@ -42,9 +42,9 @@ oled_host: oled_host.c $(OLED) ../components/oled/include/*.h ../components/airp
 raw9100_host: raw9100_host.c ../src/raw9100_session.c ../src/raw9100_session.h
 	$(CC) $(CFLAGS) -I../src raw9100_host.c ../src/raw9100_session.c -o $@
 
-net_printer_host: net_printer_host.c $(AIRPRINT) $(PRINTERS) $(JPEG_ENC) $(BJL) ../components/airprint/include/*.h \
-                  ../components/airprint/*.h ../components/canon_bjl/include/*.h
-	$(CC) $(CFLAGS) $(INC) net_printer_host.c $(AIRPRINT) $(PRINTERS) $(JPEG_ENC) $(BJL) -lm -lpthread -o $@
+net_printer_host: net_printer_host.c $(AIRPRINT) $(PRINTERS) $(JPEG_ENC) $(BJL) ../components/scanner/scan_target.c ../components/airprint/include/*.h \
+                  ../components/airprint/*.h ../components/canon_bjl/include/*.h ../components/scanner/include/*.h
+	$(CC) $(CFLAGS) $(INC) net_printer_host.c $(AIRPRINT) $(PRINTERS) $(JPEG_ENC) $(BJL) ../components/scanner/scan_target.c -lm -lpthread -o $@
 
 brother_host: brother_host.c $(PRINTERS) $(JPEG_ENC) $(BJL) ../components/airprint/printer_driver.c
 	$(CC) $(CFLAGS) $(INC) $^ -lm -o $@

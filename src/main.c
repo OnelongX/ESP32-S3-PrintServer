@@ -51,9 +51,14 @@ static atomic_bool s_airprint_busy;  // IPP/scan job callback
 static atomic_bool s_services_up;
 static atomic_bool s_confirming;
 
+static bool print_jobs_active(void)
+{
+    return s_busy || s_airprint_busy || (usb_printer_job_active() && !usb_scanner_active()) || net_printer_job_active();
+}
+
 static bool jobs_active(void)
 {
-    return s_busy || s_airprint_busy || scan_service_active() || usb_printer_job_active() || net_printer_job_active();
+    return print_jobs_active() || scan_service_active();
 }
 
 static bool device_maintenance_begin(void)
@@ -89,7 +94,7 @@ static void led_state_task(void *arg)
             .updating = web_ota_busy() || s_confirming,
             .armed = web_ota_armed(),
             .scanning = usb_scanner_active() || scan_service_active(),
-            .printing = jobs_active(),
+            .printing = print_jobs_active(),
             .error = status_led_recent_error() || scan_failed || (web && airprint_recent_failure(3)),
             .setup = wifi_setup_active(),
             .online = services_healthy(),
@@ -139,7 +144,7 @@ static void print_task(void *arg)
 static void on_press(void)
 {
     if (web_ota_busy()) return;
-    if (jobs_active()) {
+    if (scan_service_active()) {
         ESP_LOGI(TAG, "busy; hold BOOT for 2 s to cancel");
         return;
     }

@@ -1,4 +1,4 @@
-idf_component_register(SRCS "pixma_scan.c" "brother_scan.c" "jpeg_enc.c" "fake_scanner.c" "fake_brother_scanner.c" "shared_buf.c" "scan_service.c"
+idf_component_register(SRCS "pixma_scan.c" "brother_scan.c" "jpeg_enc.c" "fake_scanner.c" "fake_brother_scanner.c" "shared_buf.c" "scan_service.c" "scan_target.c"
                        INCLUDE_DIRS "include"
                        PRIV_INCLUDE_DIRS "."
-                       REQUIRES airprint pthread log heap)
+                       REQUIRES airprint pthread log heap lwip)

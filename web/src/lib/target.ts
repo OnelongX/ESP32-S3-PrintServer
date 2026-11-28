@@ -1,4 +1,4 @@
-import type { PrinterTargetState } from './device.svelte';
+import type { PrinterTargetState, ScanTargetState } from './device.svelte';
 
 export interface TargetDriver {
   id: string;
@@ -17,6 +17,15 @@ export interface TargetProbeResult {
   error: string;
   detected_model?: string;
   detected_driver?: string;
+}
+
+export interface ScanTargetProbeResult {
+  ok: boolean;
+  host: string;
+  port: number;
+  root: string;
+  model?: string;
+  error: string;
 }
 
 export const DEFAULT_TARGET_DRIVERS: TargetDriver[] = [
@@ -91,6 +100,17 @@ export function validateNetTarget(rawHost: string, port: number): string | null 
     }
   }
   if (!Number.isInteger(port) || port < 1 || port > 65535) return '端口必须在 1 到 65535 之间';
+  return null;
+}
+
+export function validateNetScanTarget(rawHost: string, port: number, rawRoot = '/eSCL'): string | null {
+  const hostErr = validateNetTarget(rawHost, port);
+  if (hostErr) return hostErr;
+  let root = (rawRoot || '/eSCL').trim();
+  while (root.length > 1 && root.endsWith('/')) root = root.slice(0, -1);
+  if (!root.startsWith('/') || root.length > 31 || root.includes('..') || root.includes('//') || !/^\/[A-Za-z0-9/_-]*$/.test(root)) {
+    return 'eSCL 路径格式无效（例如 /eSCL）';
+  }
   return null;
 }
 
@@ -194,4 +214,38 @@ export async function deletePrinterFw(): Promise<PrinterFwStatus> {
   const js = await r.json().catch(() => null);
   if (!r.ok || !js) throw new Error(js?.error || `清除固件失败（HTTP ${r.status}）`);
   return js as PrinterFwStatus;
+}
+
+export async function fetchScanTargetConfig(): Promise<ScanTargetState> {
+  const r = await fetch('/api/scan-target', { cache: 'no-store' });
+  const js = await r.json().catch(() => null);
+  if (!r.ok || !js) throw new Error(js?.error || `读取扫描连接配置失败（HTTP ${r.status}）`);
+  return js as ScanTargetState;
+}
+
+export async function saveScanTargetConfig(payload: {
+  mode: 'usb' | 'net';
+  host: string;
+  port: number;
+  root: string;
+}): Promise<ScanTargetState> {
+  const r = await fetchAuth('/api/scan-target', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const js = await r.json().catch(() => null);
+  if (!r.ok || !js) throw new Error(js?.error || `保存扫描配置失败（HTTP ${r.status}）`);
+  return js as ScanTargetState;
+}
+
+export async function testScanTargetConnection(host: string, port: number, root: string): Promise<ScanTargetProbeResult> {
+  const r = await fetchAuth('/api/scan-target/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host, port, root }),
+  });
+  const js = await r.json().catch(() => null);
+  if (!r.ok || !js) throw new Error(js?.error || `连接测试失败（HTTP ${r.status}）`);
+  return js as ScanTargetProbeResult;
 }

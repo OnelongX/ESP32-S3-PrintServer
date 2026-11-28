@@ -33,6 +33,7 @@
 #include "printer_target.h"
 #include "raw9100.h"
 #include "scan_service.h"
+#include "scan_target.h"
 #include "shared_buf.h"
 #include "webui.h"
 #include "usb_diag.h"
@@ -266,9 +267,9 @@ static bool http_handler(void *ctx, airprint_http_t *h, const char *method, cons
         airprint_http_send(h, web_ota_arm() ? "204 No Content" : "409 Conflict", "text/plain", "", 0);
         return true;
     }
-    return printer_target_http(h, method, path) || usb_diag_http(h, method, path) ||
-           web_ota_http(h, method, path) || scan_service_http(h, method, path) ||
-           events_http(h, method, path) || webui_http(h, method, path);
+    return printer_target_http(h, method, path) || scan_target_http(h, method, path) ||
+           usb_diag_http(h, method, path) || web_ota_http(h, method, path) ||
+           scan_service_http(h, method, path) || events_http(h, method, path) || webui_http(h, method, path);
 }
 
 static bool net_up(void)

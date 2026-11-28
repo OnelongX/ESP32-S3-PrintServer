@@ -43,6 +43,12 @@ typedef struct {
     // Optional alternate USB protocol; the default is pixma_scan.
     int (*acquire_rgb)(const pixma_io_t *io, const pixma_params_t *params, pixma_line_fn line,
                        void *user, volatile bool *cancel);
+    // Optional pre-encoded JPEG stream source (e.g. network eSCL scanner).
+    bool (*is_jpeg_source)(void *ctx);
+    int (*acquire_jpeg)(void *ctx, const pixma_params_t *params, bool gray,
+                        int (*emit)(void *u, const uint8_t *data, size_t len), void *emit_u,
+                        void (*phase)(void *u, const char *name), void *phase_u,
+                        volatile bool *cancel);
     // Optional gate for eSCL (web scanning does not use this gate).
     bool (*escl_available)(void *ctx);
     void (*state)(void *ctx, bool scanning);    // e.g. LED

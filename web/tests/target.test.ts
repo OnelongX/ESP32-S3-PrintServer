@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { driverLabel, validateNetTarget } from '../src/lib/target.ts';
+import { driverLabel, validateNetScanTarget, validateNetTarget } from '../src/lib/target.ts';
 
 test('validateNetTarget accepts LAN IPs/hostnames and rejects unsafe targets', () => {
   assert.equal(validateNetTarget('192.168.1.50', 9100), null);
@@ -40,4 +40,12 @@ test('driverLabel formats generic and known drivers', () => {
   assert.match(driverLabel('thermal-escpos-80'), /80mm.*ESC\/POS/);
   assert.match(driverLabel('thermal-escpos-58'), /58mm.*ESC\/POS/);
   assert.equal(driverLabel('custom-id', 'Custom Model'), 'Custom Model');
+});
+
+test('validateNetScanTarget checks eSCL host, port, and root path', () => {
+  assert.equal(validateNetScanTarget('192.168.1.60', 80, '/eSCL'), null);
+  assert.equal(validateNetScanTarget('scanner.local', 8080, '/eSCL/'), null);
+  assert.ok(validateNetScanTarget('127.0.0.1', 80, '/eSCL'));
+  assert.ok(validateNetScanTarget('192.168.1.60', 80, 'eSCL'));
+  assert.ok(validateNetScanTarget('192.168.1.60', 80, '/eSCL/../admin'));
 });

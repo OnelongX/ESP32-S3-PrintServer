@@ -20,6 +20,7 @@
 #include "fake_scanner.h"
 #include "oled_ui.h"
 #include "scan_service.h"
+#include "scan_target.h"
 #include "shared_buf.h"
 #include "webui.h"
 
@@ -117,10 +118,27 @@ static fake_scanner_t s_scanner;
 
 static int scan_open(void *ctx)
 {
+    if (scan_target_is_net())
+        return 0;
     if (s_out)
         return -1;      // printing
     fprintf(stderr, "host: scanner opened\n");
     return 0;
+}
+
+static bool host_scan_is_jpeg_source(void *ctx)
+{
+    (void)ctx;
+    return scan_target_is_net();
+}
+
+static int host_scan_acquire_jpeg(void *ctx, const pixma_params_t *params, bool gray,
+                                  int (*emit)(void *u, const uint8_t *data, size_t len), void *emit_u,
+                                  void (*phase)(void *u, const char *name), void *phase_u,
+                                  volatile bool *cancel)
+{
+    (void)ctx;
+    return net_scan_acquire_jpeg(params, gray, emit, emit_u, phase, phase_u, cancel);
 }
 
 static void scan_close(void *ctx)
@@ -156,7 +174,19 @@ static void send_oled(airprint_http_t *h)
 static bool host_target_is_busy(void *ctx)
 {
     (void)ctx;
-    return s_out != NULL || net_printer_job_active() || scan_service_active();
+    return s_out != NULL || net_printer_job_active();
+}
+
+static bool host_scan_target_is_busy(void *ctx)
+{
+    (void)ctx;
+    return scan_service_active();
+}
+
+static void host_scan_target_on_change(void *ctx)
+{
+    (void)ctx;
+    events_poke();
 }
 
 static void host_target_on_change(void *ctx)
@@ -183,8 +213,8 @@ static bool http_handler(void *ctx, airprint_http_t *h, const char *method, cons
         send_oled(h);
         return true;
     }
-    return printer_target_http(h, method, path) || scan_service_http(h, method, path) ||
-           events_http(h, method, path) || webui_http(h, method, path);
+    return printer_target_http(h, method, path) || scan_target_http(h, method, path) ||
+           scan_service_http(h, method, path) || events_http(h, method, path) || webui_http(h, method, path);
 }
 
 static volatile sig_atomic_t s_button;
@@ -251,6 +281,15 @@ int main(int argc, char **argv)
     };
     printer_target_init(&tcfg, &thooks);
 
+    scan_target_config_t stcfg;
+    scan_target_defaults(&stcfg);
+    static const scan_target_hooks_t shooks = {
+        .is_busy = host_scan_target_is_busy,
+        .on_change = host_scan_target_on_change,
+        .allow_loopback = true,
+    };
+    scan_target_init(&stcfg, &shooks);
+
     if (getenv("AIRPRINT_HOST_SLOW_US"))
         s_slow_us = atoi(getenv("AIRPRINT_HOST_SLOW_US"));
     unsigned kbps = getenv("FAKE_SCANNER_KBPS") ? (unsigned)atoi(getenv("FAKE_SCANNER_KBPS")) : 800;
@@ -258,7 +297,8 @@ int main(int argc, char **argv)
     if (fake_scanner_init(&s_scanner, kbps * 1024) != 0)
         return 1;
     sbuf_init(malloc(buf_kb * 1024), buf_kb * 1024);
-    static scan_config_t scfg = {.open = scan_open, .close = scan_close, .make_model = "Canon MG2500 series",
+    static scan_config_t scfg = {.open = scan_open, .close = scan_close, .is_jpeg_source = host_scan_is_jpeg_source,
+                                 .acquire_jpeg = host_scan_acquire_jpeg, .make_model = "Canon MG2500 series",
                                  .uuid = "a4d1e9b2-0b6f-4c3e-9d2a-5e8f7c6b1a00"};
     scfg.io = fake_scanner_io(&s_scanner);
     scan_service_init(&scfg);
@@ -266,6 +306,7 @@ int main(int argc, char **argv)
     events_add_source("printer", airprint_status_json, NULL);
     events_add_source("scan", scan_service_status_json, NULL);
     events_add_source("target", printer_target_status_json, NULL);
+    events_add_source("scan_target", scan_target_status_json, NULL);
     if (airprint_start(&cfg) != 0 || events_start() != 0)
         return 1;
     signal(SIGUSR1, on_usr1);

@@ -29,6 +29,7 @@ const PHASES: Labels = {
   calibration:'校准扫描仪', read_image:'读取图像', close_session:'关闭扫描会话', EndJob:'结束扫描作业',
   brother_open:'打开扫描会话', brother_geometry:'查询扫描范围', brother_start:'启动扫描',
   brother_read:'读取图像', brother_close:'关闭扫描会话',
+  escl_post:'创建网络扫描任务', escl_read:'读取网络扫描图像',
 };
 export const scanPhase = (key: string) => label(PHASES, key, '未知阶段');
 
@@ -53,19 +54,23 @@ export const scanResponse = (body: string, status: number) => label(SCAN_HTTP, b
 
 const TARGET_ERRORS: Labels = {
   'printer or scan job active': '当前有打印、扫描或更新任务正在进行，请稍后切换',
+  'scan job active': '当前有扫描或更新任务正在进行，请稍后切换',
   'busy': '设备忙，请稍后切换',
-  'host required for network mode': '请输入网络打印机的 IP 地址或主机名',
+  'host required for network mode': '请输入网络设备的 IP 地址或主机名',
   'invalid host': '主机名或 IP 格式无效（勿包含 http:// 或端口号）',
+  'invalid root path': 'eSCL 路径格式无效（例如 /eSCL）',
   'localhost not allowed': '不能使用 localhost 本机回环地址',
   'disallowed ip': '不能使用本机回环、广播或组播 IP',
   'disallowed address': '不能使用受限网络地址',
   'cannot target bridge itself': '不能指向打印桥自身的局域网 IP',
-  'invalid port': '端口必须在 1 到 65535 之间（默认 9100）',
+  'invalid port': '端口必须在 1 到 65535 之间',
   'unknown printer driver': '不支持所选打印协议驱动',
+  'https required': '该扫描仪强制要求 HTTPS（当前仅支持局域网 HTTP eSCL）',
+  'not an eSCL scanner': '目标端口未返回有效的 eSCL 扫描能力（需开启 HTTP AirScan/eSCL）',
   'host resolution failed': '无法解析该主机名，请确认在同一局域网或改填 IP',
-  'connection refused': '连接被拒绝，请确认打印机已开启并启用 RAW 9100 端口',
-  'connect timeout': '连接超时，请检查打印机电源与局域网 IP',
-  'connect failed': '无法连接到网络打印机',
+  'connection refused': '连接被拒绝，请确认设备已开启并启用对应服务端口',
+  'connect timeout': '连接超时，请检查设备电源与局域网 IP',
+  'connect failed': '无法连接到局域网设备',
   'failed to persist config': '设备保存配置失败',
   'Unauthorized': '局域网访问口令无效或未填写',
 };

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { encodeRequest, OP } from '../src/lib/ipp.ts';
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEUlEQVR4nGNQMnYJTStngFAAFtUDl8OfiBsAAAAASUVORK5CYII=', 'base64');
 const browser = await chromium.launch(process.env.BROWSER_EXE ? { executablePath: process.env.BROWSER_EXE } : {channel:'chrome'});
-const initial = { printer:{name:'演示打印桥', model:'Brother MFC-7360', connected:true, state:'idle', message:'Ready', jobs:[], reasons:[], supplies:[]}, scan:{ scanner:true,state:'idle',recent:false,last:0 }, target:{ mode:'usb', host:'', port:9100, driver:'generic-pcl5e', probe:'idle', error:'' } };
+const initial = { printer:{name:'演示打印桥', model:'Brother MFC-7360', connected:true, state:'idle', message:'Ready', jobs:[], reasons:[], supplies:[]}, scan:{ scanner:true,state:'idle',recent:false,last:0 }, target:{ mode:'usb', host:'', port:9100, driver:'generic-pcl5e', probe:'idle', error:'' }, scan_target:{ mode:'usb', host:'', port:80, root:'/eSCL', probe:'idle', model:'', error:'' } };
 try {
  for (const [name,width,height] of [['mobile',390,844],['desktop',1280,830]]) {
   const page = await browser.newPage({viewport:{width,height},colorScheme:'light',locale:'en-US'});
@@ -19,6 +19,7 @@ try {
   let diagFail=false;
   let pollReply=null, polls=0, ippState=7, printPosts=0, cancelStatus=503, cancelPosts=0;
   let targetCfg={mode:'usb',host:'',port:9100,driver:'generic-pcl5e',probe:'idle',error:''};
+  let scanTargetCfg={mode:'usb',host:'',port:80,root:'/eSCL',probe:'idle',model:'',error:''};
   const targetDrivers=[
     {id:'generic-pcl5e',model:'Generic PCL5e Laser',color:false},
     {id:'generic-ps',model:'Generic PostScript Printer',color:true},
@@ -57,9 +58,19 @@ try {
         targetCfg={mode:body.mode==='net'?'net':'usb', host:body.host||'', port:body.port||9100, driver:body.driver||'generic-pcl5e', probe:body.mode==='net'?'ok':'idle', error:''};
         return route.fulfill({status:200, json:targetCfg});
       }
+      if (path==='/api/scan-target/test') {
+        const body=JSON.parse(req.postData()||'{}');
+        return route.fulfill({status:200, json:{ok:true, host:body.host||scanTargetCfg.host, port:body.port||scanTargetCfg.port, root:body.root||'/eSCL', model:'Brother DCP-L2540DW', error:''}});
+      }
+      if (path==='/api/scan-target') {
+        const body=JSON.parse(req.postData()||'{}');
+        scanTargetCfg={mode:body.mode==='net'?'net':'usb', host:body.host||'', port:body.port||80, root:body.root||'/eSCL', probe:body.mode==='net'?'ok':'idle', model:body.mode==='net'?'Brother DCP-L2540DW':'', error:''};
+        return route.fulfill({status:200, json:scanTargetCfg});
+      }
     }
     if (u.origin==='http://workbench.test' && req.method()==='GET') {
       if(path==='/api/printer-target') return route.fulfill({status:200, json:{...targetCfg, drivers:targetDrivers}});
+      if(path==='/api/scan-target') return route.fulfill({status:200, json:scanTargetCfg});
       if(path==='/api/printer-fw') return route.fulfill({status:200, json:{supported:false,stored:false,vid:0,pid:0,name:'',size:0,crc32:'00000000',usb_needs_fw:false,last_upload:'idle',last_error:''}});
       if(path==='/api/state') { polls++; return route.fulfill({status:pollReply?200:503,json:pollReply||{}}); }
       if(path==='/update/status') return route.fulfill({contentType:'text/plain',body:'test\ntest\ntest\ntest'});
@@ -144,8 +155,23 @@ try {
       await main.getByText('当前：USB 直连').waitFor();
       await push(initial);
     } else if (route==='scanner') {
-      await push({...initial,scan:{...initial.scan,scanner:false},target:{mode:'net',host:'192.168.1.88',port:9100,driver:'generic-pcl5e',probe:'ok',error:''}});
-      await main.getByText(/当前为网络打印机模式（TCP 9100），不支持网络扫描/).waitFor();
+      // 1) Network print busy + USB scan -> Start Scan MUST stay enabled.
+      await push({...initial,printer:{...initial.printer,state:'processing'},scan:{...initial.scan,scanner:true},target:{mode:'net',host:'192.168.1.88',port:9100,driver:'generic-pcl5e',probe:'ok',error:''},scan_target:{mode:'usb',host:'',port:80,root:'/eSCL',probe:'idle',model:'',error:''}});
+      assert.equal(await main.getByRole('button',{name:'开始扫描'}).isEnabled(),true);
+      // 2) USB print busy + Network eSCL scan -> probe, save, Start Scan MUST stay enabled.
+      await push({...initial,printer:{...initial.printer,state:'processing'},scan:{...initial.scan,scanner:true}});
+      assert.equal(await main.getByRole('button',{name:'开始扫描'}).isEnabled(),false);
+      await main.getByText('同一台 USB 设备正在打印，请等当前作业完成再扫描。').waitFor();
+      await main.getByRole('button',{name:'网络扫描（eSCL / AirScan）'}).click();
+      await main.getByPlaceholder(/192\.168\.1\.50/).fill('192.168.1.90');
+      await main.getByRole('button',{name:'测试连接'}).click();
+      await page.getByText(/eSCL 连通正常（192\.168\.1\.90:80\/eSCL/).waitFor();
+      await main.getByRole('button',{name:'保存并生效'}).click();
+      await main.getByText('当前：网络 eSCL 192.168.1.90:80').waitFor();
+      assert.equal(await main.getByRole('button',{name:'开始扫描'}).isEnabled(),true);
+      await main.getByRole('button',{name:'USB 扫描（默认）'}).click();
+      await main.getByRole('button',{name:'保存并切换为 USB'}).click();
+      await main.getByText('当前：USB 扫描').waitFor();
       await push(initial);
       await main.getByRole('button',{name:'美式信纸'}).waitFor();
       await main.getByRole('button',{name:'黑白',exact:true}).waitFor();
@@ -224,8 +250,10 @@ try {
   await push({...initial,printer:{...initial.printer,connected:false}});await main.getByText('未匹配',{exact:true}).waitFor();assert.equal(await main.getByText(initial.printer.model).count(),0);
   await push({...initial,printer:{...initial.printer,model:'Generic PCL5e Laser'},scan:{...initial.scan,scanner:false},target:{mode:'net',host:'192.168.1.88',port:9100,driver:'generic-pcl5e',probe:'ok',error:''}});
   await main.getByText('网络 192.168.1.88:9100',{exact:true}).waitFor();
-  await main.getByText('网络模式未启用',{exact:true}).waitFor();
+  await main.getByText('未检测到',{exact:true}).waitFor();
   await main.getByText('设备空闲（网络打印模式）').waitFor();
+  await push({...initial,printer:{...initial.printer,model:'Generic PCL5e Laser'},scan:{...initial.scan,scanner:true},target:{mode:'net',host:'192.168.1.88',port:9100,driver:'generic-pcl5e',probe:'ok',error:''}});
+  await main.getByText('已识别',{exact:true}).waitFor();
   await push({...initial,scan:{...initial.scan,reconnect_usb:true,scanner:false}});await main.getByText(/USB 传输未结束/).waitFor();
   await push({...initial,scan:{...initial.scan,state:'failed',phase:'StartJob'}});await main.getByText(/上次扫描失败（初始化扫描作业）/).waitFor();
   await page.evaluate(()=>window.stream.onerror());await main.getByText('打印桥正在重连').waitFor();assert.equal(await main.getByText(initial.printer.model).count(),0);

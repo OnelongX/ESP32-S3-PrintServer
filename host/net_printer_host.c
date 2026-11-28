@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <arpa/inet.h>
 #include <assert.h>
 #include <netinet/in.h>
@@ -14,6 +17,7 @@
 #include "printer_driver.h"
 #include "printer_target.h"
 #include "raster.h"
+#include "scan_target.h"
 
 typedef struct {
     uint8_t *data;
@@ -2329,6 +2333,380 @@ static void test_loopback_tcp9100(void)
     puts("PASS loopback TCP 9100 probe & exact stream delivery");
 }
 
+typedef struct {
+    int lfd;
+    uint16_t port;
+    volatile bool cancel_on_second_chunk;
+    int nextdoc_reqs;
+    bool saw_503_retry;
+    volatile bool saw_delete;
+    mem_buf_t rx_post;
+    uint8_t jpeg_payload[512];
+} mock_escl_t;
+
+static void *mock_escl_thread(void *arg)
+{
+    mock_escl_t *m = arg;
+    for (;;) {
+        int cfd = accept(m->lfd, NULL, NULL);
+        if (cfd < 0)
+            break;
+        char req[2048];
+        size_t len = 0;
+        while (len + 1 < sizeof(req)) {
+            ssize_t n = recv(cfd, req + len, sizeof(req) - 1 - len, 0);
+            if (n <= 0)
+                break;
+            len += (size_t)n;
+            req[len] = 0;
+            if (strstr(req, "\r\n\r\n"))
+                break;
+        }
+        char *hend = strstr(req, "\r\n\r\n");
+        if (hend) {
+            const char *cl = strcasestr(req, "Content-Length:");
+            if (cl) {
+                size_t want = (size_t)atoi(cl + 15);
+                size_t have = len - (size_t)((hend + 4) - req);
+                while (have < want && len + 1 < sizeof(req)) {
+                    ssize_t n = recv(cfd, req + len, sizeof(req) - 1 - len, 0);
+                    if (n <= 0)
+                        break;
+                    len += (size_t)n;
+                    have += (size_t)n;
+                }
+                req[len] = 0;
+            }
+        }
+
+        if (!strncmp(req, "GET /eSCL/ScannerCapabilities ", 30)) {
+            static const char caps[] =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                "<scan:ScannerCapabilities xmlns:scan=\"http://schemas.hp.com/imaging/escl/2011/05/03\" "
+                "xmlns:pwg=\"http://www.pwg.org/schemas/2010/12/sm\">"
+                "<pwg:MakeAndModel>Test eSCL Scanner 3000</pwg:MakeAndModel>"
+                "</scan:ScannerCapabilities>";
+            char resp[1024];
+            size_t clen = strlen(caps);
+            int n = snprintf(resp, sizeof(resp),
+                             "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nTransfer-Encoding: chunked\r\n"
+                             "Connection: close\r\n\r\n%zx\r\n%s\r\n0\r\n\r\n",
+                             clen, caps);
+            send(cfd, resp, (size_t)n, 0);
+        } else if (!strncmp(req, "GET /https/ScannerCapabilities ", 31)) {
+            static const char redir[] =
+                "HTTP/1.1 301 Moved Permanently\r\n"
+                "Location: https://127.0.0.1/eSCL/ScannerCapabilities\r\n"
+                "Content-Length: 0\r\nConnection: close\r\n\r\n";
+            send(cfd, redir, sizeof(redir) - 1, 0);
+        } else if (!strncmp(req, "POST /eSCL/ScanJobs ", 20)) {
+            if (hend)
+                mem_write(&m->rx_post, hend + 4, strlen(hend + 4));
+            static const char created[] =
+                "HTTP/1.1 201 Created\r\n"
+                "Location: http://127.0.0.1/eSCL/ScanJobs/job-42\r\n"
+                "Content-Length: 0\r\nConnection: close\r\n\r\n";
+            send(cfd, created, sizeof(created) - 1, 0);
+        } else if (!strncmp(req, "GET /eSCL/ScanJobs/job-42/NextDocument ", 39)) {
+            m->nextdoc_reqs++;
+            if (m->saw_503_retry && m->nextdoc_reqs == 1) {
+                static const char busy[] =
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                send(cfd, busy, sizeof(busy) - 1, 0);
+            } else {
+                static const char hdr[] =
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nTransfer-Encoding: chunked\r\n"
+                    "Connection: close\r\n\r\n";
+                send(cfd, hdr, sizeof(hdr) - 1, 0);
+                char chdr[16];
+                int c1 = snprintf(chdr, sizeof(chdr), "%zx\r\n", (size_t)200);
+                send(cfd, chdr, (size_t)c1, 0);
+                send(cfd, m->jpeg_payload, 200, 0);
+                send(cfd, "\r\n", 2, 0);
+                if (m->cancel_on_second_chunk) {
+                    usleep(120000);
+                } else {
+                    int c2 = snprintf(chdr, sizeof(chdr), "%zx\r\n", sizeof(m->jpeg_payload) - 200);
+                    send(cfd, chdr, (size_t)c2, 0);
+                    send(cfd, m->jpeg_payload + 200, sizeof(m->jpeg_payload) - 200, 0);
+                    send(cfd, "\r\n0\r\n\r\n", 7, 0);
+                }
+            }
+        } else if (!strncmp(req, "DELETE /eSCL/ScanJobs/job-42 ", 29)) {
+            m->saw_delete = true;
+            static const char ok[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            send(cfd, ok, sizeof(ok) - 1, 0);
+        }
+        close(cfd);
+    }
+    return NULL;
+}
+
+typedef struct {
+    mem_buf_t buf;
+    volatile bool *cancel_flag;
+    size_t cancel_after;
+} escl_emit_ctx_t;
+
+static int escl_test_emit(void *u, const uint8_t *data, size_t len)
+{
+    escl_emit_ctx_t *c = u;
+    mem_write(&c->buf, data, len);
+    if (c->cancel_flag && c->cancel_after && c->buf.len >= c->cancel_after)
+        *c->cancel_flag = true;
+    return 0;
+}
+
+static void test_scan_target_validation(void)
+{
+    scan_target_config_t cfg;
+    char err[96];
+
+    scan_target_defaults(&cfg);
+    assert(cfg.mode == SCAN_TARGET_USB && cfg.port == 80 && strcmp(cfg.root, "/eSCL") == 0);
+    assert(scan_target_validate(&cfg, false, err, sizeof(err)));
+
+    cfg.mode = SCAN_TARGET_NET;
+    assert(!scan_target_validate(&cfg, false, err, sizeof(err)));
+
+    snprintf(cfg.host, sizeof(cfg.host), "192.168.1.60");
+    assert(scan_target_validate(&cfg, false, err, sizeof(err)));
+
+    const char *bad_roots[] = {"eSCL", "/eSCL/../admin", "/a//b", "/bad path", ""};
+    for (size_t i = 0; i < sizeof(bad_roots) / sizeof(bad_roots[0]); i++) {
+        snprintf(cfg.root, sizeof(cfg.root), "%s", bad_roots[i]);
+        assert(!scan_target_validate(&cfg, false, err, sizeof(err)));
+    }
+    snprintf(cfg.root, sizeof(cfg.root), "/");
+    assert(scan_target_validate(&cfg, false, err, sizeof(err)));
+    snprintf(cfg.root, sizeof(cfg.root), "/eSCL");
+
+    snprintf(cfg.host, sizeof(cfg.host), "127.0.0.1");
+    assert(!scan_target_validate(&cfg, false, err, sizeof(err)));
+    assert(scan_target_validate(&cfg, true, err, sizeof(err)));
+    puts("PASS scan target validation");
+}
+
+static void fill_mock_jpeg(uint8_t *buf, size_t n)
+{
+    memset(buf, 0x42, n);
+    buf[0] = 0xff;
+    buf[1] = 0xd8;
+    buf[2] = 0xff;
+    buf[3] = 0xe0;
+    buf[n - 2] = 0xff;
+    buf[n - 1] = 0xd9;
+}
+
+static void test_net_scan_escl_loopback(void)
+{
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(lfd >= 0);
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    assert(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    assert(listen(lfd, 8) == 0);
+    socklen_t alen = sizeof(addr);
+    assert(getsockname(lfd, (struct sockaddr *)&addr, &alen) == 0);
+
+    mock_escl_t srv = {.lfd = lfd, .port = ntohs(addr.sin_port), .saw_503_retry = true};
+    fill_mock_jpeg(srv.jpeg_payload, sizeof(srv.jpeg_payload));
+    pthread_t th;
+    assert(pthread_create(&th, NULL, mock_escl_thread, &srv) == 0);
+
+    scan_target_config_t cfg;
+    scan_target_defaults(&cfg);
+    cfg.mode = SCAN_TARGET_NET;
+    snprintf(cfg.host, sizeof(cfg.host), "127.0.0.1");
+    cfg.port = srv.port;
+    scan_target_hooks_t hooks = {.allow_loopback = true};
+    scan_target_init(&cfg, &hooks);
+
+    char model[96] = "", err[96] = "";
+    assert(net_scan_probe("127.0.0.1", srv.port, "/eSCL", 1500, model, sizeof(model), err, sizeof(err)) == 0);
+    assert(strcmp(model, "Test eSCL Scanner 3000") == 0);
+
+    assert(net_scan_probe("127.0.0.1", srv.port, "/https", 1500, model, sizeof(model), err, sizeof(err)) != 0);
+    assert(strcmp(err, "https required") == 0);
+
+    pixma_params_t p = {.dpi = 150, .x = 0, .y = 0, .w = 1240, .h = 1754};
+    escl_emit_ctx_t ec = {0};
+    volatile bool cancel = false;
+    assert(net_scan_acquire_jpeg(&p, false, escl_test_emit, &ec, NULL, NULL, &cancel) == PIXMA_OK);
+    assert(ec.buf.len == sizeof(srv.jpeg_payload) && memcmp(ec.buf.data, srv.jpeg_payload, sizeof(srv.jpeg_payload)) == 0);
+    assert(srv.nextdoc_reqs == 2);
+    assert(has_bytes(&srv.rx_post, "RGB24", 5) && has_bytes(&srv.rx_post, "image/jpeg", 10));
+    free(ec.buf.data);
+    free(srv.rx_post.data);
+    srv.rx_post = (mem_buf_t){0};
+
+    // Verify mid-stream cancel sends DELETE and returns PIXMA_ECANCELED.
+    srv.saw_503_retry = false;
+    srv.cancel_on_second_chunk = true;
+    cancel = false;
+    escl_emit_ctx_t ec2 = {.cancel_flag = &cancel, .cancel_after = 100};
+    assert(net_scan_acquire_jpeg(&p, true, escl_test_emit, &ec2, NULL, NULL, &cancel) == PIXMA_ECANCELED);
+    for (int w = 0; w < 50 && !srv.saw_delete; w++)
+        usleep(10000);
+    assert(srv.saw_delete);
+    free(ec2.buf.data);
+    free(srv.rx_post.data);
+
+    shutdown(lfd, SHUT_RDWR);
+    close(lfd);
+    pthread_join(th, NULL);
+    scan_target_defaults(&cfg);
+    scan_target_init(&cfg, &hooks);
+    puts("PASS loopback HTTP eSCL scan probe, chunked JPEG, 503 retry, and DELETE cancel");
+}
+
+typedef struct {
+    int lfd;
+    mem_buf_t rx;
+} mock_9100_one_t;
+
+static void *mock_9100_one_thread(void *arg)
+{
+    mock_9100_one_t *m = arg;
+    int cfd = accept(m->lfd, NULL, NULL);
+    if (cfd >= 0) {
+        uint8_t buf[2048];
+        for (;;) {
+            ssize_t n = recv(cfd, buf, sizeof(buf), 0);
+            if (n <= 0)
+                break;
+            mem_write(&m->rx, buf, (size_t)n);
+        }
+        close(cfd);
+    }
+    return NULL;
+}
+
+typedef struct {
+    const printer_driver_t *drv;
+    const uint8_t *payload;
+    size_t payload_len;
+    int rc;
+} net_print_job_arg_t;
+
+static int net_test_write(void *ctx, const uint8_t *data, size_t len)
+{
+    (void)ctx;
+    return net_printer_write(data, len) == 0 ? 0 : -1;
+}
+
+static int net_test_sync(void *ctx, const char *what)
+{
+    (void)ctx;
+    (void)what;
+    return net_printer_flush() == 0 ? 0 : -1;
+}
+
+static void *concurrent_print_worker(void *arg)
+{
+    net_print_job_arg_t *a = arg;
+    (void)a->payload;
+    (void)a->payload_len;
+    printer_io_t io = {.write = net_test_write, .sync = net_test_sync};
+    if (net_printer_job_begin() != 0) {
+        a->rc = -1;
+        return NULL;
+    }
+    a->rc = a->drv->test_page(a->drv, &io, 300, "CONCURRENT");
+    net_printer_job_end(a->rc != 0);
+    return NULL;
+}
+
+typedef struct {
+    escl_emit_ctx_t ec;
+    int rc;
+} net_scan_job_arg_t;
+
+static void *concurrent_scan_worker(void *arg)
+{
+    net_scan_job_arg_t *a = arg;
+    pixma_params_t p = {.dpi = 150, .x = 0, .y = 0, .w = 1240, .h = 1754};
+    volatile bool cancel = false;
+    a->rc = net_scan_acquire_jpeg(&p, false, escl_test_emit, &a->ec, NULL, NULL, &cancel);
+    return NULL;
+}
+
+static void test_concurrent_net_print_and_net_scan(void)
+{
+    int p_lfd = socket(AF_INET, SOCK_STREAM, 0), s_lfd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(p_lfd >= 0 && s_lfd >= 0);
+    int one = 1;
+    setsockopt(p_lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    setsockopt(s_lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in p_addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    struct sockaddr_in s_addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    assert(bind(p_lfd, (struct sockaddr *)&p_addr, sizeof(p_addr)) == 0 && listen(p_lfd, 2) == 0);
+    assert(bind(s_lfd, (struct sockaddr *)&s_addr, sizeof(s_addr)) == 0 && listen(s_lfd, 4) == 0);
+    socklen_t plen = sizeof(p_addr), slen = sizeof(s_addr);
+    assert(getsockname(p_lfd, (struct sockaddr *)&p_addr, &plen) == 0);
+    assert(getsockname(s_lfd, (struct sockaddr *)&s_addr, &slen) == 0);
+
+    mock_9100_one_t psrv = {.lfd = p_lfd};
+    mock_escl_t ssrv = {.lfd = s_lfd, .port = ntohs(s_addr.sin_port)};
+    fill_mock_jpeg(ssrv.jpeg_payload, sizeof(ssrv.jpeg_payload));
+    pthread_t pth, sth;
+    assert(pthread_create(&pth, NULL, mock_9100_one_thread, &psrv) == 0);
+    assert(pthread_create(&sth, NULL, mock_escl_thread, &ssrv) == 0);
+
+    printer_target_config_t pcfg;
+    printer_target_defaults(&pcfg);
+    pcfg.mode = PRINTER_TARGET_NET;
+    snprintf(pcfg.host, sizeof(pcfg.host), "127.0.0.1");
+    pcfg.port = ntohs(p_addr.sin_port);
+    snprintf(pcfg.driver_id, sizeof(pcfg.driver_id), "generic-pcl5e");
+    printer_target_hooks_t phooks = {.allow_loopback = true};
+    printer_target_init(&pcfg, &phooks);
+
+    scan_target_config_t scfg;
+    scan_target_defaults(&scfg);
+    scfg.mode = SCAN_TARGET_NET;
+    snprintf(scfg.host, sizeof(scfg.host), "127.0.0.1");
+    scfg.port = ssrv.port;
+    scan_target_hooks_t shooks = {.allow_loopback = true};
+    scan_target_init(&scfg, &shooks);
+
+    const printer_driver_t *pcl5 = printer_target_driver();
+    assert(pcl5 != NULL);
+    mem_buf_t ref = {0};
+    printer_io_t rio = {.write = mem_write, .ctx = &ref};
+    assert(pcl5->test_page(pcl5, &rio, 300, "CONCURRENT") == 0);
+
+    net_print_job_arg_t pa = {.drv = pcl5};
+    net_scan_job_arg_t sa = {0};
+    pthread_t pw, sw;
+    assert(pthread_create(&pw, NULL, concurrent_print_worker, &pa) == 0);
+    assert(pthread_create(&sw, NULL, concurrent_scan_worker, &sa) == 0);
+    pthread_join(pw, NULL);
+    pthread_join(sw, NULL);
+    pthread_join(pth, NULL);
+
+    shutdown(s_lfd, SHUT_RDWR);
+    close(s_lfd);
+    pthread_join(sth, NULL);
+    close(p_lfd);
+
+    assert(pa.rc == 0 && sa.rc == PIXMA_OK);
+    assert(psrv.rx.len == ref.len && memcmp(psrv.rx.data, ref.data, ref.len) == 0);
+    assert(sa.ec.buf.len == sizeof(ssrv.jpeg_payload) &&
+           memcmp(sa.ec.buf.data, ssrv.jpeg_payload, sizeof(ssrv.jpeg_payload)) == 0);
+
+    free(ref.data);
+    free(psrv.rx.data);
+    free(sa.ec.buf.data);
+    free(ssrv.rx_post.data);
+    printer_target_defaults(&pcfg);
+    printer_target_init(&pcfg, &phooks);
+    scan_target_defaults(&scfg);
+    scan_target_init(&scfg, &shooks);
+    puts("PASS concurrent network print (TCP 9100) + network scan (eSCL) without contention");
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -2350,5 +2728,8 @@ int main(void)
     test_ps_driver();
     test_snmp_detect();
     test_loopback_tcp9100();
+    test_scan_target_validation();
+    test_net_scan_escl_loopback();
+    test_concurrent_net_print_and_net_scan();
     return 0;
 }

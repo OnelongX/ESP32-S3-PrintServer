@@ -245,17 +245,26 @@ static void *scan_thread(void *arg)
     LOGI("%s scan: %s, %d dpi, %dx%d at (%d,%d)%s%s", S.mode == MODE_LAST ? "kept" : "streamed", paper_name(S.paper),
          S.dpi, S.width, S.height, S.x, S.y, S.gray ? ", gray" : "", S.clean ? ", clean" : "");
     int err = PIXMA_ENOMEM;
-    jpeg_enc_t *e = jpeg_enc_create_ex(S.width, S.height, QUALITY, S.dpi, S.gray, sink, NULL);
-    if (e) {
-        line_ctx_t lc = {.enc = e, .clean = S.clean ? malloc((size_t)S.width * 3) : NULL, .w = S.width};
+    bool jpeg_src = s_cfg->is_jpeg_source && s_cfg->is_jpeg_source(s_cfg->ctx) && s_cfg->acquire_jpeg;
+    jpeg_enc_t *e = NULL;
+    if (jpeg_src) {
         pixma_params_t p = {.dpi = S.dpi, .x = S.x, .y = S.y, .w = S.width, .h = S.height, .calibrate = !S.calibrated};
-        pixma_io_t io = s_cfg->io;
-        io.phase = scan_phase;
-        err = s_cfg->acquire_rgb ? s_cfg->acquire_rgb(&io, &p, on_line, &lc, &S.cancel)
-                                 : pixma_scan(&io, &p, on_line, &lc, &S.cancel);
-        free(lc.clean);
-        // calibrating takes seconds: once, and again after a failure
-        S.calibrated = err == PIXMA_OK || (err == PIXMA_ECANCELED && S.calibrated);
+        err = s_cfg->acquire_jpeg(s_cfg->ctx, &p, S.gray, sink, NULL, scan_phase, NULL, &S.cancel);
+        if (err == PIXMA_OK && !S.overflow)
+            S.lines = S.height;
+    } else {
+        e = jpeg_enc_create_ex(S.width, S.height, QUALITY, S.dpi, S.gray, sink, NULL);
+        if (e) {
+            line_ctx_t lc = {.enc = e, .clean = S.clean ? malloc((size_t)S.width * 3) : NULL, .w = S.width};
+            pixma_params_t p = {.dpi = S.dpi, .x = S.x, .y = S.y, .w = S.width, .h = S.height, .calibrate = !S.calibrated};
+            pixma_io_t io = s_cfg->io;
+            io.phase = scan_phase;
+            err = s_cfg->acquire_rgb ? s_cfg->acquire_rgb(&io, &p, on_line, &lc, &S.cancel)
+                                     : pixma_scan(&io, &p, on_line, &lc, &S.cancel);
+            free(lc.clean);
+            // calibrating takes seconds: once, and again after a failure
+            S.calibrated = err == PIXMA_OK || (err == PIXMA_ECANCELED && S.calibrated);
+        }
     }
     s_cfg->close(s_cfg->ctx);       // printing may go on while the stream drains
     if (s_cfg->state)
@@ -266,8 +275,9 @@ static void *scan_thread(void *arg)
     bool ok = err == PIXMA_OK && !S.overflow;
     if (e && (ok || (S.mode == MODE_STREAM && !S.discard && !strcmp(S.source, "escl"))) && jpeg_enc_finish(e) < 0)
         ok = false;
-    int lines = e ? jpeg_enc_lines(e) : 0;
-    jpeg_enc_free(e);
+    int lines = jpeg_src ? S.lines : e ? jpeg_enc_lines(e) : 0;
+    if (e)
+        jpeg_enc_free(e);
 
     pthread_mutex_lock(&s_lock);
     S.producing = false;

@@ -311,3 +311,16 @@ const printer_driver_t brother_7360_driver = {
     .job_begin = job_begin, .page_begin = page_begin, .page_line = page_line, .page_end = page_end, .job_end = job_end,
     .test_page = test_page,
 };
+
+const printer_driver_t generic_brlaser_driver = {
+    .id = "generic-brlaser",
+    .make_model = "Brother Laser (Generic HBP)",
+    .usb_mfg = "Brother",
+    .usb_mdl = "Generic Laser",
+    .color = false, .scanner = false,
+    .resolutions = {300, DOT_DPI}, .nresolutions = 2,
+    .papers = papers, .npapers = 2,
+    .margin_left = 282, .margin_right = 282, .margin_top = 564, .margin_bottom = 282,
+    .job_begin = job_begin, .page_begin = page_begin, .page_line = page_line, .page_end = page_end, .job_end = job_end,
+    .test_page = test_page,
+};

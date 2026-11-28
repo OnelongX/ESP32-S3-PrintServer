@@ -740,7 +740,8 @@ static bool has_auth(airprint_http_t *h)
 static void handle_get_target(airprint_http_t *h)
 {
     static const char *const featured[] = {
-        "generic-pcl5e", "generic-ps", "brother-mfc7360", "brother-mfc7470d", "canon-mg2500",
+        "generic-pcl5e", "generic-pclxl", "generic-pclxl-color", "generic-ps",
+        "generic-brlaser", "brother-mfc7360", "brother-mfc7470d", "canon-mg2500",
     };
     size_t cap = 4096;
     char *buf = malloc(cap);

@@ -19,7 +19,10 @@ export interface TargetProbeResult {
 
 export const DEFAULT_TARGET_DRIVERS: TargetDriver[] = [
   { id: 'generic-pcl5e', model: 'Generic PCL5e Laser', color: false },
+  { id: 'generic-pclxl', model: 'Generic PCL 6 Laser', color: false },
+  { id: 'generic-pclxl-color', model: 'Generic PCL 6 Color Laser', color: true },
   { id: 'generic-ps', model: 'Generic PostScript Printer', color: true },
+  { id: 'generic-brlaser', model: 'Brother Laser (Generic HBP)', color: false },
   { id: 'brother-mfc7360', model: 'Brother MFC-7360 series', color: false },
   { id: 'brother-mfc7470d', model: 'Brother MFC-7470D', color: false },
   { id: 'canon-mg2500', model: 'Canon MG2500 series', color: true },
@@ -27,7 +30,10 @@ export const DEFAULT_TARGET_DRIVERS: TargetDriver[] = [
 
 const DRIVER_LABELS: Record<string, string> = {
   'generic-pcl5e': '通用黑白激光（PCL5e · 推荐多数网口机）',
+  'generic-pclxl': '通用黑白激光（PCL 6 / PCL-XL · 新款激光机）',
+  'generic-pclxl-color': '通用彩色激光（PCL 6 Color / PCL-XL）',
   'generic-ps': '通用 PostScript（彩色/黑白 · Level 2）',
+  'generic-brlaser': 'Brother 黑白激光通用（HBP · HL/DCP/MFC）',
   'brother-mfc7360': 'Brother MFC-7360 / 7360N（HBP PCL）',
   'brother-mfc7470d': 'Brother MFC-7470D（BR-Script3）',
   'canon-mg2500': 'Canon PIXMA MG2500 / MG2580S',

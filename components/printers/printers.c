@@ -14,7 +14,8 @@ extern const printer_driver_t canon_mg2500_driver, canon_mg2400_driver, canon_p2
     canon_mp280_driver, canon_mp490_driver, canon_mp493_driver, canon_mp495_driver, canon_mx340_driver,
     canon_mx350_driver, canon_mx360_driver, canon_mx410_driver, canon_mx420_driver;
 
-extern const printer_driver_t brother_7360_driver, brother_7470d_driver, generic_pcl5e_driver, generic_ps_driver;
+extern const printer_driver_t brother_7360_driver, generic_brlaser_driver, brother_7470d_driver,
+    generic_pcl5e_driver, generic_pclxl_driver, generic_pclxl_color_driver, generic_ps_driver;
 
 const printer_driver_t *const printer_drivers[] = {
     &canon_mg2500_driver, &canon_mg2400_driver, &canon_p200_driver, &canon_mg2900_driver, &canon_mg3000_driver,
@@ -22,8 +23,8 @@ const printer_driver_t *const printer_drivers[] = {
     &canon_mp230_driver, &canon_ip2700_driver, &canon_mp250_driver, &canon_mp270_driver, &canon_mp280_driver,
     &canon_mp490_driver, &canon_mp493_driver, &canon_mp495_driver, &canon_mx340_driver, &canon_mx350_driver,
     &canon_mx360_driver, &canon_mx410_driver, &canon_mx420_driver,
-    &brother_7360_driver, &brother_7470d_driver,
-    &generic_pcl5e_driver, &generic_ps_driver,
+    &brother_7360_driver, &generic_brlaser_driver, &brother_7470d_driver,
+    &generic_pcl5e_driver, &generic_pclxl_driver, &generic_pclxl_color_driver, &generic_ps_driver,
     NULL,
 };
 
@@ -77,6 +78,72 @@ static bool canon_mg2580s_model(const char *name)
     return same_model(name, "MG2580S") || same_model(name, "MG2500");
 }
 
+static bool tok_eq(const char *t, size_t len, const char *want)
+{
+    return strlen(want) == len && !strncasecmp(t, want, len);
+}
+
+static bool tok_pfx(const char *t, size_t len, const char *want)
+{
+    size_t w = strlen(want);
+    return len >= w && !strncasecmp(t, want, w);
+}
+
+static bool is_hbp_tok(const char *t, size_t len)
+{
+    return tok_eq(t, len, "HBP");
+}
+
+static bool is_pclxl_tok(const char *t, size_t len)
+{
+    return tok_eq(t, len, "PCLXL") || tok_eq(t, len, "PCL-XL") || tok_eq(t, len, "PCL6") || tok_eq(t, len, "PCL 6");
+}
+
+static bool is_ps_tok(const char *t, size_t len)
+{
+    return tok_eq(t, len, "POSTSCRIPT") || tok_eq(t, len, "PS") || tok_eq(t, len, "PS2") || tok_eq(t, len, "PS3") ||
+           tok_pfx(t, len, "POSTSCRIPT") || tok_pfx(t, len, "BR-SCRIPT");
+}
+
+static bool is_pcl5_tok(const char *t, size_t len)
+{
+    return tok_eq(t, len, "PCL") || tok_eq(t, len, "PCL5") || tok_eq(t, len, "PCL5E") || tok_eq(t, len, "PCL5C") ||
+           tok_pfx(t, len, "PCL5");
+}
+
+static bool cmd_has_token(const char *cmd, bool (*pred)(const char *t, size_t len))
+{
+    for (const char *p = cmd; p && *p;) {
+        const char *comma = strchr(p, ',');
+        const char *end = comma ? comma : p + strlen(p);
+        const char *s = p;
+        while (s < end && isspace((unsigned char)*s))
+            s++;
+        while (end > s && isspace((unsigned char)end[-1]))
+            end--;
+        if (end > s && pred(s, (size_t)(end - s)))
+            return true;
+        p = comma ? comma + 1 : NULL;
+    }
+    return false;
+}
+
+static const printer_driver_t *match_by_cmd(uint16_t vid, const char *mfg, const char *cmd)
+{
+    const printer_driver_t *brother = &brother_7360_driver;
+    bool brother_mfg = mfg[0] && !strcasecmp(mfg, brother->usb_mfg);
+    if (((vid == brother->usb_vid && (!mfg[0] || brother_mfg)) || (!vid && brother_mfg)) &&
+        cmd_has_token(cmd, is_hbp_tok))
+        return &generic_brlaser_driver;
+    if (cmd_has_token(cmd, is_pclxl_tok))
+        return &generic_pclxl_driver;
+    if (cmd_has_token(cmd, is_ps_tok))
+        return &generic_ps_driver;
+    if (cmd_has_token(cmd, is_pcl5_tok))
+        return &generic_pcl5e_driver;
+    return NULL;
+}
+
 const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, const char *device_id,
                                                 const char *usb_product)
 {
@@ -111,6 +178,10 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
         if (d != brother && d != brother_ps && d != canon && d->usb_mdl && same_model(d->usb_mdl, mdl) && (!mfg[0] || !d->usb_mfg || !strcasecmp(d->usb_mfg, mfg)))
             return d;
     }
+    char cmd[128];
+    device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof(cmd));
+    if (cmd[0])
+        return match_by_cmd(vid, mfg, cmd);
     return NULL;
 }
 

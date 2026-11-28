@@ -342,6 +342,23 @@ static int cmd_selftest(void)
             {0x04f9, 0, "MFG:Brother;MDL:MFC-7360;", "brother-mfc7360"},
             {0x04f9, 0, "MFG:Brother;MDL:MFC-7365DN;", NULL},
             {0x03f0, 0, "MFG:Brother;MDL:MFC-7360;", NULL},
+            // IEEE 1284 CMD: / COMMAND SET: automatic fallback
+            {0x04f9, 0x0056, "MFG:Brother;CMD:PJL,HBP;MDL:HL-1208;", "generic-brlaser"},
+            {0x04f9, 0x0273, "MFG:Brother;CMD:PJL,HBP,HL;MDL:DCP-7055;", "generic-brlaser"},
+            {0x03f0, 0x1111, "MFG:HP;CMD:PJL,MLC,BIDI-ECP,PCLXL,PCL,PDF,POSTSCRIPT;MDL:LaserJet Pro M402;",
+             "generic-pclxl"},
+            {0x0482, 0x0600, "MANUFACTURER:Kyocera;COMMAND SET:PCL 6,PostScript 3;MODEL:ECOSYS P2040dn;",
+             "generic-pclxl"},
+            {0x23ab, 0x0001, "MFG:Pantum;CMD:PJL,PCLXL,PCL5E;MDL:P2500W;", "generic-pclxl"},
+            {0x04f9, 0x0300, "MFG:Brother;CMD:PJL,BR-SCRIPT3,PCL5E;MDL:HL-L2365DW;", "generic-ps"},
+            {0x0924, 0x4200, "MFG:Xerox;CMD:POSTSCRIPT,PCL5;MDL:Phaser 3260;", "generic-ps"},
+            {0x03f0, 0x2222, "MFG:HP;CMD:PJL,PCL5E,XPS;MDL:LaserJet 1320;", "generic-pcl5e"},
+            {0x03f0, 0x3333, "MANUFACTURER:HP;COMMAND SET:PCL;MODEL:LaserJet 2100;", "generic-pcl5e"},
+            // Never falsely map inkjet PCL3GUI, XPS-only, or Epson ESCPL2 to laser drivers
+            {0x03f0, 0x4444, "MFG:HP;CMD:LDL,MLC,PML,PCL3GUI;MDL:DeskJet 2130;", NULL},
+            {0x03f0, 0x4445, "MFG:HP;CMD:PCL3,DYN;MDL:DeskJet 930C;", NULL},
+            {0x04f9, 0x5555, "MFG:Brother;CMD:XPS;MDL:Some XPS Printer;", NULL},
+            {0x04b8, 0x0800, "MFG:EPSON;CMD:ESCPL2,BDC,D4;MDL:L3110 Series;", NULL},
         };
         for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
             const printer_driver_t *d = printer_driver_match(cases[i].vid, cases[i].pid, cases[i].device_id);

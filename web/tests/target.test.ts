@@ -20,6 +20,9 @@ test('validateNetTarget accepts LAN IPs/hostnames and rejects unsafe targets', (
 
 test('driverLabel formats generic and known drivers', () => {
   assert.match(driverLabel('generic-pcl5e'), /PCL5e/);
+  assert.match(driverLabel('generic-pclxl'), /PCL 6/);
+  assert.match(driverLabel('generic-pclxl-color'), /PCL 6 Color/);
   assert.match(driverLabel('generic-ps'), /PostScript/);
+  assert.match(driverLabel('generic-brlaser'), /Brother/);
   assert.equal(driverLabel('custom-id', 'Custom Model'), 'Custom Model');
 });

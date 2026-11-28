@@ -518,6 +518,312 @@ void net_printer_job_end(bool abort_job)
 }
 
 // ---------------------------------------------------------------------------
+// Read-only SNMP v1 network printer identification (UDP 161)
+
+static bool ber_read_tl(const uint8_t **pp, const uint8_t *end, uint8_t *tag, size_t *len)
+{
+    const uint8_t *p = *pp;
+    if (p + 2 > end)
+        return false;
+    *tag = *p++;
+    uint8_t b = *p++;
+    size_t l = 0;
+    if (b < 0x80) {
+        l = b;
+    } else if (b == 0x81) {
+        if (p >= end)
+            return false;
+        l = *p++;
+    } else if (b == 0x82) {
+        if (p + 2 > end)
+            return false;
+        l = ((size_t)p[0] << 8) | p[1];
+        p += 2;
+    } else {
+        return false;
+    }
+    if (l > (size_t)(end - p))
+        return false;
+    *len = l;
+    *pp = p;
+    return true;
+}
+
+static bool ber_read_int(const uint8_t **pp, const uint8_t *end, int32_t *out)
+{
+    uint8_t tag = 0;
+    size_t len = 0;
+    if (!ber_read_tl(pp, end, &tag, &len) || tag != 0x02 || len < 1 || len > 4)
+        return false;
+    const uint8_t *p = *pp;
+    int32_t v = (p[0] & 0x80) ? -1 : 0;
+    for (size_t i = 0; i < len; i++)
+        v = (int32_t)(((uint32_t)v << 8) | p[i]);
+    *pp = p + len;
+    *out = v;
+    return true;
+}
+
+static void copy_ascii_clean(const uint8_t *src, size_t slen, char *dst, size_t cap)
+{
+    size_t w = 0;
+    bool prev_ws = true;
+    for (size_t i = 0; i < slen && w + 1 < cap; i++) {
+        uint8_t c = src[i];
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            if (!prev_ws) {
+                dst[w++] = ' ';
+                prev_ws = true;
+            }
+        } else if (c >= 0x21 && c <= 0x7e) {
+            dst[w++] = (char)c;
+            prev_ws = false;
+        }
+    }
+    while (w && dst[w - 1] == ' ')
+        w--;
+    dst[w] = 0;
+}
+
+static void extract_mdl_from_device_id(const char *id, char *out, size_t cap)
+{
+    out[0] = 0;
+    for (const char *p = id; p && *p; p = strchr(p, ';') ? strchr(p, ';') + 1 : NULL) {
+        while (*p == ' ')
+            p++;
+        const char *v = !strncmp(p, "MDL:", 4) ? p + 4 : !strncmp(p, "MODEL:", 6) ? p + 6 : NULL;
+        if (!v)
+            continue;
+        while (*v == ' ')
+            v++;
+        size_t len = strcspn(v, ";");
+        while (len && v[len - 1] == ' ')
+            len--;
+        snprintf(out, cap, "%.*s", (int)len, v);
+        return;
+    }
+}
+
+static int parse_snmp_reply(const uint8_t *pkt, size_t n, int32_t *req_id, uint8_t *vtag,
+                            const uint8_t **vptr, size_t *vlen)
+{
+    const uint8_t *p = pkt, *end = pkt + n;
+    uint8_t tag = 0;
+    size_t len = 0;
+    if (!ber_read_tl(&p, end, &tag, &len) || tag != 0x30)
+        return -1;
+    const uint8_t *msg_end = p + len;
+
+    int32_t ver = -1;
+    if (!ber_read_int(&p, msg_end, &ver) || ver != 0)
+        return -1;
+    if (!ber_read_tl(&p, msg_end, &tag, &len) || tag != 0x04)
+        return -1;
+    p += len; // community
+
+    if (!ber_read_tl(&p, msg_end, &tag, &len) || tag != 0xa2) // GetResponse
+        return -1;
+    const uint8_t *pdu_end = p + len;
+
+    int32_t rid = 0, err_st = 0, err_idx = 0;
+    if (!ber_read_int(&p, pdu_end, &rid) || !ber_read_int(&p, pdu_end, &err_st) ||
+        !ber_read_int(&p, pdu_end, &err_idx))
+        return -1;
+    if (err_st != 0)
+        return -1;
+
+    if (!ber_read_tl(&p, pdu_end, &tag, &len) || tag != 0x30)
+        return -1;
+    const uint8_t *vbl_end = p + len;
+    if (!ber_read_tl(&p, vbl_end, &tag, &len) || tag != 0x30)
+        return -1;
+    const uint8_t *vb_end = p + len;
+    if (!ber_read_tl(&p, vb_end, &tag, &len) || tag != 0x06)
+        return -1;
+    p += len; // OID
+    if (!ber_read_tl(&p, vb_end, vtag, vlen))
+        return -1;
+    *vptr = p;
+    *req_id = rid;
+    return 0;
+}
+
+static size_t build_snmp_get(uint8_t req_id, const uint8_t *oid, size_t oid_len, uint8_t *out)
+{
+    // All OIDs fit well under 32 bytes; single-byte BER lengths apply everywhere.
+    size_t vb_len = 2 + oid_len + 2;
+    size_t vbl_len = 2 + vb_len;
+    size_t pdu_len = 3 + 3 + 3 + 2 + vbl_len;
+    size_t msg_len = 3 + 8 + 2 + pdu_len; // version(3) + "public"(8) + PDU(2 + pdu_len)
+    size_t k = 0;
+    out[k++] = 0x30; out[k++] = (uint8_t)msg_len;
+    out[k++] = 0x02; out[k++] = 0x01; out[k++] = 0x00; // SNMP v1
+    out[k++] = 0x04; out[k++] = 0x06;
+    memcpy(out + k, "public", 6);
+    k += 6;
+    out[k++] = 0xa0; out[k++] = (uint8_t)pdu_len; // GetRequest
+    out[k++] = 0x02; out[k++] = 0x01; out[k++] = req_id;
+    out[k++] = 0x02; out[k++] = 0x01; out[k++] = 0x00;
+    out[k++] = 0x02; out[k++] = 0x01; out[k++] = 0x00;
+    out[k++] = 0x30; out[k++] = (uint8_t)vbl_len;
+    out[k++] = 0x30; out[k++] = (uint8_t)vb_len;
+    out[k++] = 0x06; out[k++] = (uint8_t)oid_len;
+    memcpy(out + k, oid, oid_len);
+    k += oid_len;
+    out[k++] = 0x05; out[k++] = 0x00;
+    return k;
+}
+
+static long long now_ms(void)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (long long)tv.tv_sec * 1000LL + tv.tv_usec / 1000;
+}
+
+int net_printer_detect_snmp(const char *host, uint16_t snmp_port, int timeout_ms, net_printer_identity_t *out)
+{
+    if (!out)
+        return -1;
+    memset(out, 0, sizeof(*out));
+    ensure_init();
+    if (!host || !valid_host_syntax(host))
+        return -1;
+    if (!s_hooks.allow_loopback && (!strcasecmp(host, "localhost") || !strcasecmp(host, "localhost.localdomain")))
+        return -1;
+    uint16_t port = snmp_port ? snmp_port : 161;
+    int wait_ms = timeout_ms > 0 ? timeout_ms : 400;
+
+    char port_str[8];
+    snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
+    struct addrinfo hints = {0};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    struct in_addr v4;
+    if (inet_pton(AF_INET, host, &v4) == 1)
+        hints.ai_flags |= AI_NUMERICHOST;
+
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res)
+        return -1;
+
+    int fd = -1;
+    for (const struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        if (forbidden_addr(ai->ai_addr, ai->ai_addrlen, s_hooks.allow_loopback, NULL, 0))
+            continue;
+        int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s < 0)
+            continue;
+        if (connect(s, ai->ai_addr, ai->ai_addrlen) == 0) {
+            fd = s;
+            break;
+        }
+        close(s);
+    }
+    freeaddrinfo(res);
+    if (fd < 0)
+        return -1;
+
+    static const uint8_t oid_devid[] = {0x2b, 6, 1, 4, 1, 11, 2, 3, 9, 1, 1, 7, 0};
+    static const uint8_t oid_hr[] = {0x2b, 6, 1, 2, 1, 25, 3, 2, 1, 3, 1};
+    static const uint8_t oid_sys[] = {0x2b, 6, 1, 2, 1, 1, 1, 0};
+    static const uint8_t oid_lang_base[] = {0x2b, 6, 1, 2, 1, 43, 15, 1, 1, 2, 1, 1};
+    static const struct {
+        uint8_t id;
+        const uint8_t *oid;
+        size_t len;
+    } queries[3] = {
+        {1, oid_devid, sizeof(oid_devid)},
+        {2, oid_hr, sizeof(oid_hr)},
+        {3, oid_sys, sizeof(oid_sys)},
+    };
+
+    uint8_t pkt[64];
+    for (int i = 0; i < 3; i++) {
+        size_t n = build_snmp_get(queries[i].id, queries[i].oid, queries[i].len, pkt);
+        (void)send(fd, pkt, n, 0);
+    }
+    for (uint8_t k = 1; k <= 4; k++) {
+        uint8_t oid[sizeof(oid_lang_base)];
+        memcpy(oid, oid_lang_base, sizeof(oid));
+        oid[sizeof(oid) - 1] = k;
+        size_t n = build_snmp_get((uint8_t)(3 + k), oid, sizeof(oid), pkt);
+        (void)send(fd, pkt, n, 0);
+    }
+
+    char hr_descr[96] = "", sys_descr[96] = "";
+    bool has_pclxl = false, has_ps = false, has_pdf = false, has_pcl = false;
+    unsigned seen_mask = 0;
+    long long deadline = now_ms() + wait_ms;
+
+    while (seen_mask != 0x7fu) {
+        long long rem = deadline - now_ms();
+        if (rem <= 0)
+            break;
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(fd, &rfds);
+        struct timeval tv = {.tv_sec = (long)(rem / 1000), .tv_usec = (long)((rem % 1000) * 1000)};
+        int sel = select(fd + 1, &rfds, NULL, NULL, &tv);
+        if (sel <= 0)
+            break;
+        uint8_t rx[768];
+        ssize_t got = recv(fd, rx, sizeof(rx), 0);
+        if (got < 0) {
+            if (errno == ECONNREFUSED)
+                break;
+            continue;
+        }
+        int32_t rid = 0;
+        uint8_t vtag = 0;
+        const uint8_t *vptr = NULL;
+        size_t vlen = 0;
+        if (parse_snmp_reply(rx, (size_t)got, &rid, &vtag, &vptr, &vlen) == 0 && rid >= 1 && rid <= 7) {
+            seen_mask |= (1u << (unsigned)(rid - 1));
+            if (rid == 1 && vtag == 0x04) {
+                copy_ascii_clean(vptr, vlen, out->device_id, sizeof(out->device_id));
+            } else if (rid == 2 && vtag == 0x04) {
+                copy_ascii_clean(vptr, vlen, hr_descr, sizeof(hr_descr));
+            } else if (rid == 3 && vtag == 0x04) {
+                copy_ascii_clean(vptr, vlen, sys_descr, sizeof(sys_descr));
+            } else if (rid >= 4 && rid <= 7 && vtag == 0x02 && vlen >= 1 && vlen <= 4) {
+                int32_t fam = (vptr[0] & 0x80) ? -1 : 0;
+                for (size_t i = 0; i < vlen; i++)
+                    fam = (int32_t)(((uint32_t)fam << 8) | vptr[i]);
+                if (fam == 47) has_pclxl = true;
+                else if (fam == 6) has_ps = true;
+                else if (fam == 54) has_pdf = true;
+                else if (fam == 3) has_pcl = true;
+            }
+        }
+    }
+    close(fd);
+
+    if (out->device_id[0]) {
+        const printer_driver_t *d = printer_driver_match(0, 0, out->device_id);
+        if (d)
+            snprintf(out->driver_id, sizeof(out->driver_id), "%s", d->id);
+    }
+    if (!out->driver_id[0]) {
+        const char *fam_drv = has_pclxl ? "generic-pclxl"
+                              : has_ps  ? "generic-ps"
+                              : has_pdf ? "generic-pclm"
+                              : has_pcl ? "generic-pcl5e"
+                                        : NULL;
+        if (fam_drv)
+            snprintf(out->driver_id, sizeof(out->driver_id), "%s", fam_drv);
+    }
+    if (hr_descr[0])
+        snprintf(out->model, sizeof(out->model), "%s", hr_descr);
+    else if (out->device_id[0])
+        extract_mdl_from_device_id(out->device_id, out->model, sizeof(out->model));
+    if (!out->model[0] && sys_descr[0])
+        snprintf(out->model, sizeof(out->model), "%s", sys_descr);
+
+    return (out->model[0] || out->driver_id[0]) ? 0 : -1;
+}
+
+// ---------------------------------------------------------------------------
 // JSON & HTTP endpoints
 
 static const char *probe_name(probe_state_t p)
@@ -741,7 +1047,7 @@ static void handle_get_target(airprint_http_t *h)
 {
     static const char *const featured[] = {
         "generic-pcl5e", "generic-pclxl", "generic-pclxl-color", "generic-ps", "generic-pclm",
-        "generic-brlaser", "thermal-tspl", "thermal-escpos-80", "thermal-escpos-58",
+        "generic-brlaser", "thermal-tspl", "thermal-zpl", "thermal-escpos-80", "thermal-escpos-58",
         "brother-mfc7360", "brother-mfc7470d", "canon-mg2500",
     };
     size_t cap = 6144;
@@ -981,7 +1287,11 @@ static void handle_post_test(airprint_http_t *h)
     snprintf(tested.host, sizeof(tested.host), "%s", host);
     record_probe_for(&tested, ok, err);
 
-    char resp[256];
+    net_printer_identity_t ident = {0};
+    if (ok)
+        (void)net_printer_detect_snmp(host, 161, 400, &ident);
+
+    char resp[640];
     size_t p = 0;
 #define PUT(...) (p += (size_t)snprintf(resp + p, p < sizeof(resp) ? sizeof(resp) - p : 0, __VA_ARGS__))
 #define STR(s) (p = events_json_str(resp, p, sizeof(resp), (s)))
@@ -989,9 +1299,17 @@ static void handle_post_test(airprint_http_t *h)
     STR(host);
     PUT(",\"port\":%u,\"error\":", (unsigned)port);
     STR(err);
+    PUT(",\"detected_model\":");
+    STR(ident.model);
+    PUT(",\"detected_driver\":");
+    STR(ident.driver_id);
     PUT("}");
 #undef PUT
 #undef STR
+    if (p >= sizeof(resp)) {
+        send_json_error(h, "500 Internal Server Error", "response truncated");
+        return;
+    }
     airprint_http_send_ex(h, "200 OK", "application/json", "Cache-Control: no-store\r\n", resp, p);
 }
 

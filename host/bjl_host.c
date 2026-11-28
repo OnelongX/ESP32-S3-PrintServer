@@ -356,6 +356,7 @@ static int cmd_selftest(void)
             {0x03f0, 0x3333, "MANUFACTURER:HP;COMMAND SET:PCL;MODEL:LaserJet 2100;", "generic-pcl5e"},
             {0x03f0, 0x3334, "MFG:HP;CMD:PJL,PCLM;MDL:LaserJet M111w;", "generic-pclm"},
             {0x0482, 0x3335, "MFG:TSC;CMD:TSPL2;MDL:TTP-244 Pro;", "thermal-tspl"},
+            {0x0a5f, 0x3337, "MFG:Zebra;CMD:ZPL;MDL:ZD421-203dpi;", "thermal-zpl"},
             {0x04b8, 0x3336, "MFG:Gprinter;CMD:ESC/POS;MDL:GP-L80250;", "thermal-escpos-80"},
             // Never falsely map inkjet PCL3GUI, XPS-only, or Epson ESCPL2 to laser drivers
             {0x03f0, 0x4444, "MFG:HP;CMD:LDL,MLC,PML,PCL3GUI;MDL:DeskJet 2130;", NULL},

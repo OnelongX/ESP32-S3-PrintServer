@@ -51,7 +51,14 @@ bool printer_target_is_net(void);
 const printer_driver_t *printer_target_driver(void);
 
 // TCP 9100 transport and probing.
+typedef struct {
+    char model[96];
+    char device_id[256];
+    char driver_id[32];
+} net_printer_identity_t;
+
 int net_printer_probe(const char *host, uint16_t port, int timeout_ms, char *err, size_t err_len);
+int net_printer_detect_snmp(const char *host, uint16_t snmp_port, int timeout_ms, net_printer_identity_t *out);
 bool net_printer_configured(void);
 bool net_printer_job_active(void);
 bool net_printer_maintenance_begin(void);

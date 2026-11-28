@@ -15,6 +15,8 @@ export interface TargetProbeResult {
   host: string;
   port: number;
   error: string;
+  detected_model?: string;
+  detected_driver?: string;
 }
 
 export const DEFAULT_TARGET_DRIVERS: TargetDriver[] = [
@@ -25,6 +27,7 @@ export const DEFAULT_TARGET_DRIVERS: TargetDriver[] = [
   { id: 'generic-pclm', model: 'Generic PCLm Printer', color: true },
   { id: 'generic-brlaser', model: 'Brother Laser (Generic HBP)', color: false },
   { id: 'thermal-tspl', model: 'Generic TSPL Label Printer', color: false },
+  { id: 'thermal-zpl', model: 'Generic ZPL II Label Printer', color: false },
   { id: 'thermal-escpos-80', model: 'Generic ESC/POS 80mm Receipt', color: false },
   { id: 'thermal-escpos-58', model: 'Generic ESC/POS 58mm Receipt', color: false },
   { id: 'brother-mfc7360', model: 'Brother MFC-7360 series', color: false },
@@ -40,6 +43,7 @@ const DRIVER_LABELS: Record<string, string> = {
   'generic-pclm': '通用 PCLm（PDF JPEG 条带 · 现代 Mopria 机型）',
   'generic-brlaser': 'Brother 黑白激光通用（HBP · HL/DCP/MFC）',
   'thermal-tspl': '热敏面单/标签机（TSPL · 4x6 / 100x150mm 等）',
+  'thermal-zpl': '热敏面单/标签机（Zebra ZPL II · 4x6 / 100x150mm 等）',
   'thermal-escpos-80': '热敏小票机 80mm（ESC/POS · 576 点宽）',
   'thermal-escpos-58': '热敏小票机 58mm（ESC/POS · 384 点宽）',
   'brother-mfc7360': 'Brother MFC-7360 / 7360N（HBP PCL）',

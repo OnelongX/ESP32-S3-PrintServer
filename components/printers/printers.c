@@ -16,7 +16,7 @@ extern const printer_driver_t canon_mg2500_driver, canon_mg2400_driver, canon_p2
 
 extern const printer_driver_t brother_7360_driver, generic_brlaser_driver, brother_7470d_driver,
     generic_pcl5e_driver, generic_pclxl_driver, generic_pclxl_color_driver, generic_ps_driver, generic_pclm_driver,
-    thermal_escpos_80_driver, thermal_escpos_58_driver, thermal_tspl_driver;
+    thermal_escpos_80_driver, thermal_escpos_58_driver, thermal_tspl_driver, thermal_zpl_driver;
 
 const printer_driver_t *const printer_drivers[] = {
     &canon_mg2500_driver, &canon_mg2400_driver, &canon_p200_driver, &canon_mg2900_driver, &canon_mg3000_driver,
@@ -27,6 +27,7 @@ const printer_driver_t *const printer_drivers[] = {
     &brother_7360_driver, &generic_brlaser_driver, &brother_7470d_driver,
     &generic_pcl5e_driver, &generic_pclxl_driver, &generic_pclxl_color_driver, &generic_ps_driver,
     &generic_pclm_driver, &thermal_escpos_80_driver, &thermal_escpos_58_driver, &thermal_tspl_driver,
+    &thermal_zpl_driver,
     NULL,
 };
 
@@ -101,6 +102,12 @@ static bool is_tspl_tok(const char *t, size_t len)
     return tok_eq(t, len, "TSPL") || tok_eq(t, len, "TSPL2") || tok_eq(t, len, "TSPL-EZ") || tok_pfx(t, len, "TSPL");
 }
 
+static bool is_zpl_tok(const char *t, size_t len)
+{
+    return tok_eq(t, len, "ZPL") || tok_eq(t, len, "ZPL2") || tok_eq(t, len, "ZPLII") || tok_eq(t, len, "ZPL-II") ||
+           tok_pfx(t, len, "ZPL");
+}
+
 static bool is_escpos_tok(const char *t, size_t len)
 {
     return tok_eq(t, len, "ESC/POS") || tok_eq(t, len, "ESCPOS");
@@ -154,6 +161,8 @@ static const printer_driver_t *match_by_cmd(uint16_t vid, const char *mfg, const
         return &generic_brlaser_driver;
     if (cmd_has_token(cmd, is_tspl_tok))
         return &thermal_tspl_driver;
+    if (cmd_has_token(cmd, is_zpl_tok))
+        return &thermal_zpl_driver;
     if (cmd_has_token(cmd, is_escpos_tok))
         return &thermal_escpos_80_driver;
     if (cmd_has_token(cmd, is_pclxl_tok))

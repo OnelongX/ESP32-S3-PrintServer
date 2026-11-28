@@ -26,6 +26,7 @@ test('driverLabel formats generic and known drivers', () => {
   assert.match(driverLabel('generic-pclm'), /PCLm/);
   assert.match(driverLabel('generic-brlaser'), /Brother/);
   assert.match(driverLabel('thermal-tspl'), /TSPL/);
+  assert.match(driverLabel('thermal-zpl'), /ZPL/);
   assert.match(driverLabel('thermal-escpos-80'), /80mm.*ESC\/POS/);
   assert.match(driverLabel('thermal-escpos-58'), /58mm.*ESC\/POS/);
   assert.equal(driverLabel('custom-id', 'Custom Model'), 'Custom Model');

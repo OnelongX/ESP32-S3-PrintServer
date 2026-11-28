@@ -660,6 +660,219 @@ static void test_thermal_tspl_driver(void)
     puts("PASS thermal-tspl polarity, banding, and paper sizes");
 }
 
+static void test_thermal_zpl_driver(void)
+{
+    const printer_driver_t *d = printer_driver_find("thermal-zpl");
+    assert(d != NULL && !d->color && !d->scanner && d->npapers == 4);
+
+    // Paper 3 = 50x30mm at 203 dpi: width=368, stride=46. Feed src_w=383 (copy_w=367) => last bit stays 0 (white in ZPL).
+    mem_buf_t out = {0};
+    printer_io_t io = {.write = mem_write, .ctx = &out};
+    void *j = d->job_begin(d, &io, 203, 3);
+    assert(j != NULL);
+    assert(d->page_begin(j, 383, 239, 1) == 0);
+    uint8_t row[383];
+    memset(row, 0, sizeof(row)); // solid black row
+    for (int y = 0; y < 239; y++)
+        assert(d->page_line(j, y, y == 80 ? row : NULL) == 0);
+    assert(d->page_end(j) == 0);
+    assert(d->job_end(j) == 0);
+
+    assert(has_bytes(&out, "^XA\n^PW368\n^LL208\n^LH0,0\n", 24));
+    assert(has_bytes(&out, "^FO0,64^GFB,1472,1472,46,", 25));
+    assert(out.len >= 4 && memcmp(out.data + out.len - 4, "^XZ\n", 4) == 0);
+
+    const uint8_t *gf = NULL;
+    for (size_t i = 0; i + 25 < out.len; i++) {
+        if (memcmp(out.data + i, "^FO0,64^GFB,1472,1472,46,", 25) == 0) {
+            gf = out.data + i + 25;
+            break;
+        }
+    }
+    assert(gf != NULL);
+    for (int b = 0; b < 45; b++)
+        assert(gf[b] == 0xff); // ZPL black = 1
+    assert(gf[45] == 0xfe);     // 7 black bits + 1 white padding bit (LSB = 0)
+    for (int b = 0; b < 46; b++)
+        assert(gf[46 + b] == 0x00); // white row = all 0s
+    assert(memcmp(gf + 1472, "^FS\n", 4) == 0);
+    free(out.data);
+    puts("PASS thermal-zpl polarity, ^GFB banding, and envelope");
+}
+
+static size_t ber_put_len(uint8_t *dst, size_t len)
+{
+    if (len < 0x80) {
+        dst[0] = (uint8_t)len;
+        return 1;
+    }
+    if (len <= 0xff) {
+        dst[0] = 0x81;
+        dst[1] = (uint8_t)len;
+        return 2;
+    }
+    dst[0] = 0x82;
+    dst[1] = (uint8_t)(len >> 8);
+    dst[2] = (uint8_t)len;
+    return 3;
+}
+
+static size_t build_snmp_resp(uint8_t req_id, uint8_t err_status, const uint8_t *oid, size_t oid_len,
+                              uint8_t vtag, const uint8_t *val, size_t vlen, uint8_t *out)
+{
+    uint8_t body[512];
+    size_t blen = 0;
+    uint8_t lbuf[3];
+    size_t lsz;
+
+    // Build inner VarBindList backwards/sequentially via small stack buffers
+    uint8_t vb[384];
+    size_t vk = 0;
+    vb[vk++] = 0x06;
+    vb[vk++] = (uint8_t)oid_len;
+    memcpy(vb + vk, oid, oid_len);
+    vk += oid_len;
+    vb[vk++] = vtag;
+    lsz = ber_put_len(lbuf, vlen);
+    memcpy(vb + vk, lbuf, lsz);
+    vk += lsz;
+    if (vlen)
+        memcpy(vb + vk, val, vlen);
+    vk += vlen;
+
+    uint8_t vbl[420];
+    size_t vlk = 0;
+    vbl[vlk++] = 0x30;
+    lsz = ber_put_len(lbuf, vk);
+    memcpy(vbl + vlk, lbuf, lsz);
+    vlk += lsz;
+    memcpy(vbl + vlk, vb, vk);
+    vlk += vk;
+
+    uint8_t pdu[460];
+    size_t pk = 0;
+    pdu[pk++] = 0x02; pdu[pk++] = 0x01; pdu[pk++] = req_id;
+    pdu[pk++] = 0x02; pdu[pk++] = 0x01; pdu[pk++] = err_status;
+    pdu[pk++] = 0x02; pdu[pk++] = 0x01; pdu[pk++] = err_status ? 1 : 0;
+    pdu[pk++] = 0x30;
+    lsz = ber_put_len(lbuf, vlk);
+    memcpy(pdu + pk, lbuf, lsz);
+    pk += lsz;
+    memcpy(pdu + pk, vbl, vlk);
+    pk += vlk;
+
+    // Message content: version + community + GetResponse PDU
+    body[blen++] = 0x02; body[blen++] = 0x01; body[blen++] = 0x00;
+    body[blen++] = 0x04; body[blen++] = 0x06;
+    memcpy(body + blen, "public", 6);
+    blen += 6;
+    body[blen++] = 0xa2;
+    lsz = ber_put_len(lbuf, pk);
+    memcpy(body + blen, lbuf, lsz);
+    blen += lsz;
+    memcpy(body + blen, pdu, pk);
+    blen += pk;
+
+    size_t k = 0;
+    out[k++] = 0x30;
+    lsz = ber_put_len(lbuf, blen);
+    memcpy(out + k, lbuf, lsz);
+    k += lsz;
+    memcpy(out + k, body, blen);
+    k += blen;
+    return k;
+}
+
+typedef struct {
+    int udp_fd;
+    int profile; // 0 = Zebra Device ID, 1 = HP prtInterpreterLangFamily
+} snmp_srv_t;
+
+static void *mock_snmp_server(void *arg)
+{
+    snmp_srv_t *s = arg;
+    for (int i = 0; i < 7; i++) {
+        uint8_t req[256];
+        struct sockaddr_storage peer;
+        socklen_t plen = sizeof(peer);
+        ssize_t n = recvfrom(s->udp_fd, req, sizeof(req), 0, (struct sockaddr *)&peer, &plen);
+        if (n <= 0)
+            break;
+        // Request has single-byte BER lengths: [0]=0x30 [1]=mlen [2..4]=ver [5..12]=comm [13]=0xa0 [14]=plen [15..17]=reqid ...
+        assert(n >= 27 && req[13] == 0xa0 && req[24] == 0x30 && req[26] == 0x30 && req[28] == 0x06);
+        uint8_t rid = req[17];
+        uint8_t olen = req[29];
+        assert(30u + olen <= (size_t)n);
+        const uint8_t *oid = req + 30;
+
+        uint8_t resp[512];
+        size_t rlen = 0;
+        if (s->profile == 0) {
+            if (rid == 1) {
+                const char *id = "MANUFACTURER:Zebra Technologies;COMMAND SET:ZPL,XML;MODEL:ZTC ZD421-203dpi ZPL;";
+                rlen = build_snmp_resp(rid, 0, oid, olen, 0x04, (const uint8_t *)id, strlen(id), resp);
+            } else if (rid == 2) {
+                const char *hr = "Zebra ZD421";
+                rlen = build_snmp_resp(rid, 0, oid, olen, 0x04, (const uint8_t *)hr, strlen(hr), resp);
+            } else {
+                rlen = build_snmp_resp(rid, 2, oid, olen, 0x05, NULL, 0, resp);
+            }
+        } else {
+            if (rid == 3) {
+                const char *sys = "HP LaserJet Pro M402dn";
+                rlen = build_snmp_resp(rid, 0, oid, olen, 0x04, (const uint8_t *)sys, strlen(sys), resp);
+            } else if (rid == 4) {
+                uint8_t pcl = 3; // langPCL
+                rlen = build_snmp_resp(rid, 0, oid, olen, 0x02, &pcl, 1, resp);
+            } else if (rid == 5) {
+                uint8_t pxl = 47; // langPCLXL
+                rlen = build_snmp_resp(rid, 0, oid, olen, 0x02, &pxl, 1, resp);
+            } else {
+                rlen = build_snmp_resp(rid, 2, oid, olen, 0x05, NULL, 0, resp);
+            }
+        }
+        sendto(s->udp_fd, resp, rlen, 0, (struct sockaddr *)&peer, plen);
+    }
+    return NULL;
+}
+
+static void test_snmp_detect(void)
+{
+    printer_target_config_t cfg;
+    printer_target_defaults(&cfg);
+    static const printer_target_hooks_t hooks = {.allow_loopback = true};
+    printer_target_init(&cfg, &hooks);
+
+    for (int prof = 0; prof < 2; prof++) {
+        int ufd = socket(AF_INET, SOCK_DGRAM, 0);
+        assert(ufd >= 0);
+        struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        assert(bind(ufd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+        socklen_t alen = sizeof(addr);
+        assert(getsockname(ufd, (struct sockaddr *)&addr, &alen) == 0);
+        uint16_t uport = ntohs(addr.sin_port);
+
+        snmp_srv_t srv = {.udp_fd = ufd, .profile = prof};
+        pthread_t th;
+        assert(pthread_create(&th, NULL, mock_snmp_server, &srv) == 0);
+
+        net_printer_identity_t id;
+        assert(net_printer_detect_snmp("127.0.0.1", uport, 1000, &id) == 0);
+        pthread_join(th, NULL);
+        close(ufd);
+
+        if (prof == 0) {
+            assert(strcmp(id.model, "Zebra ZD421") == 0);
+            assert(strcmp(id.driver_id, "thermal-zpl") == 0);
+            assert(strstr(id.device_id, "COMMAND SET:ZPL") != NULL);
+        } else {
+            assert(strcmp(id.model, "HP LaserJet Pro M402dn") == 0);
+            assert(strcmp(id.driver_id, "generic-pclxl") == 0);
+        }
+    }
+    puts("PASS loopback SNMP v1 auto-detection (DeviceID + Printer-MIB)");
+}
+
 static int tcp_write_cb(void *ctx, const uint8_t *data, size_t len)
 {
     (void)ctx;
@@ -805,7 +1018,9 @@ int main(void)
     test_pclm_driver();
     test_thermal_escpos_driver();
     test_thermal_tspl_driver();
+    test_thermal_zpl_driver();
     test_ps_driver();
+    test_snmp_detect();
     test_loopback_tcp9100();
     return 0;
 }

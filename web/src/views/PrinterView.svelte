@@ -174,8 +174,26 @@
     try {
       const res = await testTargetConnection(formHost.trim(), port);
       if (res.ok) {
-        targetHint = { tone: 'ok', text: `连通正常（${res.host}:${res.port}）` };
-        toast(`连通正常：${res.host}:${res.port}`, 'ok');
+        const knownDrv =
+          !!res.detected_driver &&
+          (drivers.some((d) => d.id === res.detected_driver) ||
+            DEFAULT_TARGET_DRIVERS.some((d) => d.id === res.detected_driver));
+        if (knownDrv && res.detected_driver) {
+          formDriver = res.detected_driver;
+          dirty = true;
+          const mdl = res.detected_model ? `${res.detected_model} → ` : '';
+          targetHint = {
+            tone: 'ok',
+            text: `连通正常（${res.host}:${res.port}）· 已自动匹配 ${mdl}${driverLabel(res.detected_driver)}，请点击「保存并应用」`,
+          };
+          toast(`已识别：${res.detected_model || driverLabel(res.detected_driver)}`, 'ok');
+        } else if (res.detected_model) {
+          targetHint = { tone: 'ok', text: `连通正常（${res.host}:${res.port}）· 已识别型号：${res.detected_model}` };
+          toast(`连通正常：${res.detected_model}`, 'ok');
+        } else {
+          targetHint = { tone: 'ok', text: `连通正常（${res.host}:${res.port}）` };
+          toast(`连通正常：${res.host}:${res.port}`, 'ok');
+        }
       } else {
         const msg = targetError(res.error || 'connect failed');
         targetHint = { tone: 'err', text: msg };

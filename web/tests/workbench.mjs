@@ -134,10 +134,18 @@ try {
       await page.getByText(/连通正常（192\.168\.1\.88:9100）/).waitFor();
       await main.getByRole('button',{name:'保存并生效'}).click();
       await main.getByText('当前：网络 192.168.1.88:9100').waitFor();
+      // Network mode must not be blocked by stale USB scan state, and surfaces unreachable probes cleanly.
+      await push({...initial,scan:{...initial.scan,reconnect_usb:true,scanner:false},target:{mode:'net',host:'192.168.1.88',port:9100,driver:'generic-pcl5e',probe:'failed',error:'connect timeout'}});
+      await main.getByText('网络未通（可重试）').waitFor();
+      assert.equal(await main.getByRole('button',{name:'上传并打印'}).isEnabled(),true);
       await main.getByRole('button',{name:'USB 直连（默认）'}).click();
       await main.getByRole('button',{name:'保存并切换为 USB'}).click();
       await main.getByText('当前：USB 直连').waitFor();
+      await push(initial);
     } else if (route==='scanner') {
+      await push({...initial,scan:{...initial.scan,scanner:false},target:{mode:'net',host:'192.168.1.88',port:9100,driver:'generic-pcl5e',probe:'ok',error:''}});
+      await main.getByText(/当前为网络打印机模式（TCP 9100），不支持网络扫描/).waitFor();
+      await push(initial);
       await main.getByRole('button',{name:'美式信纸'}).waitFor();
       await main.getByRole('button',{name:'黑白',exact:true}).waitFor();
       await main.getByRole('button',{name:'文档白底',exact:true}).waitFor();

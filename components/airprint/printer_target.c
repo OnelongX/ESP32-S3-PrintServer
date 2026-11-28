@@ -54,11 +54,13 @@ static bool s_initialized;
 static probe_state_t s_probe_state;
 static char s_probe_err[96];
 
+static pthread_mutex_t s_op_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t s_job_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t s_fd_lock = PTHREAD_MUTEX_INITIALIZER;
 static int s_active_fd = -1;
 static atomic_bool s_job_active;
 static atomic_bool s_canceled;
+static atomic_bool s_maintenance;
 static uint8_t s_tx_buf[NET_TX_BUF_SIZE];
 static size_t s_tx_used;
 
@@ -270,6 +272,22 @@ bool net_printer_job_active(void)
     return atomic_load(&s_job_active);
 }
 
+bool net_printer_maintenance_begin(void)
+{
+    if (pthread_mutex_trylock(&s_job_lock) != 0)
+        return false;
+    bool already = atomic_exchange(&s_maintenance, true);
+    pthread_mutex_unlock(&s_job_lock);
+    return !already;
+}
+
+void net_printer_maintenance_end(void)
+{
+    pthread_mutex_lock(&s_job_lock);
+    atomic_store(&s_maintenance, false);
+    pthread_mutex_unlock(&s_job_lock);
+}
+
 static int connect_host_timeout(const char *host, uint16_t port, int timeout_ms, char *err, size_t err_len)
 {
     set_err(err, err_len, "");
@@ -371,6 +389,10 @@ int net_printer_job_begin(void)
 {
     if (pthread_mutex_trylock(&s_job_lock) != 0)
         return -1;
+    if (atomic_load(&s_maintenance)) {
+        pthread_mutex_unlock(&s_job_lock);
+        return -1;
+    }
     printer_target_config_t cfg;
     printer_target_get(&cfg);
     if (cfg.mode != PRINTER_TARGET_NET || !cfg.host[0] || !cfg.port) {
@@ -458,10 +480,9 @@ void net_printer_cancel(void)
 {
     atomic_store(&s_canceled, true);
     pthread_mutex_lock(&s_fd_lock);
-    int fd = s_active_fd;
+    if (s_active_fd >= 0)
+        shutdown(s_active_fd, SHUT_RDWR);
     pthread_mutex_unlock(&s_fd_lock);
-    if (fd >= 0)
-        shutdown(fd, SHUT_RDWR);
 }
 
 void net_printer_job_end(bool abort_job)
@@ -556,12 +577,16 @@ static bool parse_json_str(const char **pp, char *out, size_t cap)
         } else if (c < 0x20) {
             return false;
         }
-        if (len + 1 < cap)
+        if (out) {
+            if (len + 1 >= cap)
+                return false;
             out[len++] = (char)c;
+        }
     }
     if (*p != '"')
         return false;
-    out[len] = 0;
+    if (out)
+        out[len] = 0;
     *pp = p + 1;
     return true;
 }
@@ -569,17 +594,14 @@ static bool parse_json_str(const char **pp, char *out, size_t cap)
 static const char *skip_json_val(const char *p)
 {
     p = skip_ws(p);
-    if (*p == '"') {
-        char dummy[16];
-        return parse_json_str(&p, dummy, sizeof(dummy)) ? p : NULL;
-    }
+    if (*p == '"')
+        return parse_json_str(&p, NULL, 0) ? p : NULL;
     if (*p == '{' || *p == '[') {
         int depth = 1;
         char open = *p++, close = open == '{' ? '}' : ']';
         while (*p && depth > 0) {
             if (*p == '"') {
-                char dummy[16];
-                p = parse_json_str(&p, dummy, sizeof(dummy)) ? p : "";
+                p = parse_json_str(&p, NULL, 0) ? p : "";
                 if (!*p && depth > 0)
                     return NULL;
             } else {
@@ -805,10 +827,6 @@ static void handle_post_target(airprint_http_t *h)
 {
     if (!has_auth(h))
         return;
-    if (s_hooks.is_busy && s_hooks.is_busy(s_hooks.ctx)) {
-        send_json_error(h, "409 Conflict", "printer or scan job active");
-        return;
-    }
     char body[514];
     int blen = read_limited_body(h, body, 512);
     if (blen == -2) {
@@ -826,6 +844,13 @@ static void handle_post_target(airprint_http_t *h)
         return;
     }
 
+    pthread_mutex_lock(&s_op_lock);
+    if (s_hooks.is_busy && s_hooks.is_busy(s_hooks.ctx)) {
+        pthread_mutex_unlock(&s_op_lock);
+        send_json_error(h, "409 Conflict", "printer or scan job active");
+        return;
+    }
+
     printer_target_config_t next;
     printer_target_get(&next);
     if (req.has_mode) {
@@ -834,6 +859,7 @@ static void handle_post_target(airprint_http_t *h)
         else if (!strcmp(req.mode, "net"))
             next.mode = PRINTER_TARGET_NET;
         else {
+            pthread_mutex_unlock(&s_op_lock);
             send_json_error(h, "400 Bad Request", "invalid mode");
             return;
         }
@@ -844,6 +870,7 @@ static void handle_post_target(airprint_http_t *h)
     }
     if (req.has_port) {
         if (req.port < 1 || req.port > 65535) {
+            pthread_mutex_unlock(&s_op_lock);
             send_json_error(h, "400 Bad Request", "invalid port");
             return;
         }
@@ -860,14 +887,17 @@ static void handle_post_target(airprint_http_t *h)
 
     char err[96] = "";
     if (!printer_target_validate(&next, s_hooks.allow_loopback, err, sizeof(err))) {
+        pthread_mutex_unlock(&s_op_lock);
         send_json_error(h, "400 Bad Request", err);
         return;
     }
     if (next.mode == PRINTER_TARGET_NET && self_ip_check(next.host, err, sizeof(err))) {
+        pthread_mutex_unlock(&s_op_lock);
         send_json_error(h, "400 Bad Request", err);
         return;
     }
     if (s_hooks.save && s_hooks.save(s_hooks.ctx, &next) < 0) {
+        pthread_mutex_unlock(&s_op_lock);
         send_json_error(h, "500 Internal Server Error", "failed to persist config");
         return;
     }
@@ -878,6 +908,10 @@ static void handle_post_target(airprint_http_t *h)
     s_probe_err[0] = 0;
     pthread_mutex_unlock(&s_cfg_lock);
 
+    if (s_hooks.on_change)
+        s_hooks.on_change(s_hooks.ctx);
+    events_poke();
+
     if (next.mode == PRINTER_TARGET_NET) {
         char perr[96] = "";
         bool ok = net_printer_probe(next.host, next.port, NET_PROBE_DEFAULT_MS, perr, sizeof(perr)) == 0;
@@ -885,13 +919,12 @@ static void handle_post_target(airprint_http_t *h)
         s_probe_state = ok ? PROBE_OK : PROBE_FAILED;
         snprintf(s_probe_err, sizeof(s_probe_err), "%s", perr);
         pthread_mutex_unlock(&s_cfg_lock);
+        events_poke();
     }
-    if (s_hooks.on_change)
-        s_hooks.on_change(s_hooks.ctx);
-    events_poke();
 
     char resp[384];
     int rn = printer_target_status_json(NULL, resp, sizeof(resp));
+    pthread_mutex_unlock(&s_op_lock);
     if (rn < 2) {
         send_json_error(h, "500 Internal Server Error", "encode error");
         return;

@@ -69,15 +69,17 @@
   });
 
   const status = $derived.by(() => {
+    const isNet = t?.mode === 'net';
     if (device.reconnecting) return { text: '正在重连', tone: 'warn' };
     if (!device.loaded) return { text: '正在连接…', tone: '' };
     if (!p) return { text: '无法读取设备状态', tone: 'err' };
     if (!p.connected) return { text: '未连接打印机', tone: 'warn' };
     if (p.reasons.some((r) => r.endsWith('-error'))) return { text: printerMessage(p.message), tone: 'err' };
-    if (device.scan?.reconnect_usb) return { text: '请重连 USB', tone: 'err' };
-    if (device.scan?.state === 'scanning') return { text: '正在扫描', tone: 'busy' };
+    if (!isNet && device.scan?.reconnect_usb) return { text: '请重连 USB', tone: 'err' };
+    if (!isNet && device.scan?.state === 'scanning') return { text: '正在扫描', tone: 'busy' };
     if (p.state === 'processing') return { text: '正在打印', tone: 'busy' };
     if (p.state === 'stopped') return { text: printerMessage(p.message), tone: 'err' };
+    if (isNet && t?.probe === 'failed') return { text: '网络未通（可重试）', tone: 'warn' };
     return { text: '就绪', tone: 'ok' };
   });
 
@@ -238,10 +240,10 @@
       </div>
       <p class="muted">{#if device.online && p?.connected}{p.model}{t?.mode === 'net' ? ` · 网络 ${t.host}:${t.port}` : ''}{p.message && printerMessage(p.message) !== status.text ? ` · ${printerMessage(p.message)}` : ''}{/if}</p>
       <div class="actions row wrap">
-        <button class="btn primary" onclick={() => input.click()} disabled={!device.online || !p?.connected || device.scan?.reconnect_usb}>
+        <button class="btn primary" onclick={() => input.click()} disabled={!device.online || !p?.connected || (t?.mode !== 'net' && device.scan?.reconnect_usb)}>
           <Upload size={17} /> 上传并打印
         </button>
-        <button class="btn" onclick={chooseFile} disabled={!device.online || !p?.connected || device.scan?.reconnect_usb}><FolderOpen size={17} /> 从本地文件打印</button>
+        <button class="btn" onclick={chooseFile} disabled={!device.online || !p?.connected || (t?.mode !== 'net' && device.scan?.reconnect_usb)}><FolderOpen size={17} /> 从本地文件打印</button>
         <button class="btn ghost" onclick={identify} disabled={!device.online}><Lightbulb size={17} /> 识别设备</button>
       </div>
       <input bind:this={input} type="file" accept="application/pdf,image/*" hidden onchange={upload} />

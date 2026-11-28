@@ -50,6 +50,7 @@
   });
 
   const st = $derived(device.scan);
+  const isNet = $derived(device.target?.mode === 'net');
   const scanning = $derived(st?.state === 'scanning' || scanUi.streaming);
   const progress = $derived(scanProgress(st));
   const recent = $derived(files.list.filter((f) => f.source === 'scan').slice(0, 8));
@@ -193,7 +194,7 @@
         <button
           class="btn primary big"
           onclick={scan}
-          disabled={starting || !device.online || !device.printer?.connected || !st?.scanner || st.reconnect_usb || printerBusy}
+          disabled={starting || !device.online || isNet || !device.printer?.connected || !st?.scanner || st.reconnect_usb || printerBusy}
         >
           {#if starting}<LoaderCircle size={18} class="spin" />{:else}<ScanLine size={18} />{/if} 开始扫描
         </button>
@@ -202,7 +203,9 @@
     {#if st?.phase && (scanning || st.state === 'failed' || st.state === 'canceled')}
       <p class="muted small">扫描阶段：{scanPhase(st.phase)}{st.usb_ep ? ` · USB 0x${st.usb_ep.toString(16).padStart(2, '0')}` : ''}</p>
     {/if}
-    {#if st?.reconnect_usb}
+    {#if isNet}
+      <p class="muted small">当前为网络打印机模式（TCP 9100），不支持网络扫描；如需扫描请在「文件打印」切回「USB 直连」。</p>
+    {:else if st?.reconnect_usb}
       <p class="err small">USB 传输未完成。请拔插打印机的 USB 线，再开始下一次作业。</p>
     {:else if device.loaded && !st?.scanner}
       <p class="err small">未检测到扫描接口，请检查打印机电源和 USB 连接。</p>

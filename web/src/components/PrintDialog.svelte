@@ -73,7 +73,7 @@
   const blocker = $derived.by(() => {
     if (!device.online) return '无法连接打印桥。';
     if (!p?.connected) return '打印桥未连接打印机。';
-    if (device.scan?.reconnect_usb) return '请拔插打印机的 USB 线后重试。';
+    if (device.target?.mode !== 'net' && device.scan?.reconnect_usb) return '请拔插打印机的 USB 线后重试。';
     if (device.scan?.state === 'scanning') return '打印机正在扫描。';
     if (p.state === 'processing') return '打印机正在处理其他作业。';
     return '';

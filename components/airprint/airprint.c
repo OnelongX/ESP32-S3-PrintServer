@@ -474,7 +474,7 @@ static void media_size(ipp_out_t *o, const char *member, int x, int y)
 }
 
 // one media-col value: name == NULL adds another value to the attribute
-static void media_col(ipp_out_t *o, const char *name, const char *key, int x, int y)
+static void media_col(ipp_out_t *o, const printer_driver_t *d, const char *name, const char *key, int x, int y)
 {
     ipp_out_coll_begin(o, name);
     ipp_out_member(o, "media-key");
@@ -483,13 +483,13 @@ static void media_col(ipp_out_t *o, const char *name, const char *key, int x, in
     ipp_out_member(o, "media-size-name");
     ipp_out_str(o, IPP_TAG_KEYWORD, NULL, key);
     ipp_out_member(o, "media-left-margin");
-    ipp_out_int(o, IPP_TAG_INTEGER, NULL, s_cfg->driver->margin_left);
+    ipp_out_int(o, IPP_TAG_INTEGER, NULL, d->margin_left);
     ipp_out_member(o, "media-right-margin");
-    ipp_out_int(o, IPP_TAG_INTEGER, NULL, s_cfg->driver->margin_right);
+    ipp_out_int(o, IPP_TAG_INTEGER, NULL, d->margin_right);
     ipp_out_member(o, "media-top-margin");
-    ipp_out_int(o, IPP_TAG_INTEGER, NULL, s_cfg->driver->margin_top);
+    ipp_out_int(o, IPP_TAG_INTEGER, NULL, d->margin_top);
     ipp_out_member(o, "media-bottom-margin");
-    ipp_out_int(o, IPP_TAG_INTEGER, NULL, s_cfg->driver->margin_bottom);
+    ipp_out_int(o, IPP_TAG_INTEGER, NULL, d->margin_bottom);
     ipp_out_member(o, "media-source");
     ipp_out_str(o, IPP_TAG_KEYWORD, NULL, "auto");
     ipp_out_member(o, "media-type");
@@ -498,17 +498,15 @@ static void media_col(ipp_out_t *o, const char *name, const char *key, int x, in
 }
 
 // media-col-database / -ready: one value per paper of the driver
-static void media_cols(ipp_out_t *o, const char *name)
+static void media_cols(ipp_out_t *o, const printer_driver_t *d, const char *name)
 {
-    const printer_driver_t *d = s_cfg->driver;
     for (int i = 0; i < d->npapers; i++)
-        media_col(o, i ? NULL : name, d->papers[i].pwg, d->papers[i].width, d->papers[i].height);
+        media_col(o, d, i ? NULL : name, d->papers[i].pwg, d->papers[i].width, d->papers[i].height);
 }
 
 // the papers' names, NULL-terminated
-static const char **media_names(const char *names[MAX_PAPERS + 1])
+static const char **media_names(const printer_driver_t *d, const char *names[MAX_PAPERS + 1])
 {
-    const printer_driver_t *d = s_cfg->driver;
     int n = 0;
     for (; n < d->npapers && n < MAX_PAPERS; n++)
         names[n] = d->papers[n].pwg;
@@ -516,9 +514,8 @@ static const char **media_names(const char *names[MAX_PAPERS + 1])
     return names;
 }
 
-static void resolutions(ipp_out_t *o, const char *name)
+static void resolutions(ipp_out_t *o, const printer_driver_t *d, const char *name)
 {
-    const printer_driver_t *d = s_cfg->driver;
     for (int i = 0; i < d->nresolutions; i++)
         ipp_out_res(o, i ? NULL : name, d->resolutions[i], d->resolutions[i]);
 }
@@ -599,11 +596,11 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f)
     if (W("media-top-margin-supported"))
         ipp_out_int(o, IPP_TAG_INTEGER, "media-top-margin-supported", drv->margin_top);
     if (W("media-col-database"))
-        media_cols(o, "media-col-database");
+        media_cols(o, drv, "media-col-database");
     if (W("media-col-default"))
-        media_col(o, "media-col-default", drv->papers[0].pwg, drv->papers[0].width, drv->papers[0].height);
+        media_col(o, drv, "media-col-default", drv->papers[0].pwg, drv->papers[0].width, drv->papers[0].height);
     if (W("media-col-ready"))
-        media_cols(o, "media-col-ready");
+        media_cols(o, drv, "media-col-ready");
     if (W("media-col-supported"))
         ipp_out_strs(o, IPP_TAG_KEYWORD, "media-col-supported",
                      (const char *[]){"media-bottom-margin", "media-left-margin", "media-right-margin", "media-size",
@@ -611,7 +608,7 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f)
     if (W("media-default"))
         ipp_out_str(o, IPP_TAG_KEYWORD, "media-default", drv->papers[0].pwg);
     if (W("media-ready"))
-        ipp_out_strs(o, IPP_TAG_KEYWORD, "media-ready", media_names(papers));
+        ipp_out_strs(o, IPP_TAG_KEYWORD, "media-ready", media_names(drv, papers));
     if (W("media-size-supported")) {
         for (int i = 0; i < drv->npapers; i++) {
             ipp_out_coll_begin(o, i ? NULL : "media-size-supported");
@@ -625,7 +622,7 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f)
     if (W("media-source-supported"))
         ipp_out_str(o, IPP_TAG_KEYWORD, "media-source-supported", "auto");
     if (W("media-supported"))
-        ipp_out_strs(o, IPP_TAG_KEYWORD, "media-supported", media_names(papers));
+        ipp_out_strs(o, IPP_TAG_KEYWORD, "media-supported", media_names(drv, papers));
     if (W("media-type-supported"))
         ipp_out_str(o, IPP_TAG_KEYWORD, "media-type-supported", "stationery");
     if (W("multiple-document-handling-supported"))
@@ -731,7 +728,7 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f)
         ipp_out_res(o, "printer-resolution-default", drv->resolutions[drv->nresolutions - 1],
                     drv->resolutions[drv->nresolutions - 1]);
     if (W("printer-resolution-supported"))
-        resolutions(o, "printer-resolution-supported");
+        resolutions(o, drv, "printer-resolution-supported");
     if (W("printer-state"))
         ipp_out_int(o, IPP_TAG_ENUM, "printer-state", printer_state(&st));
     if (W("printer-state-change-date-time"))
@@ -806,7 +803,7 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f)
         ipp_out_str(o, IPP_TAG_URI, "printer-uuid", uri);
     }
     if (W("pwg-raster-document-resolution-supported"))
-        resolutions(o, "pwg-raster-document-resolution-supported");
+        resolutions(o, drv, "pwg-raster-document-resolution-supported");
     if (W("pwg-raster-document-sheet-back"))
         ipp_out_str(o, IPP_TAG_KEYWORD, "pwg-raster-document-sheet-back", "normal");
     if (W("pwg-raster-document-type-supported"))

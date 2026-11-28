@@ -55,6 +55,23 @@ static bool jobs_active(void)
     return s_busy || s_airprint_busy || scan_service_active() || usb_printer_job_active() || net_printer_job_active();
 }
 
+static bool device_maintenance_begin(void)
+{
+    if (!usb_printer_maintenance_begin())
+        return false;
+    if (!net_printer_maintenance_begin()) {
+        usb_printer_maintenance_end();
+        return false;
+    }
+    return true;
+}
+
+static void device_maintenance_end(void)
+{
+    net_printer_maintenance_end();
+    usb_printer_maintenance_end();
+}
+
 static bool services_healthy(void)
 {
     return wifi_connected() && s_services_up && airprint_web_listening() && airprint_ipp_listening();
@@ -111,7 +128,7 @@ static void print_task(void *arg)
         status_led_report_error();
     s_busy = false;
     if (dry_run)
-        usb_printer_maintenance_end();
+        device_maintenance_end();
     vTaskDelete(NULL);
 }
 
@@ -139,7 +156,7 @@ static void on_double_press(void)
         return;
     }
     bool dry_run = !print_job_printer_ready();
-    if (dry_run && !usb_printer_maintenance_begin()) return;
+    if (dry_run && !device_maintenance_begin()) return;
     if (dry_run)
         ESP_LOGI(TAG, "no printer attached: dry run (generate the job, discard it, log its CRC)");
     s_busy = true;
@@ -148,7 +165,7 @@ static void on_double_press(void)
         ESP_LOGE(TAG, "cannot start print task");
         status_led_report_error();
         s_busy = false;
-        if (dry_run) usb_printer_maintenance_end();
+        if (dry_run) device_maintenance_end();
     }
 }
 
@@ -225,13 +242,13 @@ static void button_task(void *arg)
                     if (!jobs_active()) {
                         if (held >= pdMS_TO_TICKS(SETUP_PRESS_MS)) {
                             // Reserve the same gate as OTA; a job or upload can't race the reboot.
-                            if (usb_printer_maintenance_begin()) {
+                            if (device_maintenance_begin()) {
                                 esp_err_t err = wifi_request_setup();
                                 if (err == ESP_OK) {
                                     ESP_LOGI(TAG, "button: restarting into Wi-Fi setup");
                                     esp_restart();
                                 }
-                                usb_printer_maintenance_end();
+                                device_maintenance_end();
                                 if (err != ESP_ERR_INVALID_STATE)
                                     ESP_LOGW(TAG, "cannot request Wi-Fi setup: %s", esp_err_to_name(err));
                             }
@@ -334,7 +351,7 @@ void app_main(void)
     oled_start(HOSTNAME);
     ESP_ERROR_CHECK(usb_printer_start(on_printer));
     if (strcmp(MODE, "dev") != 0)
-        web_ota_init(usb_printer_maintenance_begin, usb_printer_maintenance_end);
+        web_ota_init(device_maintenance_begin, device_maintenance_end);
     esp_ota_img_states_t state;
     const esp_partition_t *run = esp_ota_get_running_partition();
     s_confirming = run && esp_ota_get_state_partition(run, &state) == ESP_OK && state == ESP_OTA_IMG_PENDING_VERIFY;

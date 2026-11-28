@@ -54,6 +54,8 @@ const printer_driver_t *printer_target_driver(void);
 int net_printer_probe(const char *host, uint16_t port, int timeout_ms, char *err, size_t err_len);
 bool net_printer_configured(void);
 bool net_printer_job_active(void);
+bool net_printer_maintenance_begin(void);
+void net_printer_maintenance_end(void);
 int net_printer_job_begin(void);
 int net_printer_write(const uint8_t *data, size_t len);
 int net_printer_flush(void);

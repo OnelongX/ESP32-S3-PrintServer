@@ -124,7 +124,7 @@ static void get_status(void *ctx, airprint_status_t *st)
 static int job_open(void *ctx)
 {
     if (printer_target_is_net()) {
-        if (net_printer_job_begin() != 0) {
+        if (web_ota_busy() || net_printer_job_begin() != 0) {
             ESP_LOGW(TAG, "network printer not reachable");
             return -1;
         }

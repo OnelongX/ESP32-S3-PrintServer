@@ -93,7 +93,22 @@ static void test_validation(void)
 
     snprintf(cfg.driver_id, sizeof(cfg.driver_id), "no-such-driver");
     assert(!printer_target_validate(&cfg, true, err, sizeof(err)));
-    puts("PASS target validation rules");
+
+    printer_target_defaults(&cfg);
+    cfg.mode = PRINTER_TARGET_NET;
+    memset(cfg.host, 'a', sizeof(cfg.host) - 1);
+    cfg.host[sizeof(cfg.host) - 1] = 0; // 63 chars: valid boundary
+    assert(printer_target_validate(&cfg, false, err, sizeof(err)));
+    cfg.host[62] = 0;
+    // Also reject a full 64+ char truncated/oversized host candidate inside net_printer_probe
+    assert(net_printer_probe("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 9100, 100, err, sizeof(err)) < 0);
+
+    char urf[64];
+    const printer_driver_t *ps = printer_driver_find("generic-ps");
+    assert(ps != NULL);
+    printer_driver_urf(ps, urf, sizeof(urf));
+    assert(strcmp(urf, "V1.4,CP1,W8,SRGB24,RS150-300-600,MT1,PQ3-4-5") == 0);
+    puts("PASS target validation and discrete URF resolutions");
 }
 
 static void test_pcl5e_driver(void)
@@ -116,6 +131,8 @@ static void test_pcl5e_driver(void)
     assert(d->job_end(j) == 0);
 
     assert(has_bytes(&out, "@PJL ENTER LANGUAGE = PCL", 25));
+    assert(has_bytes(&out, "\033*p0x", 5));
+    assert(has_bytes(&out, "\033*r0F", 5));
     assert(has_bytes(&out, "\033*b2M", 5));
     assert(has_bytes(&out, "\033*rC\f", 5));
     assert(has_bytes(&out, "@PJL EOJ", 8));
@@ -267,6 +284,12 @@ static void test_loopback_tcp9100(void)
     printer_io_t rio1 = {.write = mem_write, .ctx = &ref1};
     assert(pcl->test_page(pcl, &rio1, 300, "REF") == 0);
 
+    // Maintenance lock must block new network print jobs until released.
+    assert(net_printer_maintenance_begin());
+    assert(!net_printer_maintenance_begin());
+    assert(net_printer_job_begin() < 0);
+    net_printer_maintenance_end();
+
     assert(net_printer_job_begin() == 0);
     printer_io_t tio = {.write = tcp_write_cb, .sync = tcp_sync_cb};
     assert(pcl->test_page(pcl, &tio, 300, "REF") == 0);
@@ -280,6 +303,12 @@ static void test_loopback_tcp9100(void)
     mem_buf_t ref2 = {0};
     printer_io_t rio2 = {.write = mem_write, .ctx = &ref2};
     assert(ps->test_page(ps, &rio2, 150, "REF") == 0);
+
+    // Maintenance lock must block new network print jobs until released.
+    assert(net_printer_maintenance_begin());
+    assert(!net_printer_maintenance_begin());
+    assert(net_printer_job_begin() < 0);
+    net_printer_maintenance_end();
 
     assert(net_printer_job_begin() == 0);
     assert(ps->test_page(ps, &tio, 150, "REF") == 0);

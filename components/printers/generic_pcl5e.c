@@ -115,7 +115,7 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     int n = snprintf(hdr, sizeof(hdr),
                      "%s@PJL JOB NAME=\"ESP32 Print Bridge\"\r\n"
                      "@PJL ENTER LANGUAGE = PCL\r\n"
-                     "\033E\033&l%dA\033&l0S\033&l0E\033&u%dD\033*t%dR",
+                     "\033E\033&l%dA\033&l0O\033&l0S\033&l0E\033&u%dD\033*t%dR",
                      UEL, pcl_paper_codes[paper], dpi, dpi);
     if (j->height < 1 || j->stride < 1 || j->stride > MAX_ROW_BYTES || n < 0 || (size_t)n >= sizeof(hdr) ||
         append(j, hdr, (size_t)n)) {
@@ -130,8 +130,8 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
     pcl5e_job_t *j = job;
     if (j->open || j->failed || src_w < 1 || src_w > 20000 || src_h < 1 || src_h > 30000 || (bpp != 1 && bpp != 3))
         return -1;
-    char cmd[64];
-    int n = snprintf(cmd, sizeof(cmd), "\033*p%dx%dY\033*r1A\033*b2M", j->margin, j->margin);
+    char cmd[96];
+    int n = snprintf(cmd, sizeof(cmd), "\033*p0x%dY\033*r0F\033*r%dS\033*r%dT\033*r1A\033*b2M", j->margin, j->width, j->height);
     if (n < 0 || (size_t)n >= sizeof(cmd) || append(j, cmd, (size_t)n))
         return -1;
     j->open = true;

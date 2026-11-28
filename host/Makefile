@@ -5,7 +5,7 @@ CFLAGS += -ffp-contract=off
 BJL = ../components/canon_bjl/canon_bjl.c ../components/canon_bjl/testpage.c ../components/canon_bjl/bjl_render.c
 AIRPRINT = ../components/airprint/airprint.c ../components/airprint/ipp.c ../components/airprint/raster.c \
            ../components/airprint/events.c ../components/airprint/printer_driver.c ../components/airprint/printer_target.c
-PRINTERS = ../components/printers/printers.c ../components/printers/canon_pixma.c ../components/printers/brother_7360.c ../components/printers/brother_7470d.c ../components/printers/generic_pcl5e.c ../components/printers/generic_pclxl.c ../components/printers/generic_ps.c ../components/printers/generic_pclm.c ../components/printers/generic_ipp_pwg.c ../components/printers/thermal_escpos.c ../components/printers/thermal_tspl.c ../components/printers/thermal_zpl.c
+PRINTERS = ../components/printers/printers.c ../components/printers/canon_pixma.c ../components/printers/brother_7360.c ../components/printers/brother_7470d.c ../components/printers/generic_pcl5e.c ../components/printers/generic_pclxl.c ../components/printers/generic_ps.c ../components/printers/generic_pclm.c ../components/printers/generic_ipp_pwg.c ../components/printers/epson_escpr.c ../components/printers/generic_spl2.c ../components/printers/thermal_escpos.c ../components/printers/thermal_tspl.c ../components/printers/thermal_zpl.c
 JPEG_ENC = ../components/scanner/jpeg_enc.c
 WEBUI = ../components/webui/webui.c ../components/webui/web_assets.c
 SCAN_CORE = ../components/scanner/pixma_scan.c $(JPEG_ENC) ../components/scanner/fake_scanner.c

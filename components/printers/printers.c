@@ -16,8 +16,8 @@ extern const printer_driver_t canon_mg2500_driver, canon_mg2400_driver, canon_p2
 
 extern const printer_driver_t brother_7360_driver, generic_brlaser_driver, brother_7470d_driver,
     generic_pcl5e_driver, generic_pclxl_driver, generic_pclxl_color_driver, generic_ps_driver, generic_pclm_driver,
-    generic_ipp_pwg_driver, thermal_escpos_80_driver, thermal_escpos_58_driver, thermal_tspl_driver,
-    thermal_zpl_driver;
+    generic_ipp_pwg_driver, epson_escpr_driver, generic_spl2_driver, thermal_escpos_80_driver, thermal_escpos_58_driver,
+    thermal_tspl_driver, thermal_zpl_driver;
 
 const printer_driver_t *const printer_drivers[] = {
     &canon_mg2500_driver, &canon_mg2400_driver, &canon_p200_driver, &canon_mg2900_driver, &canon_mg3000_driver,
@@ -27,8 +27,8 @@ const printer_driver_t *const printer_drivers[] = {
     &canon_mx360_driver, &canon_mx410_driver, &canon_mx420_driver,
     &brother_7360_driver, &generic_brlaser_driver, &brother_7470d_driver,
     &generic_pcl5e_driver, &generic_pclxl_driver, &generic_pclxl_color_driver, &generic_ps_driver,
-    &generic_pclm_driver, &generic_ipp_pwg_driver, &thermal_escpos_80_driver, &thermal_escpos_58_driver,
-    &thermal_tspl_driver, &thermal_zpl_driver,
+    &generic_pclm_driver, &generic_ipp_pwg_driver, &epson_escpr_driver, &generic_spl2_driver,
+    &thermal_escpos_80_driver, &thermal_escpos_58_driver, &thermal_tspl_driver, &thermal_zpl_driver,
     NULL,
 };
 
@@ -136,6 +136,22 @@ static bool is_pcl5_tok(const char *t, size_t len)
            tok_pfx(t, len, "PCL5");
 }
 
+static bool is_escpr_tok(const char *t, size_t len)
+{
+    return tok_eq(t, len, "ESCPR") || tok_eq(t, len, "ESC/P-R") || tok_pfx(t, len, "ESCPR");
+}
+
+static bool is_spl_tok(const char *t, size_t len)
+{
+    return tok_eq(t, len, "SPL") || tok_eq(t, len, "SPL2") || tok_eq(t, len, "SPL3") || tok_eq(t, len, "QPDL") ||
+           tok_eq(t, len, "SPL-C") || tok_pfx(t, len, "SPL");
+}
+
+static bool is_gdi_tok(const char *t, size_t len)
+{
+    return tok_eq(t, len, "GDI");
+}
+
 static bool cmd_has_token(const char *cmd, bool (*pred)(const char *t, size_t len))
 {
     for (const char *p = cmd; p && *p;) {
@@ -157,6 +173,8 @@ static const printer_driver_t *match_by_cmd(uint16_t vid, const char *mfg, const
 {
     const printer_driver_t *brother = &brother_7360_driver;
     bool brother_mfg = mfg[0] && !strcasecmp(mfg, brother->usb_mfg);
+    bool samsung_mfg = (vid == 0x04e8 && (!mfg[0] || !strncasecmp(mfg, "Samsung", 7))) ||
+                       (!vid && mfg[0] && !strncasecmp(mfg, "Samsung", 7));
     if (((vid == brother->usb_vid && (!mfg[0] || brother_mfg)) || (!vid && brother_mfg)) &&
         cmd_has_token(cmd, is_hbp_tok))
         return &generic_brlaser_driver;
@@ -166,6 +184,8 @@ static const printer_driver_t *match_by_cmd(uint16_t vid, const char *mfg, const
         return &thermal_zpl_driver;
     if (cmd_has_token(cmd, is_escpos_tok))
         return &thermal_escpos_80_driver;
+    if (cmd_has_token(cmd, is_escpr_tok))
+        return &epson_escpr_driver;
     if (cmd_has_token(cmd, is_pclxl_tok))
         return &generic_pclxl_driver;
     if (cmd_has_token(cmd, is_ps_tok))
@@ -174,6 +194,8 @@ static const printer_driver_t *match_by_cmd(uint16_t vid, const char *mfg, const
         return &generic_pclm_driver;
     if (cmd_has_token(cmd, is_pcl5_tok))
         return &generic_pcl5e_driver;
+    if (cmd_has_token(cmd, is_spl_tok) || (samsung_mfg && cmd_has_token(cmd, is_gdi_tok)))
+        return &generic_spl2_driver;
     return NULL;
 }
 

@@ -191,7 +191,7 @@ static void test_ps_driver(void)
 
 typedef struct {
     int listen_fd;
-    mem_buf_t rx[5];
+    mem_buf_t rx[7];
     size_t probe_bytes;
 } server_ctx_t;
 
@@ -218,13 +218,23 @@ static void *mock_9100_server(void *arg)
     s->probe_bytes = pbuf.len;
     free(pbuf.data);
 
-    // Conn 1..5: actual print jobs.
-    for (int i = 0; i < 5; i++) {
+    // Conn 1..7: actual print jobs.
+    for (int i = 0; i < 7; i++) {
         int c = accept(s->listen_fd, NULL, NULL);
         assert(c >= 0);
         read_conn(c, &s->rx[i]);
     }
     return NULL;
+}
+
+static uint16_t rd_u16be(const uint8_t *p)
+{
+    return ((uint16_t)p[0] << 8) | (uint16_t)p[1];
+}
+
+static uint32_t rd_u32be(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
 static uint16_t rd_u16le(const uint8_t *p)
@@ -1063,6 +1073,368 @@ static void test_ipp_pwg_driver(void)
     puts("PASS generic-ipp-pwg HTTP chunked + IPP 2.0 + PWG Raster round-trip");
 }
 
+static size_t decode_escpr_rle(const uint8_t *src, size_t slen, uint8_t *dst, size_t dcap)
+{
+    size_t i = 0, o = 0;
+    while (i < slen) {
+        uint8_t c = src[i++];
+        assert(c != 0x80);
+        if (c <= 0x7Fu) {
+            size_t cnt = (size_t)c + 1u;
+            assert(i + cnt * 3u <= slen && o + cnt * 3u <= dcap);
+            memcpy(dst + o, src + i, cnt * 3u);
+            i += cnt * 3u;
+            o += cnt * 3u;
+        } else {
+            size_t cnt = 257u - (size_t)c;
+            assert(i + 3u <= slen && o + cnt * 3u <= dcap);
+            for (size_t k = 0; k < cnt; k++) {
+                dst[o + k * 3 + 0] = src[i + 0];
+                dst[o + k * 3 + 1] = src[i + 1];
+                dst[o + k * 3 + 2] = src[i + 2];
+            }
+            i += 3u;
+            o += cnt * 3u;
+        }
+    }
+    return o;
+}
+
+static size_t parse_remote1_block(const uint8_t *buf, size_t pos, size_t len, const char *const *want_cmds, size_t ncmds)
+{
+    static const char r_enter[] = "\x1b(R\x08\x00\x00REMOTE1";
+    static const uint8_t r_exit[4] = {0x1b, 0x00, 0x00, 0x00};
+    assert(pos + (sizeof(r_enter) - 1) <= len && memcmp(buf + pos, r_enter, sizeof(r_enter) - 1) == 0);
+    pos += sizeof(r_enter) - 1;
+    for (size_t i = 0; i < ncmds; i++) {
+        assert(pos + 4 <= len);
+        assert(memcmp(buf + pos, want_cmds[i], 2) == 0);
+        uint16_t plen = rd_u16le(buf + pos + 2);
+        assert(plen >= 1 && pos + 4 + plen <= len);
+        assert(buf[pos + 4] == 0x00);
+        pos += 4 + plen;
+    }
+    assert(pos + sizeof(r_exit) <= len && memcmp(buf + pos, r_exit, sizeof(r_exit)) == 0);
+    return pos + sizeof(r_exit);
+}
+
+static void test_escpr_driver(void)
+{
+    const printer_driver_t *d = printer_driver_find("epson-escpr");
+    assert(d != NULL && d->color && !d->scanner);
+
+    const int dpi = 360;
+    const int paper_w = (21000 * dpi + 2539) / 2540; // 2977
+    const int paper_h = (29700 * dpi + 2539) / 2540; // 4210
+    const int margin = (300 * dpi) / 2540;           // 42
+    const int print_w = paper_w - 2 * margin;        // 2893
+    const int print_h = paper_h - 2 * margin;        // 4126
+
+    mem_buf_t out = {0};
+    printer_io_t io = {.write = mem_write, .ctx = &out};
+    void *j = d->job_begin(d, &io, dpi, 0);
+    assert(j != NULL);
+
+    // Page 1: RGB24 covering margins, repeated runs, literals, edge pixels, and skipped blank rows.
+    assert(d->page_begin(j, paper_w, 120, 3) == 0);
+    uint8_t *rgb = malloc((size_t)paper_w * 3u);
+    uint8_t *rgb_edge = malloc((size_t)paper_w * 3u);
+    assert(rgb && rgb_edge);
+    memset(rgb, 0xff, (size_t)paper_w * 3u);
+    for (int x = margin; x < 400; x++) {
+        if (x < 200) {
+            rgb[x * 3 + 0] = 10; rgb[x * 3 + 1] = 20; rgb[x * 3 + 2] = 30;
+        } else if (x < 260) {
+            rgb[x * 3 + 0] = (uint8_t)x; rgb[x * 3 + 1] = 128; rgb[x * 3 + 2] = (uint8_t)(255 - x);
+        } else if (x == 260) {
+            rgb[x * 3 + 0] = 99; rgb[x * 3 + 1] = 1; rgb[x * 3 + 2] = 2;
+        } else {
+            rgb[x * 3 + 0] = 40; rgb[x * 3 + 1] = 50; rgb[x * 3 + 2] = 60;
+        }
+    }
+    memset(rgb_edge, 0xff, (size_t)paper_w * 3u);
+    rgb_edge[margin * 3 + 0] = 7; rgb_edge[margin * 3 + 1] = 8; rgb_edge[margin * 3 + 2] = 9;
+    rgb_edge[(margin + print_w - 1) * 3 + 0] = 11;
+    rgb_edge[(margin + print_w - 1) * 3 + 1] = 12;
+    rgb_edge[(margin + print_w - 1) * 3 + 2] = 13;
+
+    for (int y = 0; y < 120; y++) {
+        const uint8_t *row = (y >= 50 && y < 60) ? rgb : (y >= 65 && y < 68) ? rgb_edge : NULL;
+        assert(d->page_line(j, y, row) == 0);
+    }
+    assert(d->page_end(j) == 0);
+
+    // Page 2: Gray8 rows expanded cleanly to RGB in ESC/P-R dsnd packets.
+    assert(d->page_begin(j, paper_w, 80, 1) == 0);
+    uint8_t *gray = malloc((size_t)paper_w);
+    uint8_t *gray_exp = malloc((size_t)print_w * 3u);
+    assert(gray && gray_exp);
+    memset(gray, 0xff, (size_t)paper_w);
+    for (int x = margin; x < 240; x++)
+        gray[x] = (x < 120) ? 0x20 : (uint8_t)(x & 0xfe);
+    for (int x = 0; x < print_w; x++) {
+        uint8_t g = gray[margin + x];
+        gray_exp[x * 3 + 0] = g;
+        gray_exp[x * 3 + 1] = g;
+        gray_exp[x * 3 + 2] = g;
+    }
+    for (int y = 0; y < 80; y++)
+        assert(d->page_line(j, y, (y >= 45 && y < 53) ? gray : NULL) == 0);
+    assert(d->page_end(j) == 0);
+    assert(d->job_end(j) == 0);
+
+    static const char ejl[] = "\x00\x00\x00\x1b\x01@EJL 1284.4\n@EJL     \n";
+    static const char escpr_enter[] = "\x1b(R\x06\x00\x00ESCPR";
+    size_t pos = 0;
+    assert(out.len >= (sizeof(ejl) - 1) + 2 && memcmp(out.data, ejl, sizeof(ejl) - 1) == 0);
+    pos += sizeof(ejl) - 1;
+    assert(memcmp(out.data + pos, "\x1b@", 2) == 0);
+    pos += 2;
+    const char *const start_r1[] = {"JS", "JH", "HD", "PP"};
+    pos = parse_remote1_block(out.data, pos, out.len, start_r1, 4);
+    assert(pos + (sizeof(escpr_enter) - 1) <= out.len && memcmp(out.data + pos, escpr_enter, sizeof(escpr_enter) - 1) == 0);
+    pos += sizeof(escpr_enter) - 1;
+
+    uint8_t *dec = malloc((size_t)print_w * 3u);
+    assert(dec != NULL);
+    bool saw_setq = false, saw_setj = false, saw_endj = false;
+    int cur_page = 0, dsnd_p1 = 0, dsnd_p2 = 0;
+    while (pos < out.len && !saw_endj) {
+        assert(pos + 10 <= out.len && out.data[pos] == 0x1b);
+        uint8_t cls = out.data[pos + 1];
+        uint32_t plen = rd_u32le(out.data + pos + 2);
+        const char *op = (const char *)(out.data + pos + 6);
+        const uint8_t *pay = out.data + pos + 10;
+        assert(pos + 10 + plen <= out.len);
+        pos += 10 + plen;
+        if (cls == 'q' && memcmp(op, "setq", 4) == 0) {
+            assert(plen == 9);
+            saw_setq = true;
+        } else if (cls == 'j' && memcmp(op, "setj", 4) == 0) {
+            assert(plen == 22);
+            assert(rd_u32be(pay + 0) == (uint32_t)paper_w && rd_u32be(pay + 4) == (uint32_t)paper_h);
+            assert(rd_u16be(pay + 8) == (uint16_t)margin && rd_u16be(pay + 10) == (uint16_t)margin);
+            assert(rd_u32be(pay + 12) == (uint32_t)print_w && rd_u32be(pay + 16) == (uint32_t)print_h);
+            assert(pay[20] == 0 && pay[21] == 0);
+            saw_setj = true;
+        } else if (cls == 'p' && memcmp(op, "sttp", 4) == 0) {
+            assert(plen == 0);
+            cur_page++;
+        } else if (cls == 'p' && memcmp(op, "setn", 4) == 0) {
+            assert(plen == 1 && pay[0] == (uint8_t)cur_page);
+        } else if (cls == 'd' && memcmp(op, "dsnd", 4) == 0) {
+            assert(plen >= 7);
+            uint16_t x_off = rd_u16be(pay + 0);
+            uint16_t y_off = rd_u16be(pay + 2);
+            uint8_t cmode = pay[4];
+            uint16_t dlen = rd_u16be(pay + 5);
+            assert(x_off == 0 && 7u + dlen == plen);
+            if (cmode == 1) {
+                assert(decode_escpr_rle(pay + 7, dlen, dec, (size_t)print_w * 3u) == (size_t)print_w * 3u);
+            } else {
+                assert(cmode == 0 && dlen == (size_t)print_w * 3u);
+                memcpy(dec, pay + 7, dlen);
+            }
+            int orig_y = (int)y_off + margin;
+            if (cur_page == 1) {
+                if (orig_y >= 50 && orig_y < 60)
+                    assert(memcmp(dec, rgb + (size_t)margin * 3u, (size_t)print_w * 3u) == 0);
+                else {
+                    assert(orig_y >= 65 && orig_y < 68);
+                    assert(memcmp(dec, rgb_edge + (size_t)margin * 3u, (size_t)print_w * 3u) == 0);
+                }
+                dsnd_p1++;
+            } else {
+                assert(cur_page == 2 && orig_y >= 45 && orig_y < 53);
+                assert(memcmp(dec, gray_exp, (size_t)print_w * 3u) == 0);
+                dsnd_p2++;
+            }
+        } else if (cls == 'p' && memcmp(op, "endp", 4) == 0) {
+            assert(plen == 1 && pay[0] == 0x00);
+        } else if (cls == 'j' && memcmp(op, "endj", 4) == 0) {
+            assert(plen == 0);
+            saw_endj = true;
+        } else {
+            assert(0 && "unexpected ESC/P-R opcode");
+        }
+    }
+    assert(saw_setq && saw_setj && saw_endj && cur_page == 2 && dsnd_p1 == 13 && dsnd_p2 == 8);
+    assert(pos + 2 <= out.len && memcmp(out.data + pos, "\x1b@", 2) == 0);
+    pos += 2;
+    const char *const end_r1[] = {"LD", "JE"};
+    pos = parse_remote1_block(out.data, pos, out.len, end_r1, 2);
+    assert(pos == out.len);
+
+    free(dec);
+    free(rgb);
+    free(rgb_edge);
+    free(gray);
+    free(gray_exp);
+    free(out.data);
+    puts("PASS epson-escpr REMOTE1 + RLE dsnd round-trip");
+}
+
+static void decompress_algo0x11(const uint8_t *comp, size_t clen, uint16_t width, uint16_t height, uint8_t *out_rows)
+{
+    size_t band_bytes = ((size_t)width * height + 7u) >> 3;
+    assert(clen >= 4u + 128u);
+    uint32_t last_occur = rd_u32le(comp);
+    int16_t occur[64];
+    for (int i = 0; i < 64; i++)
+        occur[i] = (int16_t)(~rd_u16le(comp + 4 + (size_t)i * 2u));
+
+    uint8_t *data = malloc(band_bytes);
+    assert(data != NULL);
+    memset(data, 0xff, band_bytes);
+    size_t idx = 4u + 128u;
+    size_t w = 0;
+    assert(idx + last_occur <= clen && last_occur <= band_bytes);
+    memcpy(data, comp + idx, last_occur);
+    w = last_occur;
+    idx += last_occur;
+
+    while (idx < clen) {
+        uint8_t counter = comp[idx++];
+        if (counter & 0x80u) {
+            assert(idx < clen);
+            uint8_t number = comp[idx++];
+            size_t to_read = (size_t)(((number & 0xC0u) << 1) + (counter & 0x7Fu) + 3u);
+            uint8_t slot = number & 0x3Fu;
+            ptrdiff_t ref = (ptrdiff_t)w + 1 + occur[slot];
+            assert(ref >= 0 && w + to_read <= band_bytes);
+            for (size_t i = 0; i < to_read; i++, w++) {
+                assert((size_t)(ref + (ptrdiff_t)i) < w);
+                data[w] = data[ref + (ptrdiff_t)i];
+            }
+        } else {
+            size_t cnt = (size_t)counter + 1u;
+            assert(idx + cnt <= clen && w + cnt <= band_bytes);
+            memcpy(data + w, comp + idx, cnt);
+            idx += cnt;
+            w += cnt;
+        }
+    }
+    assert(w == band_bytes);
+
+    size_t row_bytes = width / 8u;
+    for (size_t i = 0; i < band_bytes; i++) {
+        size_t bx = i / height;
+        size_t by = i % height;
+        out_rows[by * row_bytes + bx] = (uint8_t)(~data[i]);
+    }
+    free(data);
+}
+
+static void test_spl2_driver(void)
+{
+    const printer_driver_t *d = printer_driver_find("generic-spl2");
+    assert(d != NULL && !d->color && !d->scanner);
+
+    const int dpi = 600;
+    const int width = 4992; // ((21000*600 + 1270)/2540 = 4961 -> padded up to multiple of 32 = 4992)
+    const int row_bytes = width / 8;
+    mem_buf_t out = {0};
+    printer_io_t io = {.write = mem_write, .ctx = &out};
+    void *j = d->job_begin(d, &io, dpi, 0);
+    assert(j != NULL);
+
+    // Page 1: horizontal black bar in band 0, alternating checkerboard in band 1, trailing blank band 2.
+    assert(d->page_begin(j, 4961, 300, 1) == 0);
+    uint8_t *row_bar = malloc(4961);
+    uint8_t *row_chk = malloc(4961);
+    assert(row_bar && row_chk);
+    memset(row_bar, 0xff, 4961);
+    memset(row_bar + 100, 0x00, 400); // x = 100..499 black
+    memset(row_chk, 0xff, 4961);
+    for (int x = 16; x < 240; x++)
+        row_chk[x] = (x & 1) ? 0x00 : 0xff;
+    for (int y = 0; y < 300; y++) {
+        const uint8_t *r = (y >= 10 && y < 26) ? row_bar : (y >= 140 && y < 171) ? row_chk : NULL;
+        assert(d->page_line(j, y, r) == 0);
+    }
+    assert(d->page_end(j) == 0);
+
+    // Page 2: short blank page must still produce 1 clean 128-row blank band.
+    assert(d->page_begin(j, 4961, 10, 1) == 0);
+    for (int y = 0; y < 10; y++)
+        assert(d->page_line(j, y, NULL) == 0);
+    assert(d->page_end(j) == 0);
+    assert(d->job_end(j) == 0);
+
+    static const char enter_qpdl[] = "@PJL ENTER LANGUAGE = QPDL\n";
+    assert(has_bytes(&out, enter_qpdl, sizeof(enter_qpdl) - 1));
+    const uint8_t *p = NULL;
+    for (size_t i = 0; i + sizeof(enter_qpdl) - 1 <= out.len; i++) {
+        if (memcmp(out.data + i, enter_qpdl, sizeof(enter_qpdl) - 1) == 0) {
+            p = out.data + i + sizeof(enter_qpdl) - 1;
+            break;
+        }
+    }
+    assert(p != NULL);
+    size_t pos = (size_t)(p - out.data);
+    uint8_t *band_rows = malloc((size_t)row_bytes * 128u);
+    assert(band_rows != NULL);
+
+    for (int page = 0; page < 2; page++) {
+        assert(pos + 17 <= out.len);
+        const uint8_t *ph = out.data + pos;
+        assert(ph[0] == 0x00 && ph[1] == 6 && rd_u16be(ph + 2) == 1 && ph[4] == 2);
+        assert(rd_u16be(ph + 5) == 2480 && rd_u16be(ph + 7) == 3508 && ph[14] == 2 && ph[16] == 6);
+        pos += 17;
+
+        int bcount = 0;
+        while (pos < out.len && out.data[pos] == 0x0C) {
+            assert(pos + 11 <= out.len);
+            const uint8_t *bh = out.data + pos;
+            assert(bh[1] == (uint8_t)bcount && rd_u16be(bh + 2) == width && rd_u16be(bh + 4) == 128 && bh[6] == 0x11);
+            uint32_t dsize = rd_u32be(bh + 7);
+            assert(dsize >= 8 && pos + 11 + dsize <= out.len);
+            pos += 11;
+            const uint8_t *sig = out.data + pos;
+            assert(sig[0] == 0xEF && sig[1] == 0xCD && sig[2] == 0xAB && sig[3] == 0x09);
+            uint32_t comp_len = dsize - 8;
+            const uint8_t *comp = sig + 4;
+            uint32_t got_cksum = rd_u32be(comp + comp_len);
+            uint32_t want_cksum = 0xEFu + 0xCDu + 0xABu + 0x09u;
+            for (uint32_t k = 0; k < comp_len; k++)
+                want_cksum += comp[k];
+            assert(got_cksum == want_cksum);
+            pos += dsize;
+
+            decompress_algo0x11(comp, comp_len, width, 128, band_rows);
+            if (page == 0 && bcount == 0) {
+                const uint8_t *r15 = band_rows + 15u * (size_t)row_bytes;
+                for (int x = 0; x < width; x++) {
+                    bool px_black = (r15[x >> 3] & (0x80u >> (x & 7))) != 0;
+                    assert(px_black == (x >= 100 && x < 500));
+                }
+            } else if (page == 0 && bcount == 1) {
+                const uint8_t *r22 = band_rows + (150u - 128u) * (size_t)row_bytes;
+                for (int x = 16; x < 240; x++) {
+                    bool px_black = (r22[x >> 3] & (0x80u >> (x & 7))) != 0;
+                    assert(px_black == ((x & 1) != 0));
+                }
+            } else {
+                for (size_t z = 0; z < (size_t)row_bytes * 128u; z++)
+                    assert(band_rows[z] == 0);
+            }
+            bcount++;
+        }
+        assert(bcount == (page == 0 ? 3 : 1));
+        assert(pos + 3 <= out.len && out.data[pos] == 0x01 && out.data[pos + 1] == 0x00 && out.data[pos + 2] == 0x01);
+        pos += 3;
+    }
+
+    static const char trailer[] = "\x09\033%-12345X";
+    assert(pos + sizeof(trailer) - 1 == out.len && memcmp(out.data + pos, trailer, sizeof(trailer) - 1) == 0);
+
+    free(band_rows);
+    free(row_bar);
+    free(row_chk);
+    free(out.data);
+    puts("PASS generic-spl2 QPDL v2 + algo 0x11 band decompression round-trip");
+}
+
 static int tcp_write_cb(void *ctx, const uint8_t *data, size_t len)
 {
     (void)ctx;
@@ -1192,6 +1564,32 @@ static void test_loopback_tcp9100(void)
     assert(ipp->test_page(ipp, &tio, 150, "REF") == 0);
     net_printer_job_end(false);
 
+    // Job 6: Epson ESC/P-R test page over loopback TCP.
+    snprintf(cfg.driver_id, sizeof(cfg.driver_id), "epson-escpr");
+    printer_target_init(&cfg, &hooks);
+    const printer_driver_t *escpr = printer_target_driver();
+    assert(escpr != NULL);
+    mem_buf_t ref6 = {0};
+    printer_io_t rio6 = {.write = mem_write, .ctx = &ref6};
+    assert(escpr->test_page(escpr, &rio6, 360, "REF") == 0);
+
+    assert(net_printer_job_begin() == 0);
+    assert(escpr->test_page(escpr, &tio, 360, "REF") == 0);
+    net_printer_job_end(false);
+
+    // Job 7: Generic SPL2 / QPDL test page over loopback TCP.
+    snprintf(cfg.driver_id, sizeof(cfg.driver_id), "generic-spl2");
+    printer_target_init(&cfg, &hooks);
+    const printer_driver_t *spl2 = printer_target_driver();
+    assert(spl2 != NULL);
+    mem_buf_t ref7 = {0};
+    printer_io_t rio7 = {.write = mem_write, .ctx = &ref7};
+    assert(spl2->test_page(spl2, &rio7, 300, "REF") == 0);
+
+    assert(net_printer_job_begin() == 0);
+    assert(spl2->test_page(spl2, &tio, 300, "REF") == 0);
+    net_printer_job_end(false);
+
     pthread_join(th, NULL);
     close(lfd);
 
@@ -1201,16 +1599,22 @@ static void test_loopback_tcp9100(void)
     assert(srv.rx[2].len == ref3.len && memcmp(srv.rx[2].data, ref3.data, ref3.len) == 0);
     assert(srv.rx[3].len == ref4.len && memcmp(srv.rx[3].data, ref4.data, ref4.len) == 0);
     assert(srv.rx[4].len == ref5.len && memcmp(srv.rx[4].data, ref5.data, ref5.len) == 0);
+    assert(srv.rx[5].len == ref6.len && memcmp(srv.rx[5].data, ref6.data, ref6.len) == 0);
+    assert(srv.rx[6].len == ref7.len && memcmp(srv.rx[6].data, ref7.data, ref7.len) == 0);
     free(ref1.data);
     free(ref2.data);
     free(ref3.data);
     free(ref4.data);
     free(ref5.data);
+    free(ref6.data);
+    free(ref7.data);
     free(srv.rx[0].data);
     free(srv.rx[1].data);
     free(srv.rx[2].data);
     free(srv.rx[3].data);
     free(srv.rx[4].data);
+    free(srv.rx[5].data);
+    free(srv.rx[6].data);
     puts("PASS loopback TCP 9100 probe & exact stream delivery");
 }
 
@@ -1223,6 +1627,8 @@ int main(void)
     test_brlaser_driver();
     test_pclm_driver();
     test_ipp_pwg_driver();
+    test_escpr_driver();
+    test_spl2_driver();
     test_thermal_escpos_driver();
     test_thermal_tspl_driver();
     test_thermal_zpl_driver();

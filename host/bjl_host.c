@@ -358,6 +358,11 @@ static int cmd_selftest(void)
             {0x0482, 0x3335, "MFG:TSC;CMD:TSPL2;MDL:TTP-244 Pro;", "thermal-tspl"},
             {0x0a5f, 0x3337, "MFG:Zebra;CMD:ZPL;MDL:ZD421-203dpi;", "thermal-zpl"},
             {0x04b8, 0x3336, "MFG:Gprinter;CMD:ESC/POS;MDL:GP-L80250;", "thermal-escpos-80"},
+            {0x04b8, 0x1100, "MFG:EPSON;CMD:ESCPL2,BDC,D4,ESCPR1;MDL:L3150 Series;", "epson-escpr"},
+            {0x04e8, 0x3292, "MFG:Samsung;CMD:SPL,FWV;MDL:ML-1660;", "generic-spl2"},
+            {0x04e8, 0x3301, "MFG:Samsung;CMD:GDI;MDL:ML-2160;", "generic-spl2"},
+            {0x0924, 0x4201, "MFG:Xerox;CMD:QPDL;MDL:Phaser 3020;", "generic-spl2"},
+            {0x04e8, 0x3441, "MFG:Samsung;CMD:PCL6,SPL,FWV;MDL:SL-M2870;", "generic-pclxl"},
             // Never falsely map inkjet PCL3GUI, XPS-only, or Epson ESCPL2 to laser drivers
             {0x03f0, 0x4444, "MFG:HP;CMD:LDL,MLC,PML,PCL3GUI;MDL:DeskJet 2130;", NULL},
             {0x03f0, 0x4445, "MFG:HP;CMD:PCL3,DYN;MDL:DeskJet 930C;", NULL},

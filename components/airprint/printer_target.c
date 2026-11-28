@@ -740,10 +740,11 @@ static bool has_auth(airprint_http_t *h)
 static void handle_get_target(airprint_http_t *h)
 {
     static const char *const featured[] = {
-        "generic-pcl5e", "generic-pclxl", "generic-pclxl-color", "generic-ps",
-        "generic-brlaser", "brother-mfc7360", "brother-mfc7470d", "canon-mg2500",
+        "generic-pcl5e", "generic-pclxl", "generic-pclxl-color", "generic-ps", "generic-pclm",
+        "generic-brlaser", "thermal-tspl", "thermal-escpos-80", "thermal-escpos-58",
+        "brother-mfc7360", "brother-mfc7470d", "canon-mg2500",
     };
-    size_t cap = 4096;
+    size_t cap = 6144;
     char *buf = malloc(cap);
     if (!buf) {
         send_json_error(h, "503 Service Unavailable", "out of memory");

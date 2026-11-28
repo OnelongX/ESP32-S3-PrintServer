@@ -188,7 +188,7 @@ static void test_ps_driver(void)
 
 typedef struct {
     int listen_fd;
-    mem_buf_t rx[3];
+    mem_buf_t rx[4];
     size_t probe_bytes;
 } server_ctx_t;
 
@@ -215,8 +215,8 @@ static void *mock_9100_server(void *arg)
     s->probe_bytes = pbuf.len;
     free(pbuf.data);
 
-    // Conn 1..3: actual print jobs.
-    for (int i = 0; i < 3; i++) {
+    // Conn 1..4: actual print jobs.
+    for (int i = 0; i < 4; i++) {
         int c = accept(s->listen_fd, NULL, NULL);
         assert(c >= 0);
         read_conn(c, &s->rx[i]);
@@ -451,6 +451,215 @@ static void test_brlaser_driver(void)
     puts("PASS generic-brlaser stream format");
 }
 
+static void verify_pclm_pdf(const mem_buf_t *b, int want_pages, const char *cs0, const char *cs1)
+{
+    assert(b->len > 64);
+    assert(memcmp(b->data, "%PDF-1.7\n%PCLm 1.0\n", 19) == 0);
+    assert(has_bytes(b, cs0, strlen(cs0)));
+    if (cs1)
+        assert(has_bytes(b, cs1, strlen(cs1)));
+    assert(b->len >= 6 && memcmp(b->data + b->len - 6, "%%EOF\n", 6) == 0);
+
+    // Locate startxref and verify every xref entry matches its exact `<id> 0 obj` byte offset.
+    const char *text = (const char *)b->data;
+    const char *sx = NULL;
+    for (size_t i = b->len > 128 ? b->len - 128 : 0; i + 10 < b->len; i++) {
+        if (memcmp(text + i, "startxref\n", 10) == 0)
+            sx = text + i;
+    }
+    assert(sx != NULL);
+    unsigned long long xref_pos = strtoull(sx + 10, NULL, 10);
+    assert(xref_pos < b->len && memcmp(text + xref_pos, "xref\n0 ", 7) == 0);
+    unsigned nobj = (unsigned)strtoul(text + xref_pos + 7, NULL, 10);
+    assert(nobj >= 6);
+    const char *line = strchr(text + xref_pos + 7, '\n') + 1;
+    assert(memcmp(line, "0000000000 65535 f \n", 20) == 0);
+    line += 20;
+    for (unsigned id = 1; id < nobj; id++) {
+        assert(line[10] == ' ' && memcmp(line + 11, "00000 n \n", 9) == 0);
+        unsigned long long off = strtoull(line, NULL, 10);
+        char want_hdr[32];
+        int wl = snprintf(want_hdr, sizeof(want_hdr), "%u 0 obj\n", id);
+        assert(off + (size_t)wl <= b->len);
+        assert(memcmp(text + off, want_hdr, (size_t)wl) == 0);
+        line += 20;
+    }
+
+    // Verify Page count & every JPEG strip stream begins with 0xFFD8 and ends with 0xFFD9.
+    char want_cnt[32];
+    snprintf(want_cnt, sizeof(want_cnt), "/Count %d >>", want_pages);
+    assert(has_bytes(b, want_cnt, strlen(want_cnt)));
+    int jpeg_strips = 0;
+    for (size_t i = 0; i + 16 < b->len; i++) {
+        if (memcmp(b->data + i, "/Filter /DCTDecode /Length ", 27) == 0) {
+            size_t jlen = (size_t)strtoull((const char *)b->data + i + 27, NULL, 10);
+            const uint8_t *st = memchr(b->data + i + 27, '\n', 64);
+            assert(st != NULL && memcmp(st + 1, "stream\n", 7) == 0);
+            const uint8_t *jpg = st + 8;
+            assert(jpg + jlen + 10 <= b->data + b->len);
+            assert(jlen >= 4 && jpg[0] == 0xff && jpg[1] == 0xd8);
+            assert(jpg[jlen - 2] == 0xff && jpg[jlen - 1] == 0xd9);
+            assert(memcmp(jpg + jlen, "\nendstream\n", 11) == 0);
+            jpeg_strips++;
+        }
+    }
+    assert(jpeg_strips > 0);
+}
+
+static void test_pclm_driver(void)
+{
+    const printer_driver_t *d = printer_driver_find("generic-pclm");
+    assert(d != NULL && d->color && !d->scanner);
+
+    mem_buf_t out = {0};
+    printer_io_t io = {.write = mem_write, .ctx = &out};
+    void *j = d->job_begin(d, &io, 150, 0); // A4 @ 150 dpi
+    assert(j != NULL);
+
+    // Page 1: RGB (bpp=3), partial height (forces remaining strips white-padded at page_end)
+    int w = 1240;
+    assert(d->page_begin(j, w, 60, 3) == 0);
+    uint8_t *rgb = malloc((size_t)w * 3u);
+    assert(rgb != NULL);
+    for (int x = 0; x < w; x++) {
+        rgb[x * 3 + 0] = (uint8_t)(x % 251);
+        rgb[x * 3 + 1] = 64;
+        rgb[x * 3 + 2] = (uint8_t)(255 - (x % 251));
+    }
+    for (int y = 0; y < 60; y++)
+        assert(d->page_line(j, y, y >= 25 && y < 50 ? rgb : NULL) == 0);
+    assert(d->page_end(j) == 0);
+    free(rgb);
+
+    // Page 2: Grayscale (bpp=1), exercises gray -> RGB identity feed into jpeg_enc_create_ex(gray=true)
+    assert(d->page_begin(j, w, 60, 1) == 0);
+    uint8_t *gray = malloc((size_t)w);
+    assert(gray != NULL);
+    for (int x = 0; x < w; x++)
+        gray[x] = (uint8_t)(x & 1 ? 40 : 210);
+    for (int y = 0; y < 60; y++)
+        assert(d->page_line(j, y, y >= 25 && y < 45 ? gray : NULL) == 0);
+    assert(d->page_end(j) == 0);
+    free(gray);
+
+    assert(d->job_end(j) == 0);
+    verify_pclm_pdf(&out, 2, "/ColorSpace /DeviceRGB", "/ColorSpace /DeviceGray");
+
+    // Save 2-page sample PCLm to host/out/sample.pclm (or out/sample.pclm) so Python PIL can decode JPEG strips
+    FILE *fp = fopen("host/out/sample.pclm", "wb");
+    if (!fp)
+        fp = fopen("out/sample.pclm", "wb");
+    if (fp) {
+        fwrite(out.data, 1, out.len, fp);
+        fclose(fp);
+    }
+    free(out.data);
+    puts("PASS generic-pclm PDF 1.7 / JPEG strip verification");
+}
+
+static void test_thermal_escpos_driver(void)
+{
+    const printer_driver_t *d80 = printer_driver_find("thermal-escpos-80");
+    const printer_driver_t *d58 = printer_driver_find("thermal-escpos-58");
+    assert(d80 != NULL && !d80->color && !d80->scanner);
+    assert(d58 != NULL && !d58->color && !d58->scanner);
+
+    // 80mm receipt: middle black line at y=20, followed by 100 trailing blank rows that MUST be trimmed.
+    mem_buf_t out80 = {0};
+    printer_io_t io80 = {.write = mem_write, .ctx = &out80};
+    void *j80 = d80->job_begin(d80, &io80, 203, 0);
+    assert(j80 != NULL);
+    assert(d80->page_begin(j80, 576, 140, 1) == 0);
+    uint8_t row80[576];
+    memset(row80, 0, sizeof(row80)); // solid black line
+    for (int y = 0; y < 140; y++)
+        assert(d80->page_line(j80, y, y == 25 ? row80 : NULL) == 0);
+    assert(d80->page_end(j80) == 0);
+    assert(d80->job_end(j80) == 0);
+
+    // Expect ESC @, GS v 0 (stride=72 = 0x48 0x00), inked byte 0xff, no trailing 100-row blank bands, feed+cut.
+    assert(out80.len > 16);
+    assert(out80.data[0] == 0x1b && out80.data[1] == 0x40);
+    const uint8_t gs_v0_80[6] = {0x1d, 0x76, 0x30, 0x00, 0x48, 0x00};
+    assert(has_bytes(&out80, gs_v0_80, sizeof(gs_v0_80)));
+    const uint8_t cut_seq[7] = {0x1b, 0x64, 0x04, 0x1d, 0x56, 0x42, 0x00};
+    assert(memcmp(out80.data + out80.len - sizeof(cut_seq), cut_seq, sizeof(cut_seq)) == 0);
+    // Count emitted raster rows: 25 - margin_y(16) + 1 = 10 rows (< 30, proving trailing ~114 blank rows were trimmed).
+    size_t total_rows80 = 0;
+    for (size_t p = 2; p + 8 <= out80.len - sizeof(cut_seq);) {
+        assert(memcmp(out80.data + p, gs_v0_80, 6) == 0);
+        uint16_t rows = rd_u16le(out80.data + p + 6);
+        total_rows80 += rows;
+        p += 8 + (size_t)rows * 72u;
+        if (p == out80.len - sizeof(cut_seq))
+            break;
+    }
+    assert(total_rows80 == 10);
+    free(out80.data);
+
+    // 58mm test page: verify stride=48 (0x30 0x00)
+    mem_buf_t out58 = {0};
+    printer_io_t io58 = {.write = mem_write, .ctx = &out58};
+    assert(d58->test_page(d58, &io58, 203, "REF") == 0);
+    const uint8_t gs_v0_58[6] = {0x1d, 0x76, 0x30, 0x00, 0x30, 0x00};
+    assert(has_bytes(&out58, gs_v0_58, sizeof(gs_v0_58)));
+    free(out58.data);
+    puts("PASS thermal-escpos-80 & thermal-escpos-58 stream verification");
+}
+
+static void test_thermal_tspl_driver(void)
+{
+    const printer_driver_t *d = printer_driver_find("thermal-tspl");
+    assert(d != NULL && !d->color && !d->scanner && d->npapers == 4);
+
+    // Paper 3 = 50x30mm at 203 dpi: dots(5000,203)=400, margin=16, width=368, stride=46.
+    // Feed src_w=383 (copy_w=367) so bit 367 stays unprinted white (0x01 in TSPL polarity).
+    mem_buf_t out = {0};
+    printer_io_t io = {.write = mem_write, .ctx = &out};
+    void *j = d->job_begin(d, &io, 203, 3);
+    assert(j != NULL);
+    assert(d->page_begin(j, 383, 239, 1) == 0);
+    uint8_t row[383];
+    memset(row, 0, sizeof(row)); // solid black row across source width
+    for (int y = 0; y < 239; y++) {
+        // Leave y < 80 and y >= 81 blank; only band containing y=80 should emit BITMAP!
+        assert(d->page_line(j, y, y == 80 ? row : NULL) == 0);
+    }
+    assert(d->page_end(j) == 0);
+    assert(d->job_end(j) == 0);
+
+    assert(has_bytes(&out, "SIZE 50 mm, 30 mm\r\nGAP 2 mm, 0 mm\r\nDIRECTION 1\r\nCLS\r\n", 51));
+    assert(has_bytes(&out, "BITMAP 0,64,46,32,0,", 20)); // margin_y=16 => dy=64, 32-row band starting at 64
+    assert(out.len >= 11 && memcmp(out.data + out.len - 11, "PRINT 1,1\r\n", 11) == 0);
+
+    // Verify BITMAP polarity: black row (dy=64, row 0 of band) has 0x00 for full bytes, 0x01 for last byte (trailing pad bit = 1 white),
+    // and white row (row 1 of band) is all 0xff!
+    const char *bm = NULL;
+    for (size_t i = 0; i + 20 < out.len; i++) {
+        if (memcmp(out.data + i, "BITMAP 0,64,46,32,0,", 20) == 0) {
+            bm = (const char *)out.data + i + 20;
+            break;
+        }
+    }
+    assert(bm != NULL);
+    const uint8_t *px = (const uint8_t *)bm;
+    for (int b = 0; b < 45; b++)
+        assert(px[b] == 0x00); // TSPL black = 0
+    assert(px[45] == 0x01);     // 7 black bits + 1 white padding bit (LSB = 1)
+    for (int b = 0; b < 46; b++)
+        assert(px[46 + b] == 0xff); // white row = all 1s
+    free(out.data);
+
+    // Default 4x6 test page
+    mem_buf_t tp = {0};
+    printer_io_t tio = {.write = mem_write, .ctx = &tp};
+    assert(d->test_page(d, &tio, 203, "REF") == 0);
+    assert(has_bytes(&tp, "SIZE 102 mm, 152 mm\r\n", 21));
+    assert(has_bytes(&tp, "PRINT 1,1\r\n", 11));
+    free(tp.data);
+    puts("PASS thermal-tspl polarity, banding, and paper sizes");
+}
+
 static int tcp_write_cb(void *ctx, const uint8_t *data, size_t len)
 {
     (void)ctx;
@@ -554,6 +763,19 @@ static void test_loopback_tcp9100(void)
     assert(pclxl->test_page(pclxl, &tio, 150, "REF") == 0);
     net_printer_job_end(false);
 
+    // Job 4: Generic PCLm test page over loopback TCP.
+    snprintf(cfg.driver_id, sizeof(cfg.driver_id), "generic-pclm");
+    printer_target_init(&cfg, &hooks);
+    const printer_driver_t *pclm = printer_target_driver();
+    assert(pclm != NULL);
+    mem_buf_t ref4 = {0};
+    printer_io_t rio4 = {.write = mem_write, .ctx = &ref4};
+    assert(pclm->test_page(pclm, &rio4, 150, "REF") == 0);
+
+    assert(net_printer_job_begin() == 0);
+    assert(pclm->test_page(pclm, &tio, 150, "REF") == 0);
+    net_printer_job_end(false);
+
     pthread_join(th, NULL);
     close(lfd);
 
@@ -561,12 +783,15 @@ static void test_loopback_tcp9100(void)
     assert(srv.rx[0].len == ref1.len && memcmp(srv.rx[0].data, ref1.data, ref1.len) == 0);
     assert(srv.rx[1].len == ref2.len && memcmp(srv.rx[1].data, ref2.data, ref2.len) == 0);
     assert(srv.rx[2].len == ref3.len && memcmp(srv.rx[2].data, ref3.data, ref3.len) == 0);
+    assert(srv.rx[3].len == ref4.len && memcmp(srv.rx[3].data, ref4.data, ref4.len) == 0);
     free(ref1.data);
     free(ref2.data);
     free(ref3.data);
+    free(ref4.data);
     free(srv.rx[0].data);
     free(srv.rx[1].data);
     free(srv.rx[2].data);
+    free(srv.rx[3].data);
     puts("PASS loopback TCP 9100 probe & exact stream delivery");
 }
 
@@ -577,6 +802,9 @@ int main(void)
     test_pcl5e_driver();
     test_pclxl_driver();
     test_brlaser_driver();
+    test_pclm_driver();
+    test_thermal_escpos_driver();
+    test_thermal_tspl_driver();
     test_ps_driver();
     test_loopback_tcp9100();
     return 0;

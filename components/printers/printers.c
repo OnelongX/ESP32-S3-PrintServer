@@ -15,7 +15,8 @@ extern const printer_driver_t canon_mg2500_driver, canon_mg2400_driver, canon_p2
     canon_mx350_driver, canon_mx360_driver, canon_mx410_driver, canon_mx420_driver;
 
 extern const printer_driver_t brother_7360_driver, generic_brlaser_driver, brother_7470d_driver,
-    generic_pcl5e_driver, generic_pclxl_driver, generic_pclxl_color_driver, generic_ps_driver;
+    generic_pcl5e_driver, generic_pclxl_driver, generic_pclxl_color_driver, generic_ps_driver, generic_pclm_driver,
+    thermal_escpos_80_driver, thermal_escpos_58_driver, thermal_tspl_driver;
 
 const printer_driver_t *const printer_drivers[] = {
     &canon_mg2500_driver, &canon_mg2400_driver, &canon_p200_driver, &canon_mg2900_driver, &canon_mg3000_driver,
@@ -25,6 +26,7 @@ const printer_driver_t *const printer_drivers[] = {
     &canon_mx360_driver, &canon_mx410_driver, &canon_mx420_driver,
     &brother_7360_driver, &generic_brlaser_driver, &brother_7470d_driver,
     &generic_pcl5e_driver, &generic_pclxl_driver, &generic_pclxl_color_driver, &generic_ps_driver,
+    &generic_pclm_driver, &thermal_escpos_80_driver, &thermal_escpos_58_driver, &thermal_tspl_driver,
     NULL,
 };
 
@@ -94,6 +96,16 @@ static bool is_hbp_tok(const char *t, size_t len)
     return tok_eq(t, len, "HBP");
 }
 
+static bool is_tspl_tok(const char *t, size_t len)
+{
+    return tok_eq(t, len, "TSPL") || tok_eq(t, len, "TSPL2") || tok_eq(t, len, "TSPL-EZ") || tok_pfx(t, len, "TSPL");
+}
+
+static bool is_escpos_tok(const char *t, size_t len)
+{
+    return tok_eq(t, len, "ESC/POS") || tok_eq(t, len, "ESCPOS");
+}
+
 static bool is_pclxl_tok(const char *t, size_t len)
 {
     return tok_eq(t, len, "PCLXL") || tok_eq(t, len, "PCL-XL") || tok_eq(t, len, "PCL6") || tok_eq(t, len, "PCL 6");
@@ -103,6 +115,11 @@ static bool is_ps_tok(const char *t, size_t len)
 {
     return tok_eq(t, len, "POSTSCRIPT") || tok_eq(t, len, "PS") || tok_eq(t, len, "PS2") || tok_eq(t, len, "PS3") ||
            tok_pfx(t, len, "POSTSCRIPT") || tok_pfx(t, len, "BR-SCRIPT");
+}
+
+static bool is_pclm_tok(const char *t, size_t len)
+{
+    return tok_eq(t, len, "PCLM") || tok_eq(t, len, "PCL-M") || tok_eq(t, len, "PCLMS");
 }
 
 static bool is_pcl5_tok(const char *t, size_t len)
@@ -135,10 +152,16 @@ static const printer_driver_t *match_by_cmd(uint16_t vid, const char *mfg, const
     if (((vid == brother->usb_vid && (!mfg[0] || brother_mfg)) || (!vid && brother_mfg)) &&
         cmd_has_token(cmd, is_hbp_tok))
         return &generic_brlaser_driver;
+    if (cmd_has_token(cmd, is_tspl_tok))
+        return &thermal_tspl_driver;
+    if (cmd_has_token(cmd, is_escpos_tok))
+        return &thermal_escpos_80_driver;
     if (cmd_has_token(cmd, is_pclxl_tok))
         return &generic_pclxl_driver;
     if (cmd_has_token(cmd, is_ps_tok))
         return &generic_ps_driver;
+    if (cmd_has_token(cmd, is_pclm_tok))
+        return &generic_pclm_driver;
     if (cmd_has_token(cmd, is_pcl5_tok))
         return &generic_pcl5e_driver;
     return NULL;

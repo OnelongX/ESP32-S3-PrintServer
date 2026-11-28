@@ -29,6 +29,7 @@ export const DEFAULT_TARGET_DRIVERS: TargetDriver[] = [
   { id: 'generic-brlaser', model: 'Brother Laser (Generic HBP)', color: false },
   { id: 'epson-escpr', model: 'Epson ESC/P-R Inkjet', color: true },
   { id: 'generic-spl2', model: 'Generic SPL2 / QPDL Laser', color: false },
+  { id: 'hp-zjstream', model: 'HP LaserJet 1020 / ZjStream', color: false },
   { id: 'thermal-tspl', model: 'Generic TSPL Label Printer', color: false },
   { id: 'thermal-zpl', model: 'Generic ZPL II Label Printer', color: false },
   { id: 'thermal-escpos-80', model: 'Generic ESC/POS 80mm Receipt', color: false },
@@ -48,6 +49,7 @@ const DRIVER_LABELS: Record<string, string> = {
   'generic-brlaser': 'Brother 黑白激光通用（HBP · HL/DCP/MFC）',
   'epson-escpr': '爱普生墨仓/喷墨（ESC/P-R · L/M/WF 系列）',
   'generic-spl2': '三星/施乐/戴尔黑白激光（SPL2 / QPDL）',
+  'hp-zjstream': 'HP LaserJet 1020 / 1018 / 1005（ZjStream · 需固件槽）',
   'thermal-tspl': '热敏面单/标签机（TSPL · 4x6 / 100x150mm 等）',
   'thermal-zpl': '热敏面单/标签机（Zebra ZPL II · 4x6 / 100x150mm 等）',
   'thermal-escpos-80': '热敏小票机 80mm（ESC/POS · 576 点宽）',
@@ -131,6 +133,19 @@ export async function saveTargetConfig(payload: {
   return js as PrinterTargetState;
 }
 
+export interface PrinterFwStatus {
+  supported: boolean;
+  stored: boolean;
+  vid: number;
+  pid: number;
+  name: string;
+  size: number;
+  crc32: string;
+  usb_needs_fw: boolean;
+  last_upload: 'idle' | 'uploading' | 'ok' | 'failed';
+  last_error: string;
+}
+
 export async function testTargetConnection(host: string, port: number): Promise<TargetProbeResult> {
   const r = await fetchAuth('/api/printer-target/test', {
     method: 'POST',
@@ -140,4 +155,31 @@ export async function testTargetConnection(host: string, port: number): Promise<
   const js = await r.json().catch(() => null);
   if (!r.ok || !js) throw new Error(js?.error || `连接测试失败（HTTP ${r.status}）`);
   return js as TargetProbeResult;
+}
+
+export async function fetchPrinterFwStatus(): Promise<PrinterFwStatus> {
+  const r = await fetch('/api/printer-fw', { cache: 'no-store' });
+  const js = await r.json().catch(() => null);
+  if (!r.ok || !js) throw new Error(js?.error || `读取固件槽状态失败（HTTP ${r.status}）`);
+  return js as PrinterFwStatus;
+}
+
+export async function uploadPrinterFw(file: File, pid = 0): Promise<PrinterFwStatus> {
+  const params = new URLSearchParams({ name: file.name || 'sihp-coldboot.dl' });
+  if (pid > 0) params.set('pid', pid.toString(16).padStart(4, '0'));
+  const r = await fetchAuth(`/api/printer-fw?${params.toString()}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: file,
+  });
+  const js = await r.json().catch(() => null);
+  if (!r.ok || !js) throw new Error(js?.error || `上传打印机固件失败（HTTP ${r.status}）`);
+  return js as PrinterFwStatus;
+}
+
+export async function deletePrinterFw(): Promise<PrinterFwStatus> {
+  const r = await fetchAuth('/api/printer-fw', { method: 'DELETE' });
+  const js = await r.json().catch(() => null);
+  if (!r.ok || !js) throw new Error(js?.error || `清除固件失败（HTTP ${r.status}）`);
+  return js as PrinterFwStatus;
 }

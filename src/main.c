@@ -30,6 +30,7 @@
 #include "local_config.h"
 #include "oled.h"
 #include "print_job.h"
+#include "printer_fw_store.h"
 #include "printer_target.h"
 #include "raw9100.h"
 #include "scan_service.h"
@@ -103,6 +104,7 @@ static void on_printer(bool connected, const usb_printer_info_t *info)
     if (connected) {
         ESP_LOGI(TAG, "printer ready: %s %s", info->manufacturer, info->product);
         print_job_set_printer(info);
+        printer_fw_maybe_upload_async(info);
         scan_service_recalibrate();     // maybe powered off and on: calibrate again
     }
     airprint_esp_driver_changed();    // refresh Bonjour even when the model has not changed

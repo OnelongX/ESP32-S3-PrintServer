@@ -23,6 +23,7 @@
 #include "local_config.h"
 #include "mdns.h"
 #include "print_job.h"
+#include "printer_fw_store.h"
 #include "printer_driver.h"
 #include "printer_target.h"
 #include "printer_target_store.h"
@@ -305,9 +306,10 @@ static bool web_http(airprint_http_t *h, const char *method, const char *path)
                               "Unauthorized", 12);
         return true;
     }
-    return printer_target_http(h, method, path) || usb_diag_http(h, method, path) ||
-           web_ota_http(h, method, path) || scan_service_http(h, method, path) ||
-           events_http(h, method, path) || webui_http(h, method, path);
+    return printer_target_http(h, method, path) || printer_fw_http(h, method, path) ||
+           usb_diag_http(h, method, path) || web_ota_http(h, method, path) ||
+           scan_service_http(h, method, path) || events_http(h, method, path) ||
+           webui_http(h, method, path);
 }
 
 static bool dev_http(void *ctx, airprint_http_t *h, const char *method, const char *path)

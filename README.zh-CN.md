@@ -92,7 +92,7 @@
 | **Canon PIXMA MG2580S** | 使用该型号原厂驱动；**需真机确认 USB 接口含 `7/1/1` 或 `7/1/2`**（仅有 `7/1/3` 时不支持 RAW） | 映射 MG2500 系列驱动，彩色单面，A4/Letter、300/600 dpi | 已接入 Canon 平板彩色 JPEG；当前实测 `StartJob` 阶段失败，待排障与真机测通 |
 | **Brother MFC-7470D** | 使用原厂驱动或 BR-Script 驱动；待实机验收 | 独立 BR-Script3 / PostScript 驱动，黑白单面，A4/Letter、300/600 dpi；暂不支持双面 | 已接入平板网页扫描，待实机测通；不发布 AirScan |
 | **Brother MFC-7360 / 7360N** | 使用原厂驱动；待实机验收 | [HBP 驱动](docs/brother-mfc7360.md)，黑白单面，A4/Letter、300/600 dpi（7360 曾测通 iPhone 单页；7360N 待验收） | **7360 实测通过 A4 / 150 dpi 平板流式扫图**，300/600 dpi 与 7360N 待验收；不发布 AirScan |
-| **通用标准协议 / 商用及桌面机型** | 支持 USB **IEEE 1284 `CMD:` 自动匹配**、**USB `7/1/4` IPP-over-USB** 及网络 **SNMP v1 自动探测**（已在宿主机单元测试 + CI 闭环校验，🧪 待实机逐款验收） | 内置 **PCL5e**、**PCL 6 / PCL-XL**（黑白/彩色）、**PostScript L2**、**PCLm**、**IPP / PWG Raster**、**Brother 通用 HBP (`generic-brlaser`)**、**Epson ESC/P-R**、**Samsung/Xerox SPL2 (`QPDL`)**、**ESC/POS (58/80mm)**、**TSPL**、**ZPL II** | 仅限桥接打印 |
+| **通用标准协议 / 商用及桌面机型** | 支持 USB **IEEE 1284 `CMD:` 自动匹配**、**USB `7/1/4` IPP-over-USB**、网络 **SNMP v1 自动探测**及 HP 1020/1018 **用户冷启动固件槽 (`prn_fw`)**（已在宿主机单元测试 + `jbgtopbm` 与 CI 闭环校验，🧪 待实机逐款验收） | 内置 **PCL5e**、**PCL 6 / PCL-XL**（黑白/彩色）、**PostScript L2**、**PCLm**、**IPP / PWG Raster**、**Brother 通用 HBP (`generic-brlaser`)**、**Epson ESC/P-R**、**Samsung/Xerox SPL2 (`QPDL`)**、**HP ZjStream / JBIG1 (`hp-zjstream`)**、**ESC/POS (58/80mm)**、**TSPL**、**ZPL II** | 仅限桥接打印 |
 
 - 资料参考：[佳能 MG2580S/MG2500 操作指南](https://www.canon.com.cn/supports/download/simsdetail/MT00000152.html) · [Brother MFC-7470D 规格](https://support.brother.com/g/b/spec.aspx?c=as_ot&lang=en&prod=mfc7470d_as_cn) · [Brother 网页扫描与真机验收记录](docs/brother-web-scan.md)（首次网页扫描建议选「玻璃板、A4、150 dpi」）。
 

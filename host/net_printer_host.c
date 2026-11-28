@@ -191,7 +191,7 @@ static void test_ps_driver(void)
 
 typedef struct {
     int listen_fd;
-    mem_buf_t rx[7];
+    mem_buf_t rx[8];
     size_t probe_bytes;
 } server_ctx_t;
 
@@ -218,8 +218,8 @@ static void *mock_9100_server(void *arg)
     s->probe_bytes = pbuf.len;
     free(pbuf.data);
 
-    // Conn 1..7: actual print jobs.
-    for (int i = 0; i < 7; i++) {
+    // Conn 1..8: actual print jobs.
+    for (int i = 0; i < 8; i++) {
         int c = accept(s->listen_fd, NULL, NULL);
         assert(c >= 0);
         read_conn(c, &s->rx[i]);
@@ -1435,6 +1435,121 @@ static void test_spl2_driver(void)
     puts("PASS generic-spl2 QPDL v2 + algo 0x11 band decompression round-trip");
 }
 
+static void test_zjstream_driver(void)
+{
+    const printer_driver_t *d = printer_driver_find("hp-zjstream");
+    assert(d != NULL && !d->color && !d->scanner && d->usb_vid == 0x03f0 && d->usb_pid == 0x2b17);
+
+    const int dpi = 600;
+    const int raw_w = 4961;
+    const int width = (raw_w + 127) & ~127; // 4992
+    mem_buf_t out = {0};
+    printer_io_t io = {.write = mem_write, .ctx = &out};
+    void *j = d->job_begin(d, &io, dpi, 0);
+    assert(j != NULL);
+
+    // Page 1: solid black bar (y=10..29, x=100..499), diagonal across stripe L0=128 boundary (y=120..160),
+    // and alternating checkerboard (y=180..200) inside stripe 1.
+    assert(d->page_begin(j, raw_w, 220, 1) == 0);
+    uint8_t *row = malloc(raw_w);
+    assert(row != NULL);
+    for (int y = 0; y < 220; y++) {
+        const uint8_t *px = NULL;
+        if (y >= 10 && y < 30) {
+            memset(row, 0xff, raw_w);
+            memset(row + 100, 0x00, 400);
+            px = row;
+        } else if (y >= 120 && y <= 160) {
+            memset(row, 0xff, raw_w);
+            row[200 + (y - 120)] = 0x00;
+            row[201 + (y - 120)] = 0x00;
+            px = row;
+        } else if (y >= 180 && y < 200) {
+            memset(row, 0xff, raw_w);
+            for (int x = 32; x < 160; x++)
+                row[x] = ((x + y) & 1) ? 0x00 : 0xff;
+            px = row;
+        }
+        assert(d->page_line(j, y, px) == 0);
+    }
+    assert(d->page_end(j) == 0);
+
+    // Page 2: short blank page.
+    assert(d->page_begin(j, raw_w, 16, 1) == 0);
+    for (int y = 0; y < 16; y++)
+        assert(d->page_line(j, y, NULL) == 0);
+    assert(d->page_end(j) == 0);
+    assert(d->job_end(j) == 0);
+    free(row);
+
+    static const char marker[] = "JZJZ";
+    const uint8_t *z = NULL;
+    for (size_t i = 0; i + 4 <= out.len; i++) {
+        if (memcmp(out.data + i, marker, 4) == 0) {
+            z = out.data + i + 4;
+            break;
+        }
+    }
+    assert(z != NULL && has_bytes(&out, "@PJL JOB\n", 9) && has_bytes(&out, "@PJL EOJ\n", 9));
+
+    size_t pos = (size_t)(z - out.data);
+    mem_buf_t page1_jbg = {0};
+    bool saw_start_doc = false, saw_end_doc = false;
+    int pages_started = 0, pages_ended = 0, jbig_ended = 0;
+
+    while (pos + 16 <= out.len && memcmp(out.data + pos + 14, "\x5a\x5a", 2) == 0) {
+        uint32_t csize = rd_u32be(out.data + pos + 0);
+        uint32_t ctype = rd_u32be(out.data + pos + 4);
+        uint32_t items = rd_u32be(out.data + pos + 8);
+        uint16_t rsvd = rd_u16be(out.data + pos + 12);
+        assert(csize >= 16u && pos + csize <= out.len);
+        const uint8_t *pay = out.data + pos + 16;
+        size_t plen = csize - 16u;
+        pos += csize;
+
+        if (ctype == 0) { // ZJT_START_DOC
+            assert(items == 3 && rsvd == 0x24 && plen == 36);
+            saw_start_doc = true;
+        } else if (ctype == 2) { // ZJT_START_PAGE
+            assert(items == 13 && rsvd == 0x9c && plen == 13u * 12u);
+            pages_started++;
+        } else if (ctype == 4) { // ZJT_JBIG_BIH
+            assert(plen == 20);
+            assert(rd_u32be(pay + 4) == (uint32_t)width && rd_u32be(pay + 12) == 128);
+            assert(pay[18] == 0x03 && pay[19] == 0x48);
+            if (pages_started == 1)
+                mem_write(&page1_jbg, pay, plen);
+        } else if (ctype == 5) { // ZJT_JBIG_BID
+            assert(plen > 0);
+            if (pages_started == 1)
+                mem_write(&page1_jbg, pay, plen);
+        } else if (ctype == 6) { // ZJT_END_JBIG
+            jbig_ended++;
+        } else if (ctype == 3) { // ZJT_END_PAGE
+            pages_ended++;
+        } else if (ctype == 1) { // ZJT_END_DOC
+            saw_end_doc = true;
+            break;
+        } else {
+            assert(0 && "unexpected ZjStream chunk type");
+        }
+    }
+    assert(saw_start_doc && saw_end_doc && pages_started == 2 && jbig_ended == 2 && pages_ended == 2);
+    assert(has_bytes(&page1_jbg, "\xff\x02", 2));
+
+    const char *dump = getenv("ZJSTREAM_DUMP_JBG");
+    if (dump && dump[0]) {
+        FILE *f = fopen(dump, "wb");
+        assert(f != NULL);
+        assert(fwrite(page1_jbg.data, 1, page1_jbg.len, f) == page1_jbg.len);
+        fclose(f);
+    }
+
+    free(page1_jbg.data);
+    free(out.data);
+    puts("PASS hp-zjstream JBIG1 (LRLTWO+TPBON) & ZjStream framing verification");
+}
+
 static int tcp_write_cb(void *ctx, const uint8_t *data, size_t len)
 {
     (void)ctx;
@@ -1590,6 +1705,19 @@ static void test_loopback_tcp9100(void)
     assert(spl2->test_page(spl2, &tio, 300, "REF") == 0);
     net_printer_job_end(false);
 
+    // Job 8: HP ZjStream test page over loopback TCP.
+    snprintf(cfg.driver_id, sizeof(cfg.driver_id), "hp-zjstream");
+    printer_target_init(&cfg, &hooks);
+    const printer_driver_t *zjs = printer_target_driver();
+    assert(zjs != NULL);
+    mem_buf_t ref8 = {0};
+    printer_io_t rio8 = {.write = mem_write, .ctx = &ref8};
+    assert(zjs->test_page(zjs, &rio8, 600, "REF") == 0);
+
+    assert(net_printer_job_begin() == 0);
+    assert(zjs->test_page(zjs, &tio, 600, "REF") == 0);
+    net_printer_job_end(false);
+
     pthread_join(th, NULL);
     close(lfd);
 
@@ -1601,6 +1729,7 @@ static void test_loopback_tcp9100(void)
     assert(srv.rx[4].len == ref5.len && memcmp(srv.rx[4].data, ref5.data, ref5.len) == 0);
     assert(srv.rx[5].len == ref6.len && memcmp(srv.rx[5].data, ref6.data, ref6.len) == 0);
     assert(srv.rx[6].len == ref7.len && memcmp(srv.rx[6].data, ref7.data, ref7.len) == 0);
+    assert(srv.rx[7].len == ref8.len && memcmp(srv.rx[7].data, ref8.data, ref8.len) == 0);
     free(ref1.data);
     free(ref2.data);
     free(ref3.data);
@@ -1608,6 +1737,7 @@ static void test_loopback_tcp9100(void)
     free(ref5.data);
     free(ref6.data);
     free(ref7.data);
+    free(ref8.data);
     free(srv.rx[0].data);
     free(srv.rx[1].data);
     free(srv.rx[2].data);
@@ -1615,6 +1745,7 @@ static void test_loopback_tcp9100(void)
     free(srv.rx[4].data);
     free(srv.rx[5].data);
     free(srv.rx[6].data);
+    free(srv.rx[7].data);
     puts("PASS loopback TCP 9100 probe & exact stream delivery");
 }
 
@@ -1629,6 +1760,7 @@ int main(void)
     test_ipp_pwg_driver();
     test_escpr_driver();
     test_spl2_driver();
+    test_zjstream_driver();
     test_thermal_escpos_driver();
     test_thermal_tspl_driver();
     test_thermal_zpl_driver();

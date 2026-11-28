@@ -16,8 +16,8 @@ extern const printer_driver_t canon_mg2500_driver, canon_mg2400_driver, canon_p2
 
 extern const printer_driver_t brother_7360_driver, generic_brlaser_driver, brother_7470d_driver,
     generic_pcl5e_driver, generic_pclxl_driver, generic_pclxl_color_driver, generic_ps_driver, generic_pclm_driver,
-    generic_ipp_pwg_driver, epson_escpr_driver, generic_spl2_driver, thermal_escpos_80_driver, thermal_escpos_58_driver,
-    thermal_tspl_driver, thermal_zpl_driver;
+    generic_ipp_pwg_driver, epson_escpr_driver, generic_spl2_driver, hp_zjstream_driver, thermal_escpos_80_driver,
+    thermal_escpos_58_driver, thermal_tspl_driver, thermal_zpl_driver;
 
 const printer_driver_t *const printer_drivers[] = {
     &canon_mg2500_driver, &canon_mg2400_driver, &canon_p200_driver, &canon_mg2900_driver, &canon_mg3000_driver,
@@ -28,7 +28,8 @@ const printer_driver_t *const printer_drivers[] = {
     &brother_7360_driver, &generic_brlaser_driver, &brother_7470d_driver,
     &generic_pcl5e_driver, &generic_pclxl_driver, &generic_pclxl_color_driver, &generic_ps_driver,
     &generic_pclm_driver, &generic_ipp_pwg_driver, &epson_escpr_driver, &generic_spl2_driver,
-    &thermal_escpos_80_driver, &thermal_escpos_58_driver, &thermal_tspl_driver, &thermal_zpl_driver,
+    &hp_zjstream_driver, &thermal_escpos_80_driver, &thermal_escpos_58_driver, &thermal_tspl_driver,
+    &thermal_zpl_driver,
     NULL,
 };
 
@@ -152,6 +153,11 @@ static bool is_gdi_tok(const char *t, size_t len)
     return tok_eq(t, len, "GDI");
 }
 
+static bool is_acl_tok(const char *t, size_t len)
+{
+    return tok_eq(t, len, "ACL");
+}
+
 static bool cmd_has_token(const char *cmd, bool (*pred)(const char *t, size_t len))
 {
     for (const char *p = cmd; p && *p;) {
@@ -175,6 +181,8 @@ static const printer_driver_t *match_by_cmd(uint16_t vid, const char *mfg, const
     bool brother_mfg = mfg[0] && !strcasecmp(mfg, brother->usb_mfg);
     bool samsung_mfg = (vid == 0x04e8 && (!mfg[0] || !strncasecmp(mfg, "Samsung", 7))) ||
                        (!vid && mfg[0] && !strncasecmp(mfg, "Samsung", 7));
+    bool hp_mfg = (vid == 0x03f0 && (!mfg[0] || !strncasecmp(mfg, "Hewlett-Packard", 15) || !strncasecmp(mfg, "HP", 2))) ||
+                  (!vid && mfg[0] && (!strncasecmp(mfg, "Hewlett-Packard", 15) || !strncasecmp(mfg, "HP", 2)));
     if (((vid == brother->usb_vid && (!mfg[0] || brother_mfg)) || (!vid && brother_mfg)) &&
         cmd_has_token(cmd, is_hbp_tok))
         return &generic_brlaser_driver;
@@ -196,6 +204,8 @@ static const printer_driver_t *match_by_cmd(uint16_t vid, const char *mfg, const
         return &generic_pcl5e_driver;
     if (cmd_has_token(cmd, is_spl_tok) || (samsung_mfg && cmd_has_token(cmd, is_gdi_tok)))
         return &generic_spl2_driver;
+    if (hp_mfg && cmd_has_token(cmd, is_acl_tok))
+        return &hp_zjstream_driver;
     return NULL;
 }
 
@@ -207,6 +217,8 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
     const printer_driver_t *canon = &canon_mg2500_driver;
     if (vid == brother->usb_vid && pid == 0x0270)  // MFC-7360N uses the same print profile
         return brother;
+    if (vid == 0x03f0 && (pid == 0x2b17 || pid == 0x4117 || pid == 0x0517 || pid == 0x1317))
+        return &hp_zjstream_driver;
     for (int i = 0; printer_drivers[i]; i++)
         if (printer_drivers[i]->usb_vid && printer_drivers[i]->usb_vid == vid && printer_drivers[i]->usb_pid == pid)
             return printer_drivers[i];

@@ -363,6 +363,10 @@ static int cmd_selftest(void)
             {0x04e8, 0x3301, "MFG:Samsung;CMD:GDI;MDL:ML-2160;", "generic-spl2"},
             {0x0924, 0x4201, "MFG:Xerox;CMD:QPDL;MDL:Phaser 3020;", "generic-spl2"},
             {0x04e8, 0x3441, "MFG:Samsung;CMD:PCL6,SPL,FWV;MDL:SL-M2870;", "generic-pclxl"},
+            {0x03f0, 0x2b17, "", "hp-zjstream"},
+            {0x03f0, 0x4117, "MFG:Hewlett-Packard;MDL:HP LaserJet 1018;", "hp-zjstream"},
+            {0x03f0, 0x1317, "", "hp-zjstream"},
+            {0x03f0, 0x9999, "MFG:Hewlett-Packard;CMD:ACL;MDL:HP LaserJet 1020;", "hp-zjstream"},
             // Never falsely map inkjet PCL3GUI, XPS-only, or Epson ESCPL2 to laser drivers
             {0x03f0, 0x4444, "MFG:HP;CMD:LDL,MLC,PML,PCL3GUI;MDL:DeskJet 2130;", NULL},
             {0x03f0, 0x4445, "MFG:HP;CMD:PCL3,DYN;MDL:DeskJet 930C;", NULL},

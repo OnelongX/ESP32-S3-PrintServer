@@ -13,11 +13,15 @@
   import { formatSize, isSupported, prepareFile, saveFile } from '../lib/files.svelte';
   import {
     DEFAULT_TARGET_DRIVERS,
+    deletePrinterFw,
     driverLabel,
+    fetchPrinterFwStatus,
     fetchTargetConfig,
     saveTargetConfig,
     testTargetConnection,
+    uploadPrinterFw,
     validateNetTarget,
+    type PrinterFwStatus,
     type TargetDriver,
   } from '../lib/target';
   import { openPrint, pickFiles, toast } from '../lib/ui.svelte';
@@ -36,6 +40,9 @@
   let savingTarget = $state(false);
   let probingTarget = $state(false);
   let targetHint = $state<{ tone: 'ok' | 'err' | ''; text: string } | null>(null);
+  let fwInput = $state<HTMLInputElement>();
+  let fwStatus = $state<PrinterFwStatus | null>(null);
+  let fwBusy = $state(false);
 
   onMount(() => {
     void fetchTargetConfig()
@@ -56,6 +63,9 @@
           formDriver = cfg.driver || 'generic-pcl5e';
         }
       })
+      .catch(() => {});
+    void fetchPrinterFwStatus()
+      .then((fw) => (fwStatus = fw))
       .catch(() => {});
   });
 
@@ -246,6 +256,33 @@
       savingTarget = false;
     }
   }
+
+  async function onFwFile(e: Event) {
+    const file = (e.target as HTMLInputElement).files?.[0];
+    (e.target as HTMLInputElement).value = '';
+    if (!file) return;
+    fwBusy = true;
+    try {
+      fwStatus = await uploadPrinterFw(file);
+      toast(`已写入打印机固件槽「${fwStatus.name}」（${formatSize(fwStatus.size)}）`, 'ok');
+    } catch (err) {
+      toast(`固件写入失败：${displayError(err, '请检查文件或设备状态')}`, 'error');
+    } finally {
+      fwBusy = false;
+    }
+  }
+
+  async function clearFw() {
+    fwBusy = true;
+    try {
+      fwStatus = await deletePrinterFw();
+      toast('已清空冷启动固件槽', 'ok');
+    } catch (err) {
+      toast(`清除失败：${displayError(err, '请重试')}`, 'error');
+    } finally {
+      fwBusy = false;
+    }
+  }
 </script>
 
 <div class="grid">
@@ -411,6 +448,33 @@
       <p class="small {targetHint.tone === 'err' ? 'err' : targetHint.tone === 'ok' ? 'ok-note' : 'muted'}">{targetHint.text}</p>
     {/if}
   </section>
+
+  {#if fwStatus?.supported}
+    <section class="card card-pad target">
+      <div class="row wrap">
+        <h2 class="grow">冷启动打印机固件槽（HP 1020 / 1018 / 1005）</h2>
+        <span class="pill {fwStatus.stored ? 'ok' : ''}">{fwStatus.stored ? `已缓存 · ${formatSize(fwStatus.size)}` : '未上传'}</span>
+      </div>
+      {#if fwStatus.stored}
+        <p class="small">
+          当前已存入 <code>{fwStatus.name}</code>（CRC32 <code>{fwStatus.crc32}</code>{fwStatus.last_upload !== 'idle' ? ` · 最近下发：${fwStatus.last_upload}` : ''}）。当检测到未就绪的 HP 1020/1018 接入 USB 时将自动灌入固件。
+        </p>
+      {:else}
+        <p class="muted small">
+          开源固件不包含任何厂商专有二进制。若连接断电失忆型机器（如 HP LaserJet 1020 / 1018），可在此上传用户自行准备的 <code>sihp1020.dl</code> 存入 ESP32 Flash 独立冷启动槽。
+        </p>
+      {/if}
+      <div class="row wrap">
+        <button type="button" class="btn" onclick={() => fwInput?.click()} disabled={fwBusy}>
+          <Upload size={17} /> {fwBusy ? '处理中…' : fwStatus.stored ? '更换固件 (.dl)' : '上传固件 (.dl)'}
+        </button>
+        {#if fwStatus.stored}
+          <button type="button" class="btn ghost" onclick={clearFw} disabled={fwBusy}>清除固件槽</button>
+        {/if}
+      </div>
+      <input bind:this={fwInput} type="file" accept=".dl,.bin,application/octet-stream" hidden onchange={onFwFile} />
+    </section>
+  {/if}
 
   <section class="card card-pad tips">
     <h2>其他打印方式</h2>

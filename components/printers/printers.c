@@ -15,8 +15,9 @@ extern const printer_driver_t canon_mg2500_driver, canon_mg2400_driver, canon_p2
     canon_mx350_driver, canon_mx360_driver, canon_mx410_driver, canon_mx420_driver;
 
 extern const printer_driver_t brother_7360_driver, generic_brlaser_driver, brother_7470d_driver,
-    canon_capt_driver, generic_pcl5e_driver, generic_pclxl_driver, generic_pclxl_color_driver, generic_ps_driver,
-    generic_pclm_driver, generic_ipp_pwg_driver, epson_escpr_driver, generic_spl2_driver, hp_zjstream_driver,
+    canon_capt_driver, canon_capt_lbp3000_driver, canon_capt_v3_driver, canon_capt_lbp6000_driver,
+    generic_pcl5e_driver, generic_pclxl_driver, generic_pclxl_color_driver, generic_ps_driver, generic_pclm_driver,
+    generic_ipp_pwg_driver, epson_escpr_driver, generic_spl2_driver, hp_zjstream_driver, hp_xqx_driver,
     thermal_escpos_80_driver, thermal_escpos_58_driver, thermal_tspl_driver, thermal_zpl_driver;
 
 const printer_driver_t *const printer_drivers[] = {
@@ -24,11 +25,12 @@ const printer_driver_t *const printer_drivers[] = {
     &canon_e470_driver, &canon_e460_driver, &canon_ip2800_driver, &canon_e3100_driver, &canon_ts3100_driver,
     &canon_mp230_driver, &canon_ip2700_driver, &canon_mp250_driver, &canon_mp270_driver, &canon_mp280_driver,
     &canon_mp490_driver, &canon_mp493_driver, &canon_mp495_driver, &canon_mx340_driver, &canon_mx350_driver,
-    &canon_mx360_driver, &canon_mx410_driver, &canon_mx420_driver, &canon_capt_driver,
+    &canon_mx360_driver, &canon_mx410_driver, &canon_mx420_driver, &canon_capt_driver, &canon_capt_lbp3000_driver,
+    &canon_capt_v3_driver, &canon_capt_lbp6000_driver,
     &brother_7360_driver, &generic_brlaser_driver, &brother_7470d_driver,
     &generic_pcl5e_driver, &generic_pclxl_driver, &generic_pclxl_color_driver, &generic_ps_driver,
     &generic_pclm_driver, &generic_ipp_pwg_driver, &epson_escpr_driver, &generic_spl2_driver,
-    &hp_zjstream_driver, &thermal_escpos_80_driver, &thermal_escpos_58_driver, &thermal_tspl_driver,
+    &hp_zjstream_driver, &hp_xqx_driver, &thermal_escpos_80_driver, &thermal_escpos_58_driver, &thermal_tspl_driver,
     &thermal_zpl_driver,
     NULL,
 };
@@ -163,6 +165,11 @@ static bool is_capt_tok(const char *t, size_t len)
     return tok_eq(t, len, "CAPT") || tok_pfx(t, len, "CAPT");
 }
 
+static bool is_xqx_tok(const char *t, size_t len)
+{
+    return tok_eq(t, len, "XQX") || tok_pfx(t, len, "XQX");
+}
+
 static bool cmd_has_token(const char *cmd, bool (*pred)(const char *t, size_t len))
 {
     for (const char *p = cmd; p && *p;) {
@@ -215,6 +222,8 @@ static const printer_driver_t *match_by_cmd(uint16_t vid, const char *mfg, const
         return &generic_spl2_driver;
     if (hp_mfg && cmd_has_token(cmd, is_acl_tok))
         return &hp_zjstream_driver;
+    if (hp_mfg && cmd_has_token(cmd, is_xqx_tok))
+        return &hp_xqx_driver;
     return NULL;
 }
 
@@ -226,10 +235,23 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
     const printer_driver_t *canon = &canon_mg2500_driver;
     if (vid == brother->usb_vid && pid == 0x0270)  // MFC-7360N uses the same print profile
         return brother;
-    if (vid == 0x04a9 && (pid == 0x2676 || pid == 0x266a))
-        return &canon_capt_driver;
-    if (vid == 0x03f0 && (pid == 0x2b17 || pid == 0x4117 || pid == 0x0517 || pid == 0x1317))
-        return &hp_zjstream_driver;
+    if (vid == 0x04a9) {
+        if (pid == 0x2676)
+            return &canon_capt_driver;
+        if (pid == 0x266a)
+            return &canon_capt_lbp3000_driver;
+        if (pid == 0x26da || pid == 0x26db)
+            return &canon_capt_v3_driver;
+        if (pid == 0x271a)
+            return &canon_capt_lbp6000_driver;
+    }
+    if (vid == 0x03f0) {
+        if (pid == 0x2b17 || pid == 0x4117 || pid == 0x0517 || pid == 0x1317)
+            return &hp_zjstream_driver;
+        if (pid == 0x3d17 || pid == 0x3e17 || pid == 0x4817 || pid == 0x4917 ||
+            pid == 0x3f17 || pid == 0x4017 || pid == 0x3b17 || pid == 0x052a)
+            return &hp_xqx_driver;
+    }
     for (int i = 0; printer_drivers[i]; i++)
         if (printer_drivers[i]->usb_vid && printer_drivers[i]->usb_vid == vid && printer_drivers[i]->usb_pid == pid)
             return printer_drivers[i];
@@ -251,8 +273,15 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
         if (canon_mg2580s_model(name))
             return canon;
         const char *lbp = without_prefix(name, "Canon ");
-        if (same_model(lbp, "LBP2900") || same_model(lbp, "LBP2900+") || same_model(lbp, "LBP3000"))
+        if (same_model(lbp, "LBP2900") || same_model(lbp, "LBP2900+"))
             return &canon_capt_driver;
+        if (same_model(lbp, "LBP3000"))
+            return &canon_capt_lbp3000_driver;
+        if (same_model(lbp, "LBP3010") || same_model(lbp, "LBP3018") || same_model(lbp, "LBP3050") ||
+            same_model(lbp, "LBP3100") || same_model(lbp, "LBP3108") || same_model(lbp, "LBP3150"))
+            return &canon_capt_v3_driver;
+        if (same_model(lbp, "LBP6000") || same_model(lbp, "LBP6018"))
+            return &canon_capt_lbp6000_driver;
     }
     for (int i = 0; printer_drivers[i] && mdl[0]; i++) {
         const printer_driver_t *d = printer_drivers[i];

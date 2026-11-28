@@ -29,7 +29,11 @@ test('driverLabel formats generic and known drivers', () => {
   assert.match(driverLabel('epson-escpr'), /ESC\/P-R/);
   assert.match(driverLabel('generic-spl2'), /SPL2/);
   assert.match(driverLabel('hp-zjstream'), /1020|ZjStream/);
+  assert.match(driverLabel('hp-xqx'), /P1005|XQX/);
   assert.match(driverLabel('canon-capt'), /LBP2900|CAPT/);
+  assert.match(driverLabel('canon-capt-lbp3000'), /LBP3000/);
+  assert.match(driverLabel('canon-capt-v3'), /LBP3010|CAPT v3/);
+  assert.match(driverLabel('canon-capt-lbp6000'), /LBP6000/);
   assert.match(driverLabel('thermal-tspl'), /TSPL/);
   assert.match(driverLabel('thermal-zpl'), /ZPL/);
   assert.match(driverLabel('thermal-escpos-80'), /80mm.*ESC\/POS/);

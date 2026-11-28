@@ -283,7 +283,7 @@ static int cmd_selftest(void)
     CHECK(printer_driver_find("canon-mg2500"), "canon-mg2500 driver");
     for (int k = 0; printer_drivers[k]; k++) {
         const printer_driver_t *d = printer_drivers[k];
-        if (strncmp(d->id, "canon-", 6) || !strcmp(d->id, "canon-capt"))
+        if (strncmp(d->id, "canon-", 6) || !strncmp(d->id, "canon-capt", 10))
             continue;    // other printer languages (incl. Canon CAPT laser) have their own encoder tests
         CHECK(d->test_page && d->model, "%s: test page", d->id);
         for (int i = 0; d->test_page && d->model && i < d->nresolutions; i++) {
@@ -368,11 +368,25 @@ static int cmd_selftest(void)
             {0x03f0, 0x1317, "", "hp-zjstream"},
             {0x03f0, 0x9999, "MFG:Hewlett-Packard;CMD:ACL;MDL:HP LaserJet 1020;", "hp-zjstream"},
             {0x04a9, 0x2676, "", "canon-capt"},
-            {0x04a9, 0x266a, "", "canon-capt"},
+            {0x04a9, 0x266a, "", "canon-capt-lbp3000"},
+            {0x04a9, 0x26da, "", "canon-capt-v3"},
+            {0x04a9, 0x26db, "", "canon-capt-v3"},
+            {0x04a9, 0x271a, "", "canon-capt-lbp6000"},
             {0x04a9, 0x9999, "MFG:Canon;CMD:CAPT;MDL:LBP2900;", "canon-capt"},
-            {0x04a9, 0x9998, "MFG:Canon;MDL:LBP3000;", "canon-capt"},
-            {0x04a9, 0x9997, "MFG:Canon;CMD:CAPT;MDL:LBP3010;", "canon-capt"},
-            {0x03f0, 0x9996, "MFG:HP;CMD:CAPT;MDL:Other;", NULL},
+            {0x04a9, 0x9998, "MFG:Canon;MDL:LBP3000;", "canon-capt-lbp3000"},
+            {0x04a9, 0x9997, "MFG:Canon;CMD:CAPT;MDL:LBP3010;", "canon-capt-v3"},
+            {0x04a9, 0x9996, "MFG:Canon;MDL:LBP3018;", "canon-capt-v3"},
+            {0x04a9, 0x9995, "MFG:Canon;MDL:LBP6018;", "canon-capt-lbp6000"},
+            {0x04a9, 0x9994, "MFG:Canon;CMD:CAPT;MDL:LBP9999;", "canon-capt"},
+            {0x03f0, 0x9993, "MFG:HP;CMD:CAPT;MDL:Other;", NULL},
+            {0x03f0, 0x3d17, "", "hp-xqx"},
+            {0x03f0, 0x3e17, "", "hp-xqx"},
+            {0x03f0, 0x4817, "", "hp-xqx"},
+            {0x03f0, 0x4917, "", "hp-xqx"},
+            {0x03f0, 0x3f17, "", "hp-xqx"},
+            {0x03f0, 0x3b17, "", "hp-xqx"},
+            {0x03f0, 0x052a, "", "hp-xqx"},
+            {0x03f0, 0x9992, "MFG:Hewlett-Packard;CMD:XQX;MDL:HP LaserJet P1006;", "hp-xqx"},
             // Never falsely map inkjet PCL3GUI, XPS-only, or Epson ESCPL2 to laser drivers
             {0x03f0, 0x4444, "MFG:HP;CMD:LDL,MLC,PML,PCL3GUI;MDL:DeskJet 2130;", NULL},
             {0x03f0, 0x4445, "MFG:HP;CMD:PCL3,DYN;MDL:DeskJet 930C;", NULL},

@@ -41,10 +41,62 @@ enum {
     CAPT_START_1 = 0xE0A3,
     CAPT_START_3 = 0xE0A4,
     CAPT_UPLOAD_2 = 0xE0A5,
+    CAPT_LBP3000_SETUP_0 = 0xE0A6,
     CAPT_FIRE = 0xE0A7,
     CAPT_JOB_END = 0xE0A9,
+    CAPT_LBP6000_SETUP_0 = 0xE0BA,
     CAPT_JOB_SETUP = 0xE1A1,
     CAPT_GPIO = 0xE1A2,
+};
+
+typedef struct {
+    bool xstatus_only;
+    bool skip_gpio_pre;
+    bool send_lbp3000_setup;
+    bool send_lbp6000_setup;
+    uint8_t parm_id0;
+    uint8_t parm_id1;
+    uint8_t media_type;
+} capt_variant_t;
+
+static const capt_variant_t v_lbp2900 = {
+    .xstatus_only = false,
+    .skip_gpio_pre = false,
+    .send_lbp3000_setup = false,
+    .send_lbp6000_setup = false,
+    .parm_id0 = 0x30,
+    .parm_id1 = 0x2A,
+    .media_type = 0x00,
+};
+
+static const capt_variant_t v_lbp3000 = {
+    .xstatus_only = false,
+    .skip_gpio_pre = true,
+    .send_lbp3000_setup = true,
+    .send_lbp6000_setup = false,
+    .parm_id0 = 0x30,
+    .parm_id1 = 0x2A,
+    .media_type = 0x00,
+};
+
+static const capt_variant_t v_lbp3010 = {
+    .xstatus_only = true,
+    .skip_gpio_pre = false,
+    .send_lbp3000_setup = false,
+    .send_lbp6000_setup = false,
+    .parm_id0 = 0xBA,
+    .parm_id1 = 0x09,
+    .media_type = 0x01,
+};
+
+static const capt_variant_t v_lbp6000 = {
+    .xstatus_only = true,
+    .skip_gpio_pre = false,
+    .send_lbp3000_setup = false,
+    .send_lbp6000_setup = true,
+    .parm_id0 = 0xBA,
+    .parm_id1 = 0x09,
+    .media_type = 0x01,
 };
 
 #define CAPT_FL_XSTATUS_CHNG (1u << 8)
@@ -79,6 +131,7 @@ typedef struct {
 
 typedef struct {
     printer_io_t io;
+    const capt_variant_t *var;
     int dpi, paper;
     int paper_w, paper_h;
     int line_size, img_w, num_lines;
@@ -261,11 +314,11 @@ static void decode_status(capt_status_t *st, const uint8_t *p, size_t n)
         st->page_received = get_le16(p + 34);
 }
 
-static int capt_get_status(capt_job_t *j)
+static int capt_poll_status_cmd(capt_job_t *j, uint16_t cmd)
 {
     uint8_t buf[128];
     size_t plen = 0;
-    if (capt_sendrecv(j, CAPT_CHKSTATUS, NULL, 0, buf, sizeof(buf), &plen))
+    if (capt_sendrecv(j, cmd, NULL, 0, buf, sizeof(buf), &plen))
         return -1;
     decode_status(&j->st, buf, plen);
     return 0;
@@ -273,17 +326,14 @@ static int capt_get_status(capt_job_t *j)
 
 static int capt_get_xstatus(capt_job_t *j)
 {
-    if (capt_get_status(j))
+    if (j->var->xstatus_only)
+        return capt_poll_status_cmd(j, CAPT_CHKXSTATUS);
+    if (capt_poll_status_cmd(j, CAPT_CHKSTATUS))
         return -1;
     if (!j->io.read)
         return 0;
-    if (j->st.status0 & CAPT_FL_XSTATUS_CHNG) {
-        uint8_t buf[128];
-        size_t plen = 0;
-        if (capt_sendrecv(j, CAPT_CHKXSTATUS, NULL, 0, buf, sizeof(buf), &plen))
-            return -1;
-        decode_status(&j->st, buf, plen);
-    }
+    if (j->st.status0 & CAPT_FL_XSTATUS_CHNG)
+        return capt_poll_status_cmd(j, CAPT_CHKXSTATUS);
     return 0;
 }
 
@@ -291,8 +341,9 @@ static int capt_wait_ready(capt_job_t *j)
 {
     if (!j->io.read)
         return 0;
+    uint16_t cmd = j->var->xstatus_only ? CAPT_CHKXSTATUS : CAPT_CHKSTATUS;
     for (int i = 0; i < CAPT_POLL_RETRIES; i++) {
-        if (capt_get_status(j))
+        if (capt_poll_status_cmd(j, cmd))
             return -1;
         if (!(j->st.status0 & CAPT_FL_BUSY))
             return 0;
@@ -534,6 +585,7 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     if (!j)
         return NULL;
     j->io = *io;
+    j->var = d->model ? (const capt_variant_t *)d->model : &v_lbp2900;
     j->dpi = dpi;
     j->paper = paper;
     j->paper_w = dots(d->papers[paper].width, dpi);
@@ -573,10 +625,24 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     if (j->io.read && jb_rlen >= 4)
         j->job_id = get_le16(jb_reply + 2);
 
-    if (capt_sendrecv(j, CAPT_GPIO, gpio_init, sizeof(gpio_init), NULL, 0, NULL) ||
-        capt_wait_ready(j) ||
-        capt_send_job_setup(j, 1, 0) ||
-        capt_wait_ready(j))
+    if (!j->var->skip_gpio_pre) {
+        if (capt_sendrecv(j, CAPT_GPIO, gpio_init, sizeof(gpio_init), NULL, 0, NULL) || capt_wait_ready(j))
+            goto fail;
+    }
+    if (j->var->send_lbp6000_setup) {
+        static const uint8_t lbp6000_init[2] = {0x01, 0x00};
+        if (capt_sendrecv(j, CAPT_LBP6000_SETUP_0, lbp6000_init, sizeof(lbp6000_init), NULL, 0, NULL) ||
+            capt_wait_ready(j))
+            goto fail;
+    }
+    if (capt_send_job_setup(j, 1, 0))
+        goto fail;
+    if (j->var->send_lbp3000_setup) {
+        static const uint8_t lbp3000_init[2] = {0x00, 0x00};
+        if (capt_sendrecv(j, CAPT_LBP3000_SETUP_0, lbp3000_init, sizeof(lbp3000_init), NULL, 0, NULL))
+            goto fail;
+    }
+    if (capt_wait_ready(j))
         goto fail;
 
     return j;
@@ -625,8 +691,8 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
     }
 
     uint8_t page_parms[40] = {
-        0x00, 0x00, 0x30, 0x2A, capt_paper_codes[j->paper], 0x00, 0x00, 0x00,
-        0x1C, 0x1C, 0x1C, 0x1C, 0x00, 0x11, 0x04, 0x00,
+        0x00, 0x00, j->var->parm_id0, j->var->parm_id1, capt_paper_codes[j->paper], 0x00, 0x00, 0x00,
+        0x1C, 0x1C, 0x1C, 0x1C, j->var->media_type, 0x11, 0x04, 0x00,
         0x01, 0x01, 0x02, 0x00, 0x00, 0x00,
     };
     put_le16(page_parms + 22, CAPT_MARGIN_DOTS);
@@ -847,27 +913,34 @@ static int test_page(const printer_driver_t *d, const printer_io_t *io, int dpi,
     return rc || end ? -1 : 0;
 }
 
-const printer_driver_t canon_capt_driver = {
-    .id = "canon-capt",
-    .make_model = "Canon LBP2900 / CAPT",
-    .usb_mfg = "Canon",
-    .usb_mdl = "LBP2900",
-    .usb_vid = 0x04a9,
-    .usb_pid = 0x2676,
-    .color = false,
-    .scanner = false,
-    .resolutions = {CAPT_DPI},
-    .nresolutions = 1,
-    .papers = papers,
-    .npapers = 2,
-    .margin_left = CAPT_MARGIN_HMM,
-    .margin_right = CAPT_MARGIN_HMM,
-    .margin_top = CAPT_MARGIN_HMM,
-    .margin_bottom = CAPT_MARGIN_HMM,
-    .job_begin = job_begin,
-    .page_begin = page_begin,
-    .page_line = page_line,
-    .page_end = page_end,
-    .job_end = job_end,
-    .test_page = test_page,
-};
+#define CAPT_DRIVER_DEF(sym, id_str, model_str, mdl_str, pid_hex, var_ptr) \
+    const printer_driver_t sym = {                                         \
+        .id = id_str,                                                      \
+        .make_model = model_str,                                           \
+        .usb_mfg = "Canon",                                                \
+        .usb_mdl = mdl_str,                                                \
+        .usb_vid = 0x04a9,                                                 \
+        .usb_pid = pid_hex,                                                \
+        .color = false,                                                    \
+        .scanner = false,                                                  \
+        .resolutions = {CAPT_DPI},                                         \
+        .nresolutions = 1,                                                 \
+        .papers = papers,                                                  \
+        .npapers = 2,                                                      \
+        .margin_left = CAPT_MARGIN_HMM,                                    \
+        .margin_right = CAPT_MARGIN_HMM,                                   \
+        .margin_top = CAPT_MARGIN_HMM,                                     \
+        .margin_bottom = CAPT_MARGIN_HMM,                                  \
+        .model = var_ptr,                                                  \
+        .job_begin = job_begin,                                            \
+        .page_begin = page_begin,                                          \
+        .page_line = page_line,                                            \
+        .page_end = page_end,                                              \
+        .job_end = job_end,                                                \
+        .test_page = test_page,                                            \
+    }
+
+CAPT_DRIVER_DEF(canon_capt_driver, "canon-capt", "Canon LBP2900 / CAPT", "LBP2900", 0x2676, &v_lbp2900);
+CAPT_DRIVER_DEF(canon_capt_lbp3000_driver, "canon-capt-lbp3000", "Canon LBP3000 / CAPT", "LBP3000", 0x266a, &v_lbp3000);
+CAPT_DRIVER_DEF(canon_capt_v3_driver, "canon-capt-v3", "Canon LBP3010 / 3100 CAPT v3", "LBP3010", 0x26da, &v_lbp3010);
+CAPT_DRIVER_DEF(canon_capt_lbp6000_driver, "canon-capt-lbp6000", "Canon LBP6000 / 6018 CAPT v3", "LBP6000", 0x271a, &v_lbp6000);

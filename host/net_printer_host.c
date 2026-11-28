@@ -1550,6 +1550,135 @@ static void test_zjstream_driver(void)
     puts("PASS hp-zjstream JBIG1 (LRLTWO+TPBON) & ZjStream framing verification");
 }
 
+static void test_xqx_driver(void)
+{
+    const printer_driver_t *d = printer_driver_find("hp-xqx");
+    assert(d != NULL && !d->color && !d->scanner && d->usb_vid == 0x03f0 && d->usb_pid == 0x3d17);
+
+    const int dpi = 600;
+    const int raw_w = 4961;
+    const int width = (raw_w + 127) & ~127; // 4992
+    mem_buf_t out = {0};
+    printer_io_t io = {.write = mem_write, .ctx = &out};
+    void *j = d->job_begin(d, &io, dpi, 0);
+    assert(j != NULL);
+
+    // Identical page 1 pattern as ZjStream so decoded PBM matches byte-for-byte
+    assert(d->page_begin(j, raw_w, 220, 1) == 0);
+    uint8_t *row = malloc(raw_w);
+    assert(row != NULL);
+    for (int y = 0; y < 220; y++) {
+        const uint8_t *px = NULL;
+        if (y >= 10 && y < 30) {
+            memset(row, 0xff, raw_w);
+            memset(row + 100, 0x00, 400);
+            px = row;
+        } else if (y >= 120 && y <= 160) {
+            memset(row, 0xff, raw_w);
+            row[200 + (y - 120)] = 0x00;
+            row[201 + (y - 120)] = 0x00;
+            px = row;
+        } else if (y >= 180 && y < 200) {
+            memset(row, 0xff, raw_w);
+            for (int x = 32; x < 160; x++)
+                row[x] = ((x + y) & 1) ? 0x00 : 0xff;
+            px = row;
+        }
+        assert(d->page_line(j, y, px) == 0);
+    }
+    assert(d->page_end(j) == 0);
+
+    // Page 2: short blank page
+    assert(d->page_begin(j, raw_w, 16, 1) == 0);
+    for (int y = 0; y < 16; y++)
+        assert(d->page_line(j, y, NULL) == 0);
+    assert(d->page_end(j) == 0);
+    assert(d->job_end(j) == 0);
+    free(row);
+
+    static const char marker[] = ",XQX";
+    const uint8_t *xqx = NULL;
+    for (size_t i = 0; i + 4 <= out.len; i++) {
+        if (memcmp(out.data + i, marker, 4) == 0) {
+            xqx = out.data + i + 4;
+            break;
+        }
+    }
+    assert(xqx != NULL && has_bytes(&out, "@PJL JOB\n", 9) && has_bytes(&out, "@PJL EOJ\n", 9));
+
+    size_t pos = (size_t)(xqx - out.data);
+    mem_buf_t page1_jbg = {0};
+    bool saw_start_doc = false, saw_end_doc = false;
+    int pages_started = 0, pages_ended = 0, planes = 0, cont_planes = 0;
+
+    while (pos + 8 <= out.len) {
+        uint32_t ctype = rd_u32be(out.data + pos + 0);
+        uint32_t cval = rd_u32be(out.data + pos + 4);
+        pos += 8;
+
+        if (ctype == 1) { // XQX_START_DOC
+            assert(cval == 7 && pos + 7u * 12u <= out.len);
+            assert(rd_u32be(out.data + pos) == 0x80000000u && rd_u32be(out.data + pos + 8) == 84u);
+            pos += 7u * 12u;
+            saw_start_doc = true;
+        } else if (ctype == 3) { // XQX_START_PAGE
+            assert(cval == 15 && pos + 15u * 12u <= out.len);
+            assert(rd_u32be(out.data + pos) == 0x80000000u && rd_u32be(out.data + pos + 8) == 180u);
+            pos += 15u * 12u;
+            pages_started++;
+        } else if (ctype == 5) { // XQX_START_PLANE
+            assert(cval == 4);
+            bool first_plane = (rd_u32be(out.data + pos + 8) == 64u);
+            if (first_plane) {
+                assert(pos + 64u <= out.len);
+                assert(rd_u32be(out.data + pos + 24) == 0x40000002u && rd_u32be(out.data + pos + 28) == 20u);
+                const uint8_t *bih = out.data + pos + 32;
+                assert(rd_u32be(bih + 4) == (uint32_t)width && rd_u32be(bih + 12) == 128u);
+                assert(bih[18] == 0x03 && bih[19] == 0x48);
+                if (pages_started == 1)
+                    mem_write(&page1_jbg, bih, 20);
+                pos += 64u;
+            } else {
+                assert(rd_u32be(out.data + pos + 8) == 48u && pos + 48u <= out.len);
+                pos += 48u;
+                cont_planes++;
+            }
+            planes++;
+        } else if (ctype == 7) { // XQX_JBIG
+            assert(cval > 0 && pos + cval <= out.len);
+            if (pages_started == 1)
+                mem_write(&page1_jbg, out.data + pos, cval);
+            pos += cval;
+        } else if (ctype == 6) { // XQX_END_PLANE
+            assert(cval == 0);
+        } else if (ctype == 4) { // XQX_END_PAGE
+            assert(cval == 0);
+            pages_ended++;
+        } else if (ctype == 2) { // XQX_END_DOC
+            assert(cval == 0);
+            saw_end_doc = true;
+            break;
+        } else {
+            assert(0 && "unexpected XQX chunk type");
+        }
+    }
+    (void)cont_planes;
+    assert(saw_start_doc && saw_end_doc && pages_started == 2 && pages_ended == 2 && planes >= 2);
+    assert(has_bytes(&page1_jbg, "\xff\x02", 2));
+
+    const char *dump = getenv("XQX_DUMP_JBG");
+    if (dump && dump[0]) {
+        FILE *f = fopen(dump, "wb");
+        assert(f != NULL);
+        assert(fwrite(page1_jbg.data, 1, page1_jbg.len, f) == page1_jbg.len);
+        fclose(f);
+    }
+
+    free(page1_jbg.data);
+    free(out.data);
+    puts("PASS hp-xqx JBIG1 & XQX (,XQX) framing verification");
+}
+
 typedef struct {
     const uint8_t *in;
     size_t len, bitpos;
@@ -1692,7 +1821,10 @@ typedef struct {
     bool initialized;
     bool got_data_end;
     bool fired;
-    bool saw_ident, saw_job_begin, saw_job_setup1, saw_job_setup2, saw_job_setup6, saw_job_setup4;
+    bool expect_xstatus_only;
+    uint8_t expect_parm0, expect_parm1, expect_media;
+    bool saw_ident, saw_job_begin, saw_gpio, saw_chkstatus, saw_lbp3000_setup, saw_lbp6000_setup;
+    bool saw_job_setup1, saw_job_setup2, saw_job_setup6, saw_job_setup4;
     bool saw_start1, saw_start2, saw_start3, saw_upload2, saw_parms, saw_job_end;
     uint16_t page_decoding, page_received, page_out, page_completed;
     int status_polls;
@@ -1726,10 +1858,19 @@ static void capt_mock_handle_pkt(capt_mock_t *m, uint16_t cmd, const uint8_t *pa
         uint8_t r[4] = {0x00, 0x00, 0x42, 0x00}; // assigned job_id = 0x0042
         capt_mock_push_reply(m, cmd, r, sizeof(r));
     } else if (cmd == 0xE1A2 || cmd == 0xE0A3 || cmd == 0xE0A2 || cmd == 0xE0A4) { // GPIO / START_1..3
+        if (cmd == 0xE1A2) m->saw_gpio = true;
         if (cmd == 0xE0A3) m->saw_start1 = true;
         if (cmd == 0xE0A2) m->saw_start2 = true;
         if (cmd == 0xE0A4) m->saw_start3 = true;
         capt_mock_push_reply(m, cmd, NULL, 0);
+    } else if (cmd == 0xE0A6) { // CAPT_LBP3000_SETUP_0
+        assert(plen == 2);
+        m->saw_lbp3000_setup = true;
+        capt_mock_push_reply(m, cmd, pay, plen);
+    } else if (cmd == 0xE0BA) { // CAPT_LBP6000_SETUP_0
+        assert(plen == 2 && pay[0] == 0x01);
+        m->saw_lbp6000_setup = true;
+        capt_mock_push_reply(m, cmd, pay, plen);
     } else if (cmd == 0xE0A5) { // CAPT_UPLOAD_2
         assert(plen == 16 && pay[0] == 0xEE && pay[1] == 0xDB && pay[2] == 0xEA && pay[3] == 0xAD);
         m->saw_upload2 = true;
@@ -1745,6 +1886,7 @@ static void capt_mock_handle_pkt(capt_mock_t *m, uint16_t cmd, const uint8_t *pa
     } else if (cmd == 0xD0A9) { // CAPT_SET_PARMS
         assert(plen >= 48);
         assert(rd_u16le(pay) == 0xD0A0 && rd_u16le(pay + 2) == 44);
+        assert(pay[6] == m->expect_parm0 && pay[7] == m->expect_parm1 && pay[16] == m->expect_media);
         assert(pay[8] == 0x02 && rd_u16le(pay + 30) == 592 && rd_u16le(pay + 32) == 6780);
         m->saw_parms = true;
     } else if (cmd == 0xC0A0) { // CAPT_PRINT_DATA
@@ -1764,6 +1906,10 @@ static void capt_mock_handle_pkt(capt_mock_t *m, uint16_t cmd, const uint8_t *pa
         m->saw_job_end = true;
         capt_mock_push_reply(m, cmd, NULL, 0);
     } else if (cmd == 0xE0A0 || cmd == 0xA0A8) { // CHKSTATUS / CHKXSTATUS
+        if (cmd == 0xE0A0) {
+            m->saw_chkstatus = true;
+            assert(!m->expect_xstatus_only);
+        }
         m->status_polls++;
         if (m->got_data_end)
             m->page_received = 1;
@@ -1835,7 +1981,7 @@ static void test_capt_driver(void)
     const printer_driver_t *d = printer_driver_find("canon-capt");
     assert(d != NULL && !d->color && !d->scanner && d->usb_vid == 0x04a9 && d->usb_pid == 0x2676);
 
-    capt_mock_t mock = {0};
+    capt_mock_t mock = {.expect_parm0 = 0x30, .expect_parm1 = 0x2A, .expect_media = 0x00};
     printer_io_t io = {.write = capt_mock_write, .read = capt_mock_read, .ctx = &mock};
     void *j = d->job_begin(d, &io, 600, 0); // A4 @ 600 dpi
     assert(j != NULL);
@@ -1886,9 +2032,10 @@ static void test_capt_driver(void)
     free(src_row);
 
     assert(mock.rx_accum.len == 0);
-    assert(mock.saw_ident && mock.saw_job_begin && mock.saw_job_setup1 && mock.saw_start1 && mock.saw_start2 &&
-           mock.saw_start3 && mock.saw_upload2 && mock.saw_parms && mock.got_data_end && mock.saw_job_setup2 &&
-           mock.fired && mock.saw_job_setup6 && mock.saw_job_setup4 && mock.saw_job_end);
+    assert(mock.saw_ident && mock.saw_job_begin && mock.saw_gpio && mock.saw_chkstatus &&
+           !mock.saw_lbp3000_setup && !mock.saw_lbp6000_setup && mock.saw_job_setup1 && mock.saw_start1 &&
+           mock.saw_start2 && mock.saw_start3 && mock.saw_upload2 && mock.saw_parms && mock.got_data_end &&
+           mock.saw_job_setup2 && mock.fired && mock.saw_job_setup6 && mock.saw_job_setup4 && mock.saw_job_end);
 
     uint8_t *decoded_bmp = calloc((size_t)line_bytes * num_lines, 1);
     assert(decoded_bmp != NULL);
@@ -1914,13 +2061,48 @@ static void test_capt_driver(void)
     assert(d->test_page(d, &dry_io, 600, "CAPT") == 0);
     assert(dry_wire.len > 4096);
 
+    // Exercise LBP3000, LBP3010 (CAPT v3), and LBP6000 (CAPT v3) protocol variants
+    static const struct {
+        const char *id;
+        bool xstatus_only, expect_gpio, expect_lbp3000, expect_lbp6000;
+        uint8_t p0, p1, media;
+    } capt_vars[] = {
+        {"canon-capt-lbp3000", false, false, true, false, 0x30, 0x2A, 0x00},
+        {"canon-capt-v3", true, true, false, false, 0xBA, 0x09, 0x01},
+        {"canon-capt-lbp6000", true, true, false, true, 0xBA, 0x09, 0x01},
+    };
+    for (size_t vi = 0; vi < sizeof(capt_vars) / sizeof(capt_vars[0]); vi++) {
+        const printer_driver_t *vd = printer_driver_find(capt_vars[vi].id);
+        assert(vd != NULL);
+        capt_mock_t vm = {
+            .expect_xstatus_only = capt_vars[vi].xstatus_only,
+            .expect_parm0 = capt_vars[vi].p0,
+            .expect_parm1 = capt_vars[vi].p1,
+            .expect_media = capt_vars[vi].media,
+        };
+        printer_io_t vio = {.write = capt_mock_write, .read = capt_mock_read, .ctx = &vm};
+        void *vj = vd->job_begin(vd, &vio, 600, 0);
+        assert(vj != NULL && vd->page_begin(vj, src_w, 16, 1) == 0);
+        for (int y = 0; y < 16; y++)
+            assert(vd->page_line(vj, y, NULL) == 0);
+        assert(vd->page_end(vj) == 0 && vd->job_end(vj) == 0);
+        assert(vm.saw_parms && vm.got_data_end && vm.fired && vm.saw_job_end);
+        assert(vm.saw_gpio == capt_vars[vi].expect_gpio);
+        assert(vm.saw_lbp3000_setup == capt_vars[vi].expect_lbp3000);
+        assert(vm.saw_lbp6000_setup == capt_vars[vi].expect_lbp6000);
+        assert(vm.saw_chkstatus == !capt_vars[vi].xstatus_only);
+        free(vm.rx_accum.data);
+        free(vm.tx_queue.data);
+        free(vm.print_data.data);
+    }
+
     free(dry_wire.data);
     free(decoded_bmp);
     free(expected_bmp);
     free(mock.rx_accum.data);
     free(mock.tx_queue.data);
     free(mock.print_data.data);
-    puts("PASS canon-capt bidirectional handshake + Hi-SCoA decompression round-trip");
+    puts("PASS canon-capt (LBP2900/3000/3010/6000) bidirectional handshake + Hi-SCoA decompression round-trip");
 }
 
 static int tcp_write_cb(void *ctx, const uint8_t *data, size_t len)
@@ -2134,6 +2316,7 @@ int main(void)
     test_escpr_driver();
     test_spl2_driver();
     test_zjstream_driver();
+    test_xqx_driver();
     test_capt_driver();
     test_thermal_escpos_driver();
     test_thermal_tspl_driver();

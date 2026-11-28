@@ -129,8 +129,12 @@ static void out_cb(usb_transfer_t *xfer)
 static bool is_capt_printer(const usb_printer_info_t *info)
 {
     return info->vid == CANON_VID &&
-           (info->pid == 0x2676 || info->pid == 0x266a || strstr(info->device_id, "CMD:CAPT") != NULL ||
-            strstr(info->device_id, "MDL:LBP2900") != NULL || strstr(info->device_id, "MDL:LBP3000") != NULL);
+           (info->pid == 0x2676 || info->pid == 0x266a || info->pid == 0x26da || info->pid == 0x26db ||
+            info->pid == 0x271a || strstr(info->device_id, "CMD:CAPT") != NULL ||
+            strstr(info->device_id, "MDL:LBP2900") != NULL || strstr(info->device_id, "MDL:LBP3000") != NULL ||
+            strstr(info->device_id, "MDL:LBP3010") != NULL || strstr(info->device_id, "MDL:LBP3018") != NULL ||
+            strstr(info->device_id, "MDL:LBP3100") != NULL || strstr(info->device_id, "MDL:LBP6000") != NULL ||
+            strstr(info->device_id, "MDL:LBP6018") != NULL);
 }
 
 static void in_submit(void)

@@ -60,6 +60,8 @@ static bool is_hp_coldboot_pid(uint16_t vid, uint16_t pid)
     case 0x1317: // LaserJet 1005
     case 0x3d17: // LaserJet P1005
     case 0x3e17: // LaserJet P1006
+    case 0x3f17: // LaserJet P1505
+    case 0x4017: // LaserJet P1505n
     case 0x4817: // LaserJet P1007
     case 0x4917: // LaserJet P1008
         return true;

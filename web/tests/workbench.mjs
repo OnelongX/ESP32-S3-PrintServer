@@ -60,6 +60,7 @@ try {
     }
     if (u.origin==='http://workbench.test' && req.method()==='GET') {
       if(path==='/api/printer-target') return route.fulfill({status:200, json:{...targetCfg, drivers:targetDrivers}});
+      if(path==='/api/printer-fw') return route.fulfill({status:200, json:{supported:false,stored:false,vid:0,pid:0,name:'',size:0,crc32:'00000000',usb_needs_fw:false,last_upload:'idle',last_error:''}});
       if(path==='/api/state') { polls++; return route.fulfill({status:pollReply?200:503,json:pollReply||{}}); }
       if(path==='/update/status') return route.fulfill({contentType:'text/plain',body:'test\ntest\ntest\ntest'});
       if(path==='/' || /^\/assets\/[\w.-]+\.(m?js|css)$/.test(path)) return route.fulfill({contentType:path==='/'?'text/html; charset=utf-8':path.endsWith('.css')?'text/css':'text/javascript',body:await readFile(new URL('../dist'+(path==='/'?'/index.html':path),import.meta.url))});

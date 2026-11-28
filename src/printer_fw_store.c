@@ -16,7 +16,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "local_config.h"
-#include "net_printer.h"
+#include "printer_target.h"
 #include "scan_service.h"
 #include "web_ota.h"
 

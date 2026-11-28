@@ -12,5 +12,8 @@ bool printer_fw_needs_upload(uint16_t vid, uint16_t pid, const char *device_id);
 // Checks the prn_fw Flash slot and asynchronously streams firmware over USB raw OUT if needed.
 void printer_fw_maybe_upload_async(const usb_printer_info_t *info);
 
+// Clears per-attach upload state when the USB printer disconnects.
+void printer_fw_on_disconnect(void);
+
 // Handles GET / POST / DELETE on /api/printer-fw; returns true if handled.
 bool printer_fw_http(airprint_http_t *h, const char *method, const char *path);

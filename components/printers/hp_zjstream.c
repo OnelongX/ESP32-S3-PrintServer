@@ -1,4 +1,5 @@
-// Generic HP LaserJet 1020 / 1018 / 1000 / 1005 ZjStream (Zenographics) driver.
+// Generic HP LaserJet 1020 / 1018 / 1000 / 1005 / 1022 / M1319f and Pro
+// P1102 / P1106 / P1108 / P1566 / P1606dn / M1132 / M1136 ZjStream driver.
 // Clean-room MIT streaming ITU-T T.82 (JBIG1) encoder (D=0, L0=128, LRLTWO|TPBON)
 // with Floyd-Steinberg dithering and Big-Endian ZjStream framing.
 #include "printer_driver.h"
@@ -22,7 +23,7 @@ typedef struct {
     printer_io_t io;
     int dpi, paper, raw_w, width, height, row_bytes;
     int src_w, src_h, bpp, next_y, lines, pages;
-    bool open, failed, jbig_init;
+    bool pro, open, failed, jbig_init;
     jbig1_enc_t jbig;
     uint8_t *cur_row;
     int16_t *err_cur, *err_nxt;
@@ -89,6 +90,7 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     j->io = *io;
     j->dpi = dpi;
     j->paper = paper;
+    j->pro = d && !strcmp(d->id, "hp-zjstream-pro");
     j->raw_w = dots(d->papers[paper].width, dpi);
     j->width = (j->raw_w + 127) & ~127;
     j->height = dots(d->papers[paper].height, dpi);
@@ -117,12 +119,15 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
             "@PJL SET RET=MEDIUM\n"
             "\x00" UEL "JZJZ";
     uint8_t sdoc[3 * 12];
+    uint32_t doc_items = j->pro ? 2u : 3u;
+    uint16_t doc_rsvd = j->pro ? 0x18u : 0x24u;
     put_item_u32(sdoc + 0, 1 /* ZJI_DMCOLLATE */, 0);
     put_item_u32(sdoc + 12, 2 /* ZJI_DMDUPLEX */, 1);
-    put_item_u32(sdoc + 24, 0 /* ZJI_PAGECOUNT */, 0);
+    if (!j->pro)
+        put_item_u32(sdoc + 24, 0 /* ZJI_PAGECOUNT */, 0);
 
     if (raw_write(j, pjl, sizeof(pjl) - 1) ||
-        zj_chunk(j, 0 /* ZJT_START_DOC */, 3, 0x24, sdoc, sizeof(sdoc))) {
+        zj_chunk(j, 0 /* ZJT_START_DOC */, doc_items, doc_rsvd, sdoc, doc_items * 12u)) {
         free(j->cur_row);
         free(j->err_cur);
         free(j->err_nxt);
@@ -147,19 +152,23 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
     j->jbig_init = true;
 
     uint8_t spg[13 * 12];
-    put_item_u32(spg + 0 * 12, 23 /* ZJI_ECONOMODE */, 0);
-    put_item_u32(spg + 1 * 12, 17 /* ZJI_VIDEO_X */, (uint32_t)j->raw_w);
-    put_item_u32(spg + 2 * 12, 18 /* ZJI_VIDEO_Y */, (uint32_t)j->height);
-    put_item_u32(spg + 3 * 12, 16 /* ZJI_VIDEO_BPP */, 1);
-    put_item_u32(spg + 4 * 12, 12 /* ZJI_RASTER_X */, (uint32_t)j->width);
-    put_item_u32(spg + 5 * 12, 13 /* ZJI_RASTER_Y */, (uint32_t)j->height);
-    put_item_u32(spg + 6 * 12, 7 /* ZJI_NBIE */, 1);
-    put_item_u32(spg + 7 * 12, 8 /* ZJI_RESOLUTION_X */, (uint32_t)j->dpi);
-    put_item_u32(spg + 8 * 12, 9 /* ZJI_RESOLUTION_Y */, (uint32_t)j->dpi);
-    put_item_u32(spg + 9 * 12, 5 /* ZJI_DMDEFAULTSOURCE */, 7);
-    put_item_u32(spg + 10 * 12, 4 /* ZJI_DMCOPIES */, 1);
-    put_item_u32(spg + 11 * 12, 3 /* ZJI_DMPAPER */, dm_paper_codes[j->paper]);
-    put_item_u32(spg + 12 * 12, 6 /* ZJI_DMMEDIATYPE */, 1);
+    size_t idx = 0;
+    if (!j->pro)
+        put_item_u32(spg + (idx++) * 12, 23 /* ZJI_ECONOMODE */, 0);
+    put_item_u32(spg + (idx++) * 12, 17 /* ZJI_VIDEO_X */, (uint32_t)j->raw_w);
+    put_item_u32(spg + (idx++) * 12, 18 /* ZJI_VIDEO_Y */, (uint32_t)j->height);
+    put_item_u32(spg + (idx++) * 12, 16 /* ZJI_VIDEO_BPP */, 1);
+    put_item_u32(spg + (idx++) * 12, 12 /* ZJI_RASTER_X */, (uint32_t)j->width);
+    put_item_u32(spg + (idx++) * 12, 13 /* ZJI_RASTER_Y */, (uint32_t)j->height);
+    put_item_u32(spg + (idx++) * 12, 7 /* ZJI_NBIE */, 1);
+    put_item_u32(spg + (idx++) * 12, 8 /* ZJI_RESOLUTION_X */, (uint32_t)j->dpi);
+    put_item_u32(spg + (idx++) * 12, 9 /* ZJI_RESOLUTION_Y */, (uint32_t)j->dpi);
+    if (j->pro)
+        put_item_u32(spg + (idx++) * 12, 22 /* ZJI_RET */, 1);
+    put_item_u32(spg + (idx++) * 12, 5 /* ZJI_DMDEFAULTSOURCE */, 7);
+    put_item_u32(spg + (idx++) * 12, 4 /* ZJI_DMCOPIES */, 1);
+    put_item_u32(spg + (idx++) * 12, 3 /* ZJI_DMPAPER */, dm_paper_codes[j->paper]);
+    put_item_u32(spg + (idx++) * 12, 6 /* ZJI_DMMEDIATYPE */, 1);
 
     uint8_t bih[20];
     jbig1_enc_bih(&j->jbig, bih);
@@ -308,6 +317,31 @@ const printer_driver_t hp_zjstream_driver = {
     .usb_mdl = "HP LaserJet 1020",
     .usb_vid = 0x03f0,
     .usb_pid = 0x2b17,
+    .color = false,
+    .scanner = false,
+    .resolutions = {600},
+    .nresolutions = 1,
+    .papers = papers,
+    .npapers = 2,
+    .margin_left = MARGIN_HMM,
+    .margin_right = MARGIN_HMM,
+    .margin_top = MARGIN_HMM,
+    .margin_bottom = MARGIN_HMM,
+    .job_begin = job_begin,
+    .page_begin = page_begin,
+    .page_line = page_line,
+    .page_end = page_end,
+    .job_end = job_end,
+    .test_page = test_page,
+};
+
+const printer_driver_t hp_zjstream_pro_driver = {
+    .id = "hp-zjstream-pro",
+    .make_model = "HP LaserJet Pro P1102 / M1132 / ZjStream",
+    .usb_mfg = "Hewlett-Packard",
+    .usb_mdl = "HP LaserJet Professional P1102",
+    .usb_vid = 0x03f0,
+    .usb_pid = 0x002a,
     .color = false,
     .scanner = false,
     .resolutions = {600},

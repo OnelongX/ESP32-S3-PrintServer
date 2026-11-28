@@ -596,7 +596,7 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     j->num_lines = j->paper_h - 2 * CAPT_MARGIN_DOTS;
     j->job_id = 1;
 
-    j->comp_cap = (size_t)j->line_size * CAPT_BAND_LINES * 2u + 32u;
+    j->comp_cap = ((size_t)j->line_size * CAPT_BAND_LINES * 3u) / 2u + 64u;
     j->band_buf = malloc((size_t)j->line_size * CAPT_BAND_LINES);
     j->comp_buf = malloc(j->comp_cap);
     j->err_cur = calloc((size_t)(j->img_w + 2), sizeof(int16_t));
@@ -734,10 +734,8 @@ static int page_line(void *job, int y, const uint8_t *px)
         return emit_raster_row(j, NULL);
     }
 
-    uint8_t row[768];
-    if ((size_t)j->line_size > sizeof(row))
-        return -1;
-    memset(row, 0, (size_t)j->line_size);
+    uint8_t *dst = j->band_buf + (size_t)j->band_row * (size_t)j->line_size;
+    memset(dst, 0, (size_t)j->line_size);
     memset(j->err_nxt, 0, (size_t)(j->img_w + 2) * sizeof(int16_t));
 
     int limit = j->src_w - CAPT_MARGIN_DOTS;
@@ -758,13 +756,16 @@ static int page_line(void *job, int y, const uint8_t *px)
         j->err_nxt[x + 1] += (int16_t)((qerr * 5) / 16);
         j->err_nxt[x + 2] += (int16_t)(qerr / 16);
         if (black)
-            row[x >> 3] |= (uint8_t)(0x80u >> (x & 7));
+            dst[x >> 3] |= (uint8_t)(0x80u >> (x & 7));
     }
     int16_t *tmp = j->err_cur;
     j->err_cur = j->err_nxt;
     j->err_nxt = tmp;
 
-    return emit_raster_row(j, row);
+    j->band_row++;
+    if (j->band_row == CAPT_BAND_LINES)
+        return flush_band(j);
+    return 0;
 }
 
 static int page_end(void *job)

@@ -1435,10 +1435,10 @@ static void test_spl2_driver(void)
     puts("PASS generic-spl2 QPDL v2 + algo 0x11 band decompression round-trip");
 }
 
-static void test_zjstream_driver(void)
+static void run_zjstream_case(const char *driver_id, uint16_t exp_pid, bool pro, const char *dump_env)
 {
-    const printer_driver_t *d = printer_driver_find("hp-zjstream");
-    assert(d != NULL && !d->color && !d->scanner && d->usb_vid == 0x03f0 && d->usb_pid == 0x2b17);
+    const printer_driver_t *d = printer_driver_find(driver_id);
+    assert(d != NULL && !d->color && !d->scanner && d->usb_vid == 0x03f0 && d->usb_pid == exp_pid);
 
     const int dpi = 600;
     const int raw_w = 4961;
@@ -1508,10 +1508,24 @@ static void test_zjstream_driver(void)
         pos += csize;
 
         if (ctype == 0) { // ZJT_START_DOC
-            assert(items == 3 && rsvd == 0x24 && plen == 36);
+            if (pro) {
+                assert(items == 2 && rsvd == 0x18 && plen == 24);
+                assert(rd_u16be(pay + 4) == 1 && rd_u32be(pay + 8) == 0);
+                assert(rd_u16be(pay + 16) == 2 && rd_u32be(pay + 20) == 1);
+            } else {
+                assert(items == 3 && rsvd == 0x24 && plen == 36);
+                assert(rd_u16be(pay + 28) == 0 && rd_u32be(pay + 32) == 0);
+            }
             saw_start_doc = true;
         } else if (ctype == 2) { // ZJT_START_PAGE
             assert(items == 13 && rsvd == 0x9c && plen == 13u * 12u);
+            if (pro) {
+                assert(rd_u16be(pay + 0 * 12 + 4) == 17); // ZJI_VIDEO_X
+                assert(rd_u16be(pay + 8 * 12 + 4) == 22 && rd_u32be(pay + 8 * 12 + 8) == 1); // ZJI_RET
+            } else {
+                assert(rd_u16be(pay + 0 * 12 + 4) == 23); // ZJI_ECONOMODE
+                assert(rd_u16be(pay + 1 * 12 + 4) == 17); // ZJI_VIDEO_X
+            }
             pages_started++;
         } else if (ctype == 4) { // ZJT_JBIG_BIH
             assert(plen == 20);
@@ -1537,7 +1551,7 @@ static void test_zjstream_driver(void)
     assert(saw_start_doc && saw_end_doc && pages_started == 2 && jbig_ended == 2 && pages_ended == 2);
     assert(has_bytes(&page1_jbg, "\xff\x02", 2));
 
-    const char *dump = getenv("ZJSTREAM_DUMP_JBG");
+    const char *dump = getenv(dump_env);
     if (dump && dump[0]) {
         FILE *f = fopen(dump, "wb");
         assert(f != NULL);
@@ -1547,7 +1561,18 @@ static void test_zjstream_driver(void)
 
     free(page1_jbg.data);
     free(out.data);
+}
+
+static void test_zjstream_driver(void)
+{
+    run_zjstream_case("hp-zjstream", 0x2b17, false, "ZJSTREAM_DUMP_JBG");
     puts("PASS hp-zjstream JBIG1 (LRLTWO+TPBON) & ZjStream framing verification");
+}
+
+static void test_zjstream_pro_driver(void)
+{
+    run_zjstream_case("hp-zjstream-pro", 0x002a, true, "ZJSPRO_DUMP_JBG");
+    puts("PASS hp-zjstream-pro JBIG1 (LRLTWO+TPBON) & Pro ZjStream framing verification");
 }
 
 static void test_xqx_driver(void)
@@ -2316,6 +2341,7 @@ int main(void)
     test_escpr_driver();
     test_spl2_driver();
     test_zjstream_driver();
+    test_zjstream_pro_driver();
     test_xqx_driver();
     test_capt_driver();
     test_thermal_escpos_driver();

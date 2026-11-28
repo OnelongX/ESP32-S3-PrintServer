@@ -69,7 +69,7 @@ typedef struct {
     usb_transfer_t *fill;               // OUT transfer being filled by the job
     atomic_int out_inflight;            // OUT transfers submitted, not completed
     atomic_bool in_inflight;
-    bool in_stopped;                    // IN endpoint failed, stop polling
+    atomic_bool in_stopped;             // IN endpoint failed, stop polling
     TickType_t in_last;                 // when the last IN read completed
     atomic_bool ctrl_inflight;
     SemaphoreHandle_t ctrl_sem;
@@ -141,10 +141,11 @@ static void in_submit(void)
 {
     if (s_p.gone || s_p.scan_active || s_p.scan_stuck || atomic_load(&s_p.bin_rx_active) ||
         is_capt_printer(&s_p.info) || (s_p.info.vid != CANON_VID && s_p.protocol != 4) ||
-        !s_p.ep_in || atomic_load(&s_p.in_inflight) || s_p.in_stopped)
+        !s_p.ep_in || atomic_load(&s_p.in_stopped))
+        return;
+    if (atomic_exchange(&s_p.in_inflight, true))
         return;
     s_p.in->num_bytes = IN_XFER_SIZE;
-    atomic_store(&s_p.in_inflight, true);
     if (usb_host_transfer_submit(s_p.in) != ESP_OK)
         atomic_store(&s_p.in_inflight, false);
 }
@@ -257,7 +258,7 @@ static void in_cb(usb_transfer_t *xfer)
         } else if (xfer->status != USB_TRANSFER_STATUS_COMPLETED && xfer->status != USB_TRANSFER_STATUS_CANCELED &&
                    xfer->status != USB_TRANSFER_STATUS_NO_DEVICE) {
             ESP_LOGW(TAG, "bulk IN failed (status %d), binary back channel disabled", xfer->status);
-            s_p.in_stopped = true;
+            atomic_store(&s_p.in_stopped, true);
         }
         xSemaphoreGive(s_p.bin_rx_sem);
         return;
@@ -309,7 +310,7 @@ static void in_cb(usb_transfer_t *xfer)
     } else if (xfer->status != USB_TRANSFER_STATUS_COMPLETED && xfer->status != USB_TRANSFER_STATUS_CANCELED &&
                xfer->status != USB_TRANSFER_STATUS_NO_DEVICE) {
         ESP_LOGW(TAG, "bulk IN failed (status %d), back channel disabled", xfer->status);
-        s_p.in_stopped = true;
+        atomic_store(&s_p.in_stopped, true);
     }
 }
 
@@ -794,7 +795,7 @@ static void open_device(uint8_t addr)
     atomic_store(&s_p.ipp_resp_logged, false);
     s_p.last_status[0] = 0;
     memset(&s_p.status, 0, sizeof(s_p.status));
-    s_p.in_stopped = false;
+    atomic_store(&s_p.in_stopped, false);
     s_p.connected = true;
     in_submit();
     if (s_p.conn_cb)
@@ -1145,7 +1146,7 @@ int usb_printer_read(uint8_t *buf, size_t cap, uint32_t timeout_ms)
 {
     if (!buf || !cap)
         return 0;
-    if (!s_p.ep_in || s_p.in_stopped || s_p.protocol == 4 || !s_p.in)
+    if (!s_p.ep_in || atomic_load(&s_p.in_stopped) || s_p.protocol == 4 || !s_p.in)
         return -1;
     if (job_check() != ESP_OK)
         return -1;
@@ -1174,11 +1175,26 @@ int usb_printer_read(uint8_t *buf, size_t cap, uint32_t timeout_ms)
     TickType_t start = xTaskGetTickCount();
     TickType_t budget = pdMS_TO_TICKS(timeout_ms);
     for (;;) {
-        if (job_check() != ESP_OK || s_p.in_stopped)
+        if (job_check() != ESP_OK || atomic_load(&s_p.in_stopped))
             return -1;
+        bool retried = false;
+        while (atomic_exchange(&s_p.in_inflight, true)) {
+            if (retried) {
+                ESP_LOGW(TAG, "IN transfer still in flight, cannot read");
+                return -1;
+            }
+            retried = true;
+            abort_endpoint(s_p.ep_in);
+            if (xSemaphoreTake(s_p.bin_rx_sem, pdMS_TO_TICKS(50)) != pdTRUE &&
+                atomic_load(&s_p.in_inflight)) {
+                ESP_LOGW(TAG, "IN transfer stuck in flight");
+                return -1;
+            }
+            if (job_check() != ESP_OK || atomic_load(&s_p.in_stopped))
+                return -1;
+        }
         xSemaphoreTake(s_p.bin_rx_sem, 0);
         s_p.in->num_bytes = IN_XFER_SIZE;
-        atomic_store(&s_p.in_inflight, true);
         if (usb_host_transfer_submit(s_p.in) != ESP_OK) {
             atomic_store(&s_p.in_inflight, false);
             return -1;

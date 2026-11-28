@@ -2,6 +2,7 @@
 // Never bundles proprietary vendor binaries; users upload their own sihp*.dl
 // via the Web Workbench when pairing RAM-firmware HP LaserJet 1020/1018 models.
 #include "printer_fw_store.h"
+#include "events.h"
 
 #include <ctype.h>
 #include <stdatomic.h>
@@ -48,6 +49,8 @@ static atomic_bool s_usb_uploading;
 static portMUX_TYPE s_status_mux = portMUX_INITIALIZER_UNLOCKED;
 static char s_last_upload[16] = "idle";
 static char s_last_error[96] = "";
+static uint16_t s_uploaded_vid;
+static uint16_t s_uploaded_pid;
 
 static bool is_hp_coldboot_pid(uint16_t vid, uint16_t pid)
 {
@@ -85,9 +88,22 @@ static bool has_ci_substr(const char *hay, const char *needle)
     return false;
 }
 
+void printer_fw_on_disconnect(void)
+{
+    portENTER_CRITICAL(&s_status_mux);
+    s_uploaded_vid = 0;
+    s_uploaded_pid = 0;
+    portEXIT_CRITICAL(&s_status_mux);
+}
+
 bool printer_fw_needs_upload(uint16_t vid, uint16_t pid, const char *device_id)
 {
     if (!is_hp_coldboot_pid(vid, pid))
+        return false;
+    portENTER_CRITICAL(&s_status_mux);
+    bool done_for_attach = (s_uploaded_vid == vid && s_uploaded_pid == pid);
+    portEXIT_CRITICAL(&s_status_mux);
+    if (done_for_attach)
         return false;
     return !device_id || !has_ci_substr(device_id, "FWVER:");
 }
@@ -209,7 +225,12 @@ static void fw_upload_task(void *arg)
 
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "cold-boot firmware upload complete");
+        portENTER_CRITICAL(&s_status_mux);
+        s_uploaded_vid = info.vid;
+        s_uploaded_pid = info.pid;
+        portEXIT_CRITICAL(&s_status_mux);
         set_upload_state("ok", "");
+        events_poke();
     } else {
         ESP_LOGW(TAG, "cold-boot firmware upload failed: %s", esp_err_to_name(err));
         set_upload_state("failed", esp_err_to_name(err));

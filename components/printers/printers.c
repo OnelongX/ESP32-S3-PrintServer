@@ -17,8 +17,8 @@ extern const printer_driver_t canon_mg2500_driver, canon_mg2400_driver, canon_p2
 extern const printer_driver_t brother_7360_driver, generic_brlaser_driver, brother_7470d_driver,
     canon_capt_driver, canon_capt_lbp3000_driver, canon_capt_v3_driver, canon_capt_lbp6000_driver,
     generic_pcl5e_driver, generic_pclxl_driver, generic_pclxl_color_driver, generic_ps_driver, generic_pclm_driver,
-    generic_ipp_pwg_driver, epson_escpr_driver, generic_spl2_driver, hp_zjstream_driver, hp_xqx_driver,
-    thermal_escpos_80_driver, thermal_escpos_58_driver, thermal_tspl_driver, thermal_zpl_driver;
+    generic_ipp_pwg_driver, epson_escpr_driver, generic_spl2_driver, hp_zjstream_driver, hp_zjstream_pro_driver,
+    hp_xqx_driver, thermal_escpos_80_driver, thermal_escpos_58_driver, thermal_tspl_driver, thermal_zpl_driver;
 
 const printer_driver_t *const printer_drivers[] = {
     &canon_mg2500_driver, &canon_mg2400_driver, &canon_p200_driver, &canon_mg2900_driver, &canon_mg3000_driver,
@@ -30,8 +30,8 @@ const printer_driver_t *const printer_drivers[] = {
     &brother_7360_driver, &generic_brlaser_driver, &brother_7470d_driver,
     &generic_pcl5e_driver, &generic_pclxl_driver, &generic_pclxl_color_driver, &generic_ps_driver,
     &generic_pclm_driver, &generic_ipp_pwg_driver, &epson_escpr_driver, &generic_spl2_driver,
-    &hp_zjstream_driver, &hp_xqx_driver, &thermal_escpos_80_driver, &thermal_escpos_58_driver, &thermal_tspl_driver,
-    &thermal_zpl_driver,
+    &hp_zjstream_driver, &hp_zjstream_pro_driver, &hp_xqx_driver, &thermal_escpos_80_driver,
+    &thermal_escpos_58_driver, &thermal_tspl_driver, &thermal_zpl_driver,
     NULL,
 };
 
@@ -77,6 +77,18 @@ static const char *without_prefix(const char *name, const char *prefix)
 {
     size_t len = strlen(prefix);
     return !strncasecmp(name, prefix, len) ? name + len : name;
+}
+
+static bool has_substr_ci(const char *hay, const char *needle)
+{
+    size_t nlen = strlen(needle);
+    if (!hay || !nlen)
+        return false;
+    for (const char *p = hay; *p; p++) {
+        if (!strncasecmp(p, needle, nlen))
+            return true;
+    }
+    return false;
 }
 
 static bool canon_mg2580s_model(const char *name)
@@ -246,8 +258,10 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
             return &canon_capt_lbp6000_driver;
     }
     if (vid == 0x03f0) {
-        if (pid == 0x2b17 || pid == 0x4117 || pid == 0x0517 || pid == 0x1317)
+        if (pid == 0x2b17 || pid == 0x4117 || pid == 0x0517 || pid == 0x1317 || pid == 0x2c17 || pid == 0x5817)
             return &hp_zjstream_driver;
+        if (pid == 0x002a || pid == 0x102a || pid == 0x042a)
+            return &hp_zjstream_pro_driver;
         if (pid == 0x3d17 || pid == 0x3e17 || pid == 0x4817 || pid == 0x4917 ||
             pid == 0x3f17 || pid == 0x4017 || pid == 0x3b17 || pid == 0x052a)
             return &hp_xqx_driver;
@@ -282,6 +296,18 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
             return &canon_capt_v3_driver;
         if (same_model(lbp, "LBP6000") || same_model(lbp, "LBP6018"))
             return &canon_capt_lbp6000_driver;
+    }
+    bool hp_mfg = mfg[0] && (!strncasecmp(mfg, "Hewlett-Packard", 15) || !strncasecmp(mfg, "HP", 2));
+    if ((vid == 0x03f0 && (!mfg[0] || hp_mfg)) || (!vid && hp_mfg)) {
+        const char *name = mdl[0] ? mdl : vid == 0x03f0 && usb_product ? usb_product : "";
+        if (has_substr_ci(name, "P1102") || has_substr_ci(name, "P1106") || has_substr_ci(name, "P1108") ||
+            has_substr_ci(name, "P1566") || has_substr_ci(name, "P1606") ||
+            has_substr_ci(name, "M1132") || has_substr_ci(name, "M1136"))
+            return &hp_zjstream_pro_driver;
+        if (has_substr_ci(name, "LaserJet 1020") || has_substr_ci(name, "LaserJet 1018") ||
+            has_substr_ci(name, "LaserJet 1022") || has_substr_ci(name, "LaserJet 1000") ||
+            has_substr_ci(name, "LaserJet 1005") || has_substr_ci(name, "M1319"))
+            return &hp_zjstream_driver;
     }
     for (int i = 0; printer_drivers[i] && mdl[0]; i++) {
         const printer_driver_t *d = printer_drivers[i];

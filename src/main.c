@@ -106,6 +106,8 @@ static void on_printer(bool connected, const usb_printer_info_t *info)
         print_job_set_printer(info);
         printer_fw_maybe_upload_async(info);
         scan_service_recalibrate();     // maybe powered off and on: calibrate again
+    } else {
+        printer_fw_on_disconnect();
     }
     airprint_esp_driver_changed();    // refresh Bonjour even when the model has not changed
 }

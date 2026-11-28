@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "ipp.h"
@@ -858,8 +859,15 @@ static void test_snmp_detect(void)
         pthread_t th;
         assert(pthread_create(&th, NULL, mock_snmp_server, &srv) == 0);
 
+        struct timespec t0, t1;
+        assert(clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
         net_printer_identity_t id;
         assert(net_printer_detect_snmp("127.0.0.1", uport, 1000, &id) == 0);
+        assert(clock_gettime(CLOCK_MONOTONIC, &t1) == 0);
+        long long elapsed_ms = ((long long)t1.tv_sec - (long long)t0.tv_sec) * 1000LL +
+                               ((long long)t1.tv_nsec - (long long)t0.tv_nsec) / 1000000LL;
+        // Loopback server returns noSuchName for unanswered OIDs; seen_mask must still finish fast.
+        assert(elapsed_ms < 400);
         pthread_join(th, NULL);
         close(ufd);
 
@@ -895,6 +903,7 @@ static int buf_read_cb(void *ctx, uint8_t *dst, size_t n)
 typedef struct {
     int pages;
     const uint8_t *rgb_want;
+    const uint8_t *rgb_edge_want;
     size_t rgb_bytes;
     const uint8_t *gray_want;
     size_t gray_bytes;
@@ -916,6 +925,8 @@ static int pwg_chk_line(void *user, int y, const uint8_t *px)
     if (c->pages == 1) {
         if (y >= 10 && y < 22) {
             assert(px != NULL && memcmp(px, c->rgb_want, c->rgb_bytes) == 0);
+        } else if (y >= 25 && y < 28) {
+            assert(px != NULL && memcmp(px, c->rgb_edge_want, c->rgb_bytes) == 0);
         } else {
             assert(px == NULL);
         }
@@ -939,10 +950,12 @@ static void test_ipp_pwg_driver(void)
     void *j = d->job_begin(d, &io, 150, 0); // A4 @ 150 dpi => 1240 x 1754
     assert(j != NULL);
 
-    // Page 1: RGB24 covering repeated runs, single literal pixels, multi-literals, consecutive identical rows, and trailing white
+    // Page 1: RGB24 covering repeated runs, single literal pixels, multi-literals, consecutive identical rows,
+    // trailing white, and edge-to-edge non-white pixels (x=0 & x=width-1 with white interior)
     assert(d->page_begin(j, 1240, 40, 3) == 0);
     uint8_t *rgb = malloc(1240 * 3u);
-    assert(rgb != NULL);
+    uint8_t *rgb_edge = malloc(1240 * 3u);
+    assert(rgb != NULL && rgb_edge != NULL);
     for (int x = 0; x < 1240; x++) {
         uint8_t r = 255, g = 255, b = 255;
         if (x < 30) { r = 10; g = 20; b = 30; }          // repeated run (30)
@@ -951,8 +964,13 @@ static void test_ipp_pwg_driver(void)
         else if (x < 100) { r = (uint8_t)x; g = 128; b = (uint8_t)(255 - x); } // distinct literal run (40)
         rgb[x * 3 + 0] = r; rgb[x * 3 + 1] = g; rgb[x * 3 + 2] = b;
     }
-    for (int y = 0; y < 40; y++)
-        assert(d->page_line(j, y, (y >= 10 && y < 22) ? rgb : NULL) == 0);
+    memset(rgb_edge, 0xff, 1240 * 3u);
+    rgb_edge[0] = 5; rgb_edge[1] = 6; rgb_edge[2] = 7;
+    rgb_edge[1239 * 3 + 0] = 8; rgb_edge[1239 * 3 + 1] = 9; rgb_edge[1239 * 3 + 2] = 10;
+    for (int y = 0; y < 40; y++) {
+        const uint8_t *row = (y >= 10 && y < 22) ? rgb : (y >= 25 && y < 28) ? rgb_edge : NULL;
+        assert(d->page_line(j, y, row) == 0);
+    }
     assert(d->page_end(j) == 0);
 
     // Page 2: Gray8 with partial source height
@@ -1026,12 +1044,19 @@ static void test_ipp_pwg_driver(void)
     ipp_request_free(&req);
 
     // 3. Decode remaining PWG Raster payload via raster_decode() and verify pixel equality
-    pwg_check_t chk = {.rgb_want = rgb, .rgb_bytes = 1240 * 3u, .gray_want = gray, .gray_bytes = 1240};
+    pwg_check_t chk = {
+        .rgb_want = rgb,
+        .rgb_edge_want = rgb_edge,
+        .rgb_bytes = 1240 * 3u,
+        .gray_want = gray,
+        .gray_bytes = 1240,
+    };
     raster_cb_t rcb = {.page_begin = pwg_chk_begin, .line = pwg_chk_line};
     int npages = raster_decode(buf_read_cb, &br, &rcb, &chk);
     assert(npages == 2 && chk.pages == 2);
 
     free(rgb);
+    free(rgb_edge);
     free(gray);
     free(body.data);
     free(wire.data);

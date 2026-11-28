@@ -19,7 +19,7 @@ static const int paper_points[][2] = {{595, 842}, {612, 792}};
 
 typedef struct {
     printer_io_t io;
-    int dpi, paper, margin, width, height;
+    int dpi, paper, width, height;
     int src_w, src_h, bpp, next_y, lines;
     bool open, failed, have_prev;
     int repeat_count;
@@ -115,21 +115,17 @@ static bool px_white(const uint8_t *a, int bpp)
     return bpp == 1 ? a[0] == 0xff : (a[0] == 0xff && a[1] == 0xff && a[2] == 0xff);
 }
 
-static bool rest_all_white(const uint8_t *row, int start_px, int width, int bpp)
-{
-    for (int x = start_px; x < width; ++x)
-        if (!px_white(row + (size_t)x * (size_t)bpp, bpp))
-            return false;
-    return true;
-}
-
 static int encode_pwg_row(ipp_pwg_job_t *j, const uint8_t *row, int repeat)
 {
     const int bpp = j->bpp;
     if (chunk_byte(j, (uint8_t)repeat))
         return -1;
+    // Scan right-to-left once so trailing-white detection inside the row loop stays O(W).
+    int nonwhite_end = j->width;
+    while (nonwhite_end > 0 && px_white(row + (size_t)(nonwhite_end - 1) * (size_t)bpp, bpp))
+        nonwhite_end--;
     for (int x = 0; x < j->width;) {
-        if (rest_all_white(row, x, j->width, bpp))
+        if (x >= nonwhite_end)
             return chunk_byte(j, 128);
         int max_run = j->width - x;
         if (max_run > 128)
@@ -148,7 +144,7 @@ static int encode_pwg_row(ipp_pwg_job_t *j, const uint8_t *row, int repeat)
         int lit = 1;
         while (lit < max_run) {
             int nx = x + lit;
-            if (rest_all_white(row, nx, j->width, bpp))
+            if (nx >= nonwhite_end)
                 break;
             if (nx + 1 < j->width && px_eq(row + (size_t)nx * (size_t)bpp,
                                            row + (size_t)(nx + 1) * (size_t)bpp, bpp))
@@ -195,7 +191,6 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     j->io = *io;
     j->dpi = dpi;
     j->paper = paper;
-    j->margin = MARGIN_PT * dpi / 72;
     j->width = dots(d->papers[paper].width, dpi);
     j->height = dots(d->papers[paper].height, dpi);
     if (j->width < 1 || j->height < 1) {

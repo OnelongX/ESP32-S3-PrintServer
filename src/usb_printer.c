@@ -101,6 +101,7 @@ typedef struct {
     size_t resp_len;
     char msg[MSG_BUF_SIZE];             // XML reply being reassembled (client task)
     size_t msg_len;
+    atomic_bool ipp_resp_logged;        // logs first IPP-over-USB HTTP status line per job
     char last_status[320];              // last logged status summary
     usb_printer_status_t status;        // parsed GetStatusResponse (under lock)
 } printer_t;
@@ -201,7 +202,7 @@ static void in_cb(usb_transfer_t *xfer)
     if (xfer->status == USB_TRANSFER_STATUS_COMPLETED && xfer->actual_num_bytes > 0) {
         size_t n = xfer->actual_num_bytes;
         if (s_p.protocol == 4) {
-            if (s_p.msg_len == 0) {
+            if (!atomic_load(&s_p.ipp_resp_logged)) {
                 char status_line[96];
                 size_t k = 0;
                 const char *buf = (const char *)xfer->data_buffer;
@@ -212,7 +213,7 @@ static void in_cb(usb_transfer_t *xfer)
                 status_line[k] = 0;
                 if (strncmp(status_line, "HTTP/1.", 7) == 0) {
                     ESP_LOGI(TAG, "IPP-over-USB response: %s", status_line);
-                    s_p.msg_len = 1;
+                    atomic_store(&s_p.ipp_resp_logged, true);
                 }
             }
             in_submit();
@@ -727,6 +728,7 @@ static void open_device(uint8_t addr)
     s_p.resp[0] = 0;
     xSemaphoreGive(s_p.lock);
     s_p.msg_len = 0;
+    atomic_store(&s_p.ipp_resp_logged, false);
     s_p.last_status[0] = 0;
     memset(&s_p.status, 0, sizeof(s_p.status));
     s_p.in_stopped = false;
@@ -938,7 +940,7 @@ static esp_err_t begin_print(bool raw, uint32_t stall_ms)
     s_p.resp_len = 0;
     s_p.resp[0] = 0;
     xSemaphoreGive(s_p.lock);
-    s_p.msg_len = 0;
+    atomic_store(&s_p.ipp_resp_logged, false);
     return ESP_OK;
 }
 

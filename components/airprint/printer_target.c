@@ -604,8 +604,8 @@ static void extract_mdl_from_device_id(const char *id, char *out, size_t cap)
     }
 }
 
-static int parse_snmp_reply(const uint8_t *pkt, size_t n, int32_t *req_id, uint8_t *vtag,
-                            const uint8_t **vptr, size_t *vlen)
+static int parse_snmp_reply(const uint8_t *pkt, size_t n, int32_t *req_id, int32_t *err_status,
+                            uint8_t *vtag, const uint8_t **vptr, size_t *vlen)
 {
     const uint8_t *p = pkt, *end = pkt + n;
     uint8_t tag = 0;
@@ -629,8 +629,13 @@ static int parse_snmp_reply(const uint8_t *pkt, size_t n, int32_t *req_id, uint8
     if (!ber_read_int(&p, pdu_end, &rid) || !ber_read_int(&p, pdu_end, &err_st) ||
         !ber_read_int(&p, pdu_end, &err_idx))
         return -1;
+    *req_id = rid;
+    *err_status = err_st;
+    *vtag = 0;
+    *vptr = NULL;
+    *vlen = 0;
     if (err_st != 0)
-        return -1;
+        return 0;
 
     if (!ber_read_tl(&p, pdu_end, &tag, &len) || tag != 0x30)
         return -1;
@@ -644,7 +649,6 @@ static int parse_snmp_reply(const uint8_t *pkt, size_t n, int32_t *req_id, uint8
     if (!ber_read_tl(&p, vb_end, vtag, vlen))
         return -1;
     *vptr = p;
-    *req_id = rid;
     return 0;
 }
 
@@ -774,12 +778,14 @@ int net_printer_detect_snmp(const char *host, uint16_t snmp_port, int timeout_ms
                 break;
             continue;
         }
-        int32_t rid = 0;
+        int32_t rid = 0, err_st = 0;
         uint8_t vtag = 0;
         const uint8_t *vptr = NULL;
         size_t vlen = 0;
-        if (parse_snmp_reply(rx, (size_t)got, &rid, &vtag, &vptr, &vlen) == 0 && rid >= 1 && rid <= 7) {
+        if (parse_snmp_reply(rx, (size_t)got, &rid, &err_st, &vtag, &vptr, &vlen) == 0 && rid >= 1 && rid <= 7) {
             seen_mask |= (1u << (unsigned)(rid - 1));
+            if (err_st != 0)
+                continue;
             if (rid == 1 && vtag == 0x04) {
                 copy_ascii_clean(vptr, vlen, out->device_id, sizeof(out->device_id));
             } else if (rid == 2 && vtag == 0x04) {
@@ -1288,8 +1294,11 @@ static void handle_post_test(airprint_http_t *h)
     record_probe_for(&tested, ok, err);
 
     net_printer_identity_t ident = {0};
-    if (ok)
+    if (ok) {
         (void)net_printer_detect_snmp(host, 161, 400, &ident);
+        if (port == 631)
+            snprintf(ident.driver_id, sizeof(ident.driver_id), "generic-ipp-pwg");
+    }
 
     char resp[640];
     size_t p = 0;

@@ -25,6 +25,8 @@ typedef struct {
     uint8_t row[MAX_ROW_BYTES];
     uint8_t buf[4096];
     size_t used;
+    uint32_t a85_word;
+    unsigned a85_count, a85_col;
 } ps_job_t;
 
 static int dots(int hundredth_mm, int dpi)
@@ -65,39 +67,63 @@ static unsigned repeat(const uint8_t *p, unsigned n)
     return k;
 }
 
-static void hex_byte(char *out, size_t *pos, uint8_t v)
+// Keep PostScript 7-bit clean, including over RAW/USB. A full ASCII85 group
+// uses five printable bytes for four RLE bytes (ASCIIHex needed eight).
+static int a85_emit(ps_job_t *j, unsigned count)
 {
-    static const char hex[] = "0123456789ABCDEF";
-    out[(*pos)++] = hex[v >> 4];
-    out[(*pos)++] = hex[v & 15];
+    uint32_t word = j->a85_word;
+    char group[5];
+    unsigned len;
+    if (count == 4 && word == 0) {
+        group[0] = 'z';
+        len = 1;
+    } else {
+        for (int k = 4; k >= 0; k--) {
+            group[k] = (char)('!' + word % 85u);
+            word /= 85u;
+        }
+        len = count + 1;
+    }
+    j->a85_word = j->a85_count = 0;
+    j->a85_col += len;
+    if (append(j, group, len))
+        return -1;
+    if (j->a85_col >= 75) {
+        j->a85_col = 0;
+        return text(j, "\n");
+    }
+    return 0;
+}
+
+static int a85_byte(ps_job_t *j, uint8_t v)
+{
+    j->a85_word = (j->a85_word << 8) | v;
+    return ++j->a85_count == 4 ? a85_emit(j, 4) : 0;
 }
 
 static int emit_row(ps_job_t *j)
 {
-    // RunLengthDecode: [0..127] literal length minus one; [129..255]
-    // repeated-byte count 257-n. Use repeats even for pairs, so no code costs
-    // more than two encoded bytes per input byte, including the header.
-    char line[4 * MAX_ROW_BYTES + 1];
-    size_t len = 0;
+    // RunLengthDecode: literal lengths 1..128, repeated bytes 2..128.
     const unsigned n = (unsigned)j->stride;
     for (unsigned x = 0; x < n;) {
         unsigned r = repeat(j->row + x, n - x);
         if (r > 1) {
-            hex_byte(line, &len, (uint8_t)(257 - r));
-            hex_byte(line, &len, j->row[x]);
+            if (a85_byte(j, (uint8_t)(257 - r)) || a85_byte(j, j->row[x]))
+                return -1;
             x += r;
         } else {
             unsigned start = x++;
             while (x < n && x - start < 128 && repeat(j->row + x, n - x) == 1)
                 x++;
-            hex_byte(line, &len, (uint8_t)(x - start - 1));
+            if (a85_byte(j, (uint8_t)(x - start - 1)))
+                return -1;
             for (unsigned k = start; k < x; ++k)
-                hex_byte(line, &len, j->row[k]);
+                if (a85_byte(j, j->row[k]))
+                    return -1;
         }
     }
-    line[len++] = '\n';
     j->lines++;
-    return append(j, line, len);
+    return 0;
 }
 
 static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dpi, int paper)
@@ -115,7 +141,7 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     j->stride = (j->width + 7) / 8;
     if (j->height < 1 || j->stride < 1 || j->stride > MAX_ROW_BYTES ||
         text(j, UEL "@PJL JOB NAME=\"ESP32 Print Bridge\"\r\n@PJL ENTER LANGUAGE = POSTSCRIPT\r\n"
-                "%!PS-Adobe-3.0\n%%LanguageLevel: 2\n%%Pages: (atend)\n%%EndComments\n")) {
+                "%!PS-Adobe-3.0\n%%LanguageLevel: 2\n%%DocumentData: Clean7Bit\n%%Pages: (atend)\n%%EndComments\n")) {
         free(j);
         return NULL;
     }
@@ -133,11 +159,11 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
         "%%%%Page: %d %d\n<< /PageSize [%d %d] /Duplex false >> setpagedevice\n"
         "gsave\n%d %d translate\n%d %d scale\n/DeviceGray setcolorspace\n"
         "6 dict begin\n"
-        "{ /hx currentfile /ASCIIHexDecode filter def\n"
-        "  /rl hx /RunLengthDecode filter def\n"
+        "{ /a85 currentfile /ASCII85Decode filter def\n"
+        "  /rl a85 /RunLengthDecode filter def\n"
         "  << /ImageType 1 /Width %d /Height %d /BitsPerComponent 1 /Decode [0 1]\n"
         "     /ImageMatrix [%d 0 0 -%d 0 %d] /DataSource rl >> image\n"
-        "  rl closefile hx flushfile\n"
+        "  rl closefile a85 flushfile\n"
         "} exec\n", j->pages + 1, j->pages + 1, w, h, MARGIN_PT, MARGIN_PT,
         w - 2 * MARGIN_PT, h - 2 * MARGIN_PT, j->width, j->height, j->width, j->height, j->height);
     if (n < 0 || (size_t)n >= sizeof(head) || append(j, head, (size_t)n))
@@ -147,6 +173,7 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
     j->src_h = src_h;
     j->bpp = bpp;
     j->next_y = j->lines = 0;
+    j->a85_word = j->a85_count = j->a85_col = 0;
     return 0;
 }
 
@@ -164,6 +191,10 @@ static int page_line(void *job, int y, const uint8_t *px)
         for (int x = 0, sx = j->margin; x < j->width && sx < j->src_w; ++x, ++sx) {
             const uint8_t *p = px + sx * j->bpp;
             unsigned gray = j->bpp == 1 ? p[0] : (77u * p[0] + 150u * p[1] + 29u * p[2] + 128u) >> 8;
+            // AirPrint can send photographs as W8 (one channel). Lift
+            // midtones for gray and RGB alike; black and white stay put.
+            unsigned inv = 255u - gray;
+            gray = 255u - (inv * inv + 127u) / 255u;
             if (gray < 8u + 16u * screen[y & 3][sx & 3])
                 j->row[x / 8] &= (uint8_t)~(0x80u >> (x & 7));
         }
@@ -180,9 +211,16 @@ static int page_end(void *job)
     while (j->lines < j->height)
         if (emit_row(j))
             return -1;
+    if (a85_byte(j, 128))  // RunLengthDecode end-of-data byte
+        return -1;
+    if (j->a85_count) {
+        j->a85_word <<= 8 * (4 - j->a85_count);
+        if (a85_emit(j, j->a85_count))
+            return -1;
+    }
     j->open = false;
     j->pages++;
-    return text(j, "80>\nend\ngrestore\nshowpage\n");
+    return text(j, "~>\nend\ngrestore\nshowpage\n");
 }
 
 static int job_end(void *job)

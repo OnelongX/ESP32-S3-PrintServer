@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Verify the PJL envelope and decode all raster rows in the 7470D fixtures."""
+from base64 import a85decode
 from pathlib import Path
 import re
 import sys
@@ -7,38 +8,42 @@ import sys
 UEL = b'\x1b%-12345X'
 PAGE = re.compile(rb'%%Page: (\d+) \1\n<< /PageSize \[(\d+) (\d+)\] /Duplex false >> setpagedevice\n'
                   rb'.*?/Width (\d+) /Height (\d+) /BitsPerComponent 1 /Decode \[0 1\]\n'
-                  rb'.*?\} exec\n([0-9A-F\n]+)>\nend\ngrestore\nshowpage\n', re.S)
+                  rb'.*?\} exec\n([!-u\nz]+~>)\nend\ngrestore\nshowpage\n', re.S)
 
 
-def decompress(data):
+def decompress(data, expected):
     out = bytearray()
     i = 0
-    while i < len(data):
+    while len(out) < expected:
+        assert i < len(data), 'missing RLE end marker'
         code = data[i]
         i += 1
-        if code == 128:
-            assert i == len(data), 'unused bytes after RLE end marker'
-            return out
+        assert code != 128, 'RLE ended before the image was complete'
         if code < 128:
-            assert i + code + 1 <= len(data), 'incomplete literal packet'
-            out.extend(data[i:i + code + 1])
-            i += code + 1
+            n = code + 1
+            assert i + n <= len(data), 'incomplete literal packet'
+            out.extend(data[i:i + n])
+            i += n
         else:
             assert i < len(data), 'incomplete repeat packet'
             out.extend(bytes([data[i]]) * (257 - code))
             i += 1
-    raise AssertionError('missing RLE end marker')
+        assert len(out) <= expected, 'RLE produced too much image data'
+    assert len(data) == i + 1 and data[i] == 128, 'invalid RLE end marker'
+    return bytes(out)
 
 
 def expected_row(width, y, page, margin):
     row = bytearray(b'\xff' * ((width + 7) // 8))
     dither = ((0, 8, 2, 10), (12, 4, 14, 6), (3, 11, 1, 9), (15, 7, 13, 5))
     for x in range(width):
+        # W8 gray 77 and RGB red both map to 131 after the midtone lift;
+        # thresholds exceed 131 for Bayer indices 8..15 (50% black vs 11/16).
+        midtone_black = dither[(y + margin) % 4][(x + margin) % 4] >= 8
         if page == 1:
-            black = x < 400 or (x >= 480 and x // 8 % 2 == 0)
+            black = x < 400 or (400 <= x < 440 and midtone_black) or (x >= 480 and x // 8 % 2 == 0)
         else:
-            # RGB red maps to gray 77; threshold > 77 for Bayer indices 5..15.
-            black = 800 <= x < 1200 and dither[(y + margin) % 4][(x + margin) % 4] >= 5
+            black = x < 400 or (800 <= x < 1200 and midtone_black)
         if black:
             row[x // 8] ^= 128 >> (x % 8)
     return row
@@ -55,9 +60,13 @@ def check(path, paper, dims, margin, pages, blank=False):
     for index, match in enumerate(matches, 1):
         page, pw, ph, width, height = map(int, match.groups()[:5])
         assert page == index and (pw, ph) == paper and (width, height) == dims, path
-        bits = decompress(bytes.fromhex(match[6].decode('ascii')))
         stride = (width + 7) // 8
-        assert len(bits) == stride * height, path
+        encoded = match[6]
+        assert b'currentfile /ASCII85Decode filter' in match[0], path
+        assert all(len(line) <= 81 for line in encoded.splitlines()), path
+        rle = a85decode(encoded, adobe=True)
+        assert len(encoded) < len(rle) * 1.30, path
+        bits = decompress(rle, stride * height)
         colored = 0 if blank else 100
         assert bits[stride * colored:] == b'\xff' * (stride * (height - colored)), path
         rows = [expected_row(width, y, page, margin) for y in range(4)]

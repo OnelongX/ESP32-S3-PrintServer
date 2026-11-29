@@ -69,7 +69,9 @@ static void fixture(const printer_driver_t *drv, const char *dir, const char *na
                         if (offset < 400 || (offset >= 480 && ((offset / 8) % 2 == 0)))
                             line[x] = 0;
                     }
+                    memset(line + margin + 400, 77, 40); // AirPrint W8 photo midtones.
                 } else {
+                    memset(line + margin * 3, 0, 400 * 3);
                     for (int x = margin + 800; x < margin + 1200; ++x) {
                         line[x * 3] = 255;
                         line[x * 3 + 1] = line[x * 3 + 2] = 0;

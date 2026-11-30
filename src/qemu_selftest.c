@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "airprint.h"
+#include "access_control.h"
 #include "canon_bjl.h"
 #include "debug.h"
 #include "esp_eth.h"
@@ -26,8 +27,10 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "fake_scanner.h"
+#include "lwip/inet.h"
 #include "fake_brother_scanner.h"
 #include "oled.h"
+#include "nvs.h"
 #include "nvs_flash.h"
 #include "print_job.h"
 #include "printer_target.h"
@@ -38,6 +41,7 @@
 #include "webui.h"
 #include "usb_diag.h"
 #include "web_ota.h"
+#include "wifi_ipv4.h"
 #include "wifi_portal.h"
 #include "wifi_setup_store.h"
 
@@ -301,9 +305,48 @@ static esp_err_t qemu_wifi_scan(setup_networks_t *list)
     return ESP_OK;
 }
 
+static char s_setup_name[WIFI_SETUP_NAME_MAX + 1];
+
+static void verify_static(esp_netif_t *netif, const wifi_setup_network_t *cfg)
+{
+    esp_netif_ip_info_t ip;
+    esp_netif_dns_info_t dns;
+    esp_netif_dhcp_status_t dhcp;
+    const char *hostname;
+    ESP_ERROR_CHECK(esp_netif_dhcpc_get_status(netif, &dhcp));
+    ESP_ERROR_CHECK(esp_netif_get_ip_info(netif, &ip));
+    ESP_ERROR_CHECK(esp_netif_get_dns_info(netif, ESP_NETIF_DNS_MAIN, &dns));
+    ESP_ERROR_CHECK(esp_netif_get_hostname(netif, &hostname));
+    ESP_ERROR_CHECK(dhcp == ESP_NETIF_DHCP_STOPPED && ip.ip.addr == esp_ip4addr_aton(cfg->ip) &&
+                    ip.gw.addr == esp_ip4addr_aton(cfg->gateway) && ip.netmask.addr == esp_ip4addr_aton(cfg->mask) &&
+                    dns.ip.u_addr.ip4.addr == esp_ip4addr_aton(*cfg->dns ? cfg->dns : cfg->gateway) &&
+                    !strcmp(hostname, cfg->hostname) ? ESP_OK : ESP_FAIL);
+}
+
 static void provision_over_ethernet(esp_netif_t *netif)
 {
     ESP_ERROR_CHECK(nvs_flash_init());
+    ESP_ERROR_CHECK(access_control_init());
+    ESP_ERROR_CHECK(!access_control_get()->enabled && access_control_get()->count == 0 &&
+                    access_control_allows(NULL, ACCESS_PRINT | ACCESS_SCAN) ? ESP_OK : ESP_FAIL);
+    // Exercise the real netif APIs on QEMU Ethernet; the physical STA
+    // association and SoftAP radio are not emulated.
+    const wifi_setup_network_t fixed = {.static_ip=1, .ip="192.168.4.50", .mask="255.255.255.0",
+                                        .gateway="192.168.4.2", .dns="1.1.1.1", .hostname="qemu-static"};
+    ESP_ERROR_CHECK(wifi_ipv4_apply(netif, &fixed, "qemu"));
+    verify_static(netif, &fixed);
+    const wifi_setup_network_t automatic = {0};
+    ESP_ERROR_CHECK(wifi_ipv4_apply(netif, &automatic, "qemu"));
+    esp_netif_ip_info_t ip;
+    unsigned tries = 0;
+    do {
+        ESP_ERROR_CHECK(esp_netif_get_ip_info(netif, &ip));
+        if (ip.ip.addr == esp_ip4addr_aton(WIFI_SETUP_IP)) break;
+        vTaskDelay(pdMS_TO_TICKS(100));
+    } while (++tries < 150);
+    ESP_ERROR_CHECK(tries < 150 ? ESP_OK : ESP_ERR_TIMEOUT);
+    ESP_LOGI(TAG, "QEMU_SETUP static -> DHCP reacquired address");
+
     bool requested;
     ESP_ERROR_CHECK(wifi_setup_request_next_boot());
     ESP_ERROR_CHECK(wifi_setup_take_request(&requested));
@@ -311,34 +354,76 @@ static void provision_over_ethernet(esp_netif_t *netif)
     ESP_ERROR_CHECK(wifi_setup_take_request(&requested));
     ESP_ERROR_CHECK(!requested ? ESP_OK : ESP_FAIL);
     ESP_LOGI(TAG, "QEMU_SETUP one-shot request consumed");
-    ESP_ERROR_CHECK(wifi_portal_start(netif, NULL));
+    wifi_setup_config_t saved;
+    ESP_ERROR_CHECK(!wifi_setup_load(&saved) ? ESP_OK : ESP_FAIL);
+    const wifi_setup_credentials_t legacy = {.ssid="QEMU & WiFi", .password="test+pass"};
+    nvs_handle_t nvs;
+    ESP_ERROR_CHECK(nvs_open("net_setup", NVS_READWRITE, &nvs));
+    ESP_ERROR_CHECK(nvs_set_blob(nvs, "wifi_v1", &legacy, sizeof(legacy)));
+    ESP_ERROR_CHECK(nvs_commit(nvs));
+    nvs_close(nvs);
+    ESP_ERROR_CHECK(wifi_setup_load(&saved) && !memcmp(&legacy, &saved.credentials, sizeof(legacy)) &&
+                    !memcmp(&saved.network, &automatic, sizeof(automatic)) ? ESP_OK : ESP_FAIL);
+    ESP_LOGI(TAG, "QEMU_SETUP loaded legacy credentials with DHCP and default names");
+    ESP_ERROR_CHECK(wifi_portal_start(netif, NULL, &saved.network, true, "qemu", "QEMU & Printer"));
     ESP_LOGI(TAG, "QEMU_SETUP ready");
     while (1) {
-        wifi_setup_credentials_t cfg;
-        if (!wifi_portal_take(&cfg)) {
+        wifi_setup_config_t cfg;
+        bool reuse;
+        if (!wifi_portal_take(&cfg, &reuse)) {
             wifi_portal_poll_scan(qemu_wifi_scan);
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
-        bool ok = !strcmp(cfg.ssid, "QEMU & WiFi") && !strcmp(cfg.password, "test+pass");
-        if (ok) {
-            ESP_ERROR_CHECK(wifi_setup_save(&cfg));
-            wifi_setup_credentials_t stored;
-            ESP_ERROR_CHECK(wifi_setup_load(&stored) && !memcmp(&cfg, &stored, sizeof(cfg)) ? ESP_OK : ESP_FAIL);
-            wifi_setup_clear(&stored, sizeof(stored));
-            ESP_LOGI(TAG, "QEMU_SETUP saved and read from NVS");
-        } else {
-            wifi_setup_credentials_t stored;
-            ESP_ERROR_CHECK(!wifi_setup_load(&stored) ? ESP_OK : ESP_FAIL);
-        }
-        wifi_setup_clear(&cfg, sizeof(cfg));
+        if (reuse) cfg.credentials = saved.credentials;
+        bool ok = !strcmp(cfg.credentials.ssid, legacy.ssid) && !strcmp(cfg.credentials.password, legacy.password);
         vTaskDelay(pdMS_TO_TICKS(500));
-        wifi_portal_result(ok, "10.0.2.15");
-        if (ok) {
+        if (!ok) {
+            wifi_setup_config_t stored;
+            ESP_ERROR_CHECK(wifi_setup_load(&stored) && !memcmp(&stored, &saved, sizeof(stored)) ? ESP_OK : ESP_FAIL);
+            wifi_setup_clear(&stored, sizeof(stored));
+            wifi_portal_result(false, NULL);
+        } else {
+            ESP_ERROR_CHECK(wifi_setup_save(&cfg));
+            wifi_setup_config_t stored;
+            ESP_ERROR_CHECK(wifi_setup_load(&stored) && !memcmp(&cfg, &stored, sizeof(cfg)) ? ESP_OK : ESP_FAIL);
+            ESP_LOGI(TAG, "QEMU_SETUP saved and read from NVS");
+            wifi_portal_result(true, stored.network.static_ip ? stored.network.ip : WIFI_SETUP_IP);
             vTaskDelay(pdMS_TO_TICKS(5000));
             ESP_ERROR_CHECK(wifi_portal_stop());
+            // Read the actual persisted ACL before enabling the job listeners,
+            // just as a production boot does.
+            ESP_ERROR_CHECK(access_control_init());
+            const access_config_t *acl = access_control_get();
+            for (unsigned i = 0; i < acl->count; i++) {
+                const access_device_t *d = &acl->devices[i];
+                struct sockaddr_storage peer = {0};
+                if (d->address.family == 4) {
+                    struct sockaddr_in *v4 = (struct sockaddr_in *)&peer;
+                    v4->sin_family = AF_INET;
+                    memcpy(&v4->sin_addr, d->address.bytes, 4);
+                } else {
+                    struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&peer;
+                    v6->sin6_family = AF_INET6;
+                    memcpy(&v6->sin6_addr, d->address.bytes, 16);
+                }
+                ESP_ERROR_CHECK(access_control_allows(&peer, ACCESS_PRINT) ==
+                                (!acl->enabled || (d->permissions & ACCESS_PRINT)) ? ESP_OK : ESP_FAIL);
+                ESP_ERROR_CHECK(access_control_allows(&peer, ACCESS_SCAN) ==
+                                (!acl->enabled || (d->permissions & ACCESS_SCAN)) ? ESP_OK : ESP_FAIL);
+            }
+            ESP_ERROR_CHECK(wifi_ipv4_apply(netif, &stored.network, "qemu"));
+            if (stored.network.static_ip) {
+                verify_static(netif, &stored.network);
+                ESP_LOGI(TAG, "QEMU_SETUP static IPv4 and hostname applied");
+            }
+            snprintf(s_setup_name, sizeof(s_setup_name), "%s", stored.network.name);
+            wifi_setup_clear(&cfg, sizeof(cfg));
+            wifi_setup_clear(&stored, sizeof(stored));
+            wifi_setup_clear(&saved, sizeof(saved));
             return;
         }
+        wifi_setup_clear(&cfg, sizeof(cfg));
     }
 }
 #endif
@@ -432,6 +517,11 @@ void app_main(void)
         .http_handler = http_handler,
         .home_html = SCAN_HOME_HTML,
     };
+#ifdef PRINTSERVER_QEMU_PROVISIONING
+    if (*s_setup_name) cfg.name = s_setup_name;
+    cfg.authorize = access_control_http;
+    events_add_source("access", access_control_status_json, NULL);
+#endif
     static char ieee_id[128];
     snprintf(ieee_id, sizeof(ieee_id), "MFG:%s;MDL:%s;CMD:URF,PWG;CLS:PRINTER;", drv->usb_mfg, drv->usb_mdl);
     cfg.driver = drv;

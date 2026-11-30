@@ -100,6 +100,7 @@ export function sendJob(
     xhr.responseType = 'arraybuffer';
     xhr.upload.onprogress = (e) => e.lengthComputable && upload(e.loaded / e.total);
     xhr.onload = () => {
+      if (xhr.status === 403) return reject(new Error('当前设备未获打印权限，请检查设备访问控制。'));
       if (xhr.status !== 200) return reject(new Error(`打印请求失败（HTTP ${xhr.status}）`));
       try {
         resolve(printJobOutcome(decodeResponse(xhr.response)));

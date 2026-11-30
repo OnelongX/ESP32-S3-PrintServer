@@ -8,7 +8,9 @@
 #include <string.h>
 
 #include "airprint.h"
+#include "access_control.h"
 #include "canon_bjl.h"
+#include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -36,6 +38,7 @@
 #include "webui.h"
 #include "usb_diag.h"
 #include "web_ota.h"
+#include "wifi.h"
 
 static const char *TAG = "airprint_esp";
 _Static_assert(PIXMA_READ_CHUNK == USB_SCAN_MAX_READ, "PIXMA image reads must fit one USB transfer");
@@ -539,17 +542,17 @@ static esp_err_t announce(const char *hostname)
             {"Scan", scan ? "T" : "F"},    // the eSCL scanner below, same UUID
             {"Fax", "F"},
         };
-        err = mdns_service_add(PRINTER_NAME, "_ipp", "_tcp", IPP_PORT, txt, sizeof(txt) / sizeof(txt[0]));
+        err = mdns_service_add(s_cfg.name, "_ipp", "_tcp", IPP_PORT, txt, sizeof(txt) / sizeof(txt[0]));
         if (err != ESP_OK)
             return err;
         // "_universal" is what iOS looks for; "_print" is IPP Everywhere
-        mdns_service_subtype_add_for_host(PRINTER_NAME, "_ipp", "_tcp", NULL, "_universal");
-        mdns_service_subtype_add_for_host(PRINTER_NAME, "_ipp", "_tcp", NULL, "_print");
+        mdns_service_subtype_add_for_host(s_cfg.name, "_ipp", "_tcp", NULL, "_universal");
+        mdns_service_subtype_add_for_host(s_cfg.name, "_ipp", "_tcp", NULL, "_print");
     }
 
     if (!scan) {
         if (has_printer)
-            ESP_LOGI(TAG, "announced \"%s\" as %s.local:%d", PRINTER_NAME, hostname, IPP_PORT);
+            ESP_LOGI(TAG, "announced \"%s\" as %s.local:%d", s_cfg.name, hostname, IPP_PORT);
         return ESP_OK;
     }
     const printer_driver_t *usb_drv = print_job_usb_driver();
@@ -573,10 +576,10 @@ static esp_err_t announce(const char *hostname)
         {"adminurl", adminurl},
         {"representation", icon},
     };
-    err = mdns_service_add(PRINTER_NAME, "_uscan", "_tcp", WEB_PORT, scan_txt, sizeof(scan_txt) / sizeof(scan_txt[0]));
+    err = mdns_service_add(s_cfg.name, "_uscan", "_tcp", WEB_PORT, scan_txt, sizeof(scan_txt) / sizeof(scan_txt[0]));
     if (err != ESP_OK)
         ESP_LOGW(TAG, "cannot announce the scanner: %s", esp_err_to_name(err));
-    ESP_LOGI(TAG, "announced \"%s\" as %s.local:%d", PRINTER_NAME, hostname, IPP_PORT);
+    ESP_LOGI(TAG, "announced \"%s\" as %s.local:%d", s_cfg.name, hostname, IPP_PORT);
     return ESP_OK;
 }
 
@@ -585,9 +588,8 @@ static esp_err_t start_mdns(const char *hostname)
     esp_err_t err = mdns_init();
     if (err != ESP_OK)
         return err;
-    mdns_hostname_set(hostname);
-    mdns_instance_name_set(PRINTER_NAME);
-    return ESP_OK;
+    ESP_RETURN_ON_ERROR(mdns_hostname_set(hostname), TAG, "mDNS hostname");
+    return mdns_instance_name_set(s_cfg.name);
 }
 
 // What IPP, eSCL and mDNS say the printer is. Other tasks read these while
@@ -685,7 +687,21 @@ static bool target_authorize(void *ctx, const char *token)
     return airprint_token_matches(LAN_TOKEN, token);
 }
 
-esp_err_t airprint_esp_start(const char *hostname, void (*on_job_state)(bool printing))
+static int network_status_json(void *ctx, char *buf, size_t n)
+{
+    (void)ctx;
+    char ip[16];
+    wifi_get_ip(ip, sizeof(ip));
+    if (n < 6 * sizeof(s_hostname) + 80) return -1;
+    size_t pos = (size_t)snprintf(buf, n, "{\"mode\":\"%s\",\"ipv4\":\"%s\",\"hostname\":",
+                                  wifi_uses_static_ip() ? "static" : "dhcp", ip);
+    pos = events_json_str(buf, pos, n, s_hostname);
+    buf[pos++] = '}';
+    buf[pos] = 0;
+    return (int)pos;
+}
+
+esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_job_state)(bool printing))
 {
     s_identity_lock = xSemaphoreCreateMutex();
     if (!s_identity_lock)
@@ -728,7 +744,7 @@ esp_err_t airprint_esp_start(const char *hostname, void (*on_job_state)(bool pri
     ESP_LOGI(TAG, "printer driver: %s (%s)", drv->id, drv->make_model);
     snprintf(s_hostname, sizeof(s_hostname), "%s", hostname);
     s_cfg = (airprint_config_t){
-        .name = PRINTER_NAME,
+        .name = name,
         .uuid = s_uuid,
         .port = IPP_PORT,
         .web_port = WEB_PORT,
@@ -741,6 +757,7 @@ esp_err_t airprint_esp_start(const char *hostname, void (*on_job_state)(bool pri
         .job_cancel = job_cancel,
         .job_state = job_state,
         .identify = identify,
+        .authorize = access_control_http,
     };
     alloc_shared_buf();
     s_scan_cfg = (scan_config_t){
@@ -788,6 +805,8 @@ esp_err_t airprint_esp_start(const char *hostname, void (*on_job_state)(bool pri
     events_add_source("scan", scan_service_status_json, NULL);
     events_add_source("target", printer_target_status_json, NULL);
     events_add_source("scan_target", scan_target_status_json, NULL);
+    events_add_source("network", network_status_json, NULL);
+    events_add_source("access", access_control_status_json, NULL);
     if (airprint_start(&s_cfg) != 0 || events_start() != 0)
         return ESP_FAIL;
     esp_err_t err = start_mdns(hostname);

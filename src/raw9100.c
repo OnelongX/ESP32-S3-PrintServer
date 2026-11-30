@@ -12,6 +12,7 @@
 #include "raw9100_session.h"
 #include "usb_printer.h"
 #include "status_led.h"
+#include "access_control.h"
 
 #define RAW_PORT 9100
 #define READ_TIMEOUT_S 30
@@ -99,9 +100,17 @@ static void listener(void *arg)
 {
     int listener_fd = (int)(intptr_t)arg;
     for (;;) {
-        int fd = accept(listener_fd, NULL, NULL);
+        struct sockaddr_storage peer = {0};
+        socklen_t peer_len = sizeof(peer);
+        int fd = accept(listener_fd, (struct sockaddr *)&peer, &peer_len);
         if (fd < 0) {
             vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+        if (!access_control_allows(&peer, ACCESS_PRINT)) {
+            const struct linger reset = {.l_onoff = 1, .l_linger = 0};
+            setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset));
+            close(fd);
             continue;
         }
         serve(fd);

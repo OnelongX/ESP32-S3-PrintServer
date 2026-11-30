@@ -78,6 +78,17 @@ export interface ScanTargetState {
   error: string;
 }
 
+export interface AccessControlState {
+  enabled: boolean;
+  count: number;
+}
+
+export interface BridgeNetworkState {
+  mode: 'dhcp' | 'static';
+  ipv4: string;
+  hostname: string;
+}
+
 export const device = $state({
   online: false, // a snapshot is available via SSE or the HTTP fallback
   polling: false,
@@ -87,6 +98,8 @@ export const device = $state({
   scan: null as ScanState | null,
   target: null as PrinterTargetState | null,
   scan_target: null as ScanTargetState | null,
+  network: null as BridgeNetworkState | null,
+  access: null as AccessControlState | null,
 });
 
 type Listener = (prev: {
@@ -111,12 +124,16 @@ function apply(js: {
   scan?: ScanState;
   target?: PrinterTargetState;
   scan_target?: ScanTargetState;
+  network?: BridgeNetworkState;
+  access?: AccessControlState;
 }) {
   const prev = { printer: device.printer, scan: device.scan, target: device.target, scan_target: device.scan_target };
   device.printer = js.printer ?? null;
   device.scan = js.scan ?? null;
   device.target = js.target ?? prev.target;
   device.scan_target = js.scan_target ?? prev.scan_target;
+  device.network = js.network ?? null;
+  device.access = js.access ?? null;
   device.loaded = true;
   for (const fn of [...listeners]) fn(prev);
 }

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { encodeRequest, OP } from '../src/lib/ipp.ts';
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEUlEQVR4nGNQMnYJTStngFAAFtUDl8OfiBsAAAAASUVORK5CYII=', 'base64');
 const browser = await chromium.launch(process.env.BROWSER_EXE ? { executablePath: process.env.BROWSER_EXE } : {channel:'chrome'});
-const initial = { printer:{name:'演示打印桥', model:'Brother MFC-7360', connected:true, state:'idle', message:'Ready', jobs:[], reasons:[], supplies:[]}, scan:{ scanner:true,state:'idle',recent:false,last:0 }, target:{ mode:'usb', host:'', port:9100, driver:'generic-pcl5e', probe:'idle', error:'' }, scan_target:{ mode:'usb', host:'', port:80, root:'/eSCL', probe:'idle', model:'', error:'' } };
+const initial = { access:{enabled:false,count:0}, network:{mode:'dhcp',ipv4:'192.168.1.52',hostname:'demo-bridge'}, printer:{name:'演示打印桥', model:'Brother MFC-7360', connected:true, state:'idle', message:'Ready', jobs:[], reasons:[], supplies:[]}, scan:{ scanner:true,state:'idle',recent:false,last:0 }, target:{ mode:'usb', host:'', port:9100, driver:'generic-pcl5e', probe:'idle', error:'' }, scan_target:{ mode:'usb', host:'', port:80, root:'/eSCL', probe:'idle', model:'', error:'' } };
 try {
  for (const [name,width,height] of [['mobile',390,844],['desktop',1280,830]]) {
   const page = await browser.newPage({viewport:{width,height},colorScheme:'light',locale:'en-US'});
@@ -96,6 +96,15 @@ try {
     await main.getByRole('link',{name:new RegExp(label)}).click();
     await page.waitForFunction(title=>document.title.startsWith(title),label); assert.equal(new URL(page.url()).hash,'#/'+route);
     if (route==='printer') {
+      const net = main.locator('section').filter({has:page.getByRole('heading',{name:'打印桥网络'})});
+      await net.getByText(`发现名称：${initial.printer.name}`, {exact:true}).waitFor();
+      await net.getByText('IPv4：192.168.1.52 · 自动获取（DHCP）', {exact:true}).waitFor();
+      await net.getByText('局域网名称：demo-bridge.local', {exact:true}).waitFor();
+      await push({...initial,access:{enabled:true,count:2},network:{mode:'static',ipv4:'192.168.1.80',hostname:'office-print'},printer:{...initial.printer,name:'办公室打印'}});
+      await net.getByText('发现名称：办公室打印', {exact:true}).waitFor();
+      await net.getByText('IPv4：192.168.1.80 · 静态 IPv4', {exact:true}).waitFor();
+      await net.getByText('局域网名称：office-print.local', {exact:true}).waitFor();
+      await push(initial);
       await main.getByText('就绪', {exact:true}).waitFor();
       await push({...initial,printer:{...initial.printer,state:'stopped',message:'Out of paper',reasons:['media-empty-error'],supplies:[{name:'Black',color:'#000000',level:-2}]}});
       await main.getByText('缺纸，请装入纸张').waitFor();

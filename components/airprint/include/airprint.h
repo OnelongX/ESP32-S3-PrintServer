@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+struct sockaddr_storage;
 
 #ifdef __cplusplus
 extern "C" {
@@ -60,6 +61,8 @@ typedef struct {
     // below, false for a 404. Runs on the connection's thread.
     bool (*http_handler)(void *ctx, airprint_http_t *h, const char *method, const char *path);
     const char *home_html;      // extra HTML on the status page (e.g. a link)
+    // Optional per-request gate. Runs before accepting the body. ipp marks a POST dispatched to IPP.
+    bool (*authorize)(void *ctx, airprint_http_t *h, const char *method, const char *path, bool ipp);
     void *ctx;
 } airprint_config_t;
 
@@ -80,6 +83,8 @@ const char *airprint_http_content_type(airprint_http_t *h);
 void airprint_http_close_after_response(airprint_http_t *h);
 bool airprint_web_listening(void);
 bool airprint_ipp_listening(void);
+// Returns the connected socket peer, not an HTTP header.
+bool airprint_http_peer_sockaddr(airprint_http_t *h, struct sockaddr_storage *out);
 // The request's Host header ("" if none), e.g. "canon-mg2500.local:80".
 const char *airprint_http_host(airprint_http_t *h);
 // The request's If-None-Match header ("" if none).

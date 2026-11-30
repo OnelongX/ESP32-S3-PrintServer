@@ -50,7 +50,9 @@ const SCAN_HTTP: Labels = {
   'dpi must be 75, 150, 300 or 600, paper a4, letter or card':'请选择支持的纸张和分辨率',
   'Unauthorized':'局域网访问口令无效或未填写',
 };
-export const scanResponse = (body: string, status: number) => label(SCAN_HTTP, body.trim(), `扫描请求失败（HTTP ${status}）`);
+export const scanResponse = (body: string, status: number) => status === 403 && body.trim() === 'device access is not allowed'
+  ? '当前设备未获扫描权限，请检查设备访问控制。'
+  : label(SCAN_HTTP, body.trim(), `扫描请求失败（HTTP ${status}）`);
 
 const TARGET_ERRORS: Labels = {
   'printer or scan job active': '当前有打印、扫描或更新任务正在进行，请稍后切换',

@@ -1,3 +1,4 @@
+#undef NDEBUG
 #include "wifi_setup_form.h"
 #include <assert.h>
 #include <stdio.h>
@@ -8,12 +9,13 @@
 
 static void check(const char *body, const char *ssid, const char *pass)
 {
-    wifi_setup_credentials_t cfg;
+    wifi_setup_config_t cfg;
     memset(&cfg, 0x5a, sizeof(cfg));
     assert(wifi_setup_parse(body, strlen(body), TOKEN, &cfg) == (ssid != NULL));
     if (ssid) {
-        assert(!strcmp(cfg.ssid, ssid));
-        assert(!strcmp(cfg.password, pass));
+        assert(!strcmp(cfg.credentials.ssid, ssid));
+        assert(!strcmp(cfg.credentials.password, pass));
+        assert(!cfg.network.static_ip && !*cfg.network.name && !*cfg.network.hostname);
     } else {
         const unsigned char *p = (const unsigned char *)&cfg;
         for (size_t i = 0; i < sizeof(cfg); ++i)
@@ -60,6 +62,63 @@ static void check_ap_form(void)
     #undef AP
 }
 
+static void network(const char *body, bool valid, bool use_static)
+{
+    wifi_setup_network_t cfg;
+    memset(&cfg, 0x5a, sizeof(cfg));
+    assert(wifi_setup_network_parse(body, strlen(body), TOKEN, &cfg) == valid);
+    if (valid) {
+        assert(cfg.static_ip == use_static && wifi_setup_network_valid(&cfg));
+        assert(!use_static || !strcmp(cfg.ip, "192.168.1.50"));
+    } else {
+        for (size_t i = 0; i < sizeof(cfg); ++i) assert(((const unsigned char *)&cfg)[i] == 0x5a);
+    }
+}
+
+static void check_network(void)
+{
+    #define MODE "mode=static&ip="
+    #define HOST "&hostname=print-Lab-2&name="
+    #define GW "&gateway=192.168.1.1&dns=1.1.1.1"
+    #define IP_MASK MODE "192.168.1.50&mask=255.255.255.0"
+    #define NAME "%E5%AE%B6%E7%94%A8+7470D"
+    network(IP_MASK GW HOST NAME AUTH, true, true);
+    network(IP_MASK "&gateway=192.168.1.1&dns=" HOST NAME AUTH, true, true);
+    network("mode=dhcp&ip=192.168.1.50&mask=255.255.255.0" GW HOST NAME AUTH, true, false);
+    network("mode=dhcp&ip=&mask=&gateway=&dns=&hostname=&name=" AUTH, true, false);
+    network(IP_MASK GW "&hostname=print.local&name=x" AUTH, false, false);
+    network(IP_MASK GW "&hostname=-print&name=x" AUTH, false, false);
+    network(IP_MASK GW "&hostname=print-&name=x" AUTH, false, false);
+    network(IP_MASK GW HOST "bad%00name" AUTH, false, false);
+    network(IP_MASK GW HOST "bad%0Dname" AUTH, false, false);
+    network(IP_MASK GW HOST "%ED%A0%80" AUTH, false, false);
+    network(IP_MASK GW HOST "%E5%AE" AUTH, false, false);
+    network(IP_MASK GW HOST "+space" AUTH, false, false);
+    network(IP_MASK GW HOST TOKEN TOKEN AUTH, false, false);
+    network(IP_MASK GW HOST "ok" AUTH "&name=duplicated", false, false);
+    network(IP_MASK GW HOST "ok&token=bad", false, false);
+    network(IP_MASK "&gateway=192.168.2.1&dns=" HOST "ok" AUTH, false, false);
+    network(IP_MASK "&gateway=192.168.1.50&dns=" HOST "ok" AUTH, false, false);
+    network(IP_MASK "&gateway=192.168.1.1&dns=0.0.0.0" HOST "ok" AUTH, false, false);
+    network(MODE "192.168.1.50&mask=255.0.255.0" GW HOST "ok" AUTH, false, false);
+    network(MODE "192.168.1.50&mask=255.255.255.254" GW HOST "ok" AUTH, false, false);
+    network(MODE "192.168.1.255&mask=255.255.255.0" GW HOST "ok" AUTH, false, false);
+    network(MODE "192.168.1.0&mask=255.255.255.0" GW HOST "ok" AUTH, false, false);
+    network(MODE "192.168.1.050&mask=255.255.255.0" GW HOST "ok" AUTH, false, false);
+    network(MODE WIFI_SETUP_IP "&mask=255.255.255.0&gateway=192.168.4.2&dns=" HOST "ok" AUTH, false, false);
+    wifi_setup_config_t full;
+    const char *body = "ssid=WiFi&password=password&" IP_MASK GW HOST NAME AUTH;
+    assert(wifi_setup_parse(body, strlen(body), TOKEN, &full));
+    assert(full.network.static_ip && !strcmp(full.network.hostname, "print-Lab-2"));
+    assert(!strcmp(full.network.name, "\xe5\xae\xb6\xe7\x94\xa8 7470D") && !strcmp(full.credentials.ssid, "WiFi"));
+    check("ssid=WiFi&password=password&mode=dhcp" AUTH, NULL, NULL); // incomplete new field group
+    #undef MODE
+    #undef HOST
+    #undef GW
+    #undef IP_MASK
+    #undef NAME
+}
+
 int main(void)
 {
     check("ssid=Open&password=" AUTH, "Open", "");
@@ -88,6 +147,7 @@ int main(void)
     too_big[sizeof(too_big) - 1] = 0;
     check(too_big, NULL, NULL);
     check_ap_form();
-    puts("Wi-Fi setup and hotspot management forms passed");
+    check_network();
+    puts("Wi-Fi setup, IPv4, discovery names and hotspot management forms passed");
     return 0;
 }

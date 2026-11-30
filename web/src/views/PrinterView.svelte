@@ -477,6 +477,19 @@
     </section>
   {/if}
 
+  {#if device.network}
+    <section class="card card-pad tips">
+      <h2>打印桥网络</h2>
+      <p class="small">发现名称：{p?.name ?? '—'}</p>
+      <p class="small">IPv4：{device.network.ipv4 || '未连接'} · {device.network.mode === 'static' ? '静态 IPv4' : '自动获取（DHCP）'}</p>
+      <p class="small">局域网名称：{device.network.hostname}.local</p>
+      {#if device.access}
+        <p class="small">设备访问控制：{device.access.enabled ? `已开启（${device.access.count} 条地址）` : '已关闭'}</p>
+      {/if}
+      <p class="muted small">要修改地址、名称或设备访问权限，请在打印桥空闲时长按 BOOT 约 6 秒后松开，连接 ESPPrint-Setup 热点，打开 192.168.4.1。</p>
+    </section>
+  {/if}
+
   <section class="card card-pad tips">
     <h2>其他打印方式</h2>
     <p class="muted small">

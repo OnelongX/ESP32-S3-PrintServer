@@ -3,7 +3,8 @@
 #include "nvs.h"
 
 #define NVS_NS "net_setup"
-#define CONFIG_KEY "wifi_v1"
+#define CONFIG_KEY "wifi_v2"
+#define LEGACY_KEY "wifi_v1"
 #define SETUP_KEY "setup_once"
 #define AP_PASSWORD_KEY "ap_pass_v1"
 
@@ -43,24 +44,31 @@ esp_err_t wifi_setup_ap_save(const char *password)
     return err;
 }
 
-bool wifi_setup_load(wifi_setup_credentials_t *out)
+bool wifi_setup_load(wifi_setup_config_t *out)
 {
     nvs_handle_t nvs;
     esp_err_t err = nvs_open(NVS_NS, NVS_READONLY, &nvs);
     if (err == ESP_OK) {
         size_t len = sizeof(*out);
         err = nvs_get_blob(nvs, CONFIG_KEY, out, &len);
+        bool valid = err == ESP_OK && len == sizeof(*out) && wifi_setup_valid(&out->credentials) &&
+                     wifi_setup_network_valid(&out->network);
+        if (!valid) {
+            wifi_setup_clear(out, sizeof(*out));
+            len = sizeof(out->credentials);
+            err = nvs_get_blob(nvs, LEGACY_KEY, &out->credentials, &len);
+            valid = err == ESP_OK && len == sizeof(out->credentials) && wifi_setup_valid(&out->credentials);
+        }
         nvs_close(nvs);
-        if (err == ESP_OK && len == sizeof(*out) && wifi_setup_valid(out))
-            return true;
+        if (valid) return true;
     }
     wifi_setup_clear(out, sizeof(*out));
     return false;
 }
 
-esp_err_t wifi_setup_save(const wifi_setup_credentials_t *cfg)
+esp_err_t wifi_setup_save(const wifi_setup_config_t *cfg)
 {
-    if (!wifi_setup_valid(cfg))
+    if (!wifi_setup_valid(&cfg->credentials) || !wifi_setup_network_valid(&cfg->network))
         return ESP_ERR_INVALID_ARG;
     nvs_handle_t nvs;
     esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &nvs);

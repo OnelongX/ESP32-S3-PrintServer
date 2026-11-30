@@ -99,6 +99,8 @@ struct airprint_http {
     char host[96];
     char if_none_match[48];
     char auth_token[64];
+    struct sockaddr_storage peer;
+    socklen_t peer_len;
     char content_type[48];
     bool length_valid, transfer_encoding;
     bool keep_alive;
@@ -318,6 +320,13 @@ void airprint_http_close_after_response(airprint_http_t *c)
 {
     c->keep_alive = false;
     c->body_eof = true;           // do not drain a rejected upload
+}
+
+bool airprint_http_peer_sockaddr(airprint_http_t *h, struct sockaddr_storage *out)
+{
+    if (!h || !out) return false;
+    *out = h->peer;
+    return h->peer_len != 0;
 }
 
 bool airprint_ipp_listening(void)
@@ -1723,11 +1732,18 @@ static void *conn_thread(void *arg)
             break;
         if (!c->chunked && !has_length)
             c->body_eof = true;
+        const bool ipp = !strcmp(c->method, "POST") &&
+                         (!strcmp(c->path, "/") || !strncmp(c->path, "/ipp", 4) || !s_cfg->http_handler);
+        if (s_cfg->authorize && !s_cfg->authorize(s_cfg->ctx, c, c->method, c->path, ipp)) {
+            static const char denied[] = "device access is not allowed";
+            c->keep_alive = false;
+            send_http(c, "403 Forbidden", "text/plain; charset=utf-8", denied, sizeof(denied) - 1);
+            break;
+        }
         if (expect_continue && !c->body_eof)
             send_all(c->fd, "HTTP/1.1 100 Continue\r\n\r\n", 25);
 
-        bool ipp_path = !strcmp(c->path, "/") || !strncmp(c->path, "/ipp", 4);
-        if (!strcmp(c->method, "POST") && (ipp_path || !s_cfg->http_handler)) {
+        if (ipp) {
             handle_ipp(c);
         } else if (!strcmp(c->method, "POST") || !strcmp(c->method, "DELETE")) {
             // the handler may read the body (airprint_http_read_body); the rest is dropped after
@@ -1801,7 +1817,9 @@ static void *listen_thread(void *arg)
         atomic_store(&s_web_listening, true);
     LOGI("%s server listening on port %d", port == s_cfg->port ? "IPP" : "web", port);
     for (;;) {
-        int fd = accept(ls, NULL, NULL);
+        struct sockaddr_storage peer = {0};
+        socklen_t peer_len = sizeof(peer);
+        int fd = accept(ls, (struct sockaddr *)&peer, &peer_len);
         if (fd < 0)
             continue;
         pthread_mutex_lock(&s_lock);
@@ -1822,6 +1840,8 @@ static void *listen_thread(void *arg)
             continue;
         }
         c->fd = fd;
+        c->peer = peer;
+        c->peer_len = peer_len;
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setstacksize(&attr, CONN_STACK_SIZE);

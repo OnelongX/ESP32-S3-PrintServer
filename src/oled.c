@@ -154,7 +154,7 @@ static bool reattach(void)
 static void gather(oled_state_t *st)
 {
     memset(st, 0, sizeof(*st));
-    st->name = s_hostname;
+    st->name = wifi_connected() ? wifi_hostname() : s_hostname;
     st->wifi_configured = wifi_configured();
     st->wifi_setup = wifi_setup_active();
     if (wifi_connected()) {

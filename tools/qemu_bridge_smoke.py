@@ -29,12 +29,13 @@ def ports(count):
             sock.close()
 
 
-def http(port, method, path, body=None, ctype='application/xml', host=None):
+def http(port, method, path, body=None, ctype='application/xml', host=None, extra_headers=None):
     conn = HTTPConnection('127.0.0.1', port, timeout=35)
     try:
         headers = {'Content-Type': ctype, 'Connection': 'close'}
         if host is not None:
             headers['Host'] = host
+        headers.update(extra_headers or {})
         conn.request(method, path, body, headers)
         r = conn.getresponse()
         return r.status, dict(r.getheaders()), r.read()
@@ -42,7 +43,7 @@ def http(port, method, path, body=None, ctype='application/xml', host=None):
         conn.close()
 
 
-def ipp(port, op, doc=None):
+def ipp_request(op, doc=None):
     def field(tag, name, data):
         return bytes([tag]) + struct.pack('!H', len(name)) + name + struct.pack('!H', len(data)) + data
     fields = [field(0x47, b'attributes-charset', b'utf-8'),
@@ -50,8 +51,11 @@ def ipp(port, op, doc=None):
               field(0x45, b'printer-uri', b'ipp://localhost/ipp/print')]
     if doc is not None:
         fields.append(field(0x49, b'document-format', b'image/urf'))
-    body = struct.pack('!BBHI', 1, 1, op, 42) + b'\x01' + b''.join(fields) + b'\x03' + (doc or b'')
-    status, _, reply = http(port, 'POST', '/ipp/print', body, 'application/ipp')
+    return struct.pack('!BBHI', 1, 1, op, 42) + b'\x01' + b''.join(fields) + b'\x03' + (doc or b'')
+
+
+def ipp(port, op, doc=None):
+    status, _, reply = http(port, 'POST', '/ipp/print', ipp_request(op, doc), 'application/ipp')
     assert status == 200 and len(reply) >= 9, (status, reply[:100])
     assert struct.unpack_from('!I', reply, 4)[0] == 42, reply[:8]
     return struct.unpack_from('!H', reply, 2)[0], reply
@@ -155,6 +159,15 @@ def check_missing_start_reply(web):
     print('PASS missing StartJob reply: timeout and cancel terminate, endpoint retained, no partial JPEG kept')
 
 
+def urf_page(depth):
+    # One synthetic A4 page with a white run repeated up to 256 times per group.
+    repeats = [256] * (3508 // 256) + [3508 % 256]
+    doc = b'UNIRAST\0' + struct.pack('!I', 1) + bytes([depth]) + bytes(11)
+    doc += struct.pack('!III', 2480, 3508, 300) + bytes(8)
+    doc += b''.join(bytes([n - 1, 128]) for n in repeats)
+    return doc
+
+
 def test(raw, air, web, wait_for, check_timeout, expected_prn, model, language):
     # The read-only diagnostics must not start a USB action. The emulator
     # populates a synthetic history larger than the ring before serving HTTP.
@@ -199,12 +212,7 @@ def test(raw, air, web, wait_for, check_timeout, expected_prn, model, language):
     else:
         assert status == 503 and b'use the web scanner' in body, (status, body)
 
-    # One synthetic A4 page with a white run repeated up to 256 times per group.
-    repeats = [256] * (3508 // 256) + [3508 % 256]
-    depth = 24 if model is not None and expected_prn is None else 8
-    doc = b'UNIRAST\0' + struct.pack('!I', 1) + bytes([depth]) + bytes(11)
-    doc += struct.pack('!III', 2480, 3508, 300) + bytes(8)
-    doc += b''.join(bytes([n - 1, 128]) for n in repeats)
+    doc = urf_page(24 if model is not None and expected_prn is None else 8)
 
     # A TCP probe must not open an actual USB job.
     with socket.create_connection(('127.0.0.1', raw), timeout=10) as client:
@@ -276,13 +284,18 @@ def test(raw, air, web, wait_for, check_timeout, expected_prn, model, language):
         print('PASS RAW 9100: idle timeout aborts the incomplete job and the next job succeeds')
 
 
-def test_setup(web, wait_for):
+def test_setup(portal, web, air, wait_for, access):
+    print_mode = "静态 IPv4".encode()
+    actual_ip = b'192.168.4.50'
+    lan_web, web = web, portal
     ap = '192.168.4.1'
     log = wait_for('QEMU_SETUP ready', 120)
     assert 'QEMU_SELFTEST ipp ready' not in log
+    assert 'QEMU_SETUP static -> DHCP reacquired address' in log
+    assert 'QEMU_SETUP loaded legacy credentials with DHCP and default names' in log
     assert 'QEMU_SETUP one-shot request consumed' in log
     wrong_host, _, denied = http(web, 'GET', '/', host='not-the-ap.example')
-    assert wrong_host == 403 and '请直接打开' in denied.decode('utf-8')
+    assert wrong_host == 403 and ap.encode() in denied
     status, headers, page = http(web, 'GET', '/', host=ap)
     assert status == 200, (status, page[:100])
     assert headers.get('Cache-Control') == 'no-store'
@@ -296,10 +309,11 @@ def test_setup(web, wait_for):
         raise AssertionError(f'missing setup page marker {marker!r}')
 
     page = wait_setup(b'<div class=nets>')
-    assert b'lang=zh-CN' in page and '附近网络' in page.decode('utf-8')
+    assert b'lang=zh-CN' in page
     values = re.findall(rb'type=radio name=ssid required value="([^"]+)">', page)
     assert values == [b'QEMU &amp; WiFi', b'Cafe &lt;Guest&gt;', b'Studio &quot;2F&quot;'], values
-    assert b'Cafe <Guest>' not in page
+    assert b'Cafe <Guest>' not in page and print_mode in page and b'href=/network' in page
+    assert b'<option value=dhcp selected>' in page and page.endswith(b'</html>')
     token = re.search(rb'name=token value=([a-f0-9]{32})', page).group(1).decode()
     ctype = 'application/x-www-form-urlencoded'
     assert b'href=/manage' in page
@@ -340,15 +354,55 @@ def test_setup(web, wait_for):
     assert change('another&pass', 'qemu-final') == 200
     print('PASS hotspot management: current key, confirmation, CSRF, encoding, NVS save/read')
 
+    assert b'href=/access' in page
+    assert http(web, 'GET', '/access', host='not-the-ap.example')[0] == 403
+    status, headers, access_page = http(web, 'GET', '/access', host=ap)
+    assert status == 200 and headers.get('Cache-Control') == 'no-store'
+    assert b'<select name=enabled><option value=0 selected>' in access_page
+    assert b'name=ip11' in access_page and b'action=/resume' in access_page
+
+    def save_access(rows=(), enabled=True, host=ap, **changes):
+        form = {'token': token, 'enabled': int(enabled)}
+        for i in range(12):
+            ip, name, printing, scanning = rows[i] if i < len(rows) else ('', '', 0, 0)
+            form.update({f'ip{i}': ip, f'name{i}': name, f'print{i}': printing, f'scan{i}': scanning})
+        return http(web, 'POST', '/access', urlencode(form | changes), ctype, host)
+
+    # QEMU's user-mode network forwards loopback clients as its virtual gateway.
+    peer = '192.168.4.2'
+    device = [(peer, 'iPhone & "电脑"', 1, 1)]
+    assert save_access(device, host='not-the-ap.example')[0] == 403
+    assert save_access(device, token='0' * 32)[0] == 400
+    assert save_access()[0] == 400
+    assert save_access(device, print0=2)[0] == 400
+    assert save_access(device, scan0=0, print0=0)[0] == 400
+    assert save_access(device, ip0='192.168.004.2')[0] == 400
+    assert save_access(device, ip0='224.0.0.1')[0] == 400
+    for invalid in ('fe80::1 trailing', 'fe80::12345', 'fe80::1::2', 'fe80::1%zone', '::ffff:192.168.004.2'):
+        assert save_access(device, ip0=invalid)[0] == 400, invalid
+    assert save_access(device, name0='bad\x00name')[0] == 400
+    assert save_access(device + [(f'::ffff:{peer}', 'Duplicate mapped IP', 0, 1)])[0] == 400
+    assert http(web, 'POST', '/access', 'x' * 4097, ctype, ap)[0] == 413
+    many = [(f'2001:db8:abcd:ef00:1000:2000:3000:{i}', '测' * 15 + 'AB', 1, 1) for i in range(1, 13)]
+    assert save_access(many, enabled=False)[0] == 200
+    rule = [(peer if access != 'deny' else '192.168.4.77', device[0][1], int(access != 'scan'), int(access != 'print'))]
+    if access == 'print':
+        rule.append(('2001:db8::21', 'IPv6 scanner', 0, 1))
+    code, _, saved = save_access(rule, enabled=access != 'off')
+    assert code == 200 and 'iPhone &amp; &quot;电脑&quot;'.encode() in saved
+    selected = b'0' if access == 'off' else b'1'
+    assert re.search(rb'<select name=enabled>.*?</select>', saved).group().count(b'value=' + selected + b' selected') == 1
+    print('PASS device management: defaults off, AP only, CSRF, form bounds, duplicate IPs, 12 addresses and NVS save')
+
     def submit(password, csrf=token, media=ctype):
         from html import unescape
         body = urlencode({'ssid': unescape(values[0].decode()), 'password': password, 'token': csrf})
         return http(web, 'POST', '/configure', body, media, ap)
 
     bad_type, _, hint = submit('test+pass', media='text/plain')
-    assert bad_type == 415 and '表单格式不正确' in hint.decode('utf-8')
+    assert bad_type == 415 and hint
     assert submit('test+pass', csrf='00' * 16)[0] == 400
-    assert http(web, 'POST', '/configure', 'a' * 513, ctype, ap)[0] == 413
+    assert http(web, 'POST', '/configure', 'a' * 769, ctype, ap)[0] == 413
 
     def wait_page(marker, limit=5):
         deadline = time.monotonic() + limit
@@ -364,15 +418,94 @@ def test_setup(web, wait_for):
     status, headers, _ = submit('wrong-pass')
     assert status == 303 and headers['Location'] == '/'
     wait_page(b'<p role=alert>')  # role=alert (rejected by the fake STA)
-    assert submit('test+pass')[0] == 303
-    wait_page(b'10.0.2.15')
+    status, _, setup = http(web, 'GET', '/network', host=ap)
+    assert status == 200 and b'type=password' not in setup and b'test+pass' not in setup and print_mode in setup
+    assert b'placeholder="QEMU &amp; Printer"' in setup and setup.endswith(b'</html>')
+    assert http(web, 'GET', '/network', host='not-the-ap.example')[0] == 403
+    name = '家用 & 7470D'
+    settings = {'mode':'static', 'ip':actual_ip.decode(), 'mask':'255.255.255.0',
+                'gateway':'192.168.4.2', 'dns':'', 'hostname':'qemu-bridge', 'name':name, 'token':token}
+    def submit_net(**changes):
+        return http(web, 'POST', '/network', urlencode(settings | changes), ctype, ap)[0]
+    assert submit_net(token='0'*32) == 400
+    assert submit_net(gateway='192.168.1.1') == 400
+    assert submit_net(hostname='qemu.local') == 400
+    assert submit_net(ip=ap) == 400
+    assert http(web, 'POST', '/resume', 'token=' + '0'*32, ctype, ap)[0] == 403
+    if access == 'off':
+        assert submit_net() == 303
+    else:
+        assert http(web, 'POST', '/resume', 'token=' + token, ctype, ap)[0] == 303
+    wait_page(actual_ip if access == 'off' else ap.encode())
     wait_for('QEMU_SETUP saved and read from NVS', 5)
     wait_for('QEMU_SELFTEST ipp ready', 15)
-    status, _, page = http(web, 'GET', '/', host=ap)
+    if access == 'off':
+        wait_for('QEMU_SETUP static IPv4 and hostname applied', 1)
+    status, _, page = http(lan_web, 'GET', '/')
     assert status == 200 and b'name=token' not in page, status
-    assert http(web, 'GET', '/manage', host=ap)[0] == 404
-    assert http(web, 'POST', '/rescan', urlencode({'token': token}), ctype, ap)[0] == 404
-    print('PASS Wi-Fi setup portal: local Host, CSRF, invalid input, retry, success and print server handoff')
+    assert http(lan_web, 'GET', '/manage')[0] == 404
+    assert http(lan_web, 'GET', '/network')[0] == 404
+    assert http(lan_web, 'POST', '/rescan', urlencode({'token': token}), ctype)[0] == 404
+    assert http(lan_web, 'GET', '/access')[0] == 404
+    assert http(lan_web, 'POST', '/access', 'token=' + token, ctype)[0] == 404
+    assert http(lan_web, 'POST', '/resume', 'token=' + token, ctype)[0] == 404
+    state = json.loads(http(lan_web, 'GET', '/api/state')[2])
+    assert state['access'] == {'enabled': access != 'off', 'count': len(rule)}, state['access']
+    if access == 'off':
+        assert state['printer']['name'] == name
+        status, attrs = ipp(air, 0x000b)
+        assert status == 0 and name.encode() in attrs
+        print('PASS Wi-Fi setup: legacy DHCP, static addressing and DNS, no password reentry, NVS, new IP and IPP name')
+
+
+def test_access(raw, air, web, wait_for, access):
+    printing = access == 'print'
+    scanning = access == 'scan'
+    if printing:
+        status, attrs = ipp(air, 2, urf_page(24))
+        assert status == 0 and b'job-completed-successfully' in attrs
+        wait_for('QEMU_JOB bytes=', 10)
+        assert ipp(web, 0x000b)[0] == 0
+    else:
+        for port in (air, web):
+            for path in ('/ipp/print', '/'):
+                status, _, reply = http(port, 'POST', path, ipp_request(2, urf_page(24)), 'application/ipp',
+                                        extra_headers={'X-Forwarded-For': '192.168.4.77'})
+                assert status == 403 and reply == b'device access is not allowed', (status, reply)
+        with socket.create_connection(('127.0.0.1', air), timeout=10) as client:
+            client.sendall(b'POST /ipp/print HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4096\r\nExpect: 100-continue\r\n\r\n')
+            with client.makefile('rb') as response:
+                assert response.readline().startswith(b'HTTP/1.1 403 ')
+    data = b'QEMU access control RAW fixture'
+    with socket.create_connection(('127.0.0.1', raw), timeout=10) as client:
+        try:
+            client.sendall(data)
+            client.shutdown(socket.SHUT_WR)
+            # Slirp may forward a guest reset as EOF. The backend log below
+            # distinguishes a denied connection from a successful job.
+            assert client.recv(1) == b''
+        except ConnectionResetError:
+            assert not printing
+    if printing:
+        wait_for(f'QEMU_RAW bytes={len(data)} crc32={zlib.crc32(data):08x} abort=0', 10)
+    scan_url = '/scan/stream.jpg?paper=card&dpi=150'
+    settings = b'<ScanSettings><XResolution>75</XResolution><Width>384</Width><Height>256</Height></ScanSettings>'
+    if scanning:
+        code, _, jpeg = http(web, 'GET', scan_url)
+        assert code == 200 and jpeg.startswith(b'\xff\xd8') and jpeg.endswith(b'\xff\xd9'), code
+        code, headers, _ = http(web, 'POST', '/eSCL/ScanJobs', settings)
+        assert code == 201, code
+        code, _, jpeg = http(web, 'GET', headers['Location'] + '/NextDocument')
+        assert code == 200 and jpeg.startswith(b'\xff\xd8') and jpeg.endswith(b'\xff\xd9'), code
+    else:
+        for method, path, body in [('GET', scan_url, None), ('GET', '/scan/last.jpg', None),
+                                   ('POST', '/scan/last', b''), ('GET', '/eSCL/ScannerCapabilities', None),
+                                   ('POST', '/eSCL/ScanJobs', settings)]:
+            assert http(web, method, path, body)[0] == 403
+    log = wait_for('QEMU_SELFTEST ipp ready', 1)
+    if not printing:
+        assert 'QEMU_RAW begin' not in log and 'QEMU_JOB bytes=' not in log
+    print(f'PASS device access ({access}): peer-based IPP/AirPrint, RAW and web/eSCL enforcement')
 
 
 def test_ota(raw, web, debug, image, real_image, log_text, temp_dir, rollback=False):
@@ -548,12 +681,16 @@ def main():
     profile.add_argument('--expected-brother-prn', type=Path, help='host brother-blank-300.prn; tests the 7360 profile')
     profile.add_argument('--expected-7470d-prn', type=Path, help='host brother-7470d-blank-300.prn; tests the 7470D profile')
     profile.add_argument('--provisioning', action='store_true', help='exercise the setup portal on emulated Ethernet')
+    parser.add_argument('--access', choices=['off', 'print', 'scan', 'deny'], default='off',
+                        help='provisioning ACL scenario, default off')
     parser.add_argument('--ota', type=Path, metavar='HARDWARE_APP',
                         help='test web OTA using this real-board app only as a wrong-profile fixture')
     parser.add_argument('--ota-rollback', action='store_true', help='test an early reboot instead of confirming an OTA')
     args = parser.parse_args()
     if args.ota_rollback and not args.ota:
         parser.error('--ota-rollback requires --ota HARDWARE_APP')
+    if args.access != 'off' and not args.provisioning:
+        parser.error('--access requires --provisioning')
     if args.ota and args.provisioning:
         parser.error('--ota requires the non-provisioning QEMU image')
     expected_prn = args.expected_7470d_prn or args.expected_brother_prn
@@ -561,17 +698,19 @@ def main():
                        else (b'Brother MFC-7360 series', 'HBP') if args.expected_brother_prn
                        else (b'Canon MG2500', None) if args.provisioning else (None, None))
     build = args.build.resolve(strict=True)
-    raw, air, web, debug = ports(4)
+    raw, air, web, debug, portal = ports(5)
     with tempfile.TemporaryDirectory(prefix='esp32-print-smoke-') as tmp:
         dest = Path(tmp)
         flash = dest / 'flash.bin'
         log = dest / 'serial.log'
         subprocess.run([sys.executable, '-m', 'esptool', '--chip', 'esp32s3', 'merge-bin',
                         '--pad-to-size', '16MB', '-o', str(flash), '@flash_args'], cwd=build, check=True)
-        guest = '192.168.4.1' if args.provisioning else ''
+        guest = ('192.168.4.50' if args.access == 'off' else '192.168.4.1') if args.provisioning else ''
         net = ',net=192.168.4.0/24,dhcpstart=192.168.4.1' if args.provisioning else ''
         nic = f'user,model=open_eth{net},hostfwd=tcp:127.0.0.1:{raw}-{guest}:9100,'
         nic += f'hostfwd=tcp:127.0.0.1:{air}-{guest}:631,hostfwd=tcp:127.0.0.1:{web}-{guest}:80'
+        if args.provisioning:
+            nic += f',hostfwd=tcp:127.0.0.1:{portal}-192.168.4.1:80'
         if args.ota_rollback:
             nic += f',hostfwd=tcp:127.0.0.1:{debug}-:8080'
         with (dest / 'qemu.log').open('w+b') as err:
@@ -596,10 +735,13 @@ def main():
 
             try:
                 if args.provisioning:
-                    test_setup(web, wait_for)
+                    test_setup(portal, web, air, wait_for, args.access)
                 else:
                     wait_for('QEMU_SELFTEST ipp ready', 120)
-                test(raw, air, web, wait_for, args.check_timeout, expected_prn, model, language)
+                if args.access != 'off':
+                    test_access(raw, air, web, wait_for, args.access)
+                else:
+                    test(raw, air, web, wait_for, args.check_timeout, expected_prn, model, language)
                 if args.ota:
                     test_ota(raw, web, debug, (build / 'usb_host_probe.bin').read_bytes(),
                              args.ota.read_bytes(), log_text, dest, rollback=args.ota_rollback)

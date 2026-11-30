@@ -1,4 +1,5 @@
 #include "wifi.h"
+#include "access_control.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -15,6 +16,7 @@
 #include "freertos/task.h"
 #include "local_config.h"
 #include "nvs_flash.h"
+#include "wifi_ipv4.h"
 #include "wifi_portal.h"
 #include "wifi_setup_store.h"
 
@@ -26,6 +28,7 @@ static const char *TAG = "wifi_sta";
 static atomic_bool s_link, s_retry, s_ready, s_configured, s_setup_active;
 static int s_retries;  // event loop only
 static esp_netif_t *s_netif;
+static wifi_setup_network_t s_network; // immutable once s_ready is published
 
 static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
@@ -57,16 +60,17 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     }
 }
 
-static bool load_config(wifi_setup_credentials_t *out)
+static bool load_config(wifi_setup_config_t *out)
 {
     if (wifi_setup_load(out))
         return true;
     // Legacy firmware with compile-time Wi-Fi can migrate without a visit to setup.
-    if (sizeof(WIFI_SSID) > sizeof(out->ssid) || sizeof(WIFI_PASSWORD) > sizeof(out->password))
+    wifi_setup_credentials_t *creds = &out->credentials;
+    if (sizeof(WIFI_SSID) > sizeof(creds->ssid) || sizeof(WIFI_PASSWORD) > sizeof(creds->password))
         return false;
-    snprintf(out->ssid, sizeof(out->ssid), "%s", WIFI_SSID);
-    snprintf(out->password, sizeof(out->password), "%s", WIFI_PASSWORD);
-    return wifi_setup_valid(out);
+    snprintf(creds->ssid, sizeof(creds->ssid), "%s", WIFI_SSID);
+    snprintf(creds->password, sizeof(creds->password), "%s", WIFI_PASSWORD);
+    return wifi_setup_valid(creds);
 }
 
 esp_err_t wifi_request_setup(void)
@@ -74,8 +78,10 @@ esp_err_t wifi_request_setup(void)
     return atomic_load(&s_ready) ? wifi_setup_request_next_boot() : ESP_ERR_INVALID_STATE;
 }
 
-static esp_err_t station_config(const wifi_setup_credentials_t *cfg)
+static esp_err_t station_config(const wifi_setup_config_t *config)
 {
+    ESP_RETURN_ON_ERROR(wifi_ipv4_apply(s_netif, &config->network, HOSTNAME), TAG, "station IPv4");
+    const wifi_setup_credentials_t *cfg = &config->credentials;
     wifi_config_t sta = {0};
     memcpy(sta.sta.ssid, cfg->ssid, strlen(cfg->ssid));
     memcpy(sta.sta.password, cfg->password, strlen(cfg->password));
@@ -98,13 +104,15 @@ static bool station_ip(char *buf, size_t n)
     return false;
 }
 
-static bool wait_for_station(const char *ssid, int timeout_ms, char *ip, size_t n)
+static bool wait_for_station(const wifi_setup_config_t *cfg, int timeout_ms, char *ip, size_t n)
 {
+    const char *ssid = cfg->credentials.ssid;
     TickType_t start = xTaskGetTickCount();
     do {
         wifi_ap_record_t ap;
         if (atomic_load(&s_link) && esp_wifi_sta_get_ap_info(&ap) == ESP_OK &&
-            memcmp(ap.ssid, ssid, strlen(ssid) + 1) == 0 && station_ip(ip, n))
+            memcmp(ap.ssid, ssid, strlen(ssid) + 1) == 0 && station_ip(ip, n) &&
+            (!cfg->network.static_ip || !strcmp(ip, cfg->network.ip)))
             return true;
         vTaskDelay(pdMS_TO_TICKS(100));
     } while (xTaskGetTickCount() - start < pdMS_TO_TICKS(timeout_ms));
@@ -136,7 +144,7 @@ static esp_err_t setup_ap(void)
     return err;
 }
 
-static bool wait_for_ap_state(esp_netif_t *ap, bool up)
+static bool wait_for_netif_state(esp_netif_t *ap, bool up)
 {
     TickType_t start = xTaskGetTickCount();
     do {
@@ -170,14 +178,15 @@ static esp_err_t nearby_networks(setup_networks_t *list)
     return err;
 }
 
-static esp_err_t provision(void)
+static esp_err_t provision(const wifi_setup_config_t *saved, bool configured)
 {
     esp_netif_t *ap = esp_netif_create_default_wifi_ap();
     if (!ap)
         return ESP_ERR_NO_MEM;
     esp_err_t err = setup_ap();
     if (err == ESP_OK)
-        err = wait_for_ap_state(ap, true) ? wifi_portal_start(ap, s_netif) : ESP_ERR_TIMEOUT;
+        err = wait_for_netif_state(ap, true) ? wifi_portal_start(ap, s_netif, &saved->network, configured,
+                                                            HOSTNAME, PRINTER_NAME) : ESP_ERR_TIMEOUT;
     if (err != ESP_OK) {
         esp_wifi_stop();
         esp_netif_destroy_default_wifi(ap);
@@ -185,8 +194,9 @@ static esp_err_t provision(void)
     }
     atomic_store(&s_setup_active, true);
     while (true) {
-        wifi_setup_credentials_t cfg;
-        if (!wifi_portal_take(&cfg)) {
+        wifi_setup_config_t cfg;
+        bool reuse_wifi;
+        if (!wifi_portal_take(&cfg, &reuse_wifi)) {
             wifi_portal_poll_scan(nearby_networks);
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
@@ -194,14 +204,18 @@ static esp_err_t provision(void)
         // Let the browser receive the pending page before APSTA changes channel.
         vTaskDelay(pdMS_TO_TICKS(500));
         atomic_store(&s_link, false);
-        err = esp_wifi_set_mode(WIFI_MODE_APSTA);
-        if (err == ESP_OK) err = station_config(&cfg);
+        if (reuse_wifi) cfg.credentials = saved->credentials;
+        // A failed trial may still be delivering its disconnect event. Apply
+        // the next mode only once STA is down, never to the provisioning AP.
+        err = wait_for_netif_state(s_netif, false) ? station_config(&cfg) : ESP_ERR_TIMEOUT;
         if (err == ESP_OK) err = esp_wifi_connect();
         char ip[16];
-        if (err == ESP_OK && !wait_for_station(cfg.ssid, TRIAL_TIMEOUT_MS, ip, sizeof(ip)))
+        if (err == ESP_OK && !wait_for_station(&cfg, TRIAL_TIMEOUT_MS, ip, sizeof(ip)))
             err = ESP_ERR_TIMEOUT;
-        if (err == ESP_OK)
+        if (err == ESP_OK) {
             err = wifi_setup_save(&cfg);
+            if (err == ESP_OK) s_network = cfg.network;
+        }
         wifi_setup_clear(&cfg, sizeof(cfg));
         if (err == ESP_OK) {
             atomic_store(&s_configured, true);
@@ -221,7 +235,7 @@ static esp_err_t provision(void)
         err = esp_wifi_set_mode(WIFI_MODE_STA);
     if (err != ESP_OK)
         esp_wifi_stop();
-    if (wait_for_ap_state(ap, false))
+    if (wait_for_netif_state(ap, false))
         esp_netif_destroy_default_wifi(ap);
     if (err != ESP_OK)
         return err;
@@ -231,7 +245,7 @@ static esp_err_t provision(void)
     return ESP_OK;
 }
 
-esp_err_t wifi_start(const char *hostname)
+esp_err_t wifi_start(void)
 {
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -239,12 +253,13 @@ esp_err_t wifi_start(const char *hostname)
         err = nvs_flash_init();
     }
     ESP_RETURN_ON_ERROR(err, TAG, "nvs");
+    err = access_control_init();
+    if (err != ESP_OK) ESP_LOGW(TAG, "access list invalid; jobs blocked until repaired in setup: %s", esp_err_to_name(err));
     ESP_RETURN_ON_ERROR(esp_netif_init(), TAG, "netif");
     ESP_RETURN_ON_ERROR(esp_event_loop_create_default(), TAG, "event loop");
     s_netif = esp_netif_create_default_wifi_sta();
     if (!s_netif)
         return ESP_ERR_NO_MEM;
-    ESP_RETURN_ON_ERROR(esp_netif_set_hostname(s_netif, hostname), TAG, "hostname");
 
     esp_log_level_set("wifi", ESP_LOG_WARN);
     esp_log_level_set("wifi_init", ESP_LOG_WARN);
@@ -262,9 +277,9 @@ esp_err_t wifi_start(const char *hostname)
     // A sleeping station answers mDNS and IPP slowly.
     ESP_RETURN_ON_ERROR(esp_wifi_set_ps(WIFI_PS_NONE), TAG, "power save");
 
-    wifi_setup_credentials_t cfg = {0};
+    wifi_setup_config_t cfg = {0};
     bool online = false;
-    bool requested;
+    bool requested = false;
     err = wifi_setup_take_request(&requested);
     if (err != ESP_OK)
         ESP_LOGW(TAG, "cannot consume setup flag: %s", esp_err_to_name(err));
@@ -275,11 +290,14 @@ esp_err_t wifi_start(const char *hostname)
         err = station_config(&cfg);
         if (err == ESP_OK) err = esp_wifi_connect();
         char ip[16];
-        online = err == ESP_OK && wait_for_station(cfg.ssid, STORED_TIMEOUT_MS, ip, sizeof(ip));
+        online = err == ESP_OK && wait_for_station(&cfg, STORED_TIMEOUT_MS, ip, sizeof(ip));
     }
+    if (online)
+        s_network = cfg.network;
+    else
+        err = provision(&cfg, configured);
     wifi_setup_clear(&cfg, sizeof(cfg));
-    if (!online)
-        ESP_RETURN_ON_ERROR(provision(), TAG, "Wi-Fi setup");
+    ESP_RETURN_ON_ERROR(err, TAG, "Wi-Fi setup");
     while (!atomic_load(&s_link))
         vTaskDelay(pdMS_TO_TICKS(100));
     atomic_store(&s_ready, true);
@@ -287,6 +305,21 @@ esp_err_t wifi_start(const char *hostname)
     esp_sntp_config_t sntp = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
     esp_netif_sntp_init(&sntp);
     return ESP_OK;
+}
+
+const char *wifi_hostname(void)
+{
+    return atomic_load(&s_ready) && *s_network.hostname ? s_network.hostname : HOSTNAME;
+}
+
+const char *wifi_discovery_name(void)
+{
+    return atomic_load(&s_ready) && *s_network.name ? s_network.name : PRINTER_NAME;
+}
+
+bool wifi_uses_static_ip(void)
+{
+    return atomic_load(&s_ready) && s_network.static_ip;
 }
 
 bool wifi_configured(void)

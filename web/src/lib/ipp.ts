@@ -161,6 +161,7 @@ async function call(body: Uint8Array): Promise<IppResponse> {
     headers: { 'Content-Type': 'application/ipp' },
     body: body as BodyInit,
   });
+  if (r.status === 403) throw new Error('当前设备未获打印权限，请检查设备访问控制。');
   if (!r.ok) throw new Error(`请求失败（HTTP ${r.status}）`);
   return decodeResponse(await r.arrayBuffer());
 }

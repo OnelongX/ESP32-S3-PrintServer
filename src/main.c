@@ -334,11 +334,11 @@ void main_unused(void)
 static void network_task(void *arg)
 {
     bool debug = (bool)(intptr_t)arg;
-    if (wifi_start(HOSTNAME) == ESP_OK) {
+    if (wifi_start() == ESP_OK) {
         bool raw_ok = strcmp(MODE, "dev") == 0 || strcmp(RAW9100, "1") != 0 || raw9100_start(NULL) == ESP_OK;
         if (!raw_ok)
             ESP_LOGE(TAG, "RAW 9100 failed to start");
-        bool web_ok = airprint_esp_start(HOSTNAME, on_airprint_job) == ESP_OK;
+        bool web_ok = airprint_esp_start(wifi_hostname(), wifi_discovery_name(), on_airprint_job) == ESP_OK;
         if (!web_ok)
             ESP_LOGE(TAG, "AirPrint failed to start");
         s_services_up = raw_ok && web_ok;

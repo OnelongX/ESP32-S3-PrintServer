@@ -11,6 +11,12 @@ User-facing setup is in README.md. This file is the technical record: how the fi
 - **Optimisations must not change output.** Pure speed changes must keep the reference CRCs below unchanged.
 - **Don't edit a script while it runs.** bash reads scripts as it goes; an edit during `qemu_selftest.sh` broke a run with a syntax error.
 
+## 0.3.27 mixed IP/MAC access control
+
+- The whitelist is disabled by default. Mixed IPv4, IPv6 and unicast MAC rules share the 12 slots, with OR matching per requested permission. The `acl_v1` blob keeps its existing layout and IP types; a new MAC family uses six bytes and zero padding. Older firmware cannot interpret a MAC rule and fails closed if MACs were saved. The setup hotspot can restore the list.
+- Resolve MACs only from the actual socket peer/local address and the exact on-link neighbor on a unique matching interface, on the lwIP core. Do not use a routed next hop or a default gateway as client identity. No cache miss grants access; an independent IP rule can still match. Keep MAC visibility in the settings API, not in status events or logs. This is an optional LAN filter, not administrator authentication.
+- `tools/qemu_bridge_smoke.py --provisioning --mac-acl` tests real IPv4 ARP on OpenEth, mixed rules saved and reloaded, and enforcement over IPP, RAW and scan. The same QEMU profile tests IPv6 cache hits across two peer addresses and rejection of wrong zones, routers and incomplete entries with synthetic neighbors. This is not physical AirPrint or Wi-Fi acceptance.
+
 ## 0.3.20 workbench fixes
 
 - Physical MFC-7360 bridge: a single signed LAN OTA from `0.3.19-zh-ui` (`ota_0`) returned HTTP 202. `0.3.20-workbench` booted in `ota_1` and reached `valid`. The served HTML and JavaScript match the local build; USB printer and scanner are present and idle. No physical print or scan was requested.

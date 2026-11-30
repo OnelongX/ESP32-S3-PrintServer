@@ -12,11 +12,13 @@
 #define ACCESS_FORM_MAX 4096
 #define ACCESS_NAME_MAX 47
 #define ACCESS_ADDRESS_SIZE 46
+#define ACCESS_MAC_FAMILY 48
+#define ACCESS_MAC_SIZE 6
 #define ACCESS_PRINT 1
 #define ACCESS_SCAN 2
 
 typedef struct {
-    uint8_t family; // 4 or 6, independent of socket API constants
+    uint8_t family; // 4, 6 or ACCESS_MAC_FAMILY; persisted byte, not a socket constant
     uint8_t bytes[16];
 } access_address_t;
 
@@ -31,13 +33,17 @@ typedef struct {
     access_device_t devices[ACCESS_MAX_DEVICES];
 } access_config_t;
 
-// Init before starting the portal or any job listeners. Mutations are only
-// made by the setup portal, before LAN services start.
+// Init before starting the portal or any job listeners. Saving a live ACL
+// publishes the complete snapshot only after the persistent write succeeds.
 esp_err_t access_control_init(void);
-const access_config_t *access_control_get(void);
+void access_control_get(access_config_t *out);
 esp_err_t access_control_save(const access_config_t *cfg);
-bool access_control_allows(const struct sockaddr_storage *peer, uint8_t permission);
+bool access_control_allows(const struct sockaddr_storage *peer, const struct sockaddr_storage *local,
+                           uint8_t permission);
+bool access_peer_mac(const struct sockaddr_storage *peer, const struct sockaddr_storage *local,
+                     access_address_t *out);
 bool access_control_parse(const char *body, size_t len, const char *token, access_config_t *out);
+// IP literals only, including for management Host validation.
 bool access_address_parse(const char *text, access_address_t *out);
 bool access_address_text(const access_address_t *address, char out[ACCESS_ADDRESS_SIZE]);
 bool access_control_http(void *ctx, airprint_http_t *h, const char *method, const char *path, bool ipp);

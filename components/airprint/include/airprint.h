@@ -35,6 +35,8 @@ typedef struct {
     int nsupplies;
 } airprint_status_t;
 
+typedef struct airprint_queue airprint_queue_t;
+
 typedef struct {
     const char *name;           // printer-name, e.g. "Canon MG2500 (ESP32)"
     const char *make_model;     // "Canon MG2500 series"
@@ -64,7 +66,16 @@ typedef struct {
     // Optional per-request gate. Runs before accepting the body. ipp marks a POST dispatched to IPP.
     bool (*authorize)(void *ctx, airprint_http_t *h, const char *method, const char *path, bool ipp);
     void *ctx;
+    // Optional explicit workbench destinations (not advertised via DNS-SD).
+    bool (*get_queue)(void *ctx, uint32_t id, airprint_queue_t *out);
+    // For explicit destinations: claim the exact backend or fail, never fall back.
+    int (*queue_open)(void *ctx, uint32_t id, const struct printer_driver *driver);
 } airprint_config_t;
+
+struct airprint_queue {
+    airprint_config_t cfg;
+    char name[64], uuid[40], device_id[128];
+};
 
 // Starts the listener thread. The config must stay valid.
 int airprint_start(const airprint_config_t *cfg);
@@ -85,6 +96,8 @@ bool airprint_web_listening(void);
 bool airprint_ipp_listening(void);
 // Returns the connected socket peer, not an HTTP header.
 bool airprint_http_peer_sockaddr(airprint_http_t *h, struct sockaddr_storage *out);
+// Destination address of the accepted socket (not the Host header).
+bool airprint_http_local_sockaddr(airprint_http_t *h, struct sockaddr_storage *out);
 // The request's Host header ("" if none), e.g. "canon-mg2500.local:80".
 const char *airprint_http_host(airprint_http_t *h);
 // The request's If-None-Match header ("" if none).

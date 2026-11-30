@@ -28,6 +28,7 @@
 #include "airprint_esp.h"
 #include "debug.h"
 #include "local_config.h"
+#include "management.h"
 #include "oled.h"
 #include "print_job.h"
 #include "printer_fw_store.h"
@@ -331,10 +332,36 @@ void main_unused(void)
     (void)device_busy;
 }
 #else
+static bool settings_enter_restart(void)
+{
+    if (s_confirming || web_ota_busy() || jobs_active() || !device_maintenance_begin()) return false;
+    if (jobs_active()) {
+        device_maintenance_end();
+        return false;
+    }
+    return true;
+}
+
+static void settings_restart(void)
+{
+    vTaskDelay(pdMS_TO_TICKS(1100)); // Let the browser receive the accepted response.
+    esp_restart();
+}
+
+static const management_hooks_t s_settings_hooks = {
+    .default_hostname = HOSTNAME,
+    .read_network = wifi_get_network_config,
+    .save_network = wifi_update_network_config,
+    .enter_restart = settings_enter_restart,
+    .leave_restart = device_maintenance_end,
+    .restart = settings_restart,
+};
+
 static void network_task(void *arg)
 {
     bool debug = (bool)(intptr_t)arg;
     if (wifi_start() == ESP_OK) {
+        management_init(&s_settings_hooks);
         bool raw_ok = strcmp(MODE, "dev") == 0 || strcmp(RAW9100, "1") != 0 || raw9100_start(NULL) == ESP_OK;
         if (!raw_ok)
             ESP_LOGE(TAG, "RAW 9100 failed to start");

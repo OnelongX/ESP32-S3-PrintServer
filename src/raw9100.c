@@ -107,7 +107,10 @@ static void listener(void *arg)
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
-        if (!access_control_allows(&peer, ACCESS_PRINT)) {
+        struct sockaddr_storage local;
+        socklen_t local_len = sizeof(local);
+        bool has_local = getsockname(fd, (struct sockaddr *)&local, &local_len) == 0;
+        if (!access_control_allows(&peer, has_local ? &local : NULL, ACCESS_PRINT)) {
             const struct linger reset = {.l_onoff = 1, .l_linger = 0};
             setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset));
             close(fd);

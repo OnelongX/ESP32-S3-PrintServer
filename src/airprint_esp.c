@@ -24,9 +24,11 @@
 #include "freertos/task.h"
 #include "local_config.h"
 #include "mdns.h"
+#include "management.h"
 #include "print_job.h"
 #include "printer_fw_store.h"
 #include "printer_driver.h"
+#include "printer_queues.h"
 #include "printer_target.h"
 #include "printer_target_store.h"
 #include "scan_service.h"
@@ -86,6 +88,8 @@ static void add_reason(airprint_status_t *st, const char *reason)
         st->reasons[st->nreasons++] = reason;
 }
 
+static void usb_status(void *ctx, airprint_status_t *st);
+
 static void get_status(void *ctx, airprint_status_t *st)
 {
     if (printer_target_is_net()) {
@@ -94,8 +98,14 @@ static void get_status(void *ctx, airprint_status_t *st)
         st->busy = net_printer_job_active() && !s_job_running;
         return;
     }
+    usb_status(ctx, st);
+    if (print_job_usb_driver() != s_cfg.driver) st->connected = false;
+}
+
+static void usb_status(void *ctx, airprint_status_t *st)
+{
     const printer_driver_t *drv = print_job_usb_driver();
-    st->connected = drv && drv == s_cfg.driver;
+    st->connected = drv != NULL;
     if (!st->connected)
         return;
     if (usb_scanner_needs_reconnect()) {
@@ -130,6 +140,8 @@ static void get_status(void *ctx, airprint_status_t *st)
 // ---------------------------------------------------------------------------
 // job hooks
 
+static int usb_job_open(const printer_driver_t *expected);
+
 static int job_open(void *ctx)
 {
     if (printer_target_is_net()) {
@@ -146,13 +158,19 @@ static int job_open(void *ctx)
         s_job_running = true;
         return 0;
     }
+    return usb_job_open(s_cfg.driver);
+}
+
+static int usb_job_open(const printer_driver_t *expected)
+{
+    if (management_restarting() || web_ota_busy()) return -1;
     esp_err_t err = usb_printer_job_begin();
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "printer not available: %s", esp_err_to_name(err));
         return -1;
     }
     const printer_driver_t *drv = print_job_usb_driver();
-    if (!drv || drv != s_cfg.driver) {
+    if (!drv || drv != expected) {
         usb_printer_job_end(false);
         return -1;
     }
@@ -220,6 +238,29 @@ static void job_state(void *ctx, bool printing)
         s_on_job_state(printing);
 }
 
+static int queue_open(void *ctx, uint32_t id, const printer_driver_t *driver)
+{
+    return id == PRINTER_QUEUE_USB ? usb_job_open(driver) : printer_queues_open(id, driver);
+}
+
+static bool queue_get(void *ctx, uint32_t id, airprint_queue_t *out)
+{
+    if (!printer_queues_get(id, out)) return false;
+    out->cfg.port = s_cfg.port;
+    out->cfg.web_port = s_cfg.web_port;
+    out->cfg.queue_open = queue_open;
+    out->cfg.job_state = job_state;
+    if (id == PRINTER_QUEUE_USB) {
+        out->cfg.get_status = usb_status;
+        out->cfg.job_write = job_write;
+        out->cfg.job_sync = job_sync;
+        out->cfg.job_read = job_read;
+        out->cfg.job_close = job_close;
+        out->cfg.job_cancel = job_cancel;
+    }
+    return true;
+}
+
 static void identify(void *ctx)
 {
     ESP_LOGI(TAG, "Identify-Printer");
@@ -244,7 +285,7 @@ static void dev_get_status(void *ctx, airprint_status_t *st)
 
 static int dev_job_open(void *ctx)
 {
-    if (s_job_running || s_dev_scanning)
+    if (management_restarting() || s_job_running || s_dev_scanning)
         return -1;
     s_cap = sbuf_acquire(SBUF_PRINT, &s_cap_size);     // NULL: CRC only
     s_cap_len = 0;
@@ -317,7 +358,7 @@ static bool web_http(airprint_http_t *h, const char *method, const char *path)
                               "Unauthorized", 12);
         return true;
     }
-    return printer_target_http(h, method, path) || scan_target_http(h, method, path) ||
+    return management_http(h, method, path) || printer_target_http(h, method, path) || scan_target_http(h, method, path) ||
            printer_fw_http(h, method, path) || usb_diag_http(h, method, path) ||
            web_ota_http(h, method, path) || scan_service_http(h, method, path) ||
            events_http(h, method, path) || webui_http(h, method, path);
@@ -343,7 +384,7 @@ static bool dev_scan_available(void *ctx)
 
 static int dev_scan_open(void *ctx)
 {
-    if (s_job_running)
+    if (management_restarting() || s_job_running)
         return -1;
     s_dev_scanning = true;
     return 0;
@@ -382,7 +423,7 @@ static void scan_usb_diag(unsigned *ep, bool *reconnect)
 static int scan_open(void *ctx)
 {
     if (scan_target_is_net()) {
-        if (web_ota_busy() || !net_scan_configured())
+        if (management_restarting() || web_ota_busy() || !net_scan_configured())
             return -1;
         atomic_store(&s_scan_is_net, true);
         return 0;
@@ -727,6 +768,7 @@ esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_j
         .allow_loopback = false,
     };
     printer_target_init(&tcfg, &thooks);
+    if (strcmp(MODE, "dev") != 0) printer_queues_init(s_uuid, print_job_usb_driver, target_authorize, false);
 
     scan_target_config_t stcfg;
     scan_target_store_load(&stcfg);
@@ -756,6 +798,8 @@ esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_j
         .job_close = job_close,
         .job_cancel = job_cancel,
         .job_state = job_state,
+        .get_queue = queue_get,
+        .queue_open = queue_open,
         .identify = identify,
         .authorize = access_control_http,
     };

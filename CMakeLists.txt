@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16.0)
 # explicit version: ESP-IDF otherwise runs `git describe`, which fails in a
 # repository without commits
-set(PROJECT_VER "0.3.24-device-access")
+set(PROJECT_VER "0.3.27-mac-access")
 list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/src")
 list(REMOVE_DUPLICATES EXTRA_COMPONENT_DIRS)
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)

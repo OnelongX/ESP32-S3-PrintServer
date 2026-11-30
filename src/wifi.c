@@ -322,6 +322,27 @@ bool wifi_uses_static_ip(void)
     return atomic_load(&s_ready) && s_network.static_ip;
 }
 
+bool wifi_get_network_config(wifi_setup_network_t *out)
+{
+    if (!out || !atomic_load(&s_ready)) return false;
+    *out = s_network;
+    return true;
+}
+
+esp_err_t wifi_update_network_config(const wifi_setup_network_t *network)
+{
+    if (!network || !wifi_setup_network_valid(network)) return ESP_ERR_INVALID_ARG;
+    if (!atomic_load(&s_ready)) return ESP_ERR_INVALID_STATE;
+    wifi_setup_config_t cfg = {0};
+    esp_err_t err = ESP_ERR_INVALID_STATE;
+    if (load_config(&cfg)) {
+        cfg.network = *network;
+        err = wifi_setup_save(&cfg);
+    }
+    wifi_setup_clear(&cfg, sizeof(cfg));
+    return err;
+}
+
 bool wifi_configured(void)
 {
     return atomic_load(&s_configured);

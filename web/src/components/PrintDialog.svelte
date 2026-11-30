@@ -1,6 +1,7 @@
 <script lang="ts">
   import { displayError } from '../lib/zh';
-  import { onDestroy } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
+  import { fetchPrintQueues, type PrintQueues } from '../lib/target';
   import Printer from '@lucide/svelte/icons/printer';
   import ChevronLeft from '@lucide/svelte/icons/chevron-left';
   import ChevronRight from '@lucide/svelte/icons/chevron-right';
@@ -54,6 +55,29 @@
   let detail = $state('');
   let abort: AbortController | null = null;
   let closed = false;
+  let queues = $state<PrintQueues | null>(null);
+  let queueId = $state(0);
+  let loadingQueues = $state(true);
+  let queueError = $state('');
+  const queue = $derived(queues?.queues.find((q) => q.id === queueId));
+  onMount(() => {
+    const request = new AbortController();
+    fetchPrintQueues(request.signal).then((value) => {
+      if (!closed) queues = value;
+    }).catch((e) => {
+      if (!closed) queueError = displayError(e, '无法读取打印机列表');
+    }).finally(() => {
+      if (!closed) loadingQueues = false;
+    });
+    return () => request.abort();
+  });
+
+  $effect(() => {
+    if (!queue) return;
+    if (!queue.color) gray = true;
+    if (!(queue.papers & (paper === 'a4' ? 1 : 2))) paper = queue.papers & 1 ? 'a4' : 'letter';
+    if (!(dpi === 300 ? queue.dpi300 : queue.dpi600)) dpi = queue.dpi600 ? 600 : 300;
+  });
 
   // svelte-ignore state_referenced_locally
   fileSource(file).then(
@@ -72,10 +96,19 @@
   const p = $derived(device.printer);
   const blocker = $derived.by(() => {
     if (!device.online) return '无法连接打印桥。';
-    if (!p?.connected) return '打印桥未连接打印机。';
+    if (loadingQueues) return '正在读取打印机列表…';
+    if (queueError) return queueError;
+    if (p?.active) return '打印桥正在处理其他打印作业。';
+    if (queueId) {
+      if (!queue) return '所选打印机不再可用。';
+      if (queue.mode === 'usb' && device.scan?.state === 'scanning' && device.scan_target?.mode !== 'net') return 'USB 打印机正在扫描。';
+      if (queue.mode === 'usb' && device.scan?.reconnect_usb) return '请拔插打印机的 USB 线后重试。';
+      return '';
+    }
+    if (!p?.connected) return queues?.queues.length ? '默认打印机不可用，请选择其他目标。' : '打印桥未连接打印机。';
     if (device.target?.mode !== 'net' && device.scan?.reconnect_usb) return '请拔插打印机的 USB 线后重试。';
-    if (device.scan?.state === 'scanning') return '打印机正在扫描。';
-    if (p.state === 'processing') return '打印机正在处理其他作业。';
+    if (device.target?.mode !== 'net' && device.scan?.state === 'scanning' && device.scan_target?.mode !== 'net') return 'USB 打印机正在扫描。';
+    if (p.state === 'processing') return '默认打印机正在处理其他作业。';
     return '';
   });
 
@@ -125,7 +158,9 @@
   });
 
   async function print() {
-    if (!src || !selected?.length) return;
+    if (!src || !selected?.length || blocker) return;
+    const destination = queueId;
+    const selectedQueue = queue;
     const o: PrintOptions = { paper, fit, orientation, pages: selected, copies, gray, dpi };
     abort = new AbortController();
     const signal = abort.signal;
@@ -144,7 +179,7 @@
       );
       phase = 'send';
       frac = 0;
-      detail = '正在发送给打印机';
+      detail = selectedQueue ? `正在发送给「${selectedQueue.name}」` : '正在发送给打印机';
       const outcome = await sendJob(
         doc,
         name,
@@ -156,8 +191,12 @@
           }
         },
         signal,
+        destination,
       );
-      if (outcome === 'completed') toast(`「${name}」已打印 ${sheets} 页`, 'ok');
+      if (outcome === 'completed') {
+        const network = selectedQueue?.mode === 'net' || (!destination && device.target?.mode === 'net');
+        toast(network ? `「${name}」已发送 ${sheets} 页，请在打印机上确认出纸。` : `「${name}」已打印 ${sheets} 页`, 'ok');
+      }
       else if (outcome === 'canceled') toast('打印已取消；已出纸的页面不会撤回。');
       else toast('已发送作业，未确认是否完成。请查看「最近的打印作业」，不要重复提交。');
       if (!closed) onclose();
@@ -225,6 +264,17 @@
         </div>
       {/if}
       <fieldset disabled={phase !== 'setup'}>
+        {#if queues?.queues.length}
+          <label class="field">
+            <span class="label">目标打印机</span>
+            <select class="input" bind:value={queueId}>
+              <option value={0}>默认打印机{p?.name ? ` · ${p.name}` : ''}</option>
+              {#each queues.queues as q (q.id)}
+                <option value={q.id}>{q.name} ? {q.mode === 'usb' ? 'USB' : `${q.host}:${q.port}`}</option>
+              {/each}
+            </select>
+          </label>
+        {/if}
         <div class="field">
           <span class="label">份数</span>
           <div class="stepper">
@@ -243,8 +293,8 @@
         <div class="field">
           <span class="label">纸张</span>
           <div class="seg">
-            <button class:on={paper === 'a4'} onclick={() => (paper = 'a4')}>A4</button>
-            <button class:on={paper === 'letter'} onclick={() => (paper = 'letter')}>美式信纸</button>
+            <button class:on={paper === 'a4'} disabled={!!queue && !(queue.papers & 1)} onclick={() => (paper = 'a4')}>A4</button>
+            <button class:on={paper === 'letter'} disabled={!!queue && !(queue.papers & 2)} onclick={() => (paper = 'letter')}>美式信纸</button>
           </div>
         </div>
         <div class="field">
@@ -266,15 +316,15 @@
         <div class="field">
           <span class="label">色彩</span>
           <div class="seg">
-            <button class:on={!gray} onclick={() => (gray = false)}>彩色</button>
+            <button class:on={!gray} disabled={!!queue && !queue.color} onclick={() => (gray = false)}>彩色</button>
             <button class:on={gray} onclick={() => (gray = true)}>黑白</button>
           </div>
         </div>
         <div class="field">
           <span class="label">打印质量</span>
           <div class="seg">
-            <button class:on={dpi === 600} onclick={() => (dpi = 600)}>标准 · 600 dpi</button>
-            <button class:on={dpi === 300} onclick={() => (dpi = 300)}>快速 · 300 dpi</button>
+            <button class:on={dpi === 600} disabled={!!queue && !queue.dpi600} onclick={() => (dpi = 600)}>标准 · 600 dpi</button>
+            <button class:on={dpi === 300} disabled={!!queue && !queue.dpi300} onclick={() => (dpi = 300)}>快速 · 300 dpi</button>
           </div>
           <span class="small muted">300 dpi 的原始像素数据量约为 600 dpi 的四分之一，通常更快。</span>
         </div>

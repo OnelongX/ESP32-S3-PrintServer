@@ -10,6 +10,7 @@
   import ScannerView from './views/ScannerView.svelte';
   import FilesView from './views/FilesView.svelte';
   import ProcessView from './views/ProcessView.svelte';
+  import SettingsView from './views/SettingsView.svelte';
   import { connect } from './lib/device.svelte';
   import { loadFiles } from './lib/files.svelte';
   import { loadWork } from './lib/process.svelte';
@@ -62,6 +63,8 @@
           <ScannerView />
         {:else if current === 'files'}
           <FilesView />
+        {:else if current === 'settings'}
+          <SettingsView />
         {:else}
           <ProcessView />
         {/if}

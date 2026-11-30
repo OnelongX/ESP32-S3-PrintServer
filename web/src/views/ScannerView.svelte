@@ -98,7 +98,9 @@
   const progress = $derived(scanProgress(st));
   const recent = $derived(files.list.filter((f) => f.source === 'scan').slice(0, 8));
   const aspect = $derived(paper === 'card' ? 2400 / 1700 : paper === 'letter' ? 8.5 / 11 : 210 / 297);
-  const sameUsbBusy = $derived(scanMode === 'usb' && printMode === 'usb' && device.printer?.state === 'processing');
+  const activeQueue = $derived(device.printer?.jobs.find((j) => j.id === device.printer?.active)?.queue ?? 0);
+  const sameUsbBusy = $derived(scanMode === 'usb' && device.printer?.state === 'processing' &&
+    (activeQueue === 1 || (activeQueue === 0 && printMode === 'usb')));
 
   const statusText = $derived.by(() => {
     if (!st) return '';

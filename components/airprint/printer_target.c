@@ -387,6 +387,11 @@ static void record_probe_for(const printer_target_config_t *target, bool ok, con
 
 int net_printer_job_begin(void)
 {
+    return net_printer_job_begin_for(NULL);
+}
+
+int net_printer_job_begin_for(const printer_target_config_t *target)
+{
     if (pthread_mutex_trylock(&s_job_lock) != 0)
         return -1;
     if (atomic_load(&s_maintenance)) {
@@ -394,7 +399,8 @@ int net_printer_job_begin(void)
         return -1;
     }
     printer_target_config_t cfg;
-    printer_target_get(&cfg);
+    if (target) cfg = *target;
+    else printer_target_get(&cfg);
     if (cfg.mode != PRINTER_TARGET_NET || !cfg.host[0] || !cfg.port) {
         pthread_mutex_unlock(&s_job_lock);
         return -1;

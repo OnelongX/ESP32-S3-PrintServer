@@ -65,6 +65,8 @@ enum {
 
 typedef struct {
     int id;
+    uint32_t queue;
+    bool opening, closing;
     int state;
     char name[64];
     char user[32];
@@ -329,6 +331,12 @@ bool airprint_http_peer_sockaddr(airprint_http_t *h, struct sockaddr_storage *ou
     return h->peer_len != 0;
 }
 
+bool airprint_http_local_sockaddr(airprint_http_t *h, struct sockaddr_storage *out)
+{
+    socklen_t len = sizeof(*out);
+    return getsockname(h->fd, (struct sockaddr *)out, &len) == 0;
+}
+
 bool airprint_ipp_listening(void)
 {
     return atomic_load(&s_ipp_listening);
@@ -529,11 +537,11 @@ static void resolutions(ipp_out_t *o, const printer_driver_t *d, const char *nam
         ipp_out_res(o, i ? NULL : name, d->resolutions[i], d->resolutions[i]);
 }
 
-static void get_status(airprint_status_t *st)
+static void get_status_for(const airprint_config_t *cfg, airprint_status_t *st)
 {
     memset(st, 0, sizeof(*st));
-    if (s_cfg->get_status)
-        s_cfg->get_status(s_cfg->ctx, st);
+    if (cfg->get_status)
+        cfg->get_status(cfg->ctx, st);
     else
         st->connected = true;
 }
@@ -546,15 +554,80 @@ static int printer_state(const airprint_status_t *st)
     return (s_active && s_active->state == JOB_PROCESSING) || st->busy ? 4 : 3;
 }
 
-static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f)
+#define QUEUE_PREFIX "/ipp/queues/"
+
+static void queue_path(char *out, size_t n, uint32_t queue, int job_id)
 {
-    const airprint_config_t *cfg = s_cfg;
+    int len = queue ? snprintf(out, n, QUEUE_PREFIX "%lu", (unsigned long)queue)
+                    : snprintf(out, n, "/ipp/print");
+    if (job_id && len >= 0 && (size_t)len < n)
+        snprintf(out + len, n - (size_t)len, "/%d", job_id);
+}
+
+static bool path_number(const char **p, uint32_t limit, uint32_t *out)
+{
+    const char *s = *p;
+    uint32_t x = 0;
+    if (*s < '1' || *s > '9') return false;
+    while (*s >= '0' && *s <= '9') {
+        unsigned digit = *s++ - '0';
+        if (x > (limit - digit) / 10) return false;
+        x = x * 10 + digit;
+    }
+    *p = s;
+    *out = x;
+    return true;
+}
+
+static bool parse_queue_path(const char *path, uint32_t *queue, uint32_t *job)
+{
+    *queue = *job = 0;
+    if (!strcmp(path, "/")) return true;
+    if (!strncmp(path, QUEUE_PREFIX, sizeof(QUEUE_PREFIX) - 1)) {
+        path += sizeof(QUEUE_PREFIX) - 1;
+        if (!path_number(&path, UINT32_MAX, queue)) return false;
+    } else if (!strncmp(path, "/ipp/print", 10)) {
+        path += 10;
+    } else return false;
+    return !*path || (*path++ == '/' && path_number(&path, INT32_MAX, job) && !*path);
+}
+
+// Explicit queues require the same destination in the request and its URI.
+// Keep the legacy default URI handling for existing AirPrint/CUPS clients.
+static bool uri_names_explicit_queue(const ipp_attr_t *attr)
+{
+    if (!attr) return false;
+    char uri[256];
+    ipp_attr_str(attr, uri, sizeof(uri));
+    const char *sep = strstr(uri, "://");
+    const char *path = sep ? strchr(sep + 3, '/') : uri;
+    return path && !strncmp(path, QUEUE_PREFIX, sizeof(QUEUE_PREFIX) - 1);
+}
+
+static bool explicit_uri_matches(const ipp_attr_t *attr, uint32_t queue, uint32_t *job)
+{
+    char uri[256];
+    if (attr->tag != IPP_TAG_URI || attr->value_len >= sizeof(uri)) return false;
+    ipp_attr_str(attr, uri, sizeof(uri));
+    if (strlen(uri) != attr->value_len) return false;
+    const char *host = !strncmp(uri, "ipp://", 6) ? uri + 6 :
+                       !strncmp(uri, "ipps://", 7) ? uri + 7 :
+                       !strncmp(uri, "http://", 7) ? uri + 7 : NULL;
+    const char *path = host ? strchr(host, '/') : NULL;
+    uint32_t uri_queue;
+    return path && path != host && parse_queue_path(path, &uri_queue, job) && uri_queue == queue;
+}
+
+static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f,
+                              const airprint_config_t *cfg, uint32_t queue)
+{
     const printer_driver_t *drv = cfg->driver;
     const char *papers[MAX_PAPERS + 1];
     airprint_status_t st;
-    get_status(&st);
+    get_status_for(cfg, &st);
     time_t now = time(NULL);
-    char uri[160];
+    char uri[160], path[48];
+    queue_path(path, sizeof(path), queue, 0);
 
 #define W(name) want(f, name)
     if (W("charset-configured"))
@@ -739,7 +812,8 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f)
     if (W("printer-resolution-supported"))
         resolutions(o, drv, "printer-resolution-supported");
     if (W("printer-state"))
-        ipp_out_int(o, IPP_TAG_ENUM, "printer-state", printer_state(&st));
+        ipp_out_int(o, IPP_TAG_ENUM, "printer-state", !st.connected ? 5 :
+                    st.busy || (s_active && s_active->queue == queue && s_active->state == JOB_PROCESSING) ? 4 : 3);
     if (W("printer-state-change-date-time"))
         ipp_out_date(o, "printer-state-change-date-time", s_start);
     if (W("printer-state-change-time"))
@@ -804,7 +878,7 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f)
     if (W("printer-up-time"))
         ipp_out_int(o, IPP_TAG_INTEGER, "printer-up-time", (int32_t)(now - s_start) + 1);
     if (W("printer-uri-supported")) {
-        uri_for(c, uri, sizeof(uri), "ipp", "/ipp/print");
+        uri_for(c, uri, sizeof(uri), "ipp", path);
         ipp_out_str(o, IPP_TAG_URI, "printer-uri-supported", uri);
     }
     if (W("printer-uuid")) {
@@ -819,7 +893,7 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f)
         ipp_out_strs(o, IPP_TAG_KEYWORD, "pwg-raster-document-type-supported",
                      drv->color ? (const char *[]){"sgray_8", "srgb_8", NULL} : (const char *[]){"sgray_8", NULL});
     if (W("queued-job-count"))
-        ipp_out_int(o, IPP_TAG_INTEGER, "queued-job-count", s_active ? 1 : 0);
+        ipp_out_int(o, IPP_TAG_INTEGER, "queued-job-count", s_active && s_active->queue == queue ? 1 : 0);
     if (W("sides-default"))
         ipp_out_str(o, IPP_TAG_KEYWORD, "sides-default", "one-sided");
     if (W("sides-supported"))
@@ -867,12 +941,13 @@ static void add_job_attrs(ipp_out_t *o, const conn_t *c, const job_t *j, const f
     if (W("job-id"))
         ipp_out_int(o, IPP_TAG_INTEGER, "job-id", j->id);
     if (W("job-uri")) {
-        snprintf(path, sizeof(path), "/ipp/print/%d", j->id);
+        queue_path(path, sizeof(path), j->queue, j->id);
         uri_for(c, uri, sizeof(uri), "ipp", path);
         ipp_out_str(o, IPP_TAG_URI, "job-uri", uri);
     }
     if (W("job-printer-uri")) {
-        uri_for(c, uri, sizeof(uri), "ipp", "/ipp/print");
+        queue_path(path, sizeof(path), j->queue, 0);
+        uri_for(c, uri, sizeof(uri), "ipp", path);
         ipp_out_str(o, IPP_TAG_URI, "job-printer-uri", uri);
     }
     if (W("job-state"))
@@ -936,7 +1011,7 @@ static void job_finish(job_t *j, int state)
 // Aborts a Create-Job job whose document never arrived.
 static void expire_pending(void)
 {
-    if (s_active && s_active->state == JOB_PENDING &&
+    if (s_active && s_active->state == JOB_PENDING && !s_active->opening &&
         time(NULL) - s_active->created > MULTIPLE_OP_TIMEOUT_S) {
         LOGW("job %d: no document within %d s, aborted", s_active->id, MULTIPLE_OP_TIMEOUT_S);
         s_active->reason = "aborted-by-system";
@@ -944,11 +1019,18 @@ static void expire_pending(void)
     }
 }
 
-static job_t *job_create(const ipp_request_t *req)
+static job_t *queue_job_find(int id, uint32_t queue)
+{
+    job_t *j = job_find(id);
+    return j && j->queue == queue ? j : NULL;
+}
+
+static job_t *job_create(const ipp_request_t *req, uint32_t queue)
 {
     job_t *j = &s_jobs[(s_next_id - 1) % MAX_JOBS];
     memset(j, 0, sizeof(*j));
     j->id = s_next_id++;
+    j->queue = queue;
     j->state = JOB_PENDING;
     j->created = time(NULL);
     ipp_attr_str(ipp_find(req, IPP_TAG_OPERATION, "job-name"), j->name, sizeof(j->name));
@@ -962,6 +1044,7 @@ static job_t *job_create(const ipp_request_t *req)
 
 typedef struct {
     job_t *job;
+    const airprint_config_t *cfg;
     const printer_driver_t *drv;
     int64_t out_us;             // time spent in the printer output hook
     int64_t render_us;          // time spent converting lines (render + dither + compress)
@@ -976,7 +1059,7 @@ static int pipe_write(void *ctx, const uint8_t *data, size_t len)
 {
     pipe_t *p = ctx;
     int64_t t0 = now_us();
-    int r = s_cfg->job_write(s_cfg->ctx, data, len) < 0 ? -1 : 0;
+    int r = p->cfg->job_write(p->cfg->ctx, data, len) < 0 ? -1 : 0;
     p->out_us += now_us() - t0;
     p->bytes_out += (uint32_t)len;
     return r;
@@ -984,12 +1067,14 @@ static int pipe_write(void *ctx, const uint8_t *data, size_t len)
 
 static int pipe_sync(void *ctx, const char *what)
 {
-    return s_cfg->job_sync ? s_cfg->job_sync(s_cfg->ctx, what) : 0;
+    const pipe_t *p = ctx;
+    return p->cfg->job_sync ? p->cfg->job_sync(p->cfg->ctx, what) : 0;
 }
 
 static int pipe_read(void *ctx, uint8_t *buf, size_t cap, uint32_t timeout_ms)
 {
-    return s_cfg->job_read ? s_cfg->job_read(s_cfg->ctx, buf, cap, timeout_ms) : -1;
+    const pipe_t *p = ctx;
+    return p->cfg->job_read ? p->cfg->job_read(p->cfg->ctx, buf, cap, timeout_ms) : -1;
 }
 
 static int pipe_page_begin(void *user, const raster_page_t *pg)
@@ -1012,7 +1097,7 @@ static int pipe_page_begin(void *user, const raster_page_t *pg)
         p->io = (printer_io_t){
             .write = pipe_write,
             .sync = pipe_sync,
-            .read = s_cfg->job_read ? pipe_read : NULL,
+            .read = p->cfg->job_read ? pipe_read : NULL,
             .ctx = p,
         };
         p->dpi = pg->dpi;
@@ -1061,36 +1146,52 @@ static int pipe_page_end(void *user, const raster_page_t *pg)
 }
 
 // Prints the document in the request body. Returns an IPP status.
-static int print_document(conn_t *c, job_t *j)
+static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg)
 {
-    if (s_cfg->job_open && s_cfg->job_open(s_cfg->ctx) != 0) {
+    int opened = j->queue ? cfg->queue_open(cfg->ctx, j->queue, cfg->driver) :
+                           cfg->job_open ? cfg->job_open(cfg->ctx) : 0;
+    if (opened != 0) {
         pthread_mutex_lock(&s_lock);
-        j->reason = "printer-stopped";
-        job_finish(j, JOB_ABORTED);
+        if (!j->cancel) j->reason = "printer-stopped";
+        job_finish(j, j->cancel ? JOB_CANCELED : JOB_ABORTED);
+        bool canceled = j->cancel;
         pthread_mutex_unlock(&s_lock);
-        return IPP_BUSY;
+        return canceled ? IPP_OK : IPP_BUSY;
     }
     pthread_mutex_lock(&s_lock);
+    if (j->cancel) {
+        pthread_mutex_unlock(&s_lock);
+        if (cfg->job_close) cfg->job_close(cfg->ctx, true);
+        pthread_mutex_lock(&s_lock);
+        job_finish(j, JOB_CANCELED);
+        pthread_mutex_unlock(&s_lock);
+        return IPP_OK;
+    }
+    j->opening = false;
     j->state = JOB_PROCESSING;
     j->processing = time(NULL);
     pthread_mutex_unlock(&s_lock);
-    if (s_cfg->job_state)
-        s_cfg->job_state(s_cfg->ctx, true);
+    if (cfg->job_state)
+        cfg->job_state(cfg->ctx, true);
     LOGI("job %d: printing \"%s\" (%s) from %s", j->id, j->name, j->format, j->user);
 
     pipe_t *p = calloc(1, sizeof(*p));
     if (!p) {
-        if (s_cfg->job_close)
-            s_cfg->job_close(s_cfg->ctx, false);
-        if (s_cfg->job_state)
-            s_cfg->job_state(s_cfg->ctx, false);
+        pthread_mutex_lock(&s_lock);
+        j->closing = true;
+        pthread_mutex_unlock(&s_lock);
+        if (cfg->job_close)
+            cfg->job_close(cfg->ctx, false);
+        if (cfg->job_state)
+            cfg->job_state(cfg->ctx, false);
         pthread_mutex_lock(&s_lock);
         job_finish(j, JOB_ABORTED);
         pthread_mutex_unlock(&s_lock);
         return IPP_INTERNAL_ERROR;
     }
     p->job = j;
-    p->drv = s_cfg->driver;
+    p->cfg = cfg;
+    p->drv = cfg->driver;
     doc_reader_t rd = {c, j, 0};
     raster_cb_t cb = {pipe_page_begin, pipe_line, pipe_page_end};
     int64_t t_start = now_us();
@@ -1117,11 +1218,20 @@ static int print_document(conn_t *c, job_t *j)
         if (!link_ok)
             ok = false;
     }
-    // ok = false makes the platform reset the printer
-    if (s_cfg->job_close)
-        s_cfg->job_close(s_cfg->ctx, link_ok);
-    if (s_cfg->job_state)
-        s_cfg->job_state(s_cfg->ctx, false);
+    if (ok && j->queue && cfg->job_sync && cfg->job_sync(cfg->ctx, NULL) < 0) {
+        link_ok = false;
+        ok = false;
+    }
+    // Once output is complete, do not let Cancel-Job target a backend
+    // which is being released and could be claimed by a different operation.
+    pthread_mutex_lock(&s_lock);
+    j->closing = true;
+    canceled = j->cancel;
+    pthread_mutex_unlock(&s_lock);
+    if (cfg->job_close)
+        cfg->job_close(cfg->ctx, link_ok);
+    if (cfg->job_state)
+        cfg->job_state(cfg->ctx, false);
 
     int status = IPP_OK;
     pthread_mutex_lock(&s_lock);
@@ -1188,6 +1298,23 @@ static int check_job_request(const ipp_request_t *req, ipp_out_t *unsup)
 
 static void handle_ipp(conn_t *c)
 {
+    uint32_t queue, path_job;
+    airprint_queue_t extra;
+    const airprint_config_t *cfg = s_cfg;
+    if (!parse_queue_path(c->path, &queue, &path_job) ||
+        (queue && (!s_cfg->get_queue || !s_cfg->queue_open || !s_cfg->get_queue(s_cfg->ctx, queue, &extra)))) {
+        c->keep_alive = false;
+        send_http(c, "404 Not Found", "text/plain", "unknown print queue", 19);
+        return;
+    }
+    if (queue) {
+        if (strcmp(c->content_type, "application/ipp")) {
+            c->keep_alive = false;
+            send_http(c, "415 Unsupported Media Type", "text/plain", "", 0);
+            return;
+        }
+        cfg = &extra.cfg;
+    }
     ipp_request_t *req = calloc(1, sizeof(*req));
     ipp_out_t out, unsup;
     ipp_out_init(&out);
@@ -1235,7 +1362,28 @@ static void handle_ipp(conn_t *c)
         filter_t f;
         filter_init(&f, req);
         int job_id = ipp_attr_int(ipp_find(req, IPP_TAG_OPERATION, "job-id"), 0);
-        if (!job_id) {      // job-uri form: ipp://host/ipp/print/<id>
+        const ipp_attr_t *puri = ipp_find(req, IPP_TAG_OPERATION, "printer-uri");
+        const ipp_attr_t *juri_attr = ipp_find(req, IPP_TAG_OPERATION, "job-uri");
+        // Never route a URI naming an explicit queue to the default printer.
+        if (!queue && (uri_names_explicit_queue(puri) || uri_names_explicit_queue(juri_attr))) {
+            status = IPP_NOT_FOUND;
+            goto respond;
+        }
+        if (queue) {
+            uint32_t uri_job = 0, tmp;
+            if ((puri && (!explicit_uri_matches(puri, queue, &tmp) || tmp)) ||
+                (juri_attr && (!explicit_uri_matches(juri_attr, queue, &uri_job) || !uri_job)) ||
+                (job_id && uri_job && (uint32_t)job_id != uri_job)) {
+                status = IPP_NOT_FOUND;
+                goto respond;
+            }
+            if (!job_id) job_id = (int)uri_job;
+            if ((path_job && path_job != (uint32_t)job_id) ||
+                ((req->op == IPP_OP_PRINT_JOB || req->op == IPP_OP_CREATE_JOB) && (!puri || juri_attr || path_job))) {
+                status = IPP_BAD_REQUEST;
+                goto respond;
+            }
+        } else if (!job_id) {      // legacy job-uri form
             char juri[160];
             ipp_attr_str(ipp_find(req, IPP_TAG_OPERATION, "job-uri"), juri, sizeof(juri));
             const char *slash = strrchr(juri, '/');
@@ -1248,7 +1396,7 @@ static void handle_ipp(conn_t *c)
         case IPP_OP_GET_PRINTER_ATTRIBUTES:
             pthread_mutex_lock(&s_lock);
             ipp_out_group(&body, IPP_TAG_PRINTER);
-            add_printer_attrs(&body, c, &f);
+            add_printer_attrs(&body, c, &f, cfg, queue);
             pthread_mutex_unlock(&s_lock);
             break;
 
@@ -1261,7 +1409,7 @@ static void handle_ipp(conn_t *c)
             status = check_job_request(req, &unsup);
             if (status)
                 break;
-            get_status(&st);
+            get_status_for(cfg, &st);
             if (!st.connected) {
                 status = IPP_NOT_ACCEPTING_JOBS;
                 message = "Printer not connected";
@@ -1275,11 +1423,12 @@ static void handle_ipp(conn_t *c)
                 message = "Printer is busy";
                 break;
             }
-            j = job_create(req);
+            j = job_create(req, queue);
+            j->opening = req->op == IPP_OP_PRINT_JOB;
             snprintf(j->format, sizeof(j->format), "%s", fmt[0] ? fmt : "application/octet-stream");
             pthread_mutex_unlock(&s_lock);
             if (req->op == IPP_OP_PRINT_JOB)
-                status = print_document(c, j);
+                status = print_document(c, j, cfg);
             pthread_mutex_lock(&s_lock);
             ipp_out_group(&body, IPP_TAG_JOB);
             add_job_attrs(&body, c, j, NULL);
@@ -1288,14 +1437,14 @@ static void handle_ipp(conn_t *c)
 
         case IPP_OP_SEND_DOCUMENT:
             pthread_mutex_lock(&s_lock);
-            j = job_find(job_id);
+            j = queue_job_find(job_id, queue);
             if (!ipp_find(req, IPP_TAG_OPERATION, "last-document")) {
                 status = IPP_BAD_REQUEST;
                 message = "Missing last-document";
                 j = NULL;
             } else if (!j) {
                 status = IPP_NOT_FOUND;
-            } else if (j->state != JOB_PENDING) {
+            } else if (j->state != JOB_PENDING || j->opening) {
                 status = IPP_NOT_POSSIBLE;
                 message = "Job does not accept documents";
             } else if (!format_supported(fmt)) {
@@ -1303,9 +1452,10 @@ static void handle_ipp(conn_t *c)
             } else if (fmt[0]) {
                 snprintf(j->format, sizeof(j->format), "%s", fmt);
             }
+            if (status == IPP_OK) j->opening = true;
             pthread_mutex_unlock(&s_lock);
             if (status == IPP_OK)
-                status = print_document(c, j);
+                status = print_document(c, j, cfg);
             if (j) {
                 pthread_mutex_lock(&s_lock);
                 ipp_out_group(&body, IPP_TAG_JOB);
@@ -1316,10 +1466,10 @@ static void handle_ipp(conn_t *c)
 
         case IPP_OP_CLOSE_JOB:
             pthread_mutex_lock(&s_lock);
-            j = job_find(job_id);
+            j = queue_job_find(job_id, queue);
             if (!j)
                 status = IPP_NOT_FOUND;
-            else if (j->state == JOB_PENDING)
+            else if (j->state == JOB_PENDING && !j->opening)
                 job_finish(j, JOB_COMPLETED);   // no document: nothing to print
             pthread_mutex_unlock(&s_lock);
             break;
@@ -1327,17 +1477,19 @@ static void handle_ipp(conn_t *c)
         case IPP_OP_CANCEL_JOB:
         case IPP_OP_CANCEL_MY_JOBS:
             pthread_mutex_lock(&s_lock);
-            j = req->op == IPP_OP_CANCEL_JOB ? job_find(job_id) : s_active;
+            j = req->op == IPP_OP_CANCEL_JOB ? queue_job_find(job_id, queue) :
+                (s_active && s_active->queue == queue ? s_active : NULL);
             if (req->op == IPP_OP_CANCEL_JOB && !j) {
                 status = IPP_NOT_FOUND;
-            } else if (j && job_done(j)) {
+            } else if (j && (job_done(j) || j->closing)) {
                 status = req->op == IPP_OP_CANCEL_JOB ? IPP_NOT_POSSIBLE : IPP_OK;
             } else if (j) {
                 j->cancel = true;
-                if (j->state == JOB_PENDING)
-                    job_finish(j, JOB_CANCELED);
-                else if (s_cfg->job_cancel)
-                    s_cfg->job_cancel(s_cfg->ctx);
+                if (j->state == JOB_PENDING) {
+                    if (!j->opening) job_finish(j, JOB_CANCELED);
+                } else if (cfg->job_cancel) {
+                    cfg->job_cancel(cfg->ctx);
+                }
                 LOGI("job %d: cancel requested", j->id);
             }
             pthread_mutex_unlock(&s_lock);
@@ -1345,7 +1497,7 @@ static void handle_ipp(conn_t *c)
 
         case IPP_OP_GET_JOB_ATTRIBUTES:
             pthread_mutex_lock(&s_lock);
-            j = job_find(job_id);
+            j = queue_job_find(job_id, queue);
             if (!j) {
                 status = IPP_NOT_FOUND;
             } else {
@@ -1362,14 +1514,14 @@ static void handle_ipp(conn_t *c)
             bool minimal = f.idx < 0;   // RFC 8011: default is job-id + job-uri only
             pthread_mutex_lock(&s_lock);
             for (int id = s_next_id - 1; id > 0 && id >= s_next_id - MAX_JOBS; id--) {
-                job_t *jj = job_find(id);
+                job_t *jj = queue_job_find(id, queue);
                 if (!jj || (!all && job_done(jj) != completed))
                     continue;
                 ipp_out_group(&body, IPP_TAG_JOB);
                 if (minimal) {
                     char juri[160], path[48];
                     ipp_out_int(&body, IPP_TAG_INTEGER, "job-id", jj->id);
-                    snprintf(path, sizeof(path), "/ipp/print/%d", jj->id);
+                    queue_path(path, sizeof(path), jj->queue, jj->id);
                     uri_for(c, juri, sizeof(juri), "ipp", path);
                     ipp_out_str(&body, IPP_TAG_URI, "job-uri", juri);
                 } else {
@@ -1381,8 +1533,8 @@ static void handle_ipp(conn_t *c)
         }
 
         case IPP_OP_IDENTIFY_PRINTER:
-            if (s_cfg->identify)
-                s_cfg->identify(s_cfg->ctx);
+            if (cfg->identify)
+                cfg->identify(cfg->ctx);
             break;
 
         default:
@@ -1391,6 +1543,7 @@ static void handle_ipp(conn_t *c)
         }
     }
 
+respond:
     // response: operation group (+ unsupported group) + results
     ipp_out_header(&out, major, minor, (uint16_t)status, req->request_id);
     ipp_out_group(&out, IPP_TAG_OPERATION);
@@ -1446,7 +1599,7 @@ static void get_status_cached(airprint_status_t *st)
     time_t now = time(NULL);
     pthread_mutex_lock(&cache_lock);
     if (!cached_at || now - cached_at >= STATUS_REFRESH_S || now < cached_at) {
-        get_status(&cached);
+        get_status_for(s_cfg, &cached);
         cached_at = now;
     }
     *st = cached;
@@ -1526,7 +1679,7 @@ int airprint_status_json(void *ctx, char *buf, size_t n)
         const job_t *j = job_find(id);
         if (!j)
             continue;
-        PUT("%s{\"id\":%d,\"name\":", listed++ ? "," : "", j->id);
+        PUT("%s{\"id\":%d,\"queue\":%lu,\"name\":", listed++ ? "," : "", j->id, (unsigned long)j->queue);
         STR(j->name[0] ? j->name : "Untitled");
         PUT(",\"user\":");
         STR(j->user);
@@ -1602,7 +1755,7 @@ static void handle_get(conn_t *c)
         return;
     }
     airprint_status_t st;
-    get_status(&st);
+    get_status_for(s_cfg, &st);
     char *html = malloc(4096);
     if (!html) {
         send_http(c, "500 Internal Server Error", "text/plain", "", 0);

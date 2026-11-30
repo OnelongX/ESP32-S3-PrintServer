@@ -43,19 +43,21 @@ def http(port, method, path, body=None, ctype='application/xml', host=None, extr
         conn.close()
 
 
-def ipp_request(op, doc=None):
+def ipp_request(op, doc=None, path="/ipp/print", job_id=None):
     def field(tag, name, data):
         return bytes([tag]) + struct.pack('!H', len(name)) + name + struct.pack('!H', len(data)) + data
     fields = [field(0x47, b'attributes-charset', b'utf-8'),
               field(0x48, b'attributes-natural-language', b'en'),
-              field(0x45, b'printer-uri', b'ipp://localhost/ipp/print')]
+              field(0x45, b'printer-uri', b'ipp://localhost' + path.encode())]
+    if job_id is not None:
+        fields.append(field(0x21, b'job-id', struct.pack('!I', job_id)))
     if doc is not None:
         fields.append(field(0x49, b'document-format', b'image/urf'))
     return struct.pack('!BBHI', 1, 1, op, 42) + b'\x01' + b''.join(fields) + b'\x03' + (doc or b'')
 
 
-def ipp(port, op, doc=None):
-    status, _, reply = http(port, 'POST', '/ipp/print', ipp_request(op, doc), 'application/ipp')
+def ipp(port, op, doc=None, path='/ipp/print', uri=None, job_id=None):
+    status, _, reply = http(port, 'POST', path, ipp_request(op, doc, uri or path, job_id), 'application/ipp')
     assert status == 200 and len(reply) >= 9, (status, reply[:100])
     assert struct.unpack_from('!I', reply, 4)[0] == 42, reply[:8]
     return struct.unpack_from('!H', reply, 2)[0], reply
@@ -284,7 +286,7 @@ def test(raw, air, web, wait_for, check_timeout, expected_prn, model, language):
         print('PASS RAW 9100: idle timeout aborts the incomplete job and the next job succeeds')
 
 
-def test_setup(portal, web, air, wait_for, access):
+def test_setup(portal, web, air, wait_for, access, mac_acl=False):
     print_mode = "静态 IPv4".encode()
     actual_ip = b'192.168.4.50'
     lan_web, web = web, portal
@@ -378,6 +380,12 @@ def test_setup(portal, web, air, wait_for, access):
     assert save_access(device, scan0=0, print0=0)[0] == 400
     assert save_access(device, ip0='192.168.004.2')[0] == 400
     assert save_access(device, ip0='224.0.0.1')[0] == 400
+    for invalid in ('00:00:00:00:00:00', 'FF:FF:FF:FF:FF:FF', '01:00:5E:00:00:01', '02:12-34:56:78:90', '02:12:34:56:78:9G'):
+        assert save_access(device, ip0=invalid)[0] == 400, invalid
+    mac = '02:12:34:56:78:9A'
+    assert save_access([(mac, 'One', 1, 0), (mac.lower().replace(':', '-'), 'Two', 0, 1)])[0] == 400
+    assert save_access(device + [(mac.lower().replace(':', '-'), 'Second', 0, 1)], enabled=False)[0] == 200
+    assert ('value="' + mac + '"').encode() in http(web, 'GET', '/access', host=ap)[2]
     for invalid in ('fe80::1 trailing', 'fe80::12345', 'fe80::1::2', 'fe80::1%zone', '::ffff:192.168.004.2'):
         assert save_access(device, ip0=invalid)[0] == 400, invalid
     assert save_access(device, name0='bad\x00name')[0] == 400
@@ -388,6 +396,8 @@ def test_setup(portal, web, air, wait_for, access):
     rule = [(peer if access != 'deny' else '192.168.4.77', device[0][1], int(access != 'scan'), int(access != 'print'))]
     if access == 'print':
         rule.append(('2001:db8::21', 'IPv6 scanner', 0, 1))
+    if mac_acl:
+        rule.append((mac, 'Persisted MAC', 0, 1))
     code, _, saved = save_access(rule, enabled=access != 'off')
     assert code == 200 and 'iPhone &amp; &quot;电脑&quot;'.encode() in saved
     selected = b'0' if access == 'off' else b'1'
@@ -424,7 +434,8 @@ def test_setup(portal, web, air, wait_for, access):
     assert http(web, 'GET', '/network', host='not-the-ap.example')[0] == 403
     name = '家用 & 7470D'
     settings = {'mode':'static', 'ip':actual_ip.decode(), 'mask':'255.255.255.0',
-                'gateway':'192.168.4.2', 'dns':'', 'hostname':'qemu-bridge', 'name':name, 'token':token}
+                'gateway':'192.168.4.254' if mac_acl else '192.168.4.2',
+                'dns':'', 'hostname':'qemu-bridge', 'name':name, 'token':token}
     def submit_net(**changes):
         return http(web, 'POST', '/network', urlencode(settings | changes), ctype, ap)[0]
     assert submit_net(token='0'*32) == 400
@@ -456,6 +467,203 @@ def test_setup(portal, web, air, wait_for, access):
         status, attrs = ipp(air, 0x000b)
         assert status == 0 and name.encode() in attrs
         print('PASS Wi-Fi setup: legacy DHCP, static addressing and DNS, no password reentry, NVS, new IP and IPP name')
+
+
+def test_lan_settings(web, air, wait_for):
+    host = 'qemu-bridge.local'
+    net = '/api/settings/network'
+    acl = '/api/settings/access'
+    ctype = 'application/x-espprint-settings'
+
+    def get(path, authority=host):
+        code, headers, data = http(web, 'GET', path, host=authority)
+        assert code == 200 and headers.get('Cache-Control') == 'no-store', (code, data)
+        assert b'password' not in data and b'test+pass' not in data
+        return json.loads(data)
+
+    def post(path, settings, media=ctype):
+        return http(web, 'POST', path, urlencode(settings), media, host)[0]
+
+    before = get(net)
+    assert before['mode'] == 'static' and before['ip'] == '192.168.4.50', before
+    assert get(net, '192.168.4.50:80') == before
+    assert http(web, 'GET', net, host='not-the-bridge.example')[0] == 403
+    fields = {k:v for k,v in before.items() if k != 'defaultHostname'}
+    assert post(net, fields, 'application/x-www-form-urlencoded') == 400
+    assert post(net, fields | {'token':'0' * 32}) == 400
+    assert post(net, fields | {'gateway':'192.168.1.1'}) == 400
+    assert post(net, fields) == 200
+    assert get(net) == before
+
+    previous = get(acl)
+    assert not previous['enabled'] and len(previous['devices']) == 1
+    assert previous['currentMac'] == '', 'QEMU forwarded across the gateway; MAC must not resolve'
+    assert http(web, 'GET', acl, host='not-the-bridge.example')[0] == 403
+    rules = {'token':previous['token'], 'enabled':'1'}
+    for i in range(12):
+        rules.update({f'ip{i}':'', f'name{i}':'', f'print{i}':'0', f'scan{i}':'0'})
+    rules.update(ip0='192.168.4.77', name0='"Guest"', print0='1')
+    assert post(acl, rules | {'ip1':rules['ip0'], 'name1':'Duplicate', 'scan1':'1'}) == 400
+    assert post(acl, rules) == 200
+    assert get(acl)['devices'] == [{'ip':'192.168.4.77', 'name':'"Guest"', 'print':True, 'scan':False}]
+    state = json.loads(http(web, 'GET', '/api/state')[2])
+    assert state['access'] == {'enabled':True, 'count':1}
+    assert http(air, 'POST', '/ipp/print', ipp_request(0x000b), 'application/ipp')[0] == 403
+    assert http(web, 'GET', '/eSCL/ScannerCapabilities')[0] == 403
+    assert post(acl, rules | {'enabled':'0'}) == 200
+    assert ipp(air, 0x000b)[0] == 0
+    assert http(web, 'GET', '/eSCL/ScannerCapabilities')[0] == 200
+
+    assert post(net, fields | {'mode':'dhcp', 'name':'Office "Bridge"'}) == 202
+    wait_for('QEMU_SETTINGS restart requested', 4)
+    applied = get(net)
+    assert applied['mode'] == 'dhcp' and applied['ip'] == '' and applied['name'] == 'Office "Bridge"'
+    print('PASS LAN settings: host and CSRF checks, no secrets, network persistence, live ACL without reboot')
+
+
+def test_printer_queues(web, air, wait_for):
+    # QEMU user networking reaches these loopback-only host listeners at .2.
+    # Fixtures are a white page and synthetic sink, not real printer jobs.
+    url, authority = '/api/settings/printer-queues', 'qemu-bridge.local'
+    media = 'application/x-espprint-settings'
+
+    def get():
+        code, _, data = http(web, 'GET', url, host=authority)
+        assert code == 200, (code, data)
+        return json.loads(data)
+
+    data = get()
+    assert data['maxNetwork'] == 4 and [q['id'] for q in data['queues']] == [1]
+    assert 'generic-ipp-pwg' not in data['drivers']
+    assert http(web, 'GET', url, host='not-the-bridge.example')[0] == 403
+
+    def post(**values):
+        fields = dict(token=data['token'], action='save', id=0, name='Receiving', host='192.168.4.2',
+                      port=9100, driver='generic-pcl5e') | values
+        return http(web, 'POST', url, urlencode(fields), media, authority)[0]
+
+    def path(id):
+        return f'/ipp/queues/{id}'
+
+    def payload(listener):
+        with listener.accept()[0] as conn:
+            conn.settimeout(2)
+            return b''.join(iter(lambda: conn.recv(8192), b''))
+
+    with socket.socket() as first, socket.socket() as second:
+        for listener in (first, second):
+            listener.bind(('127.0.0.1', 0))
+            listener.listen(2)
+            listener.settimeout(2)
+        port_a, port_b = [sock.getsockname()[1] for sock in (first, second)]
+        assert post(token='0' * 32) == 400
+        assert post(port=631) == 400
+        assert post(port=port_a, driver='generic-ipp-pwg') == 400
+        assert post(name='PCL "A"', port=port_a) == 200
+        assert post(name='Duplicate', port=port_a) == 409
+        assert post(name='PS B', port=port_b, driver='generic-ps') == 200
+        a, b = get()['queues'][1:]
+        assert a['name'] == 'PCL "A"' and b['name'] == 'PS B' and a['id'] != b['id']
+        pa, pb = path(a['id']), path(b['id'])
+        assert http(air, 'POST', path(9999), ipp_request(2, urf_page(8)), 'application/ipp')[0] == 404
+        assert http(air, 'POST', '/ipp/queues/4294967297', ipp_request(0x000b), 'application/ipp')[0] == 404
+        assert http(air, 'POST', pa, ipp_request(2, urf_page(8), pa), 'text/plain')[0] == 415
+        assert ipp(air, 2, urf_page(8), pa, uri=pb)[0] == 0x0406
+        assert ipp(air, 2, urf_page(8), uri=pb)[0] == 0x0406
+        assert ipp(air, 0x000b, path=pa)[0] == 0 and ipp(air, 0x000b, path=pb)[0] == 0
+
+        # First exercise the existing print ACL on a new destination.
+        acl = '/api/settings/access'
+        rules = {'token':data['token'], 'enabled':'1'}
+        for i in range(12):
+            rules.update({f'ip{i}':'', f'name{i}':'', f'print{i}':'0', f'scan{i}':'0'})
+        rules.update(ip0='192.168.4.77', name0='Other device', print0='1')
+        assert http(web, 'POST', acl, urlencode(rules), media, authority)[0] == 200
+        assert http(air, 'POST', pa, ipp_request(2, urf_page(8), pa), 'application/ipp')[0] == 403
+        assert http(web, 'POST', acl, urlencode(rules | {'enabled':'0'}), media, authority)[0] == 200
+
+        # Retained Create-Job is isolated by queue; normal Print-Job then
+        # sends to each target with a different printer language.
+        code, reply = ipp(air, 5, path=pa)
+        assert code == 0
+        key = b'job-id\x00\x04'
+        job = struct.unpack_from('!I', reply, reply.index(key) + len(key))[0]
+        assert ipp(air, 8, path=pb, job_id=job)[0] == 0x0406
+        assert ipp(air, 2, urf_page(8), pb)[0] == 0x0507
+        assert ipp(air, 8, path=pa, job_id=job)[0] == 0
+        assert ipp(air, 2, urf_page(8), pa)[0] == 0
+        assert b'@PJL ENTER LANGUAGE = PCL' in payload(first)
+        assert ipp(air, 2, urf_page(8), pb)[0] == 0
+        assert b'%!PS-Adobe-3.0' in payload(second)
+        assert ipp(air, 2, urf_page(24), path(1))[0] == 0
+        wait_for('QEMU_JOB bytes=', 4)
+        jobs = json.loads(http(web, 'GET', '/api/state')[2])['printer']['jobs']
+        assert [j['queue'] for j in jobs[:3]] == [1, b['id'], a['id']], jobs
+        assert http(web, 'GET', '/api/printer-target')[0] == 200
+        assert json.loads(http(web, 'GET', '/api/printer-target')[2])['mode'] == 'usb'
+
+        assert post(id=a['id'], name='Renamed', port=port_a) == 200
+        assert get()['queues'][1]['id'] == a['id']
+        assert post(id=a['id'], name='New driver', port=port_a, driver='generic-ps') == 200
+        changed = get()['queues'][1]['id']
+        assert changed > b['id']
+        assert http(air, 'POST', pa, ipp_request(2, urf_page(8), pa), 'application/ipp')[0] == 404
+        assert post(action='delete', id=changed, name='', host='', port='', driver='') == 200
+        assert [q['id'] for q in get()['queues']] == [1, b['id']]
+        assert post(name='Another', port=port_a) == 200
+        assert get()['queues'][1]['id'] > changed
+        assert post(name='Third', port=9101) == 200
+        assert post(name='Fourth', port=9102) == 200
+        assert len(get()['queues']) == 5
+        assert post(name='Over limit', port=9103) == 409
+    print('PASS multi-printer routing: USB and two RAW sinks, per-queue driver/ACL/jobs, stale IDs rejected')
+
+
+def test_mac_acl(raw, air, web, wait_for):
+    # Slirp's forwarded peer is .2; in this isolated test it isn't configured
+    # as the guest's gateway. Resolve its real OpenEth neighbor (no stub).
+    host, acl = 'qemu-bridge.local', '/api/settings/access'
+    code, _, data = http(web, 'GET', acl, host=host)
+    previous = json.loads(data)
+    mac = previous['currentMac']
+    assert previous['devices'][1] == {'mac':'02:12:34:56:78:9A', 'name':'Persisted MAC', 'print':False, 'scan':True}
+    wait_for('QEMU_SETUP IPv6 MAC neighbor checks passed', 4)
+    assert code == 200 and re.fullmatch(r'(?:[0-9A-F]{2}:){5}[0-9A-F]{2}', mac), mac
+    rules = {'token':previous['token'], 'enabled':'1'}
+    for i in range(12):
+        rules.update({f'ip{i}':'', f'name{i}':'', f'print{i}':'0', f'scan{i}':'0'})
+
+    def save(**changes):
+        assert http(web, 'POST', acl, urlencode(rules | changes), 'application/x-espprint-settings', host)[0] == 200
+
+    def scan_status():
+        return http(web, 'GET', '/eSCL/ScannerCapabilities')[0]
+
+    def print_status():
+        return http(air, 'POST', '/ipp/print', ipp_request(0x000b), 'application/ipp')[0]
+
+    rules.update(ip0=mac.lower().replace(':','-'), name0='QEMU MAC', print0='1')
+    save()
+    assert json.loads(http(web, 'GET', acl, host=host)[2])['devices'] == [
+        {'mac':mac, 'name':'QEMU MAC', 'print':True, 'scan':False}]
+    assert print_status() == 200 and ipp(web, 0x000b)[0] == 0
+    assert scan_status() == 403
+    payload = b'QEMU MAC ACL RAW fixture'
+    with socket.create_connection(('127.0.0.1', raw), timeout=10) as client:
+        client.sendall(payload)
+        client.shutdown(socket.SHUT_WR)
+        assert client.recv(1) == b''
+    wait_for(f'QEMU_RAW bytes={len(payload)} crc32={zlib.crc32(payload):08x} abort=0', 10)
+    save(print0='0', scan0='1')
+    assert print_status() == 403 and scan_status() == 200
+    assert http(web, 'GET', '/scan/stream.jpg?paper=card&dpi=150')[2].endswith(b'\xff\xd9')
+    save(ip0='02:00:00:00:00:DE', ip1='192.168.4.2', name1='Existing IP', scan1='1')
+    assert print_status() == 403 and scan_status() == 200
+    save(ip0='02:00:00:00:00:DE')
+    assert print_status() == 403 and scan_status() == 403
+    save(enabled='0')
+    assert print_status() == 200 and scan_status() == 200
+    print('PASS MAC ACL: OpenEth ARP, current device, mixed rules, IPP/RAW/eSCL/web permissions and fail closed')
 
 
 def test_access(raw, air, web, wait_for, access):
@@ -683,6 +891,7 @@ def main():
     profile.add_argument('--provisioning', action='store_true', help='exercise the setup portal on emulated Ethernet')
     parser.add_argument('--access', choices=['off', 'print', 'scan', 'deny'], default='off',
                         help='provisioning ACL scenario, default off')
+    parser.add_argument('--mac-acl', action='store_true', help='exercise a directly reachable MAC on OpenEth')
     parser.add_argument('--ota', type=Path, metavar='HARDWARE_APP',
                         help='test web OTA using this real-board app only as a wrong-profile fixture')
     parser.add_argument('--ota-rollback', action='store_true', help='test an early reboot instead of confirming an OTA')
@@ -691,6 +900,8 @@ def main():
         parser.error('--ota-rollback requires --ota HARDWARE_APP')
     if args.access != 'off' and not args.provisioning:
         parser.error('--access requires --provisioning')
+    if args.mac_acl and (not args.provisioning or args.access != 'off'):
+        parser.error('--mac-acl requires --provisioning and no --access scenario')
     if args.ota and args.provisioning:
         parser.error('--ota requires the non-provisioning QEMU image')
     expected_prn = args.expected_7470d_prn or args.expected_brother_prn
@@ -735,13 +946,18 @@ def main():
 
             try:
                 if args.provisioning:
-                    test_setup(portal, web, air, wait_for, args.access)
+                    test_setup(portal, web, air, wait_for, args.access, args.mac_acl)
                 else:
                     wait_for('QEMU_SELFTEST ipp ready', 120)
-                if args.access != 'off':
+                if args.mac_acl:
+                    test_mac_acl(raw, air, web, wait_for)
+                elif args.access != 'off':
                     test_access(raw, air, web, wait_for, args.access)
                 else:
                     test(raw, air, web, wait_for, args.check_timeout, expected_prn, model, language)
+                    if args.provisioning:
+                        test_printer_queues(web, air, wait_for)
+                        test_lan_settings(web, air, wait_for)
                 if args.ota:
                     test_ota(raw, web, debug, (build / 'usb_host_probe.bin').read_bytes(),
                              args.ota.read_bytes(), log_text, dest, rollback=args.ota_rollback)

@@ -21,6 +21,7 @@
 #include "esp_idf_version.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_netif_net_stack.h"
 #include "esp_system.h"
 #include "events.h"
 #include "freertos/FreeRTOS.h"
@@ -28,12 +29,18 @@
 #include "freertos/task.h"
 #include "fake_scanner.h"
 #include "lwip/inet.h"
+#include "lwip/tcpip.h"
+#if CONFIG_LWIP_IPV6
+#include "lwip/priv/nd6_priv.h"
+#endif
+#include "management.h"
 #include "fake_brother_scanner.h"
 #include "oled.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "print_job.h"
 #include "printer_target.h"
+#include "printer_queues.h"
 #include "raw9100.h"
 #include "scan_service.h"
 #include "scan_target.h"
@@ -121,6 +128,33 @@ static void job_close(void *ctx, bool ok)
              (unsigned long)s_crc, ok, (unsigned)uxTaskGetStackHighWaterMark(NULL),
              (unsigned long)esp_get_minimum_free_heap_size());
     xSemaphoreGive(s_device);
+}
+
+static const printer_driver_t *s_queue_usb;
+
+static const printer_driver_t *queue_usb(void)
+{
+    return s_queue_usb;
+}
+
+static int queue_open(void *ctx, uint32_t id, const printer_driver_t *driver)
+{
+    if (id == PRINTER_QUEUE_USB) return driver == s_queue_usb ? job_open(ctx) : -1;
+    return printer_queues_open(id, driver);
+}
+
+static bool queue_get(void *ctx, uint32_t id, airprint_queue_t *out)
+{
+    if (!printer_queues_get(id, out)) return false;
+    out->cfg.port = 631;
+    out->cfg.web_port = 80;
+    out->cfg.queue_open = queue_open;
+    if (id == PRINTER_QUEUE_USB) {
+        out->cfg.get_status = get_status;
+        out->cfg.job_write = job_write;
+        out->cfg.job_close = job_close;
+    }
+    return true;
 }
 
 static esp_err_t raw_begin(uint32_t stall_ms)
@@ -238,11 +272,15 @@ static void scan_close(void *ctx)
 
 static bool ota_enter(void)
 {
-    return xSemaphoreTake(s_device, 0) == pdTRUE;
+    if (xSemaphoreTake(s_device, 0) != pdTRUE) return false;
+    if (net_printer_maintenance_begin()) return true;
+    xSemaphoreGive(s_device);
+    return false;
 }
 
 static void ota_leave(void)
 {
+    net_printer_maintenance_end();
     xSemaphoreGive(s_device);
 }
 
@@ -271,7 +309,7 @@ static bool http_handler(void *ctx, airprint_http_t *h, const char *method, cons
         airprint_http_send(h, web_ota_arm() ? "204 No Content" : "409 Conflict", "text/plain", "", 0);
         return true;
     }
-    return printer_target_http(h, method, path) || scan_target_http(h, method, path) ||
+    return management_http(h, method, path) || printer_target_http(h, method, path) || scan_target_http(h, method, path) ||
            usb_diag_http(h, method, path) || web_ota_http(h, method, path) ||
            scan_service_http(h, method, path) || events_http(h, method, path) || webui_http(h, method, path);
 }
@@ -307,6 +345,35 @@ static esp_err_t qemu_wifi_scan(setup_networks_t *list)
 
 static char s_setup_name[WIFI_SETUP_NAME_MAX + 1];
 
+static bool settings_read(wifi_setup_network_t *out)
+{
+    wifi_setup_config_t stored;
+    bool ok = wifi_setup_load(&stored);
+    if (ok) *out = stored.network;
+    wifi_setup_clear(&stored, sizeof(stored));
+    return ok;
+}
+
+static esp_err_t settings_save(const wifi_setup_network_t *network)
+{
+    wifi_setup_config_t stored;
+    if (!wifi_setup_load(&stored)) return ESP_ERR_INVALID_STATE;
+    stored.network = *network;
+    esp_err_t err = wifi_setup_save(&stored);
+    wifi_setup_clear(&stored, sizeof(stored));
+    return err;
+}
+
+static void settings_restart(void)
+{
+    ESP_LOGI(TAG, "QEMU_SETTINGS restart requested (not rebooting simulated Ethernet)");
+}
+
+static const management_hooks_t s_settings_hooks = {
+    .default_hostname = "qemu", .read_network = settings_read, .save_network = settings_save,
+    .enter_restart = ota_enter, .leave_restart = ota_leave, .restart = settings_restart,
+};
+
 static void verify_static(esp_netif_t *netif, const wifi_setup_network_t *cfg)
 {
     esp_netif_ip_info_t ip;
@@ -323,12 +390,80 @@ static void verify_static(esp_netif_t *netif, const wifi_setup_network_t *cfg)
                     !strcmp(hostname, cfg->hostname) ? ESP_OK : ESP_FAIL);
 }
 
+#if CONFIG_LWIP_IPV6
+// QEMU host forwarding exercises IPv4 with real ARP entries. For IPv6,
+// seed a short-lived neighbor fixture on the lwIP core, then restore it.
+typedef struct {
+    struct netif *netif;
+    struct nd6_neighbor_cache_entry saved;
+    struct sockaddr_storage peer, local;
+    unsigned step;
+    u8_t addr_state;
+    ip6_addr_t addr;
+} mac6_fixture_t;
+
+static void mac6_on_core(void *arg)
+{
+    mac6_fixture_t *f = arg;
+    struct netif *n = f->netif;
+    struct nd6_neighbor_cache_entry *entry = &neighbor_cache[LWIP_ND6_NUM_NEIGHBORS - 1];
+    const unsigned index = LWIP_IPV6_NUM_ADDRESSES - 1;
+    if (f->step == 4) {
+        *entry = f->saved;
+        n->ip6_addr_state[index] = f->addr_state;
+        *ip_2_ip6(&n->ip6_addr[index]) = f->addr;
+        return;
+    }
+    if (f->step == 0) {
+        f->saved = *entry;
+        f->addr_state = netif_ip6_addr_state(n, index);
+        f->addr = *netif_ip6_addr(n, index);
+        ip6addr_aton("fe80::1234", ip_2_ip6(&n->ip6_addr[index]));
+        ip6_addr_assign_zone(ip_2_ip6(&n->ip6_addr[index]), IP6_UNICAST, n);
+        n->ip6_addr_state[index] = IP6_ADDR_PREFERRED;
+    }
+    struct sockaddr_in6 *peer = (struct sockaddr_in6 *)&f->peer;
+    *entry = (struct nd6_neighbor_cache_entry){.netif = n, .state = f->step == 3 ? ND6_INCOMPLETE : ND6_REACHABLE,
+                  .isrouter = f->step == 2, .lladdr = {0x02, 0x24, 0x68, 0x11, 0x22, 0x33},
+                  .counter.reachable_time = 30000};
+    const char *ip = f->step == 0 ? "fe80::4321" : "fe80::5678";
+    ip6addr_aton(ip, &entry->next_hop_address);
+    ip6_addr_assign_zone(&entry->next_hop_address, IP6_UNICAST, n);
+    inet_pton(AF_INET6, ip, &peer->sin6_addr);
+    peer->sin6_scope_id = netif_get_index(n);
+    ((struct sockaddr_in6 *)&f->local)->sin6_scope_id = peer->sin6_scope_id;
+}
+
+static void verify_mac6(esp_netif_t *netif)
+{
+    mac6_fixture_t f = {.netif = esp_netif_get_netif_impl(netif)};
+    f.peer.ss_family = f.local.ss_family = AF_INET6;
+    inet_pton(AF_INET6, "fe80::1234", &((struct sockaddr_in6 *)&f.local)->sin6_addr);
+    access_address_t mac;
+    const uint8_t expected[] = {0x02, 0x24, 0x68, 0x11, 0x22, 0x33};
+    for (; f.step < 5; ++f.step) {
+        ESP_ERROR_CHECK(tcpip_callback_wait(mac6_on_core, &f) == ERR_OK ? ESP_OK : ESP_FAIL);
+        if (f.step == 4) break;
+        bool found = access_peer_mac(&f.peer, &f.local, &mac);
+        ESP_ERROR_CHECK((f.step < 2 ? found && !memcmp(mac.bytes, expected, sizeof(expected)) : !found)
+                        ? ESP_OK : ESP_FAIL);
+        uint32_t scope = ((struct sockaddr_in6 *)&f.peer)->sin6_scope_id;
+        ((struct sockaddr_in6 *)&f.peer)->sin6_scope_id = scope + 1;
+        ESP_ERROR_CHECK(!access_peer_mac(&f.peer, &f.local, &mac) ? ESP_OK : ESP_FAIL);
+        ((struct sockaddr_in6 *)&f.peer)->sin6_scope_id = scope;
+    }
+    ESP_LOGI(TAG, "QEMU_SETUP IPv6 MAC neighbor checks passed");
+}
+#endif
+
 static void provision_over_ethernet(esp_netif_t *netif)
 {
     ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(access_control_init());
-    ESP_ERROR_CHECK(!access_control_get()->enabled && access_control_get()->count == 0 &&
-                    access_control_allows(NULL, ACCESS_PRINT | ACCESS_SCAN) ? ESP_OK : ESP_FAIL);
+    static access_config_t acl_snapshot; // QEMU app_main has a small stack
+    access_control_get(&acl_snapshot);
+    ESP_ERROR_CHECK(!acl_snapshot.enabled && acl_snapshot.count == 0 &&
+                    access_control_allows(NULL, NULL, ACCESS_PRINT | ACCESS_SCAN) ? ESP_OK : ESP_FAIL);
     // Exercise the real netif APIs on QEMU Ethernet; the physical STA
     // association and SoftAP radio are not emulated.
     const wifi_setup_network_t fixed = {.static_ip=1, .ip="192.168.4.50", .mask="255.255.255.0",
@@ -394,9 +529,11 @@ static void provision_over_ethernet(esp_netif_t *netif)
             // Read the actual persisted ACL before enabling the job listeners,
             // just as a production boot does.
             ESP_ERROR_CHECK(access_control_init());
-            const access_config_t *acl = access_control_get();
+            access_control_get(&acl_snapshot);
+            const access_config_t *acl = &acl_snapshot;
             for (unsigned i = 0; i < acl->count; i++) {
                 const access_device_t *d = &acl->devices[i];
+                if (d->address.family == ACCESS_MAC_FAMILY) continue;
                 struct sockaddr_storage peer = {0};
                 if (d->address.family == 4) {
                     struct sockaddr_in *v4 = (struct sockaddr_in *)&peer;
@@ -407,9 +544,9 @@ static void provision_over_ethernet(esp_netif_t *netif)
                     v6->sin6_family = AF_INET6;
                     memcpy(&v6->sin6_addr, d->address.bytes, 16);
                 }
-                ESP_ERROR_CHECK(access_control_allows(&peer, ACCESS_PRINT) ==
+                ESP_ERROR_CHECK(access_control_allows(&peer, NULL, ACCESS_PRINT) ==
                                 (!acl->enabled || (d->permissions & ACCESS_PRINT)) ? ESP_OK : ESP_FAIL);
-                ESP_ERROR_CHECK(access_control_allows(&peer, ACCESS_SCAN) ==
+                ESP_ERROR_CHECK(access_control_allows(&peer, NULL, ACCESS_SCAN) ==
                                 (!acl->enabled || (d->permissions & ACCESS_SCAN)) ? ESP_OK : ESP_FAIL);
             }
             ESP_ERROR_CHECK(wifi_ipv4_apply(netif, &stored.network, "qemu"));
@@ -476,11 +613,17 @@ void app_main(void)
     }
 #ifdef PRINTSERVER_QEMU_PROVISIONING
     provision_over_ethernet(netif);
+#if CONFIG_LWIP_IPV6
+    verify_mac6(netif);
+#endif
 #endif
     // The scan request acquires it; the scan worker releases it.
     s_device = xSemaphoreCreateBinary();
     ESP_ERROR_CHECK(s_device ? ESP_OK : ESP_ERR_NO_MEM);
     xSemaphoreGive(s_device);
+#ifdef PRINTSERVER_QEMU_PROVISIONING
+    management_init(&s_settings_hooks);
+#endif
 #ifndef QEMU_BROTHER_SCAN
     if (s_can_scan) {
         fake_scanner_init(&s_scanner, 0);
@@ -514,6 +657,8 @@ void app_main(void)
         .job_open = job_open,
         .job_write = job_write,
         .job_close = job_close,
+        .get_queue = queue_get,
+        .queue_open = queue_open,
         .http_handler = http_handler,
         .home_html = SCAN_HOME_HTML,
     };
@@ -531,6 +676,8 @@ void app_main(void)
     printer_target_defaults(&tcfg);
     static const printer_target_hooks_t thooks = {.allow_loopback = true};
     printer_target_init(&tcfg, &thooks);
+    s_queue_usb = drv;
+    printer_queues_init(cfg.uuid, queue_usb, NULL, true);
     events_add_source("printer", airprint_status_json, NULL);
     events_add_source("scan", scan_service_status_json, NULL);
     events_add_source("target", printer_target_status_json, NULL);

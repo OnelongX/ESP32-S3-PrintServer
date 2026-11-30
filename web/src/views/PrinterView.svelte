@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import PrinterQueues from '../components/PrinterQueues.svelte';
   import { displayError, jobName, jobUser, printerMessage, printerReason, supplyName, targetError } from '../lib/zh';
   import Printer from '@lucide/svelte/icons/printer';
   import Upload from '@lucide/svelte/icons/upload';
@@ -151,9 +152,9 @@
     }
   }
 
-  async function cancel(id: number) {
+  async function cancel(id: number, queue = 0) {
     try {
-      const r = await cancelJob(id);
+      const r = await cancelJob(id, queue);
       if (!statusOk(r.status)) throw new Error(statusText(r));
       toast('正在取消：当前纸张将完成打印并退出');
     } catch (e) {
@@ -296,10 +297,10 @@
       </div>
       <p class="muted">{#if device.online && p?.connected}{p.model}{t?.mode === 'net' ? ` · 网络 ${t.host}:${t.port}` : ''}{p.message && printerMessage(p.message) !== status.text ? ` · ${printerMessage(p.message)}` : ''}{/if}</p>
       <div class="actions row wrap">
-        <button class="btn primary" onclick={() => input.click()} disabled={!device.online || !p?.connected || (t?.mode !== 'net' && (device.scan_target?.mode ?? 'usb') === 'usb' && device.scan?.reconnect_usb)}>
+        <button class="btn primary" onclick={() => input.click()} disabled={!device.online}>
           <Upload size={17} /> 上传并打印
         </button>
-        <button class="btn" onclick={chooseFile} disabled={!device.online || !p?.connected || (t?.mode !== 'net' && (device.scan_target?.mode ?? 'usb') === 'usb' && device.scan?.reconnect_usb)}><FolderOpen size={17} /> 从本地文件打印</button>
+        <button class="btn" onclick={chooseFile} disabled={!device.online}><FolderOpen size={17} /> 从本地文件打印</button>
         <button class="btn ghost" onclick={identify} disabled={!device.online}><Lightbulb size={17} /> 识别设备</button>
       </div>
       <input bind:this={input} type="file" accept="application/pdf,image/*" hidden onchange={upload} />
@@ -327,7 +328,7 @@
             已接收{active.user ? ` · 来自 ${jobUser(active.user)}` : ''}
           </p>
         </div>
-        <button class="btn danger" onclick={() => cancel(active.id)}><CircleStop size={17} /> 取消打印</button>
+        <button class="btn danger" onclick={() => cancel(active.id, active.queue)}><CircleStop size={17} /> 取消打印</button>
       </div>
       <div class="bar indeterminate"><div></div></div>
     </section>
@@ -374,11 +375,13 @@
     {/if}
   </section>
 
+  <PrinterQueues />
+
   <section class="card card-pad target">
     <div class="row wrap">
       <div class="row grow">
         <PlugZap size={18} />
-        <h2>打印机连接方式</h2>
+        <h2>默认打印机（AirPrint）</h2>
       </div>
       {#if t}
         <span class="pill {t.mode === 'usb' ? 'ok' : t.probe === 'ok' ? 'ok' : t.probe === 'failed' ? 'warn' : ''}">
@@ -386,7 +389,7 @@
         </span>
       {/if}
     </div>
-    <div class="seg target-seg" role="group" aria-label="打印机连接方式">
+    <div class="seg target-seg" role="group" aria-label="默认打印机连接方式">
       <button type="button" class:on={formMode === 'usb'} onclick={() => pickMode('usb')}>USB 直连（默认）</button>
       <button type="button" class:on={formMode === 'net'} onclick={() => pickMode('net')}>网络打印机（TCP 9100）</button>
     </div>
@@ -486,7 +489,7 @@
       {#if device.access}
         <p class="small">设备访问控制：{device.access.enabled ? `已开启（${device.access.count} 条地址）` : '已关闭'}</p>
       {/if}
-      <p class="muted small">要修改地址、名称或设备访问权限，请在打印桥空闲时长按 BOOT 约 6 秒后松开，连接 ESPPrint-Setup 热点，打开 192.168.4.1。</p>
+      <p class="muted small">可在 <a href="#/settings">设备设置</a> 修改地址、名称或打印／扫描白名单。</p>
     </section>
   {/if}
 

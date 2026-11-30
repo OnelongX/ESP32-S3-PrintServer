@@ -11,6 +11,7 @@ export interface Supply {
 
 export interface Job {
   id: number;
+  queue?: number;
   name: string;
   user: string;
   state: 'pending' | 'held' | 'processing' | 'canceled' | 'aborted' | 'completed';

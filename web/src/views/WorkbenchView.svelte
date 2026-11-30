@@ -27,7 +27,8 @@
   <section><h2>文件与工具</h2><div class="tools">
     {#each sections.slice(2) as it}
       <a href={'#/'+it.id}><it.icon size={21}/><span class="grow"><strong>{it.label}</strong><span class="hint">{it.hint}</span></span>
-        <small>{it.id === 'files' ? (files.loaded ? `${files.list.length} 个文件` : '…') : (work.loaded ? `${work.items.length} 页` : '…')}</small><ChevronRight size={16}/></a>
+        {#if it.id === 'files'}<small>{files.loaded ? `${files.list.length} 个文件` : '…'}</small>{/if}
+        {#if it.id === 'process'}<small>{work.loaded ? `${work.items.length} 页` : '…'}</small>{/if}<ChevronRight size={16}/></a>
     {/each}
     <a href="/usb-diagnostics.html" target="_blank" rel="noopener noreferrer" title="在新标签页打开 USB 诊断"><Usb size={21}/><span class="grow"><strong>USB 诊断</strong><span class="hint">查看接入记录、驱动和扫描错误</span></span><ChevronRight size={16}/></a>
     {#if hasUpdate}<a href="/update"><Upload size={21}/><span class="grow"><strong>固件更新</strong></span><ChevronRight size={16}/></a>{/if}

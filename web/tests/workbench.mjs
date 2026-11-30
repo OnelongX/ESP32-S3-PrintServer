@@ -18,6 +18,15 @@ try {
   const unexpected=[];
   let diagFail=false;
   let pollReply=null, polls=0, ippState=7, printPosts=0, cancelStatus=503, cancelPosts=0;
+  const settingsToken = '1'.repeat(32);
+  const networkSettings = { token:settingsToken, mode:'dhcp', name:'', hostname:'', defaultHostname:'demo-bridge', ip:'', mask:'', gateway:'', dns:'' };
+  const accessSettings = { token:settingsToken, enabled:false, currentMac: name === 'mobile' ? '' : '02:12:34:56:78:9A', devices:[] };
+  let networkWrites = 0, allowlistWrites = 0;
+  const queuePath='/api/settings/printer-queues';
+  const queues={token:settingsToken,maxNetwork:4,drivers:['generic-pcl5e','generic-ps'],queues:[
+    {id:1,mode:'usb',name:'Brother MFC-7360',host:'',port:0,driver:'brother-mfc7360',color:false,papers:3,dpi300:true,dpi600:true},
+  ]};
+  const printPaths=[];
   let targetCfg={mode:'usb',host:'',port:9100,driver:'generic-pcl5e',probe:'idle',error:''};
   let scanTargetCfg={mode:'usb',host:'',port:80,root:'/eSCL',probe:'idle',model:'',error:''};
   const targetDrivers=[
@@ -36,11 +45,56 @@ try {
   await page.context().route('**/*',async route=>{
     const req=route.request(),u=new URL(req.url()),path=u.pathname;
     if (u.origin==='http://workbench.test' && req.method()==='POST') {
-      if (path==='/ipp/print') {
+      if (path==='/api/settings/network' || path==='/api/settings/access') {
+        assert.equal(req.headers()['content-type'],'application/x-espprint-settings');
+        const fields = new URLSearchParams(req.postData());
+        assert.equal(fields.get('token'),settingsToken);
+        if (path.endsWith('/network')) {
+          networkWrites++;
+          assert.equal(fields.get('mode'),'static');
+          assert.equal(fields.get('ip'),'192.168.1.80');
+          assert.equal(fields.get('name'),'办公室 7470D');
+          assert.equal(fields.get('hostname'),'office-print');
+          return route.fulfill({status:202,json:{changed:true}});
+        }
+        allowlistWrites++;
+        assert.equal(fields.get('enabled'),'1');
+        assert.equal(fields.get('ip0'),'192.168.1.25');
+        assert.equal(fields.get('print0'),'1');
+        assert.equal(fields.get('scan0'),'0');
+        assert.equal(fields.get('ip11'),'');
+        if (allowlistWrites === 2) {
+          assert.equal(fields.get('ip1'),'02:12:34:56:78:9A');
+          assert.equal(fields.get('name1'),name === 'mobile' ? '扫描平板' : '当前设备');
+          assert.equal(fields.get('print1'),'0');
+          assert.equal(fields.get('scan1'),'1');
+          accessSettings.enabled = true;
+          accessSettings.devices = [{ip:fields.get('ip0'), name:fields.get('name0'), print:true, scan:false},
+            {mac:fields.get('ip1'), name:fields.get('name1'), print:false, scan:true}];
+        }
+        return route.fulfill({status:200,json:{ok:true}});
+      }
+      if (path===queuePath) {
+        assert.equal(req.headers()['content-type'],'application/x-espprint-settings');
+        const fields = Object.fromEntries(new URLSearchParams(req.postData()));
+        assert.equal(fields.token,settingsToken);
+        if (fields.action==='save') {
+          assert.equal(fields.host,'192.168.1.61');
+          assert.equal(fields.port,'9100');
+          assert.equal(fields.driver,'generic-pcl5e');
+          const q={id:2,mode:'net',name:fields.name,host:fields.host,port:9100,driver:fields.driver,color:false,papers:3,dpi300:true,dpi600:false};
+          if (fields.id==='0') queues.queues.push(q);
+          else { assert.equal(fields.id,'2'); queues.queues[1]=q; }
+        } else { assert.equal(fields.action,'delete'); assert.equal(fields.id,'2'); queues.queues.pop(); }
+        return route.fulfill({json:{ok:true}});
+      }
+      if (path==='/ipp/print' || path==='/ipp/queues/2') {
         printPosts++;
+        printPaths.push(path);
         const request = req.postDataBuffer();
         assert.equal(request.readUInt16BE(2), OP.PRINT_JOB);
         assert.ok(request.includes(Buffer.from('UNIRAST')));
+        assert.ok(request.includes(Buffer.from(`ipp://workbench.test${path}`)));
         return route.fulfill({contentType:'application/ipp',body:Buffer.from(encodeRequest(0, [], [
           ['job-id',{tag:0x21,value:printPosts}], ['job-state',{tag:0x23,value:ippState}],
         ]))});
@@ -69,6 +123,9 @@ try {
       }
     }
     if (u.origin==='http://workbench.test' && req.method()==='GET') {
+      if(path==='/api/settings/network') return route.fulfill({json:networkSettings});
+      if(path===queuePath) return route.fulfill({json:queues});
+      if(path==='/api/settings/access') return route.fulfill({json:accessSettings});
       if(path==='/api/printer-target') return route.fulfill({status:200, json:{...targetCfg, drivers:targetDrivers}});
       if(path==='/api/scan-target') return route.fulfill({status:200, json:scanTargetCfg});
       if(path==='/api/printer-fw') return route.fulfill({status:200, json:{supported:false,stored:false,vid:0,pid:0,name:'',size:0,crc32:'00000000',usb_needs_fw:false,last_upload:'idle',last_error:''}});
@@ -92,6 +149,64 @@ try {
   await main.getByText('0 个文件').waitFor();
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth && document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth));
   if(process.env.PREVIEW_DIR){await mkdir(process.env.PREVIEW_DIR,{recursive:true});await page.screenshot({path:join(process.env.PREVIEW_DIR,`workbench-${name}.png`)});}
+  await main.getByRole('link',{name:/设备设置/}).click();
+  await main.getByRole('heading',{name:'名称与网络'}).waitFor();
+  assert.equal(await main.getByLabel('启用白名单').isChecked(),false);
+  await main.getByLabel('启用白名单').check();
+  await main.getByRole('button',{name:'保存白名单'}).click();
+  await main.getByRole('alert').filter({hasText:'至少添加一台设备'}).waitFor();
+  assert.equal(allowlistWrites,0);
+  await main.getByRole('button',{name:'添加设备'}).click();
+  await main.getByLabel('设备名称',{exact:true}).fill('我的 iPhone');
+  await main.getByLabel('IPv4 或 IPv6 地址').fill('192.168.1.25');
+  await main.getByRole('button',{name:'保存白名单'}).click();
+  await main.getByText(/白名单已保存/).waitFor();
+  assert.equal(allowlistWrites,1);
+  const current = main.getByRole('button',{name:'添加当前设备'});
+  if (name === 'mobile') {
+    assert.ok(await current.isDisabled());
+    await main.getByText(/未识别到当前设备的 MAC/).waitFor();
+    await main.getByRole('button',{name:'添加设备',exact:true}).click();
+    const macRule = main.getByRole('group',{name:'设备 2',exact:true});
+    await macRule.getByLabel('地址类型').selectOption('mac');
+    await macRule.getByLabel('设备名称',{exact:true}).fill('扫描平板');
+    await macRule.getByLabel('MAC 地址',{exact:true}).fill('192.168.1.4');
+    await main.getByRole('button',{name:'保存白名单'}).click();
+    await main.getByRole('alert').filter({hasText:'请检查地址类型'}).waitFor();
+    assert.equal(allowlistWrites,1);
+    await macRule.getByLabel('MAC 地址',{exact:true}).fill('02-12-34-56-78-9a');
+  } else {
+    await current.click();
+    await current.click();
+    await main.getByRole('alert').filter({hasText:'已在列表中'}).waitFor();
+  }
+  const macRule = main.getByRole('group',{name:'设备 2',exact:true});
+  await macRule.getByLabel('允许打印').uncheck();
+  await macRule.getByLabel('允许扫描').check();
+  await main.getByRole('button',{name:'保存白名单'}).click();
+  await main.getByText(/白名单已保存/).waitFor();
+  assert.equal(allowlistWrites,2);
+  await page.reload();
+  await macRule.waitFor();
+  await push(initial);
+  assert.equal(await macRule.getByLabel('地址类型').inputValue(),'mac');
+  assert.equal(await macRule.getByLabel('MAC 地址',{exact:true}).inputValue(),'02:12:34:56:78:9A');
+  await main.getByLabel(/打印机发现名称/).fill('办公室 7470D');
+  await main.getByLabel(/局域网主机名/).fill('office-print');
+  await main.getByLabel('IPv4 地址模式').selectOption('static');
+  await main.getByLabel('IPv4 地址',{exact:true}).fill('192.168.1.80');
+  await main.getByLabel('子网掩码').fill('255.255.255.0');
+  await main.getByLabel('默认网关').fill('192.168.1.1');
+  page.once('dialog', dialog => dialog.dismiss());
+  await main.getByRole('button',{name:'保存名称与网络'}).click();
+  assert.equal(networkWrites,0);
+  page.once('dialog', dialog => dialog.accept());
+  await main.getByRole('button',{name:'保存名称与网络'}).click();
+  await main.getByRole('link',{name:/重新打开工作台/}).waitFor();
+  assert.equal(networkWrites,1);
+  assert.equal(await main.getByRole('link',{name:/重新打开工作台/}).getAttribute('href'),'http://192.168.1.80/#/settings');
+  assert.ok(await page.evaluate(()=>document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth));
+  await page.goto('http://workbench.test/#/');
   for(const [route,label] of [['printer','文件打印'],['scanner','网页扫描'],['files','本地文件'],['process','文档处理']]){
     await main.getByRole('link',{name:new RegExp(label)}).click();
     await page.waitForFunction(title=>document.title.startsWith(title),label); assert.equal(new URL(page.url()).hash,'#/'+route);
@@ -147,6 +262,36 @@ try {
         if (state===7) assert.equal(await page.getByText(/已打印 1 页/).count(),0);
       }
       assert.equal(printPosts,2);
+      const printers = main.locator('section').filter({has:page.getByRole('heading',{name:'工作台打印机'})});
+      await printers.getByText('Brother MFC-7360',{exact:true}).waitFor();
+      await printers.getByRole('button',{name:'添加网络打印机'}).click();
+      await printers.getByLabel('名称',{exact:true}).fill('前台');
+      await printers.getByLabel('打印机 IP 或主机名').fill('192.168.1.61');
+      await printers.getByRole('button',{name:'测试连接'}).click();
+      await printers.getByText(/端口可连接/).waitFor();
+      await printers.getByRole('button',{name:'保存打印机'}).click();
+      await printers.getByText('前台',{exact:true}).waitFor();
+      await printers.getByRole('button',{name:'编辑',exact:true}).click();
+      await printers.getByLabel('名称',{exact:true}).fill('二楼前台');
+      await printers.getByRole('button',{name:'保存打印机'}).click();
+      await printers.getByText('二楼前台',{exact:true}).waitFor();
+      // Network job remains usable when the default USB target is unavailable.
+      await push({...initial,printer:{...initial.printer,connected:false,state:'stopped'}});
+      assert.equal(await main.getByRole('button',{name:'上传并打印'}).isEnabled(),true);
+      await main.locator('input[type=file]').setInputFiles({name:'网络样例.png',mimeType:'image/png',buffer:png});
+      const netPrint=page.getByRole('dialog',{name:'打印：网络样例.png'});
+      await netPrint.getByLabel('目标打印机').selectOption('2');
+      assert.equal(await netPrint.getByRole('button',{name:'标准 · 600 dpi'}).isDisabled(),true);
+      assert.equal(await netPrint.getByRole('button',{name:'彩色',exact:true}).isDisabled(),true);
+      await netPrint.getByRole('button',{name:'打印',exact:true}).click();
+      await page.getByText(/已发送 1 页，请在打印机上确认出纸/).waitFor();
+      await netPrint.waitFor({state:'hidden'});
+      assert.deepEqual(printPaths,['/ipp/print','/ipp/print','/ipp/queues/2']);
+      page.once('dialog', dialog => dialog.accept());
+      await printers.getByRole('button',{name:'移除',exact:true}).click();
+      await printers.getByText('二楼前台',{exact:true}).waitFor({state:'hidden'});
+      await push(initial);
+      assert.ok(await page.evaluate(()=>document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth));
       // Configurable printer target switching: default USB -> Net TCP 9100 -> back to USB.
       await main.getByText('当前：USB 直连').waitFor();
       await main.getByRole('button',{name:'网络打印机（TCP 9100）'}).click();
@@ -164,6 +309,13 @@ try {
       await main.getByText('当前：USB 直连').waitFor();
       await push(initial);
     } else if (route==='scanner') {
+      // An explicit network destination is not the default USB printer.
+      const explicit = (queue, mode) => ({...initial, target:{...initial.target,mode},
+        printer:{...initial.printer,state:'processing',active:4,jobs:[{id:4,queue,name:'Test',state:'processing'}]}});
+      await push(explicit(2, 'usb'));
+      await page.waitForFunction(() => [...document.querySelectorAll('button')].some(b => b.textContent.includes('开始扫描') && !b.disabled));
+      await push(explicit(1, 'net'));
+      await page.waitForFunction(() => [...document.querySelectorAll('button')].some(b => b.textContent.includes('开始扫描') && b.disabled));
       // 1) Network print busy + USB scan -> Start Scan MUST stay enabled.
       await push({...initial,printer:{...initial.printer,state:'processing'},scan:{...initial.scan,scanner:true},target:{mode:'net',host:'192.168.1.88',port:9100,driver:'generic-pcl5e',probe:'ok',error:''},scan_target:{mode:'usb',host:'',port:80,root:'/eSCL',probe:'idle',model:'',error:''}});
       assert.equal(await main.getByRole('button',{name:'开始扫描'}).isEnabled(),true);

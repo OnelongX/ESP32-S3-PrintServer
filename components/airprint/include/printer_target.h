@@ -64,6 +64,8 @@ bool net_printer_job_active(void);
 bool net_printer_maintenance_begin(void);
 void net_printer_maintenance_end(void);
 int net_printer_job_begin(void);
+// Use the supplied snapshot without changing the default target.
+int net_printer_job_begin_for(const printer_target_config_t *target);
 int net_printer_write(const uint8_t *data, size_t len);
 int net_printer_flush(void);
 void net_printer_cancel(void);

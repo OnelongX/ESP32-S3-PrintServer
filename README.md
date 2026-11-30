@@ -144,6 +144,14 @@ Connect an SSD1315 I2C OLED **before powering on** (detected at boot only) and o
 
 ---
 
+## Device Settings
+
+After provisioning, open **设备设置 (Device Settings)** (`/#/settings`) in the normal LAN workbench. Set the AirPrint discovery name, `.local` hostname, DHCP/static IPv4, or the print/scan IP/MAC allowlist without entering the setup hotspot. Network changes restart the bridge; allowlist changes apply to new requests immediately and remain disabled by default. Mix up to 12 IP (IPv4/IPv6) and MAC rules, with separate print/scan permissions. Enter a MAC manually or add the current device when its MAC is available. A MAC rule uses the connection interface's exact, on-link ARP/NDP neighbor entry; it does not follow routed clients, guess a gateway MAC, or grant access on an unresolved entry. MACs may rotate or be spoofed; this is not authentication. Remove stale IP rules when replacing them with a MAC rule. BOOT and the setup hotspot are still available for recovery. There is no administrator authentication yet: anyone on the reachable LAN can change these settings. Use only on a trusted LAN.
+
+## Workbench printer destinations
+
+Under **File Printing → Workbench printers**, keep one supported USB printer and up to four RAW TCP network printers (usually port 9100) configured at once. Select a destination for each file print. The workbench processes one IPP job at a time; AirPrint keeps the legacy default destination, and incoming TCP 9100 still passes through to USB. Network destinations require a matching RAW driver, do not add DNS-SD announcements or scanning, and remain subject to the device print allowlist.
+
 ## Setup & Wi-Fi Provisioning
 
 ### Step 1: Optional Configuration (`.env`)

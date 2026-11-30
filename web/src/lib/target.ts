@@ -249,3 +249,49 @@ export async function testScanTargetConnection(host: string, port: number, root:
   if (!r.ok || !js) throw new Error(js?.error || `连接测试失败（HTTP ${r.status}）`);
   return js as ScanTargetProbeResult;
 }
+
+export interface PrintQueue {
+  id: number;
+  mode: 'usb' | 'net';
+  name: string;
+  host: string;
+  port: number;
+  driver: string;
+  color: boolean;
+  papers: number;
+  dpi300: boolean;
+  dpi600: boolean;
+}
+
+export interface PrintQueues {
+  token: string;
+  maxNetwork: number;
+  queues: PrintQueue[];
+  drivers: string[];
+}
+
+const QUEUES_URL = '/api/settings/printer-queues';
+
+export async function fetchPrintQueues(signal?: AbortSignal): Promise<PrintQueues | null> {
+  const r = await fetch(QUEUES_URL, { cache: 'no-store', signal });
+  if (r.status === 404) return null; // Older firmware and development capture mode.
+  if (!r.ok) throw new Error(`无法读取打印机列表（HTTP ${r.status}）`);
+  return r.json();
+}
+
+export async function updatePrintQueue(token: string, action: 'save' | 'delete', id: number,
+  fields?: {name: string; host: string; port: number; driver: string}): Promise<void> {
+  const body = new URLSearchParams({token, action, id: String(id), name: fields?.name ?? '',
+    host: fields?.host ?? '', port: fields ? String(fields.port) : '', driver: fields?.driver ?? ''});
+  const r = await fetchAuth(QUEUES_URL, {
+    method: 'POST', headers: {'Content-Type': 'application/x-espprint-settings'}, body,
+  });
+  if (r.ok) return;
+  const js = await r.json().catch(() => null);
+  const errors: Record<string, string> = {
+    invalid_queue: '名称、地址、端口或驱动不正确，请检查后重试。', duplicate_target: '这个地址和端口已添加。',
+    unknown_queue: '打印机列表已更改，请刷新后重试。', queue_limit: '已达到网络打印机数量上限。',
+    busy: '打印桥正在维护或打印，请稍后重试。', save_failed: '写入设备配置失败。', unauthorized: '局域网访问口令不正确。',
+  };
+  throw new Error(errors[js?.error] ?? `无法保存打印机配置（HTTP ${r.status}）`);
+}

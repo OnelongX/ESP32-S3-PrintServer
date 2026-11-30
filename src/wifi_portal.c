@@ -434,9 +434,11 @@ static esp_err_t access_page(httpd_req_t *r, const char *status, const char *mes
     if (!s_has_wifi) return text(r, "409 Conflict", "还没有保存 Wi-Fi，请先配网。");
     if (!manage_available()) return text(r, "409 Conflict", "正在连接无线网络，请返回配网页查看结果。");
     if (begin(r, status, false) != ESP_OK) return ESP_FAIL;
-    const access_config_t *cfg = access_control_get();
+    access_config_t config;
+    access_control_get(&config);
+    const access_config_t *cfg = &config;
     char field[640], safe[ACCESS_NAME_MAX * 6 + 1], addr[ACCESS_ADDRESS_SIZE];
-    SEND("<h1>设备访问控制</h1><p>默认关闭。开启后，只有下方设备可以打印或扫描。请优先在路由器中为这些设备保留 DHCP 地址。访问控制按 IP 识别，不是 MAC 或证书身份认证。</p>");
+    SEND("<h1>设备访问控制</h1><p>默认关闭。开启后，只有下方设备可以打印或扫描。支持 IP 或 MAC。MAC 仅限可识别的同一二层网络客户端，不是身份认证。</p>");
     if (message && *message) SEND(message);
     SEND("<form action=/access method=post autocomplete=off>");
     if (token(r) != ESP_OK) return ESP_FAIL;
@@ -445,13 +447,13 @@ static esp_err_t access_page(httpd_req_t *r, const char *status, const char *mes
     SEND(">关闭（兼容当前所有设备）</option><option value=1");
     if (cfg->enabled) SEND(" selected");
     SEND(">开启（仅允许已添加设备）</option></select></label>");
-    SEND("<p><small>最多 12 条地址。新增时展开空白条目，填写 IP 和备注名称（最多 47 字节），并至少允许一项权限。删除时清空 IP 和名称，关闭两项权限。</small></p>");
+    SEND("<p><small>最多 12 条地址。新增时展开空白条目，填写 IPv4、IPv6 或 MAC 地址和备注名称（最多 47 字节），并至少允许一项权限。删除时清空地址和名称，关闭两项权限。</small></p>");
     for (unsigned i = 0; i < ACCESS_MAX_DEVICES; ++i) {
         const access_device_t *d = i < cfg->count ? &cfg->devices[i] : NULL;
         snprintf(field, sizeof(field), "<details%s><summary>地址 %u</summary><fieldset>", d ? " open" : "", i + 1);
         SEND(field);
         if (d && access_address_text(&d->address, addr)) html_escape(safe, addr); else safe[0] = 0;
-        snprintf(field, sizeof(field), "<label>IPv4 或 IPv6 地址<input name=ip%u maxlength=45 value=\"%s\" placeholder=\"192.168.1.25\" autocapitalize=none spellcheck=false></label>", i, safe); SEND(field);
+        snprintf(field, sizeof(field), "<label>IPv4、IPv6 或 MAC 地址<input name=ip%u maxlength=45 value=\"%s\" placeholder=\"192.168.1.25\" autocapitalize=none spellcheck=false></label>", i, safe); SEND(field);
         if (d) html_escape(safe, d->name); else safe[0] = 0;
         snprintf(field, sizeof(field), "<label>设备名称<input name=name%u maxlength=%u value=\"%s\" placeholder=\"我的 iPhone\"></label>", i, ACCESS_NAME_MAX, safe); SEND(field);
         snprintf(field, sizeof(field), "<label>打印权限<select name=print%u><option value=0%s>禁止打印</option><option value=1%s>允许打印</option></select></label>", i, d && (d->permissions & ACCESS_PRINT) ? "" : " selected", d && (d->permissions & ACCESS_PRINT) ? " selected" : ""); SEND(field);
@@ -479,7 +481,7 @@ static esp_err_t access_save(httpd_req_t *r)
     access_config_t cfg;
     bool ok = access_control_parse(body, r->content_len, s_token, &cfg);
     free(body);
-    if (!ok) return access_page(r, "400 Bad Request", "<p role=alert>请检查每行的 IP、名称和权限；开启时至少添加一台设备。</p>");
+    if (!ok) return access_page(r, "400 Bad Request", "<p role=alert>请检查地址格式、重复地址、名称和权限；开启时至少添加一台设备。</p>");
     err = access_control_save(&cfg);
     if (err != ESP_OK) return access_page(r, "500 Internal Server Error", "<p role=alert>保存失败，请重试。</p>");
     return access_page(r, "200 OK", "<p role=status>已保存。返回已保存的 Wi-Fi 后，打印和扫描将使用此列表。</p>");

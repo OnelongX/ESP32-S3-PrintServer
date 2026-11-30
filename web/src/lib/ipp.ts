@@ -29,8 +29,12 @@ type Value = { tag: number; value: string | number };
 const enc = new TextEncoder();
 let requestId = 1;
 
-export function printerUri(): string {
-  return `ipp://${location.host}/ipp/print`;
+export function printQueuePath(queue = 0): string {
+  return queue ? `/ipp/queues/${queue}` : '/ipp/print';
+}
+
+export function printerUri(queue = 0): string {
+  return `ipp://${location.host}${printQueuePath(queue)}`;
 }
 
 // operation attributes after charset / language, in order
@@ -146,17 +150,17 @@ function user(): string {
   return 'Web browser';
 }
 
-export function printJobRequest(jobName: string, format: string): Uint8Array {
+export function printJobRequest(jobName: string, format: string, queue = 0): Uint8Array {
   return encodeRequest(OP.PRINT_JOB, [
-    ['printer-uri', { tag: TAG.URI, value: printerUri() }],
+    ['printer-uri', { tag: TAG.URI, value: printerUri(queue) }],
     ['requesting-user-name', { tag: TAG.NAME, value: user() }],
     ['job-name', { tag: TAG.NAME, value: jobName.slice(0, 60) }],
     ['document-format', { tag: TAG.MIMETYPE, value: format }],
   ]);
 }
 
-async function call(body: Uint8Array): Promise<IppResponse> {
-  const r = await fetch('/ipp/print', {
+async function call(body: Uint8Array, queue = 0): Promise<IppResponse> {
+  const r = await fetch(printQueuePath(queue), {
     method: 'POST',
     headers: { 'Content-Type': 'application/ipp' },
     body: body as BodyInit,
@@ -166,13 +170,13 @@ async function call(body: Uint8Array): Promise<IppResponse> {
   return decodeResponse(await r.arrayBuffer());
 }
 
-export async function cancelJob(id: number): Promise<IppResponse> {
+export async function cancelJob(id: number, queue = 0): Promise<IppResponse> {
   return call(
     encodeRequest(OP.CANCEL_JOB, [
-      ['printer-uri', { tag: TAG.URI, value: printerUri() }],
+      ['printer-uri', { tag: TAG.URI, value: printerUri(queue) }],
       ['job-id', { tag: TAG.INTEGER, value: id }],
       ['requesting-user-name', { tag: TAG.NAME, value: user() }],
-    ]),
+    ]), queue,
   );
 }
 

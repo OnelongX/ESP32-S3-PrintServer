@@ -132,8 +132,10 @@ export class UrfLineEncoder {
     const w = this.width;
     const white = this.white;
     const gray = this.gray;
-    // worst case: a packet byte per 128 pixels + the pixels + repeat + 128
-    const worst = 2 + Math.ceil(w / 128) + w * (gray ? 1 : 3);
+    // Short runs can need a packet byte for every pixel, not just every
+    // 128 pixels. Reserve that conservative bound plus repeat and white fill
+    // before emitting: typed-array writes beyond the buffer silently vanish.
+    const worst = 2 + w * ((gray ? 1 : 3) + 1);
     if (this.pos + worst > this.buf.length) {
       this.flushChunk();
       if (worst > this.buf.length) this.buf = new Uint8Array(worst);

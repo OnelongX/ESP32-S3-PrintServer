@@ -127,3 +127,26 @@ test('a line of 4961 different pixels', () => {
   const [pg] = decode(encode(src, w, 1, false));
   for (let x = 0; x < w; x++) assert.equal(pg.px[x * 3], x & 255);
 });
+
+// Isolated pixels followed by pairs need more than one encoded byte per
+// gray pixel. Exercise chunk boundaries and take() with a realistic page width.
+for (const gray of [true, false]) {
+  test(`${gray ? 'gray' : 'colour'} short runs survive multiple chunk boundaries`, () => {
+    const w = 4961, h = 160;
+    const src = new Uint8Array(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const v = (Math.floor(x / 3) * 43 + (x % 3 === 0 ? 13 : 29) + y * 37) % 251;
+        src.set([v, v, v, 255], (y * w + x) * 4);
+      }
+    }
+    const data = encode(src, w, h, gray, 17);
+    assert.ok(data.length > 2 * (1 << 18), 'crosses multiple output chunks');
+    const [pg] = decode(data);
+    for (let i = 0; i < w * h; i++) {
+      for (let c = 0; c < pg.bpp; c++) {
+        if (pg.px[i * pg.bpp + c] !== src[i * 4 + c]) assert.fail(`pixel ${i} differs`);
+      }
+    }
+  });
+}

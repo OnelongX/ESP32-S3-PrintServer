@@ -18,7 +18,7 @@
 #include "esp_log.h"
 #define LOGI(...) ESP_LOGI("events", __VA_ARGS__)
 #define LOGW(...) ESP_LOGW("events", __VA_ARGS__)
-#define HUB_STACK (4 * 1024)
+#define HUB_STACK (8 * 1024)  // snapshot callbacks and socket writes nest here
 #else
 #define LOGI(fmt, ...) fprintf(stderr, "I events: " fmt "\n", ##__VA_ARGS__)
 #define LOGW(fmt, ...) fprintf(stderr, "W events: " fmt "\n", ##__VA_ARGS__)
@@ -145,7 +145,7 @@ static void drop(int i)
 static bool send_chunks(int fd, const void *data, size_t len, int flags)
 {
     const uint8_t *p = data;
-    uint8_t chunk[1460]; // copy PSRAM snapshots into stack internal RAM before lwIP send()
+    uint8_t chunk[512]; // copy PSRAM snapshots into stack internal RAM before lwIP send()
     while (len) {
         size_t piece = len < sizeof(chunk) ? len : sizeof(chunk);
         memcpy(chunk, p, piece);

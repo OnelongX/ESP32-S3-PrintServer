@@ -78,11 +78,16 @@ static int job_open(void *ctx)
 }
 
 static int s_slow_us;    // AIRPRINT_HOST_SLOW_US: delay per write, emulates a slow printer
+static long s_fail_after = -1;  // host-only deterministic backend write failure
+static long s_written;
 
 static int job_write(void *ctx, const uint8_t *data, size_t len)
 {
     if (s_slow_us)
         usleep(s_slow_us);
+    if (s_fail_after >= 0 && s_written >= s_fail_after)
+        return -1;
+    s_written += (long)len;
     if (s_job_is_net)
         return net_printer_write(data, len) == 0 ? 0 : -1;
     return fwrite(data, 1, len, s_out) == len ? 0 : -1;
@@ -292,6 +297,8 @@ int main(int argc, char **argv)
 
     if (getenv("AIRPRINT_HOST_SLOW_US"))
         s_slow_us = atoi(getenv("AIRPRINT_HOST_SLOW_US"));
+    if (getenv("AIRPRINT_HOST_FAIL_AFTER_BYTES"))
+        s_fail_after = atol(getenv("AIRPRINT_HOST_FAIL_AFTER_BYTES"));
     unsigned kbps = getenv("FAKE_SCANNER_KBPS") ? (unsigned)atoi(getenv("FAKE_SCANNER_KBPS")) : 800;
     size_t buf_kb = getenv("SCAN_BUF_KB") ? (size_t)atoi(getenv("SCAN_BUF_KB")) : 7680;
     if (fake_scanner_init(&s_scanner, kbps * 1024) != 0)

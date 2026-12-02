@@ -42,7 +42,7 @@
 // iOS keeps several keep-alive connections open while it watches a job
 #define MAX_CONNECTIONS 8
 #ifdef ESP_PLATFORM
-#define CONN_STACK_SIZE (12 * 1024)     // the print pipeline runs on this stack
+#define CONN_STACK_SIZE (16 * 1024)     // IPP + raster + driver + USB/Wi-Fi calls share this stack
 #define LISTEN_STACK_SIZE (4 * 1024)
 #else
 #define CONN_STACK_SIZE (512 * 1024)    // host build runs with sanitizers
@@ -75,6 +75,14 @@ typedef struct {
     time_t created, processing, completed;
     int impressions;
     int64_t bytes;
+    // Metadata only: retained with the recent job for read-only diagnosis.
+    const char *diagnostic;
+    int64_t body_remaining;
+    uint32_t bytes_out;
+    int socket_errno;
+    int raster_result;
+    bool driver_end_ok;
+    bool input_failed, write_failed;
     volatile int line, height;  // progress of the page being printed (read without the lock)
     volatile bool cancel;
 } job_t;
@@ -122,8 +130,10 @@ static int conn_fill(conn_t *c)
     if (c->pos < c->len)
         return 0;
     ssize_t n = recv(c->fd, c->buf, sizeof(c->buf), 0);
-    if (n <= 0)
+    if (n <= 0) {
+        if (n == 0) errno = 0; // clean TCP EOF while a declared body remains
         return -1;
+    }
     c->pos = 0;
     c->len = (size_t)n;
     return 0;
@@ -150,7 +160,7 @@ static int read_line(conn_t *c, char *out, size_t out_len)
 static int send_all(int fd, const void *data, size_t len)
 {
     const uint8_t *p = data;
-    uint8_t chunk[1460];
+    uint8_t chunk[512];  // bound stack use during nested IPP responses
     while (len) {
         size_t piece = len < sizeof(chunk) ? len : sizeof(chunk);
         memcpy(chunk, p, piece);
@@ -233,6 +243,8 @@ typedef struct {
     conn_t *c;
     job_t *job;
     int64_t wait_us;            // time spent waiting for document data
+    int socket_errno;           // 0 for premature EOF; errno for socket failure
+    bool input_failed;
 } doc_reader_t;
 
 static int doc_read(void *ctx, uint8_t *buf, size_t n)
@@ -240,6 +252,10 @@ static int doc_read(void *ctx, uint8_t *buf, size_t n)
     doc_reader_t *d = ctx;
     int64_t t0 = now_us();
     int k = body_read(d->c, buf, n);
+    if (k < 0) {
+        d->socket_errno = errno;
+        d->input_failed = true;
+    }
     d->wait_us += now_us() - t0;
     if (k > 0)
         d->job->bytes += k;
@@ -1048,7 +1064,8 @@ typedef struct {
     const printer_driver_t *drv;
     int64_t out_us;             // time spent in the printer output hook
     int64_t render_us;          // time spent converting lines (render + dither + compress)
-    uint32_t bytes_out;         // printer data so far
+    uint32_t bytes_out;         // printer data handed to backend
+    bool write_failed;
     printer_io_t io;
     void *drv_job;              // the driver's job, once the first page started
     int dpi;
@@ -1061,7 +1078,8 @@ static int pipe_write(void *ctx, const uint8_t *data, size_t len)
     int64_t t0 = now_us();
     int r = p->cfg->job_write(p->cfg->ctx, data, len) < 0 ? -1 : 0;
     p->out_us += now_us() - t0;
-    p->bytes_out += (uint32_t)len;
+    if (r) p->write_failed = true;
+    else p->bytes_out += (uint32_t)len;
     return r;
 }
 
@@ -1129,7 +1147,7 @@ static int pipe_line(void *user, int y, const uint8_t *px)
     int64_t t0 = now_us();
     int r = p->drv->page_line(p->drv_job, y, px) ? 4 : 0;
     p->render_us += now_us() - t0;
-    p->job->line = y + 1;
+    if (!r) p->job->line = y + 1;
     return r;
 }
 
@@ -1153,6 +1171,7 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg)
     if (opened != 0) {
         pthread_mutex_lock(&s_lock);
         if (!j->cancel) j->reason = "printer-stopped";
+        j->diagnostic = j->cancel ? "canceled" : "backend-open-error";
         job_finish(j, j->cancel ? JOB_CANCELED : JOB_ABORTED);
         bool canceled = j->cancel;
         pthread_mutex_unlock(&s_lock);
@@ -1185,6 +1204,7 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg)
         if (cfg->job_state)
             cfg->job_state(cfg->ctx, false);
         pthread_mutex_lock(&s_lock);
+        j->diagnostic = "out-of-memory";
         job_finish(j, JOB_ABORTED);
         pthread_mutex_unlock(&s_lock);
         return IPP_INTERNAL_ERROR;
@@ -1192,7 +1212,7 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg)
     p->job = j;
     p->cfg = cfg;
     p->drv = cfg->driver;
-    doc_reader_t rd = {c, j, 0};
+    doc_reader_t rd = {.c = c, .job = j};
     raster_cb_t cb = {pipe_page_begin, pipe_line, pipe_page_end};
     int64_t t_start = now_us();
     int r = raster_decode(doc_read, &rd, &cb, p);
@@ -1227,6 +1247,18 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg)
     pthread_mutex_lock(&s_lock);
     j->closing = true;
     canceled = j->cancel;
+    // Preserve metadata only, synchronized with status readers.
+    j->body_remaining = c->chunked ? -1 : c->remaining;
+    j->socket_errno = rd.socket_errno;
+    j->raster_result = r;
+    j->bytes_out = p->bytes_out;
+    j->driver_end_ok = link_ok;
+    j->input_failed = rd.input_failed;
+    j->write_failed = p->write_failed;
+    j->diagnostic = canceled ? "canceled" : p->write_failed ? "printer-write-error" :
+                    !link_ok ? "backend-finalize-error" : r == RASTER_ERR_IO ? "read-error" :
+                    r < 0 ? "decode-error" : r == 0 ? "empty-document" :
+                    p->err ? "driver-error" : "complete";
     pthread_mutex_unlock(&s_lock);
     if (cfg->job_close)
         cfg->job_close(cfg->ctx, link_ok);
@@ -1265,6 +1297,10 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg)
          j->state == JOB_COMPLETED ? "completed" : j->state == JOB_CANCELED ? "canceled" : "aborted", j->impressions,
          (long long)j->bytes, r < 0 ? ": " : "", r < 0 ? raster_strerror(r) : "");
     pthread_mutex_unlock(&s_lock);
+    if (j->state == JOB_ABORTED)
+        LOGW("job %d diagnostic: %s, line %d/%d, received %lld, output %u, remaining %lld, socket errno %d, driver end %s",
+             j->id, j->diagnostic, j->line, j->height, (long long)j->bytes, (unsigned)j->bytes_out,
+             (long long)j->body_remaining, j->socket_errno, j->driver_end_ok ? "ok" : "failed");
     free(p);
     return status;
 }
@@ -1684,9 +1720,14 @@ int airprint_status_json(void *ctx, char *buf, size_t n)
         PUT(",\"user\":");
         STR(j->user);
         // a time, not an age: the snapshot only changes when something happens
-        PUT(",\"state\":\"%s\",\"reason\":\"%s\",\"pages\":%d,\"bytes\":%lld,\"time\":%lld}",
+        PUT(",\"state\":\"%s\",\"reason\":\"%s\",\"pages\":%d,\"bytes\":%lld,\"time\":%lld,",
             job_state_name(j->state), job_reason(j), j->impressions, (long long)j->bytes,
             (long long)(j->completed ? j->completed : j->created));
+        PUT("\"diagnostic\":{\"result\":\"%s\",\"raster_result\":%d,\"lines\":%d,\"height\":%d,\"body_remaining\":%lld,\"socket_errno\":%d,\"bytes_out\":%u,\"driver_end_ok\":%s,\"input_failed\":%s,\"write_failed\":%s}}",
+            j->diagnostic ? j->diagnostic : "unavailable", j->raster_result, j->line, j->height,
+            (long long)j->body_remaining, j->socket_errno, (unsigned)j->bytes_out,
+            j->driver_end_ok ? "true" : "false", j->input_failed ? "true" : "false",
+            j->write_failed ? "true" : "false");
     }
     pthread_mutex_unlock(&s_lock);
     PUT("]}");

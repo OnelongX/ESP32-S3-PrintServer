@@ -11,6 +11,11 @@ User-facing setup is in README.md. This file is the technical record: how the fi
 - **Optimisations must not change output.** Pure speed changes must keep the reference CRCs below unchanged.
 - **Don't edit a script while it runs.** bash reads scripts as it goes; an edit during `qemu_selftest.sh` broke a run with a syntax error.
 
+## 2026-12-06 MFC-7360 persistent USB/IP sharing foundation
+
+- User approved stage A only: exact `04f9:024d`, bounded HBP boundary observer, single-task job/mount arbiter and fake USB. No changes to firmware source registration, boot modes or hardware. The observer validates framing, not all raster semantics or physical printer idle. `clean` requires a verified adapter; test-only evidence must not enable production sharing.
+- Final focused strict ASan/UBSan normal and NDEBUG: 225791/0 each using three real encoder-generated fixtures. Core + Gutenprint host run exits 0; 28 comparisons. Extended AIRPRINT/WEB run exits 1 at existing browser assertion and retains separate IPP/scan diagnostics. See `docs/mfc7360-sharing-foundation.md` for evidence and later gates. Real driver operations, reply isolation and polling/cancel timing remain unverified. No customer release or concurrent port availability is claimed.
+
 ## 2026-12-06 requested HP / USB-IP source integration
 
 - User requested merging `fix/hp-coldboot-safety` into main after updating main to `17322cc`. Retain both USB/IP/queue and HP changes; the HP supervisor starts only outside USB/IP mode. Historical candidate records below retain their original acceptance limits; this merge does not declare a customer-qualified release.

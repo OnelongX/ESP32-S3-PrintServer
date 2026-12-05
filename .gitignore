@@ -39,6 +39,8 @@ host/usbip_wire_host
 host/usbip_wire_host.dSYM/
 host/usbip_session_host
 host/usbip_session_host.dSYM/
+/host/mfc7360_shared_host
+/host/mfc7360_shared_host.dSYM/
 host/brother_host
 host/wifi_setup_host
 host/wifi_setup_host.dSYM/

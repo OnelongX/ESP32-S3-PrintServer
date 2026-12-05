@@ -37,6 +37,7 @@ host/wifi_setup_host
 host/status_led_host
 host/brother_host "$OUT"
 python3 tools/check_brother_print.py "$OUT"
+host/mfc7360_shared_host "$OUT/brother-blank-300.prn" "$OUT/brother-a4-600.prn" "$OUT/brother-letter-300.prn"
 host/brother_7470d_host "$OUT"
 python3 tools/check_brother_7470d_print.py "$OUT"
 host/brother_scan_host

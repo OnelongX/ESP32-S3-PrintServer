@@ -145,5 +145,51 @@ def main():
         proc.wait(timeout=5)
 
 
+def test_callback_failures():
+    # Positive raster callback stop codes are not decoded page counts.
+    for stage in ('job_begin', 'page_begin', 'page_line', 'page_end'):
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+        env = os.environ | {'PRINTER_DRIVER': 'generic-pclxl',
+                            'AIRPRINT_HOST_FAIL_CALLBACK': stage}
+        proc = subprocess.Popen([str(ROOT / 'host/airprint_host'), str(port)],
+                                cwd=ROOT / 'host', env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(100):
+                try:
+                    state(port)
+                    break
+                except (OSError, ConnectionError):
+                    time.sleep(.05)
+            else:
+                raise AssertionError('callback-failure server did not start')
+            conn = HTTPConnection('127.0.0.1', port, timeout=20)
+            try:
+                conn.request('POST', '/ipp/print', request(document()),
+                             {'Content-Type': 'application/ipp'})
+                reply = conn.getresponse()
+                assert reply.status == 200
+                ipp = reply.read()
+            finally:
+                conn.close()
+            job = state(port)['printer']['jobs'][0]
+            assert job['state'] == 'aborted', (stage, job)
+            assert ipp[2:4] != b'\x00\x00', (stage, ipp[:8])
+            assert job['pages'] == 0, (stage, job)
+            assert job['diagnostic']['result'] == 'driver-error', (stage, job)
+            assert not job['diagnostic']['write_failed'], (stage, job)
+            print(f'PASS print diagnostics: {stage} failure aborts, never completes')
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
 if __name__ == '__main__':
     main()
+    test_callback_failures()

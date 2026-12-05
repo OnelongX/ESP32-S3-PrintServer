@@ -32,6 +32,29 @@ static char s_usb_make_model[64];
 static char s_usb_device_id[128];
 static char s_net_device_id[128];
 
+// Host-only deterministic driver callback failures (no hardware side effects).
+static printer_driver_t s_fault_driver;
+static void *fail_job_begin(const printer_driver_t *d, const printer_io_t *io, int dpi, int paper)
+{
+    (void)d; (void)io; (void)dpi; (void)paper;
+    return NULL;
+}
+static int fail_page_begin(void *job, int width, int height, int bytes_pp)
+{
+    (void)job; (void)width; (void)height; (void)bytes_pp;
+    return -1;
+}
+static int fail_page_line(void *job, int y, const uint8_t *pixels)
+{
+    (void)job; (void)y; (void)pixels;
+    return -1;
+}
+static int fail_page_end(void *job)
+{
+    (void)job;
+    return -1;
+}
+
 static airprint_config_t cfg = {
     .name = "Canon MG2500 (host test)",
     .make_model = "Canon MG2500 series",
@@ -270,6 +293,16 @@ int main(int argc, char **argv)
     if (!s_usb_driver) {
         fprintf(stderr, "unknown PRINTER_DRIVER\n");
         return 1;
+    }
+    const char *failure = getenv("AIRPRINT_HOST_FAIL_CALLBACK");
+    if (failure) {
+        s_fault_driver = *s_usb_driver;
+        if (!strcmp(failure, "job_begin")) s_fault_driver.job_begin = fail_job_begin;
+        else if (!strcmp(failure, "page_begin")) s_fault_driver.page_begin = fail_page_begin;
+        else if (!strcmp(failure, "page_line")) s_fault_driver.page_line = fail_page_line;
+        else if (!strcmp(failure, "page_end")) s_fault_driver.page_end = fail_page_end;
+        else return 1;
+        s_usb_driver = &s_fault_driver;
     }
     cfg.driver = s_usb_driver;
     snprintf(s_usb_make_model, sizeof(s_usb_make_model), "%s", s_usb_driver->make_model);

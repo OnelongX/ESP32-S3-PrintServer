@@ -7,6 +7,7 @@
 //                                           for a model of canon_bjl.h (default MG2400)
 //   bjl_host selftest                       PackBits / framing unit tests, and the
 //                                           printer drivers' test pages against testpage
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -264,6 +265,51 @@ static int cmd_selftest(void)
         free(mem.buf);
     }
 
+    // G1000-family reference: seven KCMY ink slots (24-byte ESC (t),
+    // while raster blocks still follow ESC (L's CMYK order. No ESC (T.
+    bjl_model_id_t tank_model = bjl_find_model("G1000");
+    CHECK(tank_model != BJL_MODEL_COUNT, "G1000 ink-tank stream variant exists");
+    if (tank_model != BJL_MODEL_COUNT) {
+        for (int mode = 0; mode < BJL_MODE_COUNT; mode++) {
+            mem_t mem = {0};
+            bjl_job_t job;
+            CHECK(bjl_job_init(&job, tank_model, mode, BJL_PAPER_A4, mem_sink, &mem) == 0, "tank init");
+            for (int page = 0; page < 2; page++) {
+                size_t start = mem.len;
+                CHECK(bjl_page_begin(&job) == 0, "tank page begin");
+                int found_t = 0, found_T = 0, found_L = 0;
+                for (size_t i = start; i + 5 <= mem.len; i++) {
+                    if (mem.buf[i] != 0x1b || mem.buf[i + 1] != '(')
+                        continue;
+                    unsigned len = mem.buf[i + 3] | (mem.buf[i + 4] << 8);
+                    if (mem.buf[i + 2] == 't') {
+                        uint8_t want[] = {0x80, 0x00, 0x01, 1, 0, 2, 1, 0, 2, 1, 0, 2, 1, 0, 2,
+                                          0, 0, 0, 0, 0, 0, 0, 0, 0};
+                        if (mode == BJL_MODE_600DPI) {
+                            want[1] = 0x80;
+                            want[6] = want[9] = 2;   // C/M are 2-bit, not K/Y
+                            want[8] = want[11] = 3;
+                        }
+                        CHECK(len == sizeof(want) && i + 5 + len <= mem.len &&
+                              !memcmp(mem.buf + i + 5, want, sizeof(want)), "tank ESC (t: KCMY, 7 slots");
+                        found_t++;
+                    }
+                    found_T += mem.buf[i + 2] == 'T';
+                    if (mem.buf[i + 2] == 'L') {
+                        CHECK(len == 4 && i + 9 <= mem.len && !memcmp(mem.buf + i + 5, "CMYK", 4),
+                              "tank raster stays CMYK");
+                        found_L++;
+                    }
+                    i += 4 + len;
+                }
+                CHECK(found_t == 1 && found_T == 0 && found_L == 1, "tank setup has no cartridge selection");
+                CHECK(bjl_page_end(&job) == 0, "tank page end");
+            }
+            bjl_job_free(&job);
+            free(mem.buf);
+        }
+    }
+
     // sink errors must stop the stream and stay sticky
     {
         int budget = 800;     // XML wrapper is 680 bytes, page header ~190
@@ -281,6 +327,7 @@ static int cmd_selftest(void)
     // each Canon driver's test page (what the firmware's button prints) is
     // the stream of the test page job above for its model, byte for byte
     CHECK(printer_driver_find("canon-mg2500"), "canon-mg2500 driver");
+    CHECK(printer_drivers[0] == printer_driver_find("canon-mg2500"), "legacy default driver is unchanged");
     for (int k = 0; printer_drivers[k]; k++) {
         const printer_driver_t *d = printer_drivers[k];
         if (strncmp(d->id, "canon-", 6) || !strncmp(d->id, "canon-capt", 10))
@@ -321,6 +368,13 @@ static int cmd_selftest(void)
             {0x04a9, 0x176d, "MFG:Canon;CMD:BJL,BJRaster3,BSCCe,IVEC,IVECPLI;MDL:MG2500 series;CLS:PRINTER;",
              "canon-mg2500"},
             {0x04a9, 0x176d, "", "canon-mg2500"},
+            {0x04a9, 0x183c, "", "canon-g1010"}, // observed G1810 USB identity
+            {0x04a9, 0, "MFG:Canon;MDL:G1010 series;CMD:BJL,BJRaster3,IVEC;", "canon-g1010"},
+            {0x04a9, 0, "MFG:Canon;MDL:PIXMA G1810;", "canon-g1010"},
+            {0x03f0, 0, "MFG:Canon;MDL:PIXMA G1810;", NULL},
+            {0x03f0, 0, "MFG:Canon;MDL:G1010 series;", NULL},
+            {0x04a9, 0, "MFG:Canon;MDL:G1810 XL;CMD:BJL,BJRaster3,IVEC;", NULL},
+            {0x04a9, 0, "MFG:Canon;MDL:G2010 series;CMD:BJL,BJRaster3,IVEC;", NULL},
             {0x04a9, 0, "MFG:Canon;MDL:PIXMA MG2580S;", "canon-mg2500"},
             {0x03f0, 0, "MFG:Canon;MDL:PIXMA MG2580S;", NULL},
             {0x04a9, 0x1746, "", "canon-mp280"},                              // by USB id
@@ -396,6 +450,24 @@ static int cmd_selftest(void)
             {0x03f0, 0x3b17, "", "hp-xqx"},
             {0x03f0, 0x052a, "", "hp-xqx"},
             {0x03f0, 0x9992, "MFG:Hewlett-Packard;CMD:XQX;MDL:HP LaserJet P1006;", "hp-xqx"},
+            // IEEE 1284 formatting variations must not hide known capabilities.
+            {0x04a9, 0x9990, "\t mFg \t: Canon \t; mDl : iP2700 series \r;", "canon-ip2700"},
+            {0x04f9, 0x9990, " manufacturer : Brother ; model : MFC-7360 ;", "brother-mfc7360"},
+            {0x0924, 0x9990, "mfg:Xerox;command set : Adobe PostScript 3 ;model:Phaser 4510B;", "generic-ps"},
+            {0x0924, 0x9990, "MFG:Xerox;CMD:Adobe Level 3 PostScript;MDL:Phaser 8200B;", "generic-ps"},
+            {0x0482, 0x9990, "MFG:Kyocera;CMD:PostScript Emulation;MDL:FS-1020D;", "generic-ps"},
+            {0x043d, 0x9990, "MFG:Lexmark;CMD:PCL 6 Emulation;MDL:E120n;", "generic-pclxl"},
+            {0x043d, 0x9990, "MFG:Lexmark;CMD:PCL 5 Emulation;MDL:Optra E321;", "generic-pcl5e"},
+            // A model alone cannot override another vendor's USB identity.
+            {0x03f0, 0x9990, "MDL:iP2700 series;", NULL},
+            {0x03f0, 0x9990, "MFG:Canon;MDL:iP2700 series;", NULL},
+            // Reject field-key prefixes, ambiguous partial names and protocol lookalikes.
+            {0x0924, 0x9990, "MFG:Xerox;COMMAND SET EXTRA:Adobe PostScript 3;", NULL},
+            {0x0924, 0x9990, "MFG:Xerox;CMD:Not Adobe PostScript 3;", NULL},
+            {0x0924, 0x9990, "MFG:Xerox;CMD:Adobe PostScript 3 XYZ;", NULL},
+            {0x0924, 0x9990, "MFG:Xerox;CMD:PostScript Le;", NULL},
+            {0x043d, 0x9990, "MFG:Lexmark;CMD:PCL 6 Emulation XYZ;", NULL},
+            {0x04b8, 0x003b, "", NULL},
             // Never falsely map inkjet PCL3GUI, XPS-only, or Epson ESCPL2 to laser drivers
             {0x03f0, 0x4444, "MFG:HP;CMD:LDL,MLC,PML,PCL3GUI;MDL:DeskJet 2130;", NULL},
             {0x03f0, 0x4445, "MFG:HP;CMD:PCL3,DYN;MDL:DeskJet 930C;", NULL},
@@ -409,6 +481,10 @@ static int cmd_selftest(void)
                   cases[i].vid, cases[i].pid, cases[i].device_id, got ? got : "none",
                   cases[i].want ? cases[i].want : "none");
         }
+        // CMD storage is bounded. A value too long to fit must not be matched by its prefix.
+        char long_id[512];
+        snprintf(long_id, sizeof(long_id), "MFG:Xerox;CMD:POSTSCRIPT%0300d;", 0);
+        CHECK(!printer_driver_match(0x0924, 0x9990, long_id), "truncated command values are never capabilities");
         const printer_driver_t *b = printer_driver_find("brother-mfc7360");
         CHECK(b && printer_driver_match_usb(0x04f9, 0, "", "Brother MFC-7360") == b, "Brother USB product fallback");
         CHECK(!printer_driver_match_usb(0x03f0, 0, "", "Brother MFC-7360"), "foreign VID is never a Brother");
@@ -418,6 +494,18 @@ static int cmd_selftest(void)
               "MG2580S falls back to the Canon MG2500 print + scan profile");
         CHECK(!printer_driver_match_usb(0x04a9, 0, "MDL:MG3600 series;", "Canon PIXMA MG2580S"), "conflicting Canon identity");
         CHECK(!printer_driver_match_usb(0x03f0, 0, "", "Canon PIXMA MG2580S"), "foreign VID is never MG2580S");
+        const printer_driver_t *tank = printer_driver_find("canon-g1010");
+        CHECK(tank && strstr(tank->make_model, "experimental"), "tank candidate is labeled experimental");
+        CHECK(tank && tank->color && !tank->scanner, "G1810 is a color, print-only ink-tank printer");
+        CHECK(tank && printer_driver_match_usb(0x04a9, 0, "", "Canon PIXMA G1810") == tank,
+              "G1810 USB product fallback");
+        CHECK(!printer_driver_match_usb(0x04a9, 0, "MDL:G2010 series;", "Canon PIXMA G1810"),
+              "conflicting tank identity is not overridden by USB product");
+        if (tank) {
+            airprint_status_t st = {0};
+            tank->status(NULL, NULL, "CIR:CL=020,BK=050;", &st);
+            CHECK(st.nsupplies == 0, "G1810 must not advertise two cartridge levels as tank measurements");
+        }
         const printer_driver_t *ps = printer_driver_find("brother-mfc7470d");
         CHECK(ps && ps->scanner && !ps->color && printer_driver_match_usb(0x04f9, 0, "", "Brother MFC-7470D") == ps,
               "7470D USB product fallback selects BR-Script print only");
@@ -436,8 +524,32 @@ static int cmd_selftest(void)
     return failures != 0;
 }
 
+static bool parse_usb_id(const char *text, uint16_t *value)
+{
+    if (text[0] == '0' && (text[1] == 'x' || text[1] == 'X'))
+        text += 2;
+    size_t len = strlen(text);
+    if (!len || len > 4)
+        return false;
+    for (size_t i = 0; i < len; i++)
+        if (!isxdigit((unsigned char)text[i]))
+            return false;
+    *value = (uint16_t)strtoul(text, NULL, 16);
+    return true;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc >= 2 && !strcmp(argv[1], "match")) {
+        uint16_t vid, pid;
+        if ((argc != 5 && argc != 6) || !parse_usb_id(argv[2], &vid) || !parse_usb_id(argv[3], &pid)) {
+            fprintf(stderr, "usage: %s match <vid-hex> <pid-hex> <device-id> [usb-product]\n", argv[0]);
+            return 2;
+        }
+        const printer_driver_t *d = printer_driver_match_usb(vid, pid, argv[4], argc == 6 ? argv[5] : NULL);
+        puts(d ? d->id : "none");
+        return 0;
+    }
     if (argc >= 4 && !strcmp(argv[1], "testpage"))
         return cmd_testpage(parse_mode(argv[2]), argv[3]);
     if (argc >= 2 && !strcmp(argv[1], "encode")) {
@@ -459,7 +571,7 @@ int main(int argc, char **argv)
         return cmd_selftest();
     fprintf(stderr,
             "usage: %s testpage <300|600> out.prn | encode [--model MG2400] <300|600> <a4|letter> out.prn page.raw... "
-            "| selftest\n",
+            "| selftest | match <vid-hex> <pid-hex> <device-id> [usb-product]\n",
             argv[0]);
     return 2;
 }

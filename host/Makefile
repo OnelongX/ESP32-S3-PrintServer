@@ -15,11 +15,19 @@ INC = -I../components/canon_bjl/include -I../components/airprint/include -I../co
       -I../components/scanner/include -I../components/scanner -I../components/webui/include \
       -I../components/oled/include
 
-all: bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host
+all: capt_host bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host
 
 bjl_host: bjl_host.c $(BJL) $(PRINTERS) $(JPEG_ENC) ../components/airprint/printer_driver.c ../components/canon_bjl/include/*.h \
           ../components/airprint/include/printer_driver.h
 	$(CC) $(CFLAGS) $(INC) bjl_host.c $(BJL) $(PRINTERS) $(JPEG_ENC) ../components/airprint/printer_driver.c -lm -o $@
+
+# Redirect allocations only in this test object, not production or other drivers.
+# Compiler renaming also works with Apple ld, unlike GNU --wrap.
+capt_alloc.o: ../components/printers/canon_capt.c ../components/airprint/include/printer_driver.h
+	$(CC) $(CFLAGS) $(INC) -Dmalloc=capt_test_malloc -Dcalloc=capt_test_calloc -Dfree=capt_test_free -c $< -o $@
+
+capt_host: capt_host.c capt_alloc.o $(BJL) $(filter-out ../components/printers/canon_capt.c,$(PRINTERS)) $(JPEG_ENC) ../components/airprint/printer_driver.c ../components/airprint/include/printer_driver.h
+	$(CC) $(CFLAGS) $(INC) capt_host.c capt_alloc.o $(BJL) $(filter-out ../components/printers/canon_capt.c,$(PRINTERS)) $(JPEG_ENC) ../components/airprint/printer_driver.c -lm -o $@
 
 airprint_host: airprint_host.c $(BJL) $(AIRPRINT) $(PRINTERS) $(SCANNER) $(WEBUI) $(OLED) ../components/airprint/include/*.h \
                ../components/airprint/*.h ../components/scanner/include/*.h ../components/webui/include/*.h \
@@ -62,4 +70,4 @@ status_led_host: status_led_host.c ../src/led_state.h
 	$(CC) $(CFLAGS) -I../src status_led_host.c -o $@
 
 clean:
-	rm -rf bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host out *.prn *.png *.raw
+	rm -rf capt_host capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host out *.prn *.png *.raw

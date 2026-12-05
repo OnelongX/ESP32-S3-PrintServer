@@ -1132,7 +1132,11 @@ static int pipe_page_begin(void *user, const raster_page_t *pg)
     }
     p->job->line = 0;
     p->job->height = pg->height;
-    return d->page_begin(p->drv_job, pg->width, pg->height, pg->bytes_pp) ? 4 : 0;
+    if (d->page_begin(p->drv_job, pg->width, pg->height, pg->bytes_pp)) {
+        p->err = IPP_DEVICE_ERROR;
+        return 4;
+    }
+    return 0;
 }
 
 static int pipe_line(void *user, int y, const uint8_t *px)
@@ -1147,15 +1151,18 @@ static int pipe_line(void *user, int y, const uint8_t *px)
     int64_t t0 = now_us();
     int r = p->drv->page_line(p->drv_job, y, px) ? 4 : 0;
     p->render_us += now_us() - t0;
-    if (!r) p->job->line = y + 1;
+    if (r) p->err = IPP_DEVICE_ERROR;
+    else p->job->line = y + 1;
     return r;
 }
 
 static int pipe_page_end(void *user, const raster_page_t *pg)
 {
     pipe_t *p = user;
-    if (p->drv->page_end(p->drv_job))
+    if (p->drv->page_end(p->drv_job)) {
+        p->err = IPP_DEVICE_ERROR;
         return 4;
+    }
     pthread_mutex_lock(&s_lock);
     p->job->impressions++;
     pthread_mutex_unlock(&s_lock);
@@ -1229,7 +1236,9 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg)
          (p->render_us - p->out_us) / 1e6, (t_total - rd.wait_us - p->render_us) / 1e6);
 
     bool canceled = j->cancel;
-    bool ok = r > 0 && !canceled;
+    // raster_decode also returns positive callback stop codes. A failed
+    // driver callback is not a decoded page count, even if cleanup succeeds.
+    bool ok = r > 0 && !canceled && !p->err;
     bool link_ok = true;
     if (p->drv_job) {
         // the driver finishes the job whatever happened (cancel, bad data,

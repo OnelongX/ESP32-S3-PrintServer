@@ -1,0 +1,249 @@
+{
+  "schema_version": 1,
+  "recorded_date": "2026-12-05",
+  "claims_physical_compatibility": false,
+  "source_base_commit": "fa6730e",
+  "source_state": "uncommitted CAPT scope; exact files pinned by SHA256",
+  "sources": [
+    {
+      "path": "components/printers/canon_capt.c",
+      "sha256": "4e63ef166c9c812db60523227501376e720733e789103746b5f4e73a3dff2c5e",
+      "provenance": "Local shared CAPT implementation and four preexisting variant constants; not independent protocol evidence."
+    },
+    {
+      "path": "host/capt_host.c",
+      "sha256": "f52df8b30a32aed09aa4e6eae3d107dd27d0614f5bdcf020ac3f2b38e24c4b11",
+      "provenance": "Deterministic public-callback regression fixture with pre-fix healthy FNV baselines; synthetic transport, not a protocol oracle."
+    }
+  ],
+  "profiles": [
+    {
+      "driver_id": "canon-capt",
+      "protocol": "CAPT",
+      "variant": "v_lbp2900",
+      "identity": {
+        "vid": "04a9",
+        "pid": "2676",
+        "registry_model": "LBP2900",
+        "observed_ieee1284": null,
+        "observed_usb_product": null,
+        "provenance": "existing-local-driver-registry"
+      },
+      "conditions": {
+        "dpi": [
+          600
+        ],
+        "papers": [
+          "A4",
+          "Letter"
+        ],
+        "output": "monochrome",
+        "path": "native-public-driver-callbacks",
+        "accepted_physical_firmware": null
+      },
+      "validation": {
+        "matching": {
+          "status": "passed",
+          "evidence": "tools/test_capt_evidence.py -> host/bjl_host match; primary VID:PID only"
+        },
+        "encoder_regression": {
+          "status": "passed",
+          "evidence": "host/capt_host: deterministic pre-fix single-page FNV baselines, unchanged after fixes"
+        },
+        "synthetic_transport": {
+          "status": "passed",
+          "evidence": "host/capt_host: A4/Letter, fragmentation, multiband/multipage, absent change flags, nonzero/wrapped counters, independent delayed/stalled receive/decode/out/completion, bounded fault/allocator checks"
+        },
+        "independent_reference": {
+          "status": "not-established",
+          "evidence": "No independent CAPT wire capture/decoder/reference comparison established for these profiles."
+        },
+        "firmware_emulator": {
+          "status": "not-tested",
+          "evidence": "The general QEMU adapter uses PIXMA, not a CAPT device emulator."
+        },
+        "physical": {
+          "status": "not-tested",
+          "evidence": "No real printer operation authorized in this phase."
+        }
+      },
+      "limitations": [
+        "Registry identity is not a physically observed identity or proof of compatibility.",
+        "Synthetic ACK/status replies intentionally avoid the unresolved binary/BCD reply-length ambiguity.",
+        "No claim of AirPrint/web/RAW end-to-end acceptance on this physical model.",
+        "No runtime external protocol converter; this ledger is an offline development artifact."
+      ]
+    },
+    {
+      "driver_id": "canon-capt-lbp3000",
+      "protocol": "CAPT",
+      "variant": "v_lbp3000",
+      "identity": {
+        "vid": "04a9",
+        "pid": "266a",
+        "registry_model": "LBP3000",
+        "observed_ieee1284": null,
+        "observed_usb_product": null,
+        "provenance": "existing-local-driver-registry"
+      },
+      "conditions": {
+        "dpi": [
+          600
+        ],
+        "papers": [
+          "A4",
+          "Letter"
+        ],
+        "output": "monochrome",
+        "path": "native-public-driver-callbacks",
+        "accepted_physical_firmware": null
+      },
+      "validation": {
+        "matching": {
+          "status": "passed",
+          "evidence": "tools/test_capt_evidence.py -> host/bjl_host match; primary VID:PID only"
+        },
+        "encoder_regression": {
+          "status": "passed",
+          "evidence": "host/capt_host: deterministic pre-fix single-page FNV baselines, unchanged after fixes"
+        },
+        "synthetic_transport": {
+          "status": "passed",
+          "evidence": "host/capt_host: A4/Letter, fragmentation, multiband/multipage, absent change flags, nonzero/wrapped counters, independent delayed/stalled receive/decode/out/completion, bounded fault/allocator checks"
+        },
+        "independent_reference": {
+          "status": "not-established",
+          "evidence": "No independent CAPT wire capture/decoder/reference comparison established for these profiles."
+        },
+        "firmware_emulator": {
+          "status": "not-tested",
+          "evidence": "The general QEMU adapter uses PIXMA, not a CAPT device emulator."
+        },
+        "physical": {
+          "status": "not-tested",
+          "evidence": "No real printer operation authorized in this phase."
+        }
+      },
+      "limitations": [
+        "Registry identity is not a physically observed identity or proof of compatibility.",
+        "Synthetic ACK/status replies intentionally avoid the unresolved binary/BCD reply-length ambiguity.",
+        "No claim of AirPrint/web/RAW end-to-end acceptance on this physical model.",
+        "No runtime external protocol converter; this ledger is an offline development artifact."
+      ]
+    },
+    {
+      "driver_id": "canon-capt-v3",
+      "protocol": "CAPT",
+      "variant": "v_lbp3010",
+      "identity": {
+        "vid": "04a9",
+        "pid": "26da",
+        "registry_model": "LBP3010",
+        "observed_ieee1284": null,
+        "observed_usb_product": null,
+        "provenance": "existing-local-driver-registry"
+      },
+      "conditions": {
+        "dpi": [
+          600
+        ],
+        "papers": [
+          "A4",
+          "Letter"
+        ],
+        "output": "monochrome",
+        "path": "native-public-driver-callbacks",
+        "accepted_physical_firmware": null
+      },
+      "validation": {
+        "matching": {
+          "status": "passed",
+          "evidence": "tools/test_capt_evidence.py -> host/bjl_host match; primary VID:PID only"
+        },
+        "encoder_regression": {
+          "status": "passed",
+          "evidence": "host/capt_host: deterministic pre-fix single-page FNV baselines, unchanged after fixes"
+        },
+        "synthetic_transport": {
+          "status": "passed",
+          "evidence": "host/capt_host: A4/Letter, fragmentation, multiband/multipage, absent change flags, nonzero/wrapped counters, independent delayed/stalled receive/decode/out/completion, bounded fault/allocator checks"
+        },
+        "independent_reference": {
+          "status": "not-established",
+          "evidence": "No independent CAPT wire capture/decoder/reference comparison established for these profiles."
+        },
+        "firmware_emulator": {
+          "status": "not-tested",
+          "evidence": "The general QEMU adapter uses PIXMA, not a CAPT device emulator."
+        },
+        "physical": {
+          "status": "not-tested",
+          "evidence": "No real printer operation authorized in this phase."
+        }
+      },
+      "limitations": [
+        "Registry identity is not a physically observed identity or proof of compatibility.",
+        "Synthetic ACK/status replies intentionally avoid the unresolved binary/BCD reply-length ambiguity.",
+        "No claim of AirPrint/web/RAW end-to-end acceptance on this physical model.",
+        "No runtime external protocol converter; this ledger is an offline development artifact."
+      ]
+    },
+    {
+      "driver_id": "canon-capt-lbp6000",
+      "protocol": "CAPT",
+      "variant": "v_lbp6000",
+      "identity": {
+        "vid": "04a9",
+        "pid": "271a",
+        "registry_model": "LBP6000",
+        "observed_ieee1284": null,
+        "observed_usb_product": null,
+        "provenance": "existing-local-driver-registry"
+      },
+      "conditions": {
+        "dpi": [
+          600
+        ],
+        "papers": [
+          "A4",
+          "Letter"
+        ],
+        "output": "monochrome",
+        "path": "native-public-driver-callbacks",
+        "accepted_physical_firmware": null
+      },
+      "validation": {
+        "matching": {
+          "status": "passed",
+          "evidence": "tools/test_capt_evidence.py -> host/bjl_host match; primary VID:PID only"
+        },
+        "encoder_regression": {
+          "status": "passed",
+          "evidence": "host/capt_host: deterministic pre-fix single-page FNV baselines, unchanged after fixes"
+        },
+        "synthetic_transport": {
+          "status": "passed",
+          "evidence": "host/capt_host: A4/Letter, fragmentation, multiband/multipage, absent change flags, nonzero/wrapped counters, independent delayed/stalled receive/decode/out/completion, bounded fault/allocator checks"
+        },
+        "independent_reference": {
+          "status": "not-established",
+          "evidence": "No independent CAPT wire capture/decoder/reference comparison established for these profiles."
+        },
+        "firmware_emulator": {
+          "status": "not-tested",
+          "evidence": "The general QEMU adapter uses PIXMA, not a CAPT device emulator."
+        },
+        "physical": {
+          "status": "not-tested",
+          "evidence": "No real printer operation authorized in this phase."
+        }
+      },
+      "limitations": [
+        "Registry identity is not a physically observed identity or proof of compatibility.",
+        "Synthetic ACK/status replies intentionally avoid the unresolved binary/BCD reply-length ambiguity.",
+        "No claim of AirPrint/web/RAW end-to-end acceptance on this physical model.",
+        "No runtime external protocol converter; this ledger is an offline development artifact."
+      ]
+    }
+  ]
+}

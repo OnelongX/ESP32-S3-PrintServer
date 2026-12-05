@@ -12,7 +12,7 @@ extern const printer_driver_t canon_mg2500_driver, canon_mg2400_driver, canon_p2
     canon_mg3000_driver, canon_e470_driver, canon_e460_driver, canon_ip2800_driver, canon_e3100_driver,
     canon_ts3100_driver, canon_mp230_driver, canon_ip2700_driver, canon_mp250_driver, canon_mp270_driver,
     canon_mp280_driver, canon_mp490_driver, canon_mp493_driver, canon_mp495_driver, canon_mx340_driver,
-    canon_mx350_driver, canon_mx360_driver, canon_mx410_driver, canon_mx420_driver;
+    canon_mx350_driver, canon_mx360_driver, canon_mx410_driver, canon_mx420_driver, canon_g1010_driver;
 
 extern const printer_driver_t brother_7360_driver, generic_brlaser_driver, brother_7470d_driver,
     canon_capt_driver, canon_capt_lbp3000_driver, canon_capt_v3_driver, canon_capt_lbp6000_driver,
@@ -21,7 +21,7 @@ extern const printer_driver_t brother_7360_driver, generic_brlaser_driver, broth
     hp_xqx_driver, thermal_escpos_80_driver, thermal_escpos_58_driver, thermal_tspl_driver, thermal_zpl_driver;
 
 const printer_driver_t *const printer_drivers[] = {
-    &canon_mg2500_driver, &canon_mg2400_driver, &canon_p200_driver, &canon_mg2900_driver, &canon_mg3000_driver,
+    &canon_mg2500_driver, &canon_g1010_driver, &canon_mg2400_driver, &canon_p200_driver, &canon_mg2900_driver, &canon_mg3000_driver,
     &canon_e470_driver, &canon_e460_driver, &canon_ip2800_driver, &canon_e3100_driver, &canon_ts3100_driver,
     &canon_mp230_driver, &canon_ip2700_driver, &canon_mp250_driver, &canon_mp270_driver, &canon_mp280_driver,
     &canon_mp490_driver, &canon_mp493_driver, &canon_mp495_driver, &canon_mx340_driver, &canon_mx350_driver,
@@ -43,23 +43,45 @@ const printer_driver_t *printer_driver_find(const char *id)
     return NULL;
 }
 
-// The value of a Device ID key ("MDL" or its long form "MODEL") into out
-static void device_id_field(const char *id, const char *key, const char *long_key, char *out, size_t n)
+// The value of a Device ID key into out; false means malformed/oversized,
+// not absent. Never let a rejected identity turn into a USB product fallback.
+static bool device_id_field(const char *id, const char *key, const char *long_key, char *out, size_t n)
 {
+    if (!n)
+        return false;
     out[0] = 0;
-    for (const char *p = id; p && *p; p = strchr(p, ';') ? strchr(p, ';') + 1 : NULL) {
-        while (*p == ' ')
-            p++;
-        size_t k = strlen(key), lk = strlen(long_key);
-        const char *v = !strncmp(p, key, k) && p[k] == ':'            ? p + k + 1
-                        : !strncmp(p, long_key, lk) && p[lk] == ':' ? p + lk + 1
-                                                                      : NULL;
-        if (!v)
-            continue;
-        size_t len = strcspn(v, ";");
-        snprintf(out, n, "%.*s", (int)len, v);
-        return;
+    for (const char *p = id; p && *p;) {
+        const char *end = strchr(p, ';');
+        if (!end)
+            end = p + strlen(p);
+        const char *colon = memchr(p, ':', (size_t)(end - p));
+        const char *next = *end ? end + 1 : NULL;
+        if (colon) {
+            while (p < colon && isspace((unsigned char)*p))
+                p++;
+            const char *key_end = colon;
+            while (key_end > p && isspace((unsigned char)key_end[-1]))
+                key_end--;
+            size_t klen = (size_t)(key_end - p);
+            if ((klen == strlen(key) && !strncasecmp(p, key, klen)) ||
+                (klen == strlen(long_key) && !strncasecmp(p, long_key, klen))) {
+                const char *value = colon + 1;
+                while (value < end && isspace((unsigned char)*value))
+                    value++;
+                while (end > value && isspace((unsigned char)end[-1]))
+                    end--;
+                size_t len = (size_t)(end - value);
+                // A truncated capability/model is not evidence of a match.
+                if (len >= n)
+                    return false;
+                memcpy(out, value, len);
+                out[len] = 0;
+                return true;
+            }
+        }
+        p = next;
     }
+    return true;
 }
 
 // Model names compared without case and without a trailing " series"
@@ -131,13 +153,24 @@ static bool is_escpos_tok(const char *t, size_t len)
 
 static bool is_pclxl_tok(const char *t, size_t len)
 {
-    return tok_eq(t, len, "PCLXL") || tok_eq(t, len, "PCL-XL") || tok_eq(t, len, "PCL6") || tok_eq(t, len, "PCL 6");
+    return tok_eq(t, len, "PCLXL") || tok_eq(t, len, "PCL-XL") || tok_eq(t, len, "PCL6") ||
+           tok_eq(t, len, "PCL 6") || tok_eq(t, len, "PCL 6 Emulation");
 }
 
 static bool is_ps_tok(const char *t, size_t len)
 {
-    return tok_eq(t, len, "POSTSCRIPT") || tok_eq(t, len, "PS") || tok_eq(t, len, "PS2") || tok_eq(t, len, "PS3") ||
-           tok_pfx(t, len, "POSTSCRIPT") || tok_pfx(t, len, "BR-SCRIPT");
+    // Exact spellings, including OpenPrinting Foomatic commandset aliases.
+    // Do not accept arbitrary POSTSCRIPT prefixes: truncated/unknown strings
+    // such as "PostScript Le" must not become a working-driver claim.
+    static const char *const names[] = {
+        "POSTSCRIPT", "POSTSCRIPT2", "POSTSCRIPT3", "PostScript 3", "PS", "PS2", "PS3",
+        "BR-SCRIPT", "BR-SCRIPT2", "BR-SCRIPT3", "PostScript Emulation",
+        "Adobe PostScript 3", "Adobe Level 3 PostScript", "PostScript Level 3 For Mac Emulation",
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (tok_eq(t, len, names[i]))
+            return true;
+    return false;
 }
 
 static bool is_pclm_tok(const char *t, size_t len)
@@ -147,8 +180,8 @@ static bool is_pclm_tok(const char *t, size_t len)
 
 static bool is_pcl5_tok(const char *t, size_t len)
 {
-    return tok_eq(t, len, "PCL") || tok_eq(t, len, "PCL5") || tok_eq(t, len, "PCL5E") || tok_eq(t, len, "PCL5C") ||
-           tok_pfx(t, len, "PCL5");
+    return tok_eq(t, len, "PCL") || tok_eq(t, len, "PCL5") || tok_eq(t, len, "PCL5E") ||
+           tok_eq(t, len, "PCL5C") || tok_eq(t, len, "PCL5CE") || tok_eq(t, len, "PCL 5 Emulation");
 }
 
 static bool is_escpr_tok(const char *t, size_t len)
@@ -270,8 +303,9 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
         if (printer_drivers[i]->usb_vid && printer_drivers[i]->usb_vid == vid && printer_drivers[i]->usb_pid == pid)
             return printer_drivers[i];
     char mfg[32], mdl[64];
-    device_id_field(device_id, "MFG", "MANUFACTURER", mfg, sizeof(mfg));
-    device_id_field(device_id, "MDL", "MODEL", mdl, sizeof(mdl));
+    if (!device_id_field(device_id, "MFG", "MANUFACTURER", mfg, sizeof(mfg)) ||
+        !device_id_field(device_id, "MDL", "MODEL", mdl, sizeof(mdl)))
+        return NULL;
     bool brother_mfg = mfg[0] && !strcasecmp(mfg, brother->usb_mfg);
     if ((vid == brother->usb_vid && (!mfg[0] || brother_mfg)) || (!vid && brother_mfg)) {
         const char *name = mdl[0] ? mdl : vid == brother->usb_vid && usb_product ? usb_product : "";
@@ -286,6 +320,9 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
         const char *name = mdl[0] ? mdl : vid == canon->usb_vid && usb_product ? usb_product : "";
         if (canon_mg2580s_model(name))
             return canon;
+        const char *inkjet = without_prefix(without_prefix(name, "Canon "), "PIXMA ");
+        if (same_model(inkjet, "G1810") || same_model(inkjet, "G1010"))
+            return &canon_g1010_driver;
         const char *lbp = without_prefix(name, "Canon ");
         if (same_model(lbp, "LBP2900") || same_model(lbp, "LBP2900+"))
             return &canon_capt_driver;
@@ -311,11 +348,19 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
     }
     for (int i = 0; printer_drivers[i] && mdl[0]; i++) {
         const printer_driver_t *d = printer_drivers[i];
-        if (d != brother && d != brother_ps && d != canon && d->usb_mdl && same_model(d->usb_mdl, mdl) && (!mfg[0] || !d->usb_mfg || !strcasecmp(d->usb_mfg, mfg)))
+        // Canon's model-only profiles have an unknown PID and thus usb_vid=0,
+        // but their manufacturer's known VID must still constrain the match.
+        uint16_t expected_vid = d->usb_vid;
+        if (!expected_vid && d->usb_mfg && !strcasecmp(d->usb_mfg, canon->usb_mfg))
+            expected_vid = canon->usb_vid;
+        if (d != brother && d != brother_ps && d != canon && d != &canon_g1010_driver &&
+            d->usb_mdl && (!vid || !expected_vid || expected_vid == vid) && same_model(d->usb_mdl, mdl) &&
+            (!mfg[0] || !d->usb_mfg || !strcasecmp(d->usb_mfg, mfg)))
             return d;
     }
     char cmd[128];
-    device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof(cmd));
+    if (!device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof(cmd)))
+        return NULL;
     if (cmd[0])
         return match_by_cmd(vid, mfg, cmd);
     return NULL;

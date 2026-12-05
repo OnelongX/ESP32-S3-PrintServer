@@ -62,6 +62,7 @@ typedef enum {
     BJL_MODEL_E3100,        // E3100 / TS3100
     BJL_MODEL_MP230,        // MP230
     BJL_MODEL_IP2700,       // iP2700, MP250, MP270, MP280, MP490, MP493, MP495, MX340, MX350, MX360, MX410, MX420
+    BJL_MODEL_G1000,        // seven-slot KCMY ink-tank setup; raster order remains CMYK
     BJL_MODEL_COUNT,
 } bjl_model_id_t;
 
@@ -73,6 +74,9 @@ typedef struct {
     uint8_t esc_v;                         // sends ESC (v (page rotation)
     uint8_t esc_w;                         // sends ESC (w on the first page
     const char *control;                   // BJL control command before the first reset ("SetSilent=OFF"), or NULL
+    uint8_t ink_slots;                     // ESC (t: 13 (MG family) or 7 (G1000)
+    uint8_t ink_order_kcmy;                // ESC (t slot order only; ESC (L still specifies raster order
+    uint8_t esc_T;                         // cartridge selection (not used by ink-tank models)
 } bjl_model_t;
 
 typedef enum {

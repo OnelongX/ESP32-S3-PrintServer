@@ -136,7 +136,7 @@ typedef struct {
     int paper_w, paper_h;
     int line_size, img_w, num_lines;
     int src_w, src_h, bpp, next_y;
-    uint16_t job_id;
+    uint16_t job_id, page_seq;
     unsigned band_row, data_pkts, pages;
     bool open, failed;
     capt_status_t st;
@@ -320,11 +320,18 @@ static int capt_poll_status_cmd(capt_job_t *j, uint16_t cmd)
     size_t plen = 0;
     if (capt_sendrecv(j, cmd, NULL, 0, buf, sizeof(buf), &plen))
         return -1;
+    // Extended status is used to confirm received/decoded/out/completed pages.
+    // Missing counters must not retain zero/stale values and confirm a page.
+    // Ordinary CHKSTATUS only needs status0. No-read dry runs have no reply.
+    if (j->io.read && plen < (cmd == CAPT_CHKXSTATUS ? 36u : 2u)) {
+        j->failed = true;
+        return -1;
+    }
     decode_status(&j->st, buf, plen);
     return 0;
 }
 
-static int capt_get_xstatus(capt_job_t *j)
+static int capt_get_xstatus(capt_job_t *j, bool counters)
 {
     if (j->var->xstatus_only)
         return capt_poll_status_cmd(j, CAPT_CHKXSTATUS);
@@ -332,7 +339,8 @@ static int capt_get_xstatus(capt_job_t *j)
         return -1;
     if (!j->io.read)
         return 0;
-    if (j->st.status0 & CAPT_FL_XSTATUS_CHNG)
+    // Progress decisions require current counters even without the change hint.
+    if (counters || (j->st.status0 & CAPT_FL_XSTATUS_CHNG))
         return capt_poll_status_cmd(j, CAPT_CHKXSTATUS);
     return 0;
 }
@@ -616,7 +624,7 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     size_t jb_rlen = 0;
 
     if (capt_sendrecv(j, CAPT_IDENT, NULL, 0, NULL, 0, NULL) ||
-        capt_get_xstatus(j) ||
+        capt_get_xstatus(j, false) ||
         capt_sendrecv(j, CAPT_START_0, NULL, 0, NULL, 0, NULL) ||
         capt_sendrecv(j, CAPT_JOB_BEGIN, job_begin_payload, sizeof(job_begin_payload), jb_reply, sizeof(jb_reply),
                       &jb_rlen))
@@ -659,11 +667,13 @@ fail:
 static int page_begin(void *job, int src_w, int src_h, int bpp)
 {
     capt_job_t *j = job;
-    if (j->open || j->failed || src_w < 1 || src_w > 20000 || src_h < 1 || src_h > 30000 || (bpp != 1 && bpp != 3))
+    if (j->open || j->failed || src_w < 1 || src_w > 20000 || src_h < 1 || src_h > 30000 || (bpp != 1 && bpp != 3)) {
+        j->failed = true;
         return -1;
+    }
 
     static const uint8_t upload2[16] = {0xEE, 0xDB, 0xEA, 0xAD};
-    if (capt_get_xstatus(j))
+    if (capt_get_xstatus(j, false))
         return -1;
     if (!j->io.read || (j->st.status0 & (CAPT_FL_UNINIT1 | CAPT_FL_UNINIT2))) {
         if (capt_sendrecv(j, CAPT_START_1, NULL, 0, NULL, 0, NULL) ||
@@ -678,7 +688,7 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
     if (j->io.read) {
         int i = 0;
         for (; i < CAPT_POLL_RETRIES; i++) {
-            if (capt_get_xstatus(j))
+            if (capt_get_xstatus(j, true))
                 return -1;
             if (!(j->st.status0 & CAPT_FL_BUFFERFULL))
                 break;
@@ -708,6 +718,7 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
     if (capt_send_multi2(j, page_parms, sizeof(page_parms), hiscoa_parms, sizeof(hiscoa_parms)))
         return -1;
 
+    j->page_seq = j->st.page_decoding;
     j->open = true;
     j->src_w = src_w;
     j->src_h = src_h;
@@ -723,8 +734,10 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
 static int page_line(void *job, int y, const uint8_t *px)
 {
     capt_job_t *j = job;
-    if (!j->open || j->failed || y != j->next_y || y >= j->src_h)
+    if (!j->open || j->failed || y != j->next_y || y >= j->src_h) {
+        j->failed = true;
         return -1;
+    }
     j->next_y++;
     if (y < CAPT_MARGIN_DOTS || y >= CAPT_MARGIN_DOTS + j->num_lines)
         return 0;
@@ -771,8 +784,10 @@ static int page_line(void *job, int y, const uint8_t *px)
 static int page_end(void *job)
 {
     capt_job_t *j = job;
-    if (!j->open || j->failed)
+    if (!j->open || j->failed) {
+        j->failed = true;
         return -1;
+    }
 
     int delivered = j->next_y > CAPT_MARGIN_DOTS ? j->next_y - CAPT_MARGIN_DOTS : 0;
     if (delivered > j->num_lines)
@@ -794,9 +809,10 @@ static int page_end(void *job)
         int i = 0;
         for (; i < CAPT_POLL_RETRIES; i++) {
             poll_sleep();
-            if (capt_get_xstatus(j))
+            if (capt_get_xstatus(j, true))
                 return -1;
-            if (j->st.page_received == j->st.page_decoding)
+            // Equal counters from the previous page are not progress.
+            if (j->st.page_received == j->st.page_decoding && j->st.page_decoding != j->page_seq)
                 break;
         }
         if (i == CAPT_POLL_RETRIES) {
@@ -806,6 +822,7 @@ static int page_end(void *job)
         page_seq = j->st.page_decoding;
     }
 
+    j->page_seq = page_seq;
     uint8_t fire_buf[2];
     put_le16(fire_buf, page_seq);
     if (capt_send_job_setup(j, 2, page_seq) || capt_wait_ready(j) ||
@@ -815,9 +832,9 @@ static int page_end(void *job)
 
     if (j->io.read) {
         for (int i = 0; i < CAPT_POLL_RETRIES; i++) {
-            if (capt_get_xstatus(j))
+            if (capt_get_xstatus(j, true))
                 return -1;
-            if (j->st.page_out == j->st.page_decoding)
+            if (j->st.page_out == j->page_seq)
                 return 0;
             if ((j->st.status0 & CAPT_FL_NOPAPER1) || (j->st.status1 & CAPT_FL1_NOPAPER2)) {
                 if (!(j->st.status1 & (CAPT_FL1_PRINTING | CAPT_FL1_PROCESSING1))) {
@@ -840,13 +857,13 @@ static int job_end(void *job)
         j->failed = true;
 
     if (!j->failed && j->pages) {
-        uint16_t done_page = (uint16_t)j->pages;
+        uint16_t done_page = j->page_seq;
         if (j->io.read) {
             int i = 0;
             for (; i < CAPT_POLL_RETRIES; i++) {
-                if (capt_get_xstatus(j))
+                if (capt_get_xstatus(j, true))
                     break;
-                if (j->st.page_completed == j->st.page_decoding) {
+                if (j->st.page_completed == j->page_seq) {
                     done_page = j->st.page_completed;
                     break;
                 }

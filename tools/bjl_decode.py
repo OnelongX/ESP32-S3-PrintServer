@@ -182,6 +182,9 @@ class Decoder:
             if bits:
                 inks.append((bits, levels))
         self.state["t_inks"] = inks
+        # G1000's 7-slot declaration is KCMY, unlike the MG 13-slot CMYK
+        # declaration. ESC (L controls block order, not these ink slots.
+        self.state["t_ink_order"] = "KCMY" if len(a) == 24 else None
         return "image format %02x %02x %02x, inks(bits,levels)=%s" % (a[0], a[1], a[2], inks)
 
     def cmd_c(self, a):
@@ -226,7 +229,8 @@ class Decoder:
         inks = self.state.get("t_inks", [])
         if len(inks) != len(chans):
             raise DecodeError("ESC (L lists %d channels but ESC (t declares %d inks" % (len(chans), len(inks)))
-        bits = {c: inks[i][0] for i, c in enumerate(chans)}
+        ink_order = self.state.get("t_ink_order") or chans
+        bits = {c: inks[ink_order.index(c)][0] for c in chans}
         self.page = Page(chans, bits)
         self.block_idx = 0
         return "channel order %s" % chans

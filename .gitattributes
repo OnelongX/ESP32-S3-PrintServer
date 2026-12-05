@@ -1,0 +1,3 @@
+# Exact-byte CAPT evidence hashes must survive Windows autocrlf checkouts.
+components/printers/canon_capt.c text eol=lf
+host/capt_host.c text eol=lf

@@ -211,6 +211,16 @@ static void status(const char *state, const char *detail, const char *data, airp
     st->supply[1].level = data ? ink_level(data, "CL=") : -2;
 }
 
+// Ink-tank status is not a measurement of the two replaceable cartridges
+// used by MG-series printers. Do not report their BK/CL counters as tank levels.
+static void tank_status(const char *state, const char *detail, const char *data, airprint_status_t *st)
+{
+    status(state, detail, data, st);
+    st->nsupplies = 0;
+    if (!strcmp(st->message, "Ink cartridge empty or missing"))
+        snprintf(st->message, sizeof(st->message), "Ink empty or missing");
+}
+
 // ---------------------------------------------------------------------------
 
 // borders 10/10/9/15 pt (Gutenprint's MG2400 caps, the same for every model
@@ -222,15 +232,16 @@ static const printer_paper_t PAPERS[] = {
 
 static const bjl_model_id_t MODELS[BJL_MODEL_COUNT] = {
     BJL_MODEL_MG2400, BJL_MODEL_MG2900, BJL_MODEL_IP2800, BJL_MODEL_E3100, BJL_MODEL_MP230, BJL_MODEL_IP2700,
+    BJL_MODEL_G1000,
 };
 
 // mdl: the IEEE 1284 MDL; pid: the USB product id (from SANE's pixma
 // backend), 0 when unknown (matched by mdl); scanner: a pixma flatbed that
 // works like the MG2500's up to 600 dpi (SANE generation 4 or 5).
-#define CANON_PIXMA(var, id_, mdl, pid, bjl_model, has_scanner)                                                       \
+#define CANON_PIXMA_STATUS(var, id_, mdl, pid, bjl_model, has_scanner, status_fn, label_suffix)                                                       \
     const printer_driver_t var = {                                                                                     \
         .id = id_,                                                                                                     \
-        .make_model = "Canon " mdl,                                                                                    \
+        .make_model = "Canon " mdl label_suffix,                                                                                    \
         .usb_mfg = "Canon",                                                                                            \
         .usb_mdl = mdl,                                                                                                \
         .usb_vid = (pid) ? 0x04a9 : 0,                                                                                 \
@@ -253,8 +264,16 @@ static const bjl_model_id_t MODELS[BJL_MODEL_COUNT] = {
         .job_end = job_end,                                                                                            \
         .job_stats = job_stats,                                                                                        \
         .test_page = test_page,                                                                                        \
-        .status = status,                                                                                              \
+        .status = status_fn,                                                                                              \
     }
+
+#define CANON_PIXMA(var, id_, mdl, pid, bjl_model, has_scanner) \
+    CANON_PIXMA_STATUS(var, id_, mdl, pid, bjl_model, has_scanner, status, "")
+
+// Experimental G1010/G1810 profile: G1000 plain-paper protocol oracle, not
+// G1810 physical acceptance. Canon lists G1810 in its G1010-series manual.
+// The 04a9:183c USB identity comes from the user's G1810 diagnostics.
+CANON_PIXMA_STATUS(canon_g1010_driver, "canon-g1010", "G1010 series", 0x183c, BJL_MODEL_G1000, false, tank_status, " (experimental)");
 
 // Tested on the hardware: the MG2500 series. The others send what Gutenprint
 // sends for them (tools/compare_gutenprint.py --model), untested on paper.

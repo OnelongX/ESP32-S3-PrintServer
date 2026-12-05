@@ -47,6 +47,7 @@
 #include "shared_buf.h"
 #include "webui.h"
 #include "usb_diag.h"
+#include "usb_job_gate.h"
 #include "web_ota.h"
 #include "wifi_ipv4.h"
 #include "wifi_portal.h"
@@ -62,7 +63,7 @@ static const char *TAG = "selftest";
 static SemaphoreHandle_t s_got_ip;
 static volatile bool s_net_up;
 static uint32_t s_crc, s_bytes;
-static SemaphoreHandle_t s_device;
+static usb_job_gate_t s_device = USB_JOB_GATE_INIT;
 
 static void on_got_ip(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
@@ -105,13 +106,20 @@ static void get_status(void *ctx, airprint_status_t *st)
     st->connected = true;
 }
 
-static int job_open(void *ctx)
+static int open_job(uint32_t wait, usb_job_stop_fn stop, void *ctx)
 {
-    if (xSemaphoreTake(s_device, 0) != pdTRUE)
+    if (!usb_job_gate_take(&s_device, wait, stop, ctx))
         return -1;
     s_crc = 0;
     s_bytes = 0;
     return 0;
+}
+
+static int job_open(void *ctx) { return open_job(0, NULL, NULL); }
+
+static int job_wait_open(void *ctx, const printer_driver_t *driver, airprint_stop_fn stop, void *stop_ctx)
+{
+    return open_job(USB_JOB_WAIT_MS, stop, stop_ctx);
 }
 
 static int job_write(void *ctx, const uint8_t *data, size_t len)
@@ -127,7 +135,7 @@ static void job_close(void *ctx, bool ok)
     ESP_LOGI(TAG, "QEMU_JOB bytes=%lu crc32=%08lx ok=%d stack_free_min=%u heap_min=%lu", (unsigned long)s_bytes,
              (unsigned long)s_crc, ok, (unsigned)uxTaskGetStackHighWaterMark(NULL),
              (unsigned long)esp_get_minimum_free_heap_size());
-    xSemaphoreGive(s_device);
+    usb_job_gate_give(&s_device);
 }
 
 static const printer_driver_t *s_queue_usb;
@@ -151,6 +159,7 @@ static bool queue_get(void *ctx, uint32_t id, airprint_queue_t *out)
     out->cfg.queue_open = queue_open;
     if (id == PRINTER_QUEUE_USB) {
         out->cfg.get_status = get_status;
+        out->cfg.job_wait_open = job_wait_open;
         out->cfg.job_write = job_write;
         out->cfg.job_close = job_close;
     }
@@ -159,7 +168,7 @@ static bool queue_get(void *ctx, uint32_t id, airprint_queue_t *out)
 
 static esp_err_t raw_begin(uint32_t stall_ms)
 {
-    if (job_open(NULL) != 0)
+    if (open_job(USB_JOB_WAIT_MS, NULL, NULL) != 0)
         return ESP_ERR_INVALID_STATE;
     ESP_LOGI(TAG, "QEMU_RAW begin");
     return ESP_OK;
@@ -183,7 +192,7 @@ static esp_err_t raw_flush(void)
 static void raw_end(bool abort_job)
 {
     ESP_LOGI(TAG, "QEMU_RAW bytes=%lu crc32=%08lx abort=%d", (unsigned long)s_bytes, (unsigned long)s_crc, abort_job);
-    xSemaphoreGive(s_device);
+    usb_job_gate_give(&s_device);
 }
 
 // emulated scanner, as fast as it goes
@@ -255,7 +264,12 @@ static bool scan_available(void *ctx)
 
 static int scan_open(void *ctx)
 {
-    return xSemaphoreTake(s_device, 0) == pdTRUE ? 0 : -1;
+    return usb_job_gate_take(&s_device, 0, NULL, NULL) ? 0 : -1;
+}
+
+static int scan_wait_open(void *ctx, airprint_stop_fn stop, void *stop_ctx)
+{
+    return usb_job_gate_take(&s_device, USB_JOB_WAIT_MS, stop, stop_ctx) ? 0 : -1;
 }
 
 static void scan_close(void *ctx)
@@ -267,21 +281,21 @@ static void scan_close(void *ctx)
              (unsigned)uxTaskGetStackHighWaterMark(NULL), (unsigned long)esp_get_minimum_free_heap_size(),
              s_scanner.error);
 #endif
-    xSemaphoreGive(s_device);
+    usb_job_gate_give(&s_device);
 }
 
 static bool ota_enter(void)
 {
-    if (xSemaphoreTake(s_device, 0) != pdTRUE) return false;
+    if (!usb_job_gate_take(&s_device, 0, NULL, NULL)) return false;
     if (net_printer_maintenance_begin()) return true;
-    xSemaphoreGive(s_device);
+    usb_job_gate_give(&s_device);
     return false;
 }
 
 static void ota_leave(void)
 {
     net_printer_maintenance_end();
-    xSemaphoreGive(s_device);
+    usb_job_gate_give(&s_device);
 }
 
 static bool http_handler(void *ctx, airprint_http_t *h, const char *method, const char *path)
@@ -463,7 +477,8 @@ static void provision_over_ethernet(esp_netif_t *netif)
     static access_config_t acl_snapshot; // QEMU app_main has a small stack
     access_control_get(&acl_snapshot);
     ESP_ERROR_CHECK(!acl_snapshot.enabled && acl_snapshot.count == 0 &&
-                    access_control_allows(NULL, NULL, ACCESS_PRINT | ACCESS_SCAN) ? ESP_OK : ESP_FAIL);
+                    access_control_allows(NULL, NULL, ACCESS_PRINT | ACCESS_SCAN) &&
+                    !access_control_allows_usbip(NULL, NULL) ? ESP_OK : ESP_FAIL);
     // Exercise the real netif APIs on QEMU Ethernet; the physical STA
     // association and SoftAP radio are not emulated.
     const wifi_setup_network_t fixed = {.static_ip=1, .ip="192.168.4.50", .mask="255.255.255.0",
@@ -548,7 +563,10 @@ static void provision_over_ethernet(esp_netif_t *netif)
                                 (!acl->enabled || (d->permissions & ACCESS_PRINT)) ? ESP_OK : ESP_FAIL);
                 ESP_ERROR_CHECK(access_control_allows(&peer, NULL, ACCESS_SCAN) ==
                                 (!acl->enabled || (d->permissions & ACCESS_SCAN)) ? ESP_OK : ESP_FAIL);
+                ESP_ERROR_CHECK(access_control_allows_usbip(&peer, NULL) ==
+                                (acl->enabled && d->permissions == (ACCESS_PRINT | ACCESS_SCAN)) ? ESP_OK : ESP_FAIL);
             }
+            ESP_LOGI(TAG, "QEMU_SETUP native USB/IP ACL requires enabled print and scan permissions");
             ESP_ERROR_CHECK(wifi_ipv4_apply(netif, &stored.network, "qemu"));
             if (stored.network.static_ip) {
                 verify_static(netif, &stored.network);
@@ -618,9 +636,6 @@ void app_main(void)
 #endif
 #endif
     // The scan request acquires it; the scan worker releases it.
-    s_device = xSemaphoreCreateBinary();
-    ESP_ERROR_CHECK(s_device ? ESP_OK : ESP_ERR_NO_MEM);
-    xSemaphoreGive(s_device);
 #ifdef PRINTSERVER_QEMU_PROVISIONING
     management_init(&s_settings_hooks);
 #endif
@@ -634,6 +649,7 @@ void app_main(void)
     ESP_LOGI(TAG, "shared buffer %s, free heap %lu (largest block %u)", sbuf_size() ? "allocated" : "MISSING",
              (unsigned long)esp_get_free_heap_size(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
     static scan_config_t scfg = {.available = scan_available, .open = scan_open, .close = scan_close,
+                                 .wait_open = scan_wait_open,
                                  .uuid = "a4d1e9b2-0b6f-4c3e-9d2a-000000000000"};
     scfg.make_model = drv->make_model;
     scfg.failed = usb_diag_scan_failed;
@@ -655,6 +671,7 @@ void app_main(void)
         .web_port = 80,
         .get_status = get_status,
         .job_open = job_open,
+        .job_wait_open = job_wait_open,
         .job_write = job_write,
         .job_close = job_close,
         .get_queue = queue_get,

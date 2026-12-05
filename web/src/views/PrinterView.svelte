@@ -324,7 +324,7 @@
         <div class="grow">
           <h2 class="ellipsis">{jobName(active.name)}</h2>
           <p class="muted small">
-            {active.state === 'pending' ? '等待接收文档' : `第 ${active.pages + 1} 页`} · {formatSize(active.bytes)}
+            {active.state === 'pending' ? (active.reason === 'resources-are-not-ready' ? '已排队，等待设备空闲' : '等待接收文档') : `第 ${active.pages + 1} 页`} · {formatSize(active.bytes)}
             已接收{active.user ? ` · 来自 ${jobUser(active.user)}` : ''}
           </p>
         </div>

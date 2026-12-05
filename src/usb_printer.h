@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+#include "usb_job_gate.h"
 #include "freertos/FreeRTOS.h"
 
 #define CANON_VID 0x04a9
@@ -43,8 +44,11 @@ void usb_printer_maintenance_end(void);
 
 // --- job I/O, one job at a time, from a single task -------------------------
 esp_err_t usb_printer_job_begin(void);
+// Bounded wait, preserving FIFO order against RAW and scan submissions.
+esp_err_t usb_printer_job_begin_wait(usb_job_stop_fn stop, void *ctx);
 // Raw writes are only valid on USB printer-class protocol 1 or 2.
 esp_err_t usb_printer_raw_job_begin(uint32_t stall_ms);
+esp_err_t usb_printer_raw_job_begin_wait(uint32_t stall_ms);
 bool usb_printer_job_ready(void);
 // Buffered write; blocks while the printer is busy (it NAKs until it has room).
 // Fails if the device disappears or the job is cancelled.
@@ -60,6 +64,8 @@ esp_err_t usb_printer_wait_response(const char *needle, uint32_t timeout_ms);
 // Returns >0 bytes read, 0 on timeout, <0 on error/cancel/unsupported.
 int usb_printer_read(uint8_t *buf, size_t cap, uint32_t timeout_ms);
 void usb_printer_job_end(bool reset);
+// Run a short finalizer after I/O has ended, but before the next job can open.
+void usb_printer_job_end_with_hook(bool reset, void (*before_release)(void));
 
 // Abort a running job from any task: stops pending transfers and makes the
 // job's write/flush calls fail with ESP_ERR_INVALID_STATE.
@@ -81,6 +87,7 @@ bool usb_scanner_active(void);
 unsigned usb_scanner_last_endpoint(void);
 bool usb_scanner_needs_reconnect(void);
 esp_err_t usb_scanner_begin(void);
+esp_err_t usb_scanner_begin_wait(usb_job_stop_fn stop, void *ctx);
 // Synchronous bulk transfers: bytes transferred (0 = zero-length packet),
 // USB_SCAN_TIMEOUT or USB_SCAN_ERROR. A read returns one USB transfer of up
 // to len (<= USB_SCAN_MAX_READ) bytes.

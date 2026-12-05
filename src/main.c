@@ -38,6 +38,7 @@
 #include "sdkconfig.h"
 #include "status_led.h"
 #include "usb_printer.h"
+#include "usbip_server.h"
 #include "wifi.h"
 #include "web_ota.h"
 
@@ -51,10 +52,12 @@ static atomic_bool s_busy;           // local test page task running
 static atomic_bool s_airprint_busy;  // IPP/scan job callback
 static atomic_bool s_services_up;
 static atomic_bool s_confirming;
+static bool s_usbip_mode;  // Set once at boot, before starting any task.
 
 static bool print_jobs_active(void)
 {
-    return s_busy || s_airprint_busy || (usb_printer_job_active() && !usb_scanner_active()) || net_printer_job_active();
+    return s_busy || s_airprint_busy || usbip_active() ||
+           (usb_printer_job_active() && !usb_scanner_active()) || net_printer_job_active();
 }
 
 static bool jobs_active(void)
@@ -64,10 +67,11 @@ static bool jobs_active(void)
 
 static bool device_maintenance_begin(void)
 {
-    if (!usb_printer_maintenance_begin())
+    if (!(s_usbip_mode ? usbip_maintenance_begin() : usb_printer_maintenance_begin()))
         return false;
     if (!net_printer_maintenance_begin()) {
-        usb_printer_maintenance_end();
+        if (s_usbip_mode) usbip_maintenance_end();
+        else usb_printer_maintenance_end();
         return false;
     }
     return true;
@@ -76,7 +80,8 @@ static bool device_maintenance_begin(void)
 static void device_maintenance_end(void)
 {
     net_printer_maintenance_end();
-    usb_printer_maintenance_end();
+    if (s_usbip_mode) usbip_maintenance_end();
+    else usb_printer_maintenance_end();
 }
 
 static bool services_healthy(void)
@@ -94,12 +99,12 @@ static void led_state_task(void *arg)
         status_led_set(led_state_choose((led_inputs_t){
             .updating = web_ota_busy() || s_confirming,
             .armed = web_ota_armed(),
-            .scanning = usb_scanner_active() || scan_service_active(),
+            .scanning = usb_scanner_active() || (web && !strcmp(scan.state, "scanning")),
             .printing = print_jobs_active(),
             .error = status_led_recent_error() || scan_failed || (web && airprint_recent_failure(3)),
             .setup = wifi_setup_active(),
             .online = services_healthy(),
-            .printer = print_job_printer_ready(),
+            .printer = print_job_printer_ready() || (s_usbip_mode && usbip_attached()),
         }));
         vTaskDelay(pdMS_TO_TICKS(100));
     }
@@ -166,7 +171,7 @@ static void on_double_press(void)
         return;
     }
     bool dry_run = !print_job_printer_ready();
-    if (dry_run && !device_maintenance_begin()) return;
+    if (dry_run && (s_usbip_mode || !device_maintenance_begin())) return;
     if (dry_run)
         ESP_LOGI(TAG, "no printer attached: dry run (generate the job, discard it, log its CRC)");
     s_busy = true;
@@ -288,7 +293,8 @@ static void button_task(void *arg)
             if (jobs_active() && !web_ota_busy()) {
                 setup_blocked = true;
                 ESP_LOGW(TAG, "cancel requested");
-                usb_printer_cancel();
+                if (s_usbip_mode) usbip_cancel();
+                else usb_printer_cancel();
                 net_printer_cancel();
                 scan_service_cancel();
             }
@@ -348,7 +354,7 @@ static void settings_restart(void)
     esp_restart();
 }
 
-static const management_hooks_t s_settings_hooks = {
+static management_hooks_t s_settings_hooks = {
     .default_hostname = HOSTNAME,
     .read_network = wifi_get_network_config,
     .save_network = wifi_update_network_config,
@@ -361,14 +367,19 @@ static void network_task(void *arg)
 {
     bool debug = (bool)(intptr_t)arg;
     if (wifi_start() == ESP_OK) {
+        s_settings_hooks.access_setup_only = s_usbip_mode;
         management_init(&s_settings_hooks);
-        bool raw_ok = strcmp(MODE, "dev") == 0 || strcmp(RAW9100, "1") != 0 || raw9100_start(NULL) == ESP_OK;
+        bool raw_ok = s_usbip_mode || strcmp(MODE, "dev") == 0 || strcmp(RAW9100, "1") != 0 ||
+                      raw9100_start(NULL) == ESP_OK;
+        bool usbip_ok = !s_usbip_mode || usbip_start() == ESP_OK;
+        if (!usbip_ok)
+            ESP_LOGE(TAG, "USB/IP failed to start");
         if (!raw_ok)
             ESP_LOGE(TAG, "RAW 9100 failed to start");
         bool web_ok = airprint_esp_start(wifi_hostname(), wifi_discovery_name(), on_airprint_job) == ESP_OK;
         if (!web_ok)
             ESP_LOGE(TAG, "AirPrint failed to start");
-        s_services_up = raw_ok && web_ok;
+        s_services_up = raw_ok && web_ok && usbip_ok;
         if (debug)
             s_debug_server_up = debug_server_start(device_busy) == ESP_OK;
     } else {
@@ -379,13 +390,23 @@ static void network_task(void *arg)
 
 void app_main(void)
 {
+    // Dev/QEMU use synthetic I/O. Do not expose raw USB alongside the
+    // deliberately unauthenticated legacy debug server, either.
+#ifdef PRINTSERVER_USBIP
+    _Static_assert(__builtin_strcmp(MODE, "normal") == 0,
+                   "PRINTSERVER_USBIP requires MODE=normal");
+    s_usbip_mode = true;
+#else
+    s_usbip_mode = !strcmp(USBIP, "1") && !strcmp(MODE, "normal");
+#endif
     bool debug = strcmp(MODE, "debug") == 0;
     if (debug)
         debug_log_start(64 * 1024);
     ESP_ERROR_CHECK(status_led_init());
     status_led_set(LED_CONNECTING);
     oled_start(HOSTNAME);
-    ESP_ERROR_CHECK(usb_printer_start(on_printer));
+    if (!s_usbip_mode)
+        ESP_ERROR_CHECK(usb_printer_start(on_printer));
     if (strcmp(MODE, "dev") != 0)
         web_ota_init(device_maintenance_begin, device_maintenance_end);
     esp_ota_img_states_t state;

@@ -160,6 +160,10 @@ After provisioning, open **设备设置 (Device Settings)** (`/#/settings`) in t
 
 Under **File Printing → Workbench printers**, keep one supported USB printer and up to four RAW TCP network printers (usually port 9100) configured at once. Select a destination for each file print. The workbench processes one IPP job at a time; AirPrint keeps the legacy default destination, and incoming TCP 9100 still passes through to USB. Network destinations require a matching RAW driver, do not add DNS-SD announcements or scanning, and remain subject to the device print allowlist.
 
+## Experimental virtual USB (USB/IP)
+
+Set `USBIP=1` and `MODE=normal` in the local build configuration and rebuild to export a directly attached USB printer over TCP 3240. This is an **exclusive USB mode**: the local USB AirPrint, RAW 9100 and web scan backends cannot use the exported device. Network printer/scanner targets, settings and OTA remain available. USB/IP is off by default. A client on the station IPv4 subnet must match an enabled allowlist rule granting **both print and scan**; change those rules in the physical setup hotspot, not the LAN workbench. Do not forward the port to the Internet. See [the USB/IP guide](docs/usbip.zh-CN.md) for the client commands and validation limits.
+
 ## Setup & Wi-Fi Provisioning
 
 ### Step 1: Optional Configuration (`.env`)

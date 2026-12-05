@@ -101,14 +101,12 @@
     if (p?.active) return '打印桥正在处理其他打印作业。';
     if (queueId) {
       if (!queue) return '所选打印机不再可用。';
-      if (queue.mode === 'usb' && device.scan?.state === 'scanning' && device.scan_target?.mode !== 'net') return 'USB 打印机正在扫描。';
       if (queue.mode === 'usb' && device.scan?.reconnect_usb) return '请拔插打印机的 USB 线后重试。';
       return '';
     }
     if (!p?.connected) return queues?.queues.length ? '默认打印机不可用，请选择其他目标。' : '打印桥未连接打印机。';
     if (device.target?.mode !== 'net' && device.scan?.reconnect_usb) return '请拔插打印机的 USB 线后重试。';
-    if (device.target?.mode !== 'net' && device.scan?.state === 'scanning' && device.scan_target?.mode !== 'net') return 'USB 打印机正在扫描。';
-    if (p.state === 'processing') return '默认打印机正在处理其他作业。';
+    if (device.target?.mode === 'net' && p.state === 'processing') return '默认打印机正在处理其他作业。';
     return '';
   });
 
@@ -187,7 +185,7 @@
           frac = f;
           if (f >= 1) {
             phase = 'finish';
-            detail = '正在完成最后一页';
+            detail = '已发送，等待设备处理完成';
           }
         },
         signal,

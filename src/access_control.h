@@ -40,6 +40,8 @@ void access_control_get(access_config_t *out);
 esp_err_t access_control_save(const access_config_t *cfg);
 bool access_control_allows(const struct sockaddr_storage *peer, const struct sockaddr_storage *local,
                            uint8_t permission);
+// Full USB access requires one enabled, matched rule granting both permissions.
+bool access_control_allows_usbip(const struct sockaddr_storage *peer, const struct sockaddr_storage *local);
 bool access_peer_mac(const struct sockaddr_storage *peer, const struct sockaddr_storage *local,
                      access_address_t *out);
 bool access_control_parse(const char *body, size_t len, const char *token, access_config_t *out);

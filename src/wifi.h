@@ -2,6 +2,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "esp_err.h"
 #include "wifi_setup_form.h"
@@ -21,4 +22,6 @@ bool wifi_connected(void);
 bool wifi_configured(void);
 bool wifi_setup_active(void);
 bool wifi_get_ip(char *buf, size_t n);
+// Network byte order; exact station address and a unicast peer on its IPv4 subnet.
+bool wifi_ipv4_on_link(uint32_t local, uint32_t peer);
 int wifi_rssi(void);

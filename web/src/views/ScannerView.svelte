@@ -94,6 +94,7 @@
   const stTgt = $derived(device.scan_target);
   const scanMode = $derived<'usb' | 'net'>(stTgt?.mode ?? 'usb');
   const printMode = $derived<'usb' | 'net'>(device.target?.mode ?? 'usb');
+  const waiting = $derived(st?.state === 'waiting');
   const scanning = $derived(st?.state === 'scanning' || scanUi.streaming);
   const progress = $derived(scanProgress(st));
   const recent = $derived(files.list.filter((f) => f.source === 'scan').slice(0, 8));
@@ -104,6 +105,7 @@
 
   const statusText = $derived.by(() => {
     if (!st) return '';
+    if (waiting) return '扫描已排队，打印结束后自动开始';
     if (scanning) {
       const who = st.source && st.source !== 'web' && st.source !== 'stream' ? ` · 由${sourceLabel(st.source)}启动` : '';
       if (!st.lines) {
@@ -204,8 +206,9 @@
     if (canceling) return;
     canceling = true;
     try {
+      const wasWaiting = waiting;
       await cancelScan();
-      toast('已发送取消请求，请等待扫描停止。');
+      if (!wasWaiting) toast('已发送取消请求，请等待扫描停止。');
     } catch (e) {
       toast(`取消扫描未获确认：${displayError(e, '请检查连接和扫描状态后重试')}`, 'error');
     } finally {
@@ -224,7 +227,7 @@
       } else {
         const id = await startKept(paper, dpi, opts);
         starting = false;
-        return await whenSaved(id);
+        return id ? await whenSaved(id) : null;
       }
     } catch (e) {
       toast(displayError(e, '无法启动扫描'), 'error');
@@ -322,13 +325,13 @@
       {/if}
     </div>
     <div class="go">
-      {#if scanning}
-        <button class="btn big danger" onclick={requestCancel} disabled={canceling}><CircleStop size={18} /> {canceling ? '正在请求取消…' : '取消扫描'}</button>
+      {#if scanning || waiting}
+        <button class="btn big danger" onclick={requestCancel} disabled={canceling}><CircleStop size={18} /> {canceling ? '正在请求取消…' : waiting ? '取消等待' : '取消扫描'}</button>
       {:else}
         <button
           class="btn primary big"
           onclick={scan}
-          disabled={starting || !device.online || !st?.scanner || (scanMode === 'usb' && st.reconnect_usb) || sameUsbBusy}
+          disabled={starting || !device.online || !st?.scanner || (scanMode === 'usb' && st.reconnect_usb)}
         >
           {#if starting}<LoaderCircle size={18} class="spin" />{:else}<ScanLine size={18} />{/if} 开始扫描
         </button>
@@ -348,7 +351,7 @@
     {:else if device.loaded && !st?.scanner}
       <p class="err small">未检测到 USB 扫描接口，请检查连接；若使用网络一体机，可在下方切换为「网络扫描」。</p>
     {:else if sameUsbBusy && !scanning}
-      <p class="muted small">同一台 USB 设备正在打印，请等当前作业完成再扫描。</p>
+      <p class="muted small">同一台 USB 设备正在打印。现在可以提交扫描，设备空闲后会自动开始。</p>
     {/if}
     {#if st?.button}
       <p class="muted small hint">

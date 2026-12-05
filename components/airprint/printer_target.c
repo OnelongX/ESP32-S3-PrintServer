@@ -493,6 +493,11 @@ void net_printer_cancel(void)
 
 void net_printer_job_end(bool abort_job)
 {
+    net_printer_job_end_with_hook(abort_job, NULL);
+}
+
+void net_printer_job_end_with_hook(bool abort_job, void (*before_release)(void))
+{
     if (!abort_job && !atomic_load(&s_canceled)) {
         if (net_printer_flush() < 0)
             abort_job = true;
@@ -518,6 +523,7 @@ void net_printer_job_end(bool abort_job)
         }
         close(fd);
     }
+    if (before_release) before_release();
     atomic_store(&s_job_active, false);
     atomic_store(&s_canceled, false);
     pthread_mutex_unlock(&s_job_lock);

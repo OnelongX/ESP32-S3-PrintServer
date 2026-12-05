@@ -15,7 +15,7 @@ INC = -I../components/canon_bjl/include -I../components/airprint/include -I../co
       -I../components/scanner/include -I../components/scanner -I../components/webui/include \
       -I../components/oled/include
 
-all: capt_host bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host
+all: usbip_wire_host usbip_session_host capt_host bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host
 
 bjl_host: bjl_host.c $(BJL) $(PRINTERS) $(JPEG_ENC) ../components/airprint/printer_driver.c ../components/canon_bjl/include/*.h \
           ../components/airprint/include/printer_driver.h
@@ -47,6 +47,12 @@ oled_host: oled_host.c $(OLED) ../components/oled/include/*.h ../components/airp
            ../components/scanner/include/*.h
 	$(CC) $(CFLAGS) $(INC) oled_host.c $(OLED) -o $@
 
+usbip_wire_host: usbip_wire_host.c ../src/usbip_wire.c ../src/usbip_wire.h
+	$(CC) $(CFLAGS) -I../src usbip_wire_host.c ../src/usbip_wire.c -o $@
+
+usbip_session_host: usbip_session_host.c usbip_test_hal.h ../src/usbip_server.c ../src/usbip_wire.c ../src/usbip_wire.h
+	$(CC) $(CFLAGS) -I. -I../src usbip_session_host.c ../src/usbip_wire.c -o $@
+
 raw9100_host: raw9100_host.c ../src/raw9100_session.c ../src/raw9100_session.h
 	$(CC) $(CFLAGS) -I../src raw9100_host.c ../src/raw9100_session.c -o $@
 
@@ -70,4 +76,4 @@ status_led_host: status_led_host.c ../src/led_state.h
 	$(CC) $(CFLAGS) -I../src status_led_host.c -o $@
 
 clean:
-	rm -rf capt_host capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host out *.prn *.png *.raw
+	rm -rf usbip_wire_host usbip_session_host capt_host capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host out *.prn *.png *.raw

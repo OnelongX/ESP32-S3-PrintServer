@@ -5,7 +5,7 @@
   type Network = { token: string; mode: 'dhcp' | 'static'; name: string; hostname: string; ip: string; mask: string; gateway: string; dns: string; defaultHostname: string };
   type Permissions = { name: string; print: boolean; scan: boolean };
   type Rule = Permissions & { kind: 'ip' | 'mac'; address: string };
-  type AccessReply = { token: string; enabled: boolean; currentMac?: string; devices: (Permissions & { ip?: string; mac?: string })[] };
+  type AccessReply = { token: string; enabled: boolean; setupOnly?: boolean; currentMac?: string; devices: (Permissions & { ip?: string; mac?: string })[] };
   type Access = Omit<AccessReply, 'devices'> & { devices: Rule[] };
   const macPattern = /^[0-9a-f]{2}([:-])(?:[0-9a-f]{2}\1){4}[0-9a-f]{2}$/i;
   const normalizeMac = (value: string) => value.trim().replaceAll('-', ':').toUpperCase();
@@ -14,6 +14,7 @@
   const accessUrl = '/api/settings/access';
   const messages: Record<string, string> = {
     invalid_network: '请检查名称格式、IP、掩码和网关。静态 IP 必须与网关同网段，且不能与网关或配网地址相同。',
+    access_setup_only: 'USB/IP 模式下，只能在设备配网热点中修改白名单。',
     invalid_access: '请检查是否有重复或无效的 IP / MAC。每台设备需填写名称，并至少选择一种权限；开启时至少添加一台设备。',
     busy: '打印桥正在工作或更新固件，请空闲后再保存。',
     save_failed: '设备未能保存设置，请稍后重试。',
@@ -107,7 +108,7 @@
 
   async function saveAccess(event: SubmitEvent) {
     event.preventDefault();
-    if (!access || savingAccess || savingNetwork || restarting) return;
+    if (!access || access.setupOnly || savingAccess || savingNetwork || restarting) return;
     accessNote = '';
     accessError = false;
     if ((access.enabled && !access.devices.length) || access.devices.some(d => !d.address.trim() || !d.name.trim() || byteSize(d.name.trim()) > 47 || (!d.print && !d.scan))) {
@@ -182,8 +183,11 @@
     <section class="card card-pad" aria-labelledby="access-heading">
       <h2 id="access-heading">打印／扫描白名单</h2>
       <p class="muted small">默认关闭；开启后按客户端的 IP 或 MAC 放行，每条规则可分别授权打印和扫描。MAC 适合 DHCP 客户端，仅限同一二层网络；iPhone 请使用当前 Wi‑Fi 的固定私有地址。</p>
+      {#if access.setupOnly}
+        <p role="status">USB/IP 独占模式已开启。白名单在工作台中只读；请先断开电脑端 USB/IP 连接，长按 BOOT 约 6 秒进入配网热点修改。</p>
+      {/if}
       <form onsubmit={saveAccess}>
-        <fieldset disabled={savingAccess || savingNetwork || restarting}>
+        <fieldset disabled={access.setupOnly || savingAccess || savingNetwork || restarting}>
           <label class="check"><input type="checkbox" bind:checked={access.enabled} /> 启用白名单</label>
           {#each access.devices as rule, i}
             <fieldset class="rule">

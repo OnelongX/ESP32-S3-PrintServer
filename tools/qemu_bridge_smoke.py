@@ -1,9 +1,11 @@
 """End-to-end QEMU smoke test for RAW, IPP, and web/eSCL scanning."""
 
 import argparse
-from http.client import HTTPConnection
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection, HTTPResponse
 from pathlib import Path
 import json
+import os
 import re
 import shutil
 import socket
@@ -216,29 +218,109 @@ def test(raw, air, web, wait_for, check_timeout, expected_prn, model, language):
 
     doc = urf_page(24 if model is not None and expected_prn is None else 8)
 
+    def until_state(part, predicate, timeout=10):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            st = json.loads(http(web, 'GET', '/api/state')[2])[part]
+            if predicate(st):
+                return st
+            time.sleep(0.08)
+        raise AssertionError(f'{part} did not reach expected state: {st}')
+
+    def wait_print():
+        return until_state('printer', lambda s: s['active'] and any(
+            j['id'] == s['active'] and j['reason'] == 'resources-are-not-ready' for j in s['jobs']))['active']
+
+    def raw_http_ipp(sock, framing, body):
+        sock.sendall((f'POST /ipp/print HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n'
+                      f'Content-Type: application/ipp\r\n{framing}\r\n\r\n').encode() + body)
+
+    def read_ipp_reply(sock):
+        with HTTPResponse(sock) as response:
+            response.begin()
+            assert response.status == 200
+            reply = response.read()
+            return struct.unpack_from('!H', reply, 2)[0], reply
+
     # A TCP probe must not open an actual USB job.
     with socket.create_connection(('127.0.0.1', raw), timeout=10) as client:
         client.shutdown(socket.SHUT_WR)
         assert client.recv(1) == b''
     payload = bytes(range(256)) * 171 + b'\x00\xff\x15'
-    with socket.create_connection(('127.0.0.1', raw), timeout=10) as client:
-        client.sendall(payload[:4099])
-        wait_for('QEMU_RAW begin', 10)
-        if expected_prn is None:
-            status, _, body = http(web, 'GET', path)
-        else:
-            status, _, body = http(web, 'POST', '/scan/last?paper=card&dpi=150')
-        assert status == 503 and b'busy' in body, (status, body)
-        status, _ = ipp(air, 2, doc)
-        assert status == 0x0507, f'expected IPP busy, got {status:#06x}'
-        client.sendall(payload[4099:])
-        client.shutdown(socket.SHUT_WR)
-        assert client.recv(1) == b''
+    scan_path = '/scan/stream.jpg?paper=card&dpi=150'
+    with ThreadPoolExecutor(max_workers=2) as tasks:
+        with socket.create_connection(('127.0.0.1', raw), timeout=10) as client:
+            client.sendall(payload[:4099])
+            wait_for('QEMU_RAW begin', 10)
+            # Queue and cancel without releasing the USB owner or starting a scan.
+            canceled = tasks.submit(http, web, 'GET', scan_path)
+            until_state('scan', lambda s: s['state'] == 'waiting')
+            assert http(web, 'POST', '/scan/cancel', b'')[0] == 200
+            code, _, body = canceled.result(timeout=8)
+            assert code == 503 and b'Queued scan canceled' in body, (code, body)
+            if expected_prn is None:
+                code, h, _ = http(web, 'POST', '/eSCL/ScanJobs', settings)
+                assert code == 201
+                location = h['Location']
+                canceled = tasks.submit(http, web, 'GET', location + '/NextDocument')
+                until_state('scan', lambda s: s['state'] == 'waiting')
+                assert http(web, 'DELETE', location)[0] == 200
+                code, _, body = canceled.result(timeout=8)
+                assert code == 503 and b'Queued scan canceled' in body, (code, body)
+                assert http(web, 'GET', location + '/NextDocument')[0] == 404
+            canceled_print = tasks.submit(ipp, air, 2, doc)
+            p = until_state('printer', lambda s: s['active'] and any(j['state'] == 'pending' and j['reason'] == 'resources-are-not-ready' for j in s['jobs']))
+            assert ipp(air, 8, job_id=p['active'])[0] == 0
+            code, attrs = canceled_print.result(timeout=8)
+            assert code == 0 and b'\x23\x00\x09job-state\x00\x04\x00\x00\x00\x07' in attrs
+            # Give both a clean EOF and a reset after queue admission, but
+            # before the declared body is complete. Neither may block IPP
+            # until RAW finishes or cause a partial page to reach the backend.
+            for reset in (False, True):
+                with socket.create_connection(('127.0.0.1', air), timeout=6) as abandoned:
+                    prefix = ipp_request(2, doc[:8])
+                    raw_http_ipp(abandoned, f'Content-Length: {len(prefix) + 2048}', prefix)
+                    job = wait_print()
+                    if reset:
+                        linger = struct.pack('hh' if os.name == 'nt' else 'ii', 1, 0)
+                        abandoned.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+                        abandoned.close()
+                    else:
+                        # Supply a little more data after parsing, still short
+                        # of Content-Length, to exercise buffered EOF detection.
+                        abandoned.sendall(doc[8:24])
+                        abandoned.shutdown(socket.SHUT_WR)
+                        assert read_ipp_reply(abandoned)[0] == 0x0400
+                    until_state('printer', lambda s: not s['active'] and any(
+                        j['id'] == job and j['state'] == 'aborted' and j['diagnostic']['result'] == 'read-error' for j in s['jobs']), 5)
+            print('PASS IPP wait: incomplete upload FIN/reset frees the slot while RAW stays active')
+            # The next request may reuse the waiting slot. It must run before
+            # the later IPP request, and neither may finish until RAW ends.
+            scan = tasks.submit(http, web, 'GET', scan_path)
+            until_state('scan', lambda s: s['state'] == 'waiting')
+            # A complete chunked upload that half-closes must stay queued
+            # and print cleanly; a FIN is not in itself a cancellation.
+            with socket.create_connection(('127.0.0.1', air), timeout=25) as printing:
+                job_body = ipp_request(2, doc)
+                chunks = [job_body[:40], job_body[40:]]
+                wire = b''.join(f'{len(chunk):x}\r\n'.encode() + chunk + b'\r\n' for chunk in chunks)
+                raw_http_ipp(printing, 'Transfer-Encoding: chunked', wire + b'0\r\n\r\n')
+                printing.shutdown(socket.SHUT_WR)
+                job = wait_print()
+                assert not scan.done()
+                time.sleep(0.2)
+                until_state('printer', lambda s: s['active'] == job, 2)
+                client.sendall(payload[4099:])
+                client.shutdown(socket.SHUT_WR)
+                assert client.recv(1) == b''
+                status, attrs = read_ipp_reply(printing)
+        scan_status, headers, jpeg = scan.result(timeout=25)
+        assert scan_status == 200 and jpeg.startswith(b'\xff\xd8') and jpeg.endswith(b'\xff\xd9'), (scan_status, len(jpeg))
     log = wait_for(f'QEMU_RAW bytes={len(payload)} crc32={zlib.crc32(payload):08x} abort=0', 10)
     assert log.count('QEMU_RAW begin') == 1, 'empty probe must not acquire the backend'
-    print('PASS RAW 9100: empty probe, binary transfer and USB job exclusion')
+    assert re.search(r'QEMU_RAW bytes=.*?QEMU_(?:BROTHER_)?SCAN violations=0.*?QEMU_JOB bytes=', log, re.S), log[-2000:]
+    print('PASS native USB FIFO: RAW -> scan -> IPP; waiting scan and IPP cancel leave RAW intact')
 
-    status, attrs = ipp(air, 2, doc)
     assert status == 0, f'IPP Print-Job returned {status:#06x}'
     assert b'\x23\x00\x09job-state\x00\x04\x00\x00\x00\x09' in attrs, 'missing completed job-state'
     wait_for('QEMU_JOB bytes=', 10)

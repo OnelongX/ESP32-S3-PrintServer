@@ -36,6 +36,7 @@ typedef struct {
 } airprint_status_t;
 
 typedef struct airprint_queue airprint_queue_t;
+typedef bool (*airprint_stop_fn)(void *ctx);
 
 typedef struct {
     const char *name;           // printer-name, e.g. "Canon MG2500 (ESP32)"
@@ -70,6 +71,10 @@ typedef struct {
     bool (*get_queue)(void *ctx, uint32_t id, airprint_queue_t *out);
     // For explicit destinations: claim the exact backend or fail, never fall back.
     int (*queue_open)(void *ctx, uint32_t id, const struct printer_driver *driver);
+    // Optional admission while another USB operation is running. Return
+    // promptly if stop() is true; never retain stop_ctx after this call.
+    int (*job_wait_open)(void *ctx, const struct printer_driver *driver,
+                         airprint_stop_fn stop, void *stop_ctx);
 } airprint_config_t;
 
 struct airprint_queue {
@@ -92,6 +97,8 @@ int64_t airprint_http_body_length(airprint_http_t *h);
 int airprint_http_read_some(airprint_http_t *h, void *buf, size_t max);
 const char *airprint_http_content_type(airprint_http_t *h);
 void airprint_http_close_after_response(airprint_http_t *h);
+// Best-effort nonblocking check for a disconnected request, without consuming its body.
+bool airprint_http_peer_closed(airprint_http_t *h);
 bool airprint_web_listening(void);
 bool airprint_ipp_listening(void);
 // Returns the connected socket peer, not an HTTP header.

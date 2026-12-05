@@ -58,8 +58,10 @@ static char s_device_id[2][128];            // the current one and the one befor
 static int s_device_id_cur;
 static void (*s_on_job_state)(bool);
 static esp_timer_handle_t s_cancel_timer;
-static volatile bool s_job_running;
-static volatile bool s_job_is_net;
+static SemaphoreHandle_t s_cancel_lock;
+static int64_t s_cancel_deadline;           // protected by s_cancel_lock; zero means disarmed
+static atomic_bool s_job_running;
+static atomic_bool s_job_is_net;
 static atomic_bool s_scan_is_net;
 
 // The shared buffer takes all the PSRAM but this much, left for everything
@@ -130,7 +132,7 @@ static void usb_status(void *ctx, airprint_status_t *st)
     usb_printer_info_t uinfo;
     bool is_ipp_usb = usb_printer_get_info(&uinfo) && uinfo.ipp_usb;
     uint8_t port = 0;
-    if (!is_ipp_usb && !s_job_running && !scanning && usb_printer_port_status(&port) == ESP_OK && (port & 0x20) &&
+    if (!is_ipp_usb && !usb_printer_job_active() && usb_printer_port_status(&port) == ESP_OK && (port & 0x20) &&
         !strstr(d, "MediaEmpty")) {
         add_reason(st, "media-empty-error");
         snprintf(st->message, sizeof(st->message), "Out of paper");
@@ -140,7 +142,7 @@ static void usb_status(void *ctx, airprint_status_t *st)
 // ---------------------------------------------------------------------------
 // job hooks
 
-static int usb_job_open(const printer_driver_t *expected);
+static int usb_job_open(const printer_driver_t *expected, airprint_stop_fn stop, void *stop_ctx);
 
 static int job_open(void *ctx)
 {
@@ -158,13 +160,13 @@ static int job_open(void *ctx)
         s_job_running = true;
         return 0;
     }
-    return usb_job_open(s_cfg.driver);
+    return usb_job_open(s_cfg.driver, NULL, NULL);
 }
 
-static int usb_job_open(const printer_driver_t *expected)
+static int usb_job_open(const printer_driver_t *expected, airprint_stop_fn stop, void *stop_ctx)
 {
     if (management_restarting() || web_ota_busy()) return -1;
-    esp_err_t err = usb_printer_job_begin();
+    esp_err_t err = stop ? usb_printer_job_begin_wait(stop, stop_ctx) : usb_printer_job_begin();
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "printer not available: %s", esp_err_to_name(err));
         return -1;
@@ -178,6 +180,18 @@ static int usb_job_open(const printer_driver_t *expected)
     s_job_is_net = false;
     s_job_running = true;
     return 0;
+}
+
+static int default_wait_open(void *ctx, const printer_driver_t *expected, airprint_stop_fn stop, void *stop_ctx)
+{
+    if (stop && stop(stop_ctx)) return -1;
+    if (printer_target_is_net()) return job_open(ctx);
+    return usb_job_open(expected, stop, stop_ctx);
+}
+
+static int usb_wait_open(void *ctx, const printer_driver_t *expected, airprint_stop_fn stop, void *stop_ctx)
+{
+    return usb_job_open(expected, stop, stop_ctx);
 }
 
 static int job_write(void *ctx, const uint8_t *data, size_t len)
@@ -199,37 +213,55 @@ static int job_read(void *ctx, uint8_t *buf, size_t cap, uint32_t timeout_ms)
     return s_job_is_net ? -1 : usb_printer_read(buf, cap, timeout_ms);
 }
 
+static void disarm_job_cancel(void)
+{
+    // Wait out any callback dispatch before relinquishing the backend. A
+    // callback dispatched but not yet inside the lock sees no old deadline.
+    xSemaphoreTake(s_cancel_lock, portMAX_DELAY);
+    s_cancel_deadline = 0;
+    esp_timer_stop(s_cancel_timer);
+    xSemaphoreGive(s_cancel_lock);
+}
+
 static void job_close(void *ctx, bool ok)
 {
     if (s_job_is_net) {
-        net_printer_job_end(!ok);
+        net_printer_job_end_with_hook(!ok, disarm_job_cancel);
     } else {
         if (!ok && usb_printer_connected())
             ESP_LOGW(TAG, "job failed, resetting printer");
-        usb_printer_job_end(!ok);   // a cancel may still need the timer while the last bytes are sent
+        // Keep the timer armed until the last write/reset finishes, but
+        // never let it target the next owner of the device.
+        usb_printer_job_end_with_hook(!ok, disarm_job_cancel);
     }
-    esp_timer_stop(s_cancel_timer);
     s_job_running = false;
     s_job_is_net = false;
 }
 
 static void cancel_timeout(void *arg)
 {
-    if (s_job_running) {
+    xSemaphoreTake(s_cancel_lock, portMAX_DELAY);
+    if (s_cancel_deadline && esp_timer_get_time() >= s_cancel_deadline) {
+        s_cancel_deadline = 0;
         ESP_LOGW(TAG, "job did not stop, aborting the transfer");
         if (s_job_is_net)
             net_printer_cancel();
         else
             usb_printer_cancel();
     }
+    xSemaphoreGive(s_cancel_lock);
 }
 
 // The pipeline stops at the next raster line and ejects the sheet. If the
 // printer is stuck (no paper), writes block: force-abort after a while.
 static void job_cancel(void *ctx)
 {
+    xSemaphoreTake(s_cancel_lock, portMAX_DELAY);
     esp_timer_stop(s_cancel_timer);
-    esp_timer_start_once(s_cancel_timer, CANCEL_FORCE_MS * 1000ULL);
+    s_cancel_deadline = esp_timer_get_time() + CANCEL_FORCE_MS * 1000LL;
+    if (esp_timer_start_once(s_cancel_timer, CANCEL_FORCE_MS * 1000ULL) != ESP_OK)
+        s_cancel_deadline = 0;
+    xSemaphoreGive(s_cancel_lock);
 }
 
 static void job_state(void *ctx, bool printing)
@@ -240,7 +272,7 @@ static void job_state(void *ctx, bool printing)
 
 static int queue_open(void *ctx, uint32_t id, const printer_driver_t *driver)
 {
-    return id == PRINTER_QUEUE_USB ? usb_job_open(driver) : printer_queues_open(id, driver);
+    return id == PRINTER_QUEUE_USB ? usb_job_open(driver, NULL, NULL) : printer_queues_open(id, driver);
 }
 
 static bool queue_get(void *ctx, uint32_t id, airprint_queue_t *out)
@@ -252,6 +284,7 @@ static bool queue_get(void *ctx, uint32_t id, airprint_queue_t *out)
     out->cfg.job_state = job_state;
     if (id == PRINTER_QUEUE_USB) {
         out->cfg.get_status = usb_status;
+        out->cfg.job_wait_open = usb_wait_open;
         out->cfg.job_write = job_write;
         out->cfg.job_sync = job_sync;
         out->cfg.job_read = job_read;
@@ -420,17 +453,18 @@ static void scan_usb_diag(unsigned *ep, bool *reconnect)
     *reconnect = usb_scanner_needs_reconnect();
 }
 
-static int scan_open(void *ctx)
+static int scan_open_common(void *ctx, airprint_stop_fn stop, void *stop_ctx)
 {
+    if (management_restarting() || web_ota_busy()) return -1;
     if (scan_target_is_net()) {
-        if (management_restarting() || web_ota_busy() || !net_scan_configured())
+        if (!net_scan_configured())
             return -1;
         atomic_store(&s_scan_is_net, true);
         return 0;
     }
     if (!scan_available(ctx))
         return -1;
-    esp_err_t err = usb_scanner_begin();
+    esp_err_t err = stop ? usb_scanner_begin_wait(stop, stop_ctx) : usb_scanner_begin();
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "scanner not available: %s", esp_err_to_name(err));
         return -1;
@@ -442,6 +476,13 @@ static int scan_open(void *ctx)
     }
     atomic_store(&s_scan_is_net, false);
     return 0;
+}
+
+static int scan_open(void *ctx) { return scan_open_common(ctx, NULL, NULL); }
+
+static int scan_wait_open(void *ctx, airprint_stop_fn stop, void *stop_ctx)
+{
+    return scan_open_common(ctx, stop, stop_ctx);
 }
 
 static void scan_close(void *ctx)
@@ -755,7 +796,9 @@ esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_j
              mac[3], mac[4], mac[5]);
 
     const esp_timer_create_args_t targs = {.callback = cancel_timeout, .name = "ipp_cancel"};
-    esp_timer_create(&targs, &s_cancel_timer);
+    s_cancel_lock = xSemaphoreCreateMutex();
+    if (!s_cancel_lock) return ESP_ERR_NO_MEM;
+    ESP_RETURN_ON_ERROR(esp_timer_create(&targs, &s_cancel_timer), TAG, "create cancel timer");
 
     printer_target_config_t tcfg;
     printer_target_store_load(&tcfg);
@@ -792,6 +835,7 @@ esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_j
         .web_port = WEB_PORT,
         .get_status = get_status,
         .job_open = job_open,
+        .job_wait_open = default_wait_open,
         .job_write = job_write,
         .job_sync = job_sync,
         .job_read = job_read,
@@ -807,6 +851,7 @@ esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_j
     s_scan_cfg = (scan_config_t){
         .available = scan_available,
         .open = scan_open,
+        .wait_open = scan_wait_open,
         .usb_diag = scan_usb_diag,
         .failed = usb_diag_scan_failed,
         .close = scan_close,
@@ -827,6 +872,7 @@ esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_j
         ESP_LOGW(TAG, "MODE=dev: AirPrint jobs are converted but NOT printed, scans come from an emulated scanner");
         s_cfg.get_status = dev_get_status;
         s_cfg.job_open = dev_job_open;
+        s_cfg.job_wait_open = NULL;
         s_cfg.job_write = dev_job_write;
         s_cfg.job_sync = dev_job_sync;
         s_cfg.job_read = NULL;
@@ -836,6 +882,7 @@ esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_j
         if (fake_scanner_init(&s_fake_scanner, DEV_SCANNER_RATE) == 0) {
             s_scan_cfg.available = dev_scan_available;
             s_scan_cfg.open = dev_scan_open;
+            s_scan_cfg.wait_open = NULL;
             s_scan_cfg.close = dev_scan_close;
             s_scan_cfg.acquire_rgb = NULL;
             s_scan_cfg.usb_diag = NULL;

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { statusText } from '../src/lib/ipp.ts';
-import { displayError, printerMessage, printerReason, scanError, scanPhase, scanResponse } from '../src/lib/zh.ts';
+import { displayError, printerMessage, printerReason, scanError, scanPhase, scanResponse, scanResponseCanceled } from '../src/lib/zh.ts';
 
 test('translate device tokens without leaking unmapped English status text', () => {
   assert.equal(scanPhase('StartJob'), '初始化扫描作业');
@@ -15,4 +15,10 @@ test('translate device tokens without leaking unmapped English status text', () 
   assert.equal(statusText({ status: 0x0507, attrs: { 'status-message': ['Printer is busy'] } }), '打印机忙');
   assert.equal(statusText({ status: 0x0504, attrs: { 'status-message': ['Future driver error'] } }), '打印机报告故障');
   assert.equal(displayError(new TypeError('Failed to fetch'), '请重试'), '连接中断，请检查网络后重试');
+});
+
+test('only the explicit queue cancellation is treated as a normal cancellation', () => {
+  assert.equal(scanResponseCanceled('Queued scan canceled\n', 503), true);
+  assert.equal(scanResponseCanceled('Scan queue full, timed out or device unavailable', 503), false);
+  assert.equal(scanResponseCanceled('Queued scan canceled', 500), false);
 });

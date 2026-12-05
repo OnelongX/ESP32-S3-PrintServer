@@ -45,11 +45,13 @@ export const scanError = (key: string) => label(SCAN_ERRORS, key, '请查看 USB
 const SCAN_HTTP: Labels = {
   'A scan is already running':'已有扫描作业正在进行', 'No scanner connected':'未连接扫描仪',
   'The memory is in use (a print job or a download)':'正在打印或下载，请稍后再扫描',
+  'Queued scan canceled':'已取消等待中的扫描', 'Scan queue full, timed out or device unavailable':'扫描未能开始：等待超时、队列已满或设备已断开',
   'The printer is busy':'打印机忙，请稍后再扫描', 'Cannot start the scan':'无法启动扫描',
   'dpi must be 150, 300 or 600, paper a4, letter or card':'请选择支持的纸张和分辨率',
   'dpi must be 75, 150, 300 or 600, paper a4, letter or card':'请选择支持的纸张和分辨率',
   'Unauthorized':'局域网访问口令无效或未填写',
 };
+export const scanResponseCanceled = (body: string, status: number) => status === 503 && body.trim() === 'Queued scan canceled';
 export const scanResponse = (body: string, status: number) => status === 403 && body.trim() === 'device access is not allowed'
   ? '当前设备未获扫描权限，请检查设备访问控制。'
   : label(SCAN_HTTP, body.trim(), `扫描请求失败（HTTP ${status}）`);

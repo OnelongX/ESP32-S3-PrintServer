@@ -35,6 +35,10 @@ host/status_led_host
 host/status_led_host.dSYM/
 host/raw9100_host
 host/raw9100_host.dSYM/
+host/usbip_wire_host
+host/usbip_wire_host.dSYM/
+host/usbip_session_host
+host/usbip_session_host.dSYM/
 host/brother_host
 host/wifi_setup_host
 host/wifi_setup_host.dSYM/

@@ -3,7 +3,7 @@
 // shows them growing and saves the finished JPEG to Files. 600 dpi pages may
 // not fit the device's memory, so they are streamed to the browser that asked.
 
-import { displayError, scanResponse } from './zh';
+import { displayError, scanResponse, scanResponseCanceled } from './zh';
 import * as db from './db';
 import { device, onState, type ScanState } from './device.svelte';
 import { addFile, stamp, storedFile, type StoredFile } from './files.svelte';
@@ -167,7 +167,7 @@ async function follow(id: string) {
 }
 
 async function check(st: ScanState | null) {
-  if (!st) return;
+  if (!st || st.state === 'waiting') return;
   if (st.mode === 'last' && st.id && (st.state === 'scanning' || (st.state === 'done' && st.last_id === st.id))) {
     if (st.state === 'scanning') {
       void follow(st.id);
@@ -188,10 +188,17 @@ export function initScanSync() {
   return onState(() => { void check(device.scan); });
 }
 
-export async function startKept(paper: ScanPaper, dpi: number, opts?: ScanOptions): Promise<string> {
+export async function startKept(paper: ScanPaper, dpi: number, opts?: ScanOptions): Promise<string | null> {
   scanUi.error = '';
   const r = await fetchAuth(`/scan/last?${scanQuery(paper, dpi, opts)}`, { method: 'POST' });
-  if (!r.ok) throw new Error(scanResponse(await r.text(), r.status));
+  if (!r.ok) {
+    const body = await r.text();
+    if (scanResponseCanceled(body, r.status)) {
+      toast(scanResponse(body, r.status));
+      return null;
+    }
+    throw new Error(scanResponse(body, r.status));
+  }
   const js = await r.json();
   return js.id as string;
 }
@@ -210,7 +217,14 @@ export async function startStream(paper: ScanPaper, dpi: number, opts?: ScanOpti
       cache: 'no-store',
       signal: streamAbort.signal,
     });
-    if (!r.ok) throw new Error(scanResponse(await r.text(), r.status));
+    if (!r.ok) {
+      const body = await r.text();
+      if (scanResponseCanceled(body, r.status)) {
+        toast(scanResponse(body, r.status));
+        return null;
+      }
+      throw new Error(scanResponse(body, r.status));
+    }
     const id = `stream-${Date.now().toString(36)}`;
     const rd = r.body!.getReader();
     let t = 0;

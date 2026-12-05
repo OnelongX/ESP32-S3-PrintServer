@@ -60,6 +60,7 @@
     scanning = side;
     try {
       const sid = await startKept('card', 300);
+      if (!sid) return;
       const f = await whenSaved(sid);
       if (!f) throw new Error(device.scan?.error ? scanError(device.scan.error) : '扫描未完成');
       set(side, await autoRef(f));

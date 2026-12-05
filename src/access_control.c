@@ -300,15 +300,15 @@ static bool rule_allows(const access_address_t *address, uint8_t permission)
     return index >= 0 && (s_cfg.devices[index].permissions & permission) == permission;
 }
 
-bool access_control_allows(const struct sockaddr_storage *peer, const struct sockaddr_storage *local,
-                           uint8_t permission)
+static bool access_allows(const struct sockaddr_storage *peer, const struct sockaddr_storage *local,
+                          uint8_t permission, bool require_enabled)
 {
     access_address_t address;
     bool ip_ok = access_address_peer(peer, &address);
     pthread_mutex_lock(&s_lock);
-    bool allowed = !s_cfg.enabled || (ip_ok && rule_allows(&address, permission));
+    bool allowed = s_cfg.enabled ? ip_ok && rule_allows(&address, permission) : !require_enabled;
     bool need_mac = false;
-    for (unsigned i = 0; ip_ok && !allowed && local && i < s_cfg.count; ++i) {
+    for (unsigned i = 0; s_cfg.enabled && ip_ok && !allowed && local && i < s_cfg.count; ++i) {
         const access_device_t *d = &s_cfg.devices[i];
         if (d->address.family == ACCESS_MAC_FAMILY && (d->permissions & permission) == permission) {
             need_mac = true;
@@ -323,10 +323,21 @@ bool access_control_allows(const struct sockaddr_storage *peer, const struct soc
     access_address_t mac;
     bool resolved = access_peer_mac(peer, local, &mac);
     pthread_mutex_lock(&s_lock);
-    allowed = !s_cfg.enabled || rule_allows(&address, permission) ||
-              (resolved && rule_allows(&mac, permission));
+    allowed = s_cfg.enabled ? rule_allows(&address, permission) ||
+                             (resolved && rule_allows(&mac, permission)) : !require_enabled;
     pthread_mutex_unlock(&s_lock);
     return allowed;
+}
+
+bool access_control_allows(const struct sockaddr_storage *peer, const struct sockaddr_storage *local,
+                           uint8_t permission)
+{
+    return access_allows(peer, local, permission, false);
+}
+
+bool access_control_allows_usbip(const struct sockaddr_storage *peer, const struct sockaddr_storage *local)
+{
+    return access_allows(peer, local, ACCESS_PRINT | ACCESS_SCAN, true);
 }
 
 bool access_control_http(void *ctx, airprint_http_t *h, const char *method, const char *path, bool ipp)

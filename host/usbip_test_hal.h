@@ -1,0 +1,93 @@
+#pragma once
+
+// Only the boundary needed to run the production session loop with a
+// deterministic fake clock, byte stream and USB completions. Not an IDF ABI.
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define AF_INET 2
+#define MSG_DONTWAIT 1
+#define SHUT_RDWR 2
+struct sockaddr_storage { uint16_t ss_family; uint16_t port; uint32_t addr; };
+struct sockaddr_in { uint16_t sin_family; uint16_t sin_port; struct { uint32_t s_addr; } sin_addr; };
+#define send fake_send
+#define recv fake_recv
+#define shutdown fake_shutdown
+static int fake_send(int fd, const void *data, size_t n, int flags);
+static int fake_recv(int fd, void *data, size_t n, int flags);
+static int fake_shutdown(int fd, int how);
+static bool wifi_connected(void);
+static bool wifi_ipv4_on_link(uint32_t local, uint32_t peer);
+static bool access_control_allows_usbip(const struct sockaddr_storage *peer,
+                                        const struct sockaddr_storage *local);
+
+#define ESP_LOGI(tag, ...) ((void)(tag))
+#define ESP_LOGW(tag, ...) ((void)(tag))
+typedef uint32_t TickType_t;
+#define pdMS_TO_TICKS(ms) ((TickType_t)(ms))
+static TickType_t xTaskGetTickCount(void);
+static void vTaskDelay(TickType_t ticks);
+#define MALLOC_CAP_SPIRAM 1
+#define MALLOC_CAP_8BIT 2
+static void *heap_caps_malloc(size_t n, unsigned caps);
+static void heap_caps_free(void *p);
+
+typedef int esp_err_t;
+enum { ESP_OK, ESP_FAIL, ESP_ERR_NO_MEM };
+typedef void *usb_host_client_handle_t;
+typedef void *usb_device_handle_t;
+typedef struct {
+    uint16_t idVendor, idProduct, bcdDevice;
+    uint8_t bNumConfigurations, bDeviceClass, bDeviceSubClass, bDeviceProtocol;
+} usb_device_desc_t;
+typedef struct {
+    uint8_t bLength, bDescriptorType;
+    uint16_t wTotalLength;
+    uint8_t bNumInterfaces, bConfigurationValue, iConfiguration, bmAttributes, bMaxPower;
+} __attribute__((packed)) usb_config_desc_t;
+typedef struct {
+    int speed;
+    struct { usb_device_handle_t dev_hdl; } parent;
+    uint8_t bMaxPacketSize0;
+} usb_device_info_t;
+enum { USB_SPEED_FULL, USB_HOST_CLIENT_EVENT_NEW_DEV, USB_HOST_CLIENT_EVENT_DEV_GONE };
+typedef struct {
+    int event;
+    struct { uint8_t address; } new_dev;
+    struct { usb_device_handle_t dev_hdl; } dev_gone;
+} usb_host_client_event_msg_t;
+
+typedef enum {
+    USB_TRANSFER_STATUS_COMPLETED, USB_TRANSFER_STATUS_TIMED_OUT, USB_TRANSFER_STATUS_STALL,
+    USB_TRANSFER_STATUS_NO_DEVICE, USB_TRANSFER_STATUS_OVERFLOW, USB_TRANSFER_STATUS_CANCELED,
+} usb_transfer_status_t;
+typedef struct usb_transfer usb_transfer_t;
+struct usb_transfer {
+    usb_transfer_status_t status;
+    uint8_t *data_buffer, bEndpointAddress;
+    int num_bytes, actual_num_bytes;
+    unsigned flags;
+    usb_device_handle_t device_handle;
+    void (*callback)(usb_transfer_t *x);
+    void *context;
+};
+#define USB_TRANSFER_FLAG_ZERO_PACK 1
+#define USB_HOST_RESET_ENDPOINT_PID_SUPPORTED 1
+static esp_err_t usb_host_device_open(usb_host_client_handle_t c, uint8_t addr, usb_device_handle_t *d);
+static esp_err_t usb_host_device_close(usb_host_client_handle_t c, usb_device_handle_t d);
+static esp_err_t usb_host_get_device_descriptor(usb_device_handle_t d, const usb_device_desc_t **out);
+static esp_err_t usb_host_get_active_config_descriptor(usb_device_handle_t d, const usb_config_desc_t **out);
+static esp_err_t usb_host_device_info(usb_device_handle_t d, usb_device_info_t *out);
+static esp_err_t usb_host_interface_claim(usb_host_client_handle_t c, usb_device_handle_t d, uint8_t num, uint8_t alt);
+static esp_err_t usb_host_interface_release(usb_host_client_handle_t c, usb_device_handle_t d, uint8_t num);
+static esp_err_t usb_host_endpoint_halt(usb_device_handle_t d, uint8_t ep);
+static esp_err_t usb_host_endpoint_flush(usb_device_handle_t d, uint8_t ep);
+static esp_err_t usb_host_endpoint_clear(usb_device_handle_t d, uint8_t ep);
+static esp_err_t usb_host_endpoint_reset_data_toggle(usb_device_handle_t d, uint8_t ep);
+static esp_err_t usb_host_lib_set_root_port_power(bool on);
+static esp_err_t usb_host_client_handle_events(usb_host_client_handle_t c, TickType_t wait);
+static esp_err_t usb_host_transfer_alloc(size_t n, int iso, usb_transfer_t **out);
+static esp_err_t usb_host_transfer_free(usb_transfer_t *x);
+static esp_err_t usb_host_transfer_submit(usb_transfer_t *x);
+static esp_err_t usb_host_transfer_submit_control(usb_host_client_handle_t c, usb_transfer_t *x);

@@ -159,7 +159,7 @@ esp_err_t raw9100_start(const raw9100_backend_t *backend)
         return ESP_FAIL;
     }
     s_backend = backend ? *backend : (raw9100_backend_t){
-        .begin = usb_printer_raw_job_begin,
+        .begin = usb_printer_raw_job_begin_wait,
         .ready = usb_printer_job_ready,
         .write = usb_printer_write,
         .flush = usb_printer_flush,

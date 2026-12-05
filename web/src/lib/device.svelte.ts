@@ -40,7 +40,7 @@ export interface ScanState {
   reconnect_usb?: boolean;
   gray?: boolean;
   clean?: boolean;
-  state: 'idle' | 'scanning' | 'done' | 'failed' | 'canceled';
+  state: 'idle' | 'waiting' | 'scanning' | 'done' | 'failed' | 'canceled';
   mode: 'stream' | 'last';
   id: string;
   source: string; // web, stream, button, escl

@@ -5,6 +5,7 @@
 
 typedef struct {
     const char *default_hostname;
+    bool access_setup_only;
     bool (*read_network)(wifi_setup_network_t *out);
     esp_err_t (*save_network)(const wifi_setup_network_t *cfg);
     bool (*enter_restart)(void);

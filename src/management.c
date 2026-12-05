@@ -83,8 +83,9 @@ static void get_access(airprint_http_t *h)
     char current[ACCESS_ADDRESS_SIZE] = "";
     if (airprint_http_peer_sockaddr(h, &peer) && airprint_http_local_sockaddr(h, &local) &&
         access_peer_mac(&peer, &local, &mac)) access_address_text(&mac, current);
-    size_t p = snprintf(buf, cap, "{\"token\":\"%s\",\"enabled\":%s,\"currentMac\":\"%s\",\"devices\":[",
-                        s_csrf, cfg.enabled ? "true" : "false", current);
+    size_t p = snprintf(buf, cap, "{\"token\":\"%s\",\"enabled\":%s,\"setupOnly\":%s,\"currentMac\":\"%s\",\"devices\":[",
+                        s_csrf, cfg.enabled ? "true" : "false",
+                        s_hooks->access_setup_only ? "true" : "false", current);
     for (unsigned i = 0; i < cfg.count; ++i) {
         const access_device_t *d = &cfg.devices[i];
         char address[ACCESS_ADDRESS_SIZE];
@@ -228,6 +229,13 @@ bool management_http(airprint_http_t *h, const char *method, const char *path)
         else if (queues) printer_queues_list(h, s_csrf);
         else get_access(h);
     } else if (!strcmp(method, "POST")) {
+        if (!network && !queues && s_hooks->access_setup_only) {
+            // In USB/IP mode, the LAN management page offers no administrator
+            // authentication. Only the physically entered setup AP may grant USB access.
+            airprint_http_close_after_response(h);
+            json(h, "403 Forbidden", "{\"error\":\"access_setup_only\"}");
+            return true;
+        }
         int64_t len = airprint_http_body_length(h);
         if (strcmp(airprint_http_content_type(h), SETTINGS_TYPE) || len <= 0 ||
             len > (network ? WIFI_SETUP_FORM_MAX : queues ? PRINTER_QUEUE_FORM_MAX : ACCESS_FORM_MAX)) {

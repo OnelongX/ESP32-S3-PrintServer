@@ -70,6 +70,8 @@ int net_printer_write(const uint8_t *data, size_t len);
 int net_printer_flush(void);
 void net_printer_cancel(void);
 void net_printer_job_end(bool abort_job);
+// Run a short finalizer after I/O has ended, but before the next job can open.
+void net_printer_job_end_with_hook(bool abort_job, void (*before_release)(void));
 
 // HTTP (/api/printer-target, /api/printer-target/test) and SSE ("target") handlers.
 int printer_target_status_json(void *ctx, char *buf, size_t n);

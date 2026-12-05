@@ -66,7 +66,7 @@ enum {
 typedef struct {
     int id;
     uint32_t queue;
-    bool opening, closing;
+    bool opening, closing, waiting_usb;
     int state;
     char name[64];
     char user[32];
@@ -84,7 +84,7 @@ typedef struct {
     bool driver_end_ok;
     bool input_failed, write_failed;
     volatile int line, height;  // progress of the page being printed (read without the lock)
-    volatile bool cancel;
+    atomic_bool cancel;
 } job_t;
 
 static const airprint_config_t *s_cfg;
@@ -120,6 +120,7 @@ struct airprint_http {
     bool chunked;
     int64_t remaining;          // Content-Length mode: bytes left; chunked: bytes left in chunk
     bool body_eof;
+    bool body_broken;           // confirmed terminal error before backend open
     bool in_chunks;             // a chunk was read: CRLF precedes the next size line
     bool detached;              // the socket was handed over (airprint_http_detach)
 };
@@ -267,6 +268,10 @@ static int doc_read(void *ctx, uint8_t *buf, size_t n)
 // connection and lose the response (libcups then retries the whole job).
 static void drain_body(conn_t *c)
 {
+    if (c->body_broken) {
+        c->keep_alive = false;
+        return;
+    }
     uint8_t tmp[512];
     while (body_read(c, tmp, sizeof(tmp)) > 0)
         ;
@@ -941,7 +946,7 @@ static const char *job_reason(const job_t *j)
     if (j->reason)
         return j->reason;
     switch (j->state) {
-    case JOB_PENDING: return "job-incoming";
+    case JOB_PENDING: return j->waiting_usb ? "resources-are-not-ready" : "job-incoming";
     case JOB_PROCESSING: return "job-printing";
     case JOB_CANCELED: return "job-canceled-by-user";
     case JOB_ABORTED: return "aborted-by-system";
@@ -1019,6 +1024,7 @@ static bool job_done(const job_t *j)
 static void job_finish(job_t *j, int state)
 {
     j->state = state;
+    j->waiting_usb = false;
     j->completed = time(NULL);
     if (s_active == j)
         s_active = NULL;
@@ -1051,6 +1057,7 @@ static job_t *job_create(const ipp_request_t *req, uint32_t queue)
     j->created = time(NULL);
     ipp_attr_str(ipp_find(req, IPP_TAG_OPERATION, "job-name"), j->name, sizeof(j->name));
     ipp_attr_str(ipp_find(req, IPP_TAG_OPERATION, "requesting-user-name"), j->user, sizeof(j->user));
+    atomic_init(&j->cancel, false);
     s_active = j;
     return j;
 }
@@ -1170,19 +1177,88 @@ static int pipe_page_end(void *user, const raster_page_t *pg)
     return 0;
 }
 
+bool airprint_http_peer_closed(airprint_http_t *h)
+{
+    char ch;
+    int n = recv(h->fd, &ch, 1, MSG_PEEK | MSG_DONTWAIT);
+    return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
+
+typedef struct {
+    conn_t *conn;
+    const job_t *job;
+    int socket_error;
+} print_wait_t;
+
+static bool print_wait_stopped(void *arg)
+{
+    print_wait_t *wait = arg;
+    if (atomic_load(&wait->job->cancel)) return true;
+    conn_t *c = wait->conn;
+    if (c->body_broken) return true;
+    size_t buffered = c->len - c->pos;
+    if (c->body_eof || (!c->chunked && c->remaining <= (int64_t)buffered)) return false;
+
+    // A reset can be visible even while the receive buffer contains data.
+    // A FIN alone is not a cancellation: a finished upload may half-close
+    // and still be waiting for the reply. Reuse the parser's bounded buffer
+    // to look past a partial body without losing bytes or spooling the job.
+    int socket_error = 0;
+    socklen_t err_len = sizeof(socket_error);
+    if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &socket_error, &err_len) == 0 &&
+        (socket_error == ECONNRESET || socket_error == ECONNABORTED || socket_error == ETIMEDOUT)) {
+        // lwIP may report ENOTCONN on a FIN. Let recv and the body
+        // framing below distinguish that from an incomplete upload.
+        wait->socket_error = socket_error;
+        c->body_broken = true;
+        return true;
+    }
+    if (buffered == sizeof(c->buf)) return false;
+    if (c->pos) {
+        memmove(c->buf, c->buf + c->pos, buffered);
+        c->pos = 0;
+        c->len = buffered;
+    }
+    ssize_t n = recv(c->fd, c->buf + buffered, sizeof(c->buf) - buffered, MSG_DONTWAIT);
+    if (n > 0) {
+        c->len += (size_t)n;
+    } else if (n == 0 || errno == ENOTCONN) {
+        // For chunked requests there must be more than the current chunk's
+        // payload (at least its terminator and the final chunk). Otherwise
+        // leave framing validation to the normal reader.
+        c->body_broken = !c->chunked || (int64_t)buffered <= c->remaining;
+    } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        wait->socket_error = errno;
+        c->body_broken = true;
+    }
+    return c->body_broken;
+}
+
 // Prints the document in the request body. Returns an IPP status.
 static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg)
 {
-    int opened = j->queue ? cfg->queue_open(cfg->ctx, j->queue, cfg->driver) :
-                           cfg->job_open ? cfg->job_open(cfg->ctx) : 0;
+    if (cfg->job_wait_open) {
+        pthread_mutex_lock(&s_lock);
+        j->waiting_usb = true;
+        pthread_mutex_unlock(&s_lock);
+    }
+    print_wait_t wait = {.conn = c, .job = j};
+    int opened = cfg->job_wait_open ? cfg->job_wait_open(cfg->ctx, cfg->driver, print_wait_stopped, &wait) :
+                 j->queue ? cfg->queue_open(cfg->ctx, j->queue, cfg->driver) :
+                 cfg->job_open ? cfg->job_open(cfg->ctx) : 0;
     if (opened != 0) {
         pthread_mutex_lock(&s_lock);
-        if (!j->cancel) j->reason = "printer-stopped";
-        j->diagnostic = j->cancel ? "canceled" : "backend-open-error";
-        job_finish(j, j->cancel ? JOB_CANCELED : JOB_ABORTED);
         bool canceled = j->cancel;
+        if (!canceled && !c->body_broken) j->reason = "printer-stopped";
+        j->diagnostic = canceled ? "canceled" : c->body_broken ? "read-error" : "backend-open-error";
+        if (c->body_broken) {
+            j->input_failed = true;
+            j->body_remaining = c->chunked ? -1 : c->remaining;
+            j->socket_errno = wait.socket_error;
+        }
+        job_finish(j, canceled ? JOB_CANCELED : JOB_ABORTED);
         pthread_mutex_unlock(&s_lock);
-        return canceled ? IPP_OK : IPP_BUSY;
+        return canceled ? IPP_OK : c->body_broken ? IPP_BAD_REQUEST : IPP_BUSY;
     }
     pthread_mutex_lock(&s_lock);
     if (j->cancel) {
@@ -1193,7 +1269,7 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg)
         pthread_mutex_unlock(&s_lock);
         return IPP_OK;
     }
-    j->opening = false;
+    j->opening = j->waiting_usb = false;
     j->state = JOB_PROCESSING;
     j->processing = time(NULL);
     pthread_mutex_unlock(&s_lock);
@@ -1462,7 +1538,7 @@ static void handle_ipp(conn_t *c)
             }
             pthread_mutex_lock(&s_lock);
             expire_pending();
-            if (s_active || st.busy) {
+            if (s_active || (st.busy && !cfg->job_wait_open)) {
                 pthread_mutex_unlock(&s_lock);
                 status = IPP_BUSY;
                 message = "Printer is busy";
@@ -1870,7 +1946,7 @@ static void *conn_thread(void *arg)
         c->keep_alive = !c->http10;
         c->chunked = false;
         c->remaining = 0;
-        c->body_eof = false;
+        c->body_eof = c->body_broken = false;
         c->in_chunks = false;
         c->host[0] = 0;
         c->if_none_match[0] = 0;

@@ -22,8 +22,7 @@
 // streamed while it is scanned, like stream mode; 404 once delivered),
 // ScanJobs/<id>/ScanImageInfo, DELETE ScanJobs/<id>. Platen, RGB24, JPEG,
 // 75/150/300/600 dpi, any area. The platform announces _uscan._tcp.
-// One scan at a time; the device is shared with printing (open() fails while
-// a print job runs, and print jobs are refused while a scan runs).
+// One scan at a time. Backends may wait for the shared device before opening.
 #pragma once
 
 #include <stdbool.h>
@@ -59,6 +58,9 @@ typedef struct {
     void (*usb_diag)(unsigned *last_ep, bool *reconnect);
     // Terminal failure only; bounded metadata sink, never an image or job identifier.
     void (*failed)(const char *phase, int error, unsigned ep);
+    // Optional USB admission callback; the service does not hold its state
+    // lock while waiting. The stop callback is valid only during this call.
+    int (*wait_open)(void *ctx, airprint_stop_fn stop, void *stop_ctx);
 } scan_config_t;
 
 // The config must stay valid. The buffer comes from sbuf_init().
@@ -79,7 +81,7 @@ int scan_service_status_json(void *ctx, char *buf, size_t n);
 // The same for the device's own display.
 typedef struct {
     bool scanner;               // a scanner is attached
-    const char *state;          // "idle", "scanning", "done", "failed", "canceled"
+    const char *state;          // "idle", "waiting", "scanning", "done", "failed", "canceled"
     const char *source;         // "web", "stream", "button", "escl", "" before the first scan
     const char *paper;          // "a4", "letter", "card", "custom"
     int dpi;

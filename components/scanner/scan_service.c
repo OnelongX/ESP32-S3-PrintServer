@@ -42,9 +42,9 @@
 #define SEND_PIECE 16384
 
 typedef enum { MODE_STREAM, MODE_LAST } scan_mode_t;
-typedef enum { ST_IDLE, ST_SCANNING, ST_DONE, ST_FAILED, ST_CANCELED } scan_state_t;
+typedef enum { ST_IDLE, ST_SCANNING, ST_DONE, ST_FAILED, ST_CANCELED, ST_WAITING } scan_state_t;
 
-static const char *const STATE_NAMES[] = {"idle", "scanning", "done", "failed", "canceled"};
+static const char *const STATE_NAMES[] = {"idle", "scanning", "done", "failed", "canceled", "waiting"};
 
 // paper sizes in 1/600 inch (as canon_bjl); "card": the corner of the glass
 // where an ID card goes (85.6 x 54 mm, with room to spare), a quick scan
@@ -73,6 +73,7 @@ static IN_CORE_DUMP struct {
     scan_state_t state;
     atomic_bool running;               // thread alive: holds the buffer (and the device until closed)
     bool producing;             // the encoder may still write
+    atomic_bool wait_cancel;    // separate from the driver's in-progress cancel flag
     scan_mode_t mode;
     int dpi, paper, x, y, width, height;
     bool gray, clean;
@@ -91,6 +92,7 @@ static IN_CORE_DUMP struct {
     int64_t t_start, t_end, enc_us;
     int last_paper;             // paper of the kept scan
     int last_dpi;
+    char escl_id[40];           // active/waiting eSCL job, empty for web and button
     char id[24];                // this scan: "<boot>-<n>", unique across boots
     char last_id[24];           // the kept scan
     const char *source;         // who started it: "web", "stream", "button", "escl"
@@ -317,17 +319,55 @@ static void *scan_thread(void *arg)
 }
 
 // Starts a scan. Returns 0, or fills `why` and returns an HTTP status.
-static int start_scan(scan_mode_t mode, const scan_area_t *a, const char *source, const char **why)
+// eSCL job state helpers; callers hold s_lock.
+static bool escl_pending(const char *id);
+static void escl_started(const char *id);
+
+static bool scan_wait_stopped(void *ctx)
+{
+    return atomic_load(&S.wait_cancel) || (ctx && airprint_http_peer_closed(ctx));
+}
+
+static int start_scan(scan_mode_t mode, const scan_area_t *a, const char *source, const char **why,
+                      airprint_http_t *http, char *out_id, const char *escl_id)
 {
     pthread_mutex_lock(&s_lock);
     int code = 503;
     uint8_t *buf = NULL;
     size_t size = 0;
-    if (S.running) {
+    bool opened = false;
+    if (escl_id && !escl_pending(escl_id)) {
+        *why = "Queued scan canceled";
+    } else if (S.running) {
         *why = "A scan is already running";
         code = 409;
     } else if (s_cfg->available && !s_cfg->available(s_cfg->ctx)) {
         *why = "No scanner connected";
+    } else if (s_cfg->wait_open && http) {
+        // Reserve the scan service, not the USB device or the image buffer.
+        // Status and cancel stay responsive during the USB wait.
+        atomic_store(&S.wait_cancel, false);
+        S.running = true;
+        scan_state_t previous = S.state;
+        S.state = ST_WAITING;
+        snprintf(S.escl_id, sizeof(S.escl_id), "%s", escl_id ? escl_id : "");
+        pthread_mutex_unlock(&s_lock);
+        events_poke();
+        opened = s_cfg->wait_open(s_cfg->ctx, scan_wait_stopped, http) == 0;
+        bool stopped = scan_wait_stopped(http);
+        pthread_mutex_lock(&s_lock);
+        stopped = stopped || S.wait_cancel || (escl_id && !escl_pending(escl_id));
+        if (opened && !stopped) buf = sbuf_acquire(SBUF_SCAN, &size);
+        S.state = previous;
+        if (buf) {
+            code = 0;
+        } else {
+            if (opened) s_cfg->close(s_cfg->ctx);
+            S.running = false;
+            S.escl_id[0] = 0;
+            *why = stopped ? "Queued scan canceled" :
+                   opened ? "The memory is in use (a print job or a download)" : "Scan queue full, timed out or device unavailable";
+        }
     } else if (!(buf = sbuf_acquire(SBUF_SCAN, &size))) {
         *why = "The memory is in use (a print job or a download)";
     } else if (s_cfg->open(s_cfg->ctx) != 0) {
@@ -338,12 +378,14 @@ static int start_scan(scan_mode_t mode, const scan_area_t *a, const char *source
     }
     if (code) {
         pthread_mutex_unlock(&s_lock);
+        events_poke();
         return code;
     }
     S.last_id[0] = 0;           // taking the buffer dropped the kept scan
     S.state = ST_SCANNING;
     S.mode = mode;
     S.source = source;
+    snprintf(S.escl_id, sizeof(S.escl_id), "%s", escl_id ? escl_id : "");
     snprintf(S.id, sizeof(S.id), "%08lx-%u", (unsigned long)S.boot, ++S.seq);
     S.dpi = a->dpi;
     S.paper = a->paper;
@@ -389,6 +431,8 @@ static int start_scan(scan_mode_t mode, const scan_area_t *a, const char *source
         pthread_mutex_unlock(&s_lock);
         return 500;
     }
+    if (escl_id) escl_started(escl_id);
+    if (out_id) memcpy(out_id, S.id, sizeof(S.id));
     pthread_mutex_unlock(&s_lock);
     events_poke();
     return 0;
@@ -506,7 +550,7 @@ static void handle_stream(airprint_http_t *h, const char *query)
     }
     const char *why;
     scan_area_t a = paper_area(paper, dpi, parse_flag(query, "gray"), parse_flag(query, "clean"));
-    int code = start_scan(MODE_STREAM, &a, "stream", &why);
+    int code = start_scan(MODE_STREAM, &a, "stream", &why, h, NULL, NULL);
     if (code) {
         send_text(h, code, why);
         return;
@@ -514,10 +558,11 @@ static void handle_stream(airprint_http_t *h, const char *query)
     send_stream(h, "image/jpeg", false);
 }
 
-static int start_kept(int paper, int dpi, bool gray, bool clean, const char *source, const char **why)
+static int start_kept(int paper, int dpi, bool gray, bool clean, const char *source, const char **why,
+                      airprint_http_t *http, char *out_id)
 {
     scan_area_t a = paper_area(paper, dpi, gray, clean);
-    return start_scan(MODE_LAST, &a, source, why);
+    return start_scan(MODE_LAST, &a, source, why, http, out_id, NULL);
 }
 
 static void handle_last(airprint_http_t *h, const char *query)
@@ -532,15 +577,14 @@ static void handle_last(airprint_http_t *h, const char *query)
         return;
     }
     const char *why;
-    int code = start_kept(paper, dpi, parse_flag(query, "gray"), parse_flag(query, "clean"), "web", &why);
+    char id[sizeof(S.id)];
+    int code = start_kept(paper, dpi, parse_flag(query, "gray"), parse_flag(query, "clean"), "web", &why, h, id);
     if (code) {
         send_text(h, code, why);
         return;
     }
-    pthread_mutex_lock(&s_lock);
     char js[64];
-    int n = snprintf(js, sizeof(js), "{\"ok\":true,\"id\":\"%s\"}", S.id);
-    pthread_mutex_unlock(&s_lock);
+    int n = snprintf(js, sizeof(js), "{\"ok\":true,\"id\":\"%s\"}", id);
     airprint_http_send(h, "202 Accepted", "application/json", js, (size_t)n);
 }
 
@@ -635,7 +679,7 @@ void scan_service_get_info(scan_info_t *info)
     info->lines = S.lines;
     info->height = S.height;
     info->bytes = (unsigned long)S.wpos;
-    info->ended_ago = S.state == ST_SCANNING || !S.t_end ? -1 : (long)((now - S.t_end) / 1000000);
+    info->ended_ago = (S.state == ST_SCANNING || S.state == ST_WAITING || !S.t_end) ? -1 : (long)((now - S.t_end) / 1000000);
     snprintf(info->error, sizeof(info->error), "%s", S.error);
     pthread_mutex_unlock(&s_lock);
 }
@@ -655,7 +699,7 @@ int scan_service_start_button(const char **why)
     }
     int dpi = BUTTON_DPI, paper = 0;    // A4
     *why = "";
-    int code = start_kept(paper, dpi, false, false, "button", why);
+    int code = start_kept(paper, dpi, false, false, "button", why, NULL, NULL);
     if (!code)
         LOGI("button: kept scan, %s, %d dpi", paper_name(paper), dpi);
     return code;
@@ -678,7 +722,7 @@ static const char *const JOB_REASONS[] = {"JobQueued", "JobScanning", "JobComple
                                           "JobCanceledByUser", "AbortedBySystem"};
 
 typedef struct {
-    bool used;
+    bool used, opening;
     char id[40];
     escl_state_t state;
     scan_area_t area;
@@ -694,6 +738,18 @@ static escl_job_t *job_find(const char *id)
         if (s_jobs[i].used && !strcmp(s_jobs[i].id, id))
             return &s_jobs[i];
     return NULL;
+}
+
+static bool escl_pending(const char *id)
+{
+    escl_job_t *j = job_find(id);
+    return j && j->state == JOB_PENDING && j->opening;
+}
+
+static void escl_started(const char *id)
+{
+    escl_job_t *j = job_find(id);
+    if (j) j->state = JOB_PROCESSING;
 }
 
 // Text of the first <name> or <prefix:name> element, "" if none.
@@ -924,6 +980,11 @@ static void escl_new_job(airprint_http_t *h)
         return;
     }
     escl_job_t *j = &s_jobs[s_job_seq % ESCL_JOBS];
+    if (j->opening || (j->used && j->state == JOB_PROCESSING)) {
+        pthread_mutex_unlock(&s_lock);
+        send_text(h, 503, "A scan is already running");
+        return;
+    }
     unsigned seq = ++s_job_seq;
     memset(j, 0, sizeof(*j));
     j->used = true;
@@ -944,7 +1005,8 @@ static void escl_next_document(airprint_http_t *h, const char *id)
 {
     pthread_mutex_lock(&s_lock);
     escl_job_t *j = job_find(id);
-    bool pending = j && j->state == JOB_PENDING;
+    bool pending = j && j->state == JOB_PENDING && !j->opening;
+    if (pending) j->opening = true;
     scan_area_t a = j ? j->area : (scan_area_t){0};
     pthread_mutex_unlock(&s_lock);
     if (!pending) {
@@ -952,19 +1014,20 @@ static void escl_next_document(airprint_http_t *h, const char *id)
         return;
     }
     const char *why;
-    int code = start_scan(MODE_STREAM, &a, "escl", &why);
+    int code = start_scan(MODE_STREAM, &a, "escl", &why, h, NULL, id);
     if (code) {
+        pthread_mutex_lock(&s_lock);
+        if ((j = job_find(id))) j->opening = false;
+        pthread_mutex_unlock(&s_lock);
         send_text(h, 503, why);
         return;
     }
-    pthread_mutex_lock(&s_lock);
-    if ((j = job_find(id)))
-        j->state = JOB_PROCESSING;
-    pthread_mutex_unlock(&s_lock);
     scan_state_t st = send_stream(h, "image/jpeg", true);
     pthread_mutex_lock(&s_lock);
-    if ((j = job_find(id)))
+    if ((j = job_find(id))) {
+        j->opening = false;
         j->state = st == ST_DONE ? JOB_COMPLETED : st == ST_CANCELED ? JOB_CANCELED : JOB_ABORTED;
+    }
     pthread_mutex_unlock(&s_lock);
 }
 
@@ -994,16 +1057,18 @@ static void escl_cancel_job(airprint_http_t *h, const char *id)
 {
     pthread_mutex_lock(&s_lock);
     escl_job_t *j = job_find(id);
-    bool running = j && j->state == JOB_PROCESSING;
-    if (j && j->state == JOB_PENDING)
+    if (j && j->state == JOB_PENDING) {
         j->state = JOB_CANCELED;
+        if (S.state == ST_WAITING && !strcmp(id, S.escl_id)) atomic_store(&S.wait_cancel, true);
+    } else if (j && j->state == JOB_PROCESSING && S.producing && !strcmp(id, S.escl_id)) {
+        S.cancel = true;
+        pthread_cond_broadcast(&s_cond);
+    }
     pthread_mutex_unlock(&s_lock);
     if (!j) {
         send_text(h, 404, "no such job");
         return;
     }
-    if (running)
-        scan_service_cancel();      // the NextDocument request ends and marks it canceled
     airprint_http_send(h, "200 OK", "text/plain", "", 0);
 }
 
@@ -1114,6 +1179,7 @@ void scan_service_recalibrate(void)
 void scan_service_cancel(void)
 {
     pthread_mutex_lock(&s_lock);
+    if (S.state == ST_WAITING) atomic_store(&S.wait_cancel, true);
     if (S.producing) {
         LOGI("cancel requested");
         S.cancel = true;

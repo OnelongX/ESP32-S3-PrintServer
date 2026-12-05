@@ -1,0 +1,95 @@
+#include "usbip_wire.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s\n", __LINE__, #expr); exit(1); } } while (0)
+
+static uint32_t field(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+int main(void)
+{
+    uint8_t op[8] = {1, 0x11, 0x80, 5};
+    CHECK(usbip_operation(op) == USBIP_REQ_LIST);
+    op[3] = 3;
+    CHECK(usbip_operation(op) == USBIP_REQ_IMPORT);
+    op[7] = 1;
+    CHECK(!usbip_operation(op));
+    usbip_operation_reply(op, USBIP_REQ_IMPORT, 1);
+    CHECK(!memcmp(op, "\x01\x11\x00\x03\x00\x00\x00\x01", 8));
+    op[3] = 5;
+    op[2] = 0x80;
+    op[7] = 0;
+    op[1] = 0x10;
+    CHECK(!usbip_operation(op));
+
+    const usbip_device_t dev = {.speed = 2, .devnum = 27,
+        .vid = 0x04a9, .pid = 0x176d, .release = 0x0102, .config = 1, .configs = 1, .interfaces = 3};
+    uint8_t d[USBIP_DEVICE_SIZE];
+    usbip_device_encode(d, &dev);
+    CHECK(!strcmp((char *)d, "/sys/devices/platform/oneprint/usb1/1-1"));
+    CHECK(usbip_busid_matches(d + 256));
+    CHECK(field(d + 288) == 1 && field(d + 292) == 27 && field(d + 296) == 2);
+    CHECK(!memcmp(d + 300, "\x04\xa9\x17\x6d\x01\x02\x00\x00\x00\x01\x01\x03", 12));
+    ++d[287];
+    CHECK(!usbip_busid_matches(d + 256));
+
+    const uint32_t devid = 0x0001001b;
+    uint8_t h[USBIP_HEADER] = {
+        0,0,0,1, 0,0,0,7, 0,1,0,27, 0,0,0,1, 0,0,0,0,
+        0,0,0,1, 0,0,0,18, 0,0,0,0, 255,255,255,255, 0,0,0,0,
+        0x80,6,0,1,0,0,18,0,
+    };
+    usbip_request_t r;
+    CHECK(usbip_request_decode(h, devid, &r) && !r.rejection);
+    CHECK(r.in && r.length == 18 && r.seq == 7 && r.flags == USBIP_SHORT_NOT_OK && !r.ep);
+    CHECK(!memcmp(r.setup, "\x80\x06\x00\x01\x00\x00\x12\x00", 8));
+    h[46] = 17;
+    CHECK(usbip_request_decode(h, devid, &r) && r.rejection == -UIP_EINVAL);
+    h[46] = 18;
+    h[15] = 0;
+    CHECK(usbip_request_decode(h, devid, &r) && r.rejection == -UIP_EINVAL && !r.in);
+    h[15] = 1;
+    usbip_put32(h + 24, 4097);
+    h[46] = 1;
+    h[47] = 16;
+    CHECK(usbip_request_decode(h, devid, &r) && r.rejection == -UIP_EOPNOTSUPP);
+    usbip_put32(h + 16, 5);
+    usbip_put32(h + 24, USBIP_MAX_PAYLOAD);
+    CHECK(usbip_request_decode(h, devid, &r) && !r.rejection && r.in && r.ep == 5);
+    usbip_put32(h + 24, USBIP_MAX_PAYLOAD + 1);
+    CHECK(!usbip_request_decode(h, devid, &r));
+    usbip_put32(h + 24, UINT32_MAX);
+    CHECK(!usbip_request_decode(h, devid, &r));
+    usbip_put32(h + 24, 8);
+    usbip_put32(h + 32, 1);
+    CHECK(!usbip_request_decode(h, devid, &r));
+    usbip_put32(h + 32, 0);
+    CHECK(!usbip_request_decode(h, devid + 1, &r));
+    h[15] = 2;
+    CHECK(!usbip_request_decode(h, devid, &r));
+    h[15] = 0;
+    h[19] = 16;
+    CHECK(!usbip_request_decode(h, devid, &r));
+    h[19] = 0;
+    h[3] = 2;
+    h[7] = 8;
+    h[23] = 7;
+    CHECK(usbip_request_decode(h, devid, &r) && r.command == USBIP_CMD_UNLINK && r.seq == 8 && r.unlink_seq == 7);
+    h[3] = 0xff;
+    CHECK(!usbip_request_decode(h, devid, &r));
+
+    usbip_transfer_reply(h, USBIP_RET_SUBMIT, 7, -UIP_EREMOTEIO, 47);
+    CHECK(field(h) == 3 && field(h + 4) == 7 && field(h + 20) == 0xffffff87);
+    CHECK(field(h + 24) == 47 && field(h + 32) == UINT32_MAX);
+    for (int i = 0; i < 3; i++) CHECK(!field(h + 8 + 4 * i));
+    usbip_transfer_reply(h, USBIP_RET_UNLINK, 8, -UIP_ECONNRESET, 0);
+    CHECK(field(h) == 4 && field(h + 4) == 8 && field(h + 20) == 0xffffff98);
+    for (int i = 24; i < USBIP_HEADER; ++i) CHECK(!h[i]);
+    puts("USB/IP wire: discovery, descriptors, control, bounds, malformed frames and replies passed");
+    return 0;
+}

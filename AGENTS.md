@@ -41,6 +41,20 @@ User-facing setup is in README.md. This file is the technical record: how the fi
 - The isolated Windows-build/Linux-QEMU print/scan adapter run passed direct 300/600 dpi test-page CRCs and 300 dpi IPP, but **failed** the 600 dpi IPP and 300 dpi scan cases with a low-memory condition (and one scan cleanup violation). The zero-output IPP job now correctly aborts. This is not a full QEMU pass or physical acceptance; no flashing, reboot or real job was performed.
 - G1810 RAW/PrintHand output is not evidence for LBP3000 CAPT. CAPT USB encoding is bidirectional, but the current RAW9100 socket session does not relay backend replies. That limitation alone does not prove the Windows unsupported-port root cause. No CAPT fix is included here.
 
+## 0.3.31 USB print/scan admission
+
+- Normal-mode USB RAW, IPP and web/eSCL scans wait in the same bounded FIFO (`usb_job_gate`, three waiters, 90 seconds). Wait without spooling payloads. Maintenance and other non-waiting callers cannot cut ahead. Detach invalidates waiters by device generation; cancellation never frees an active job's slot early.
+- Scan admission releases the scan-service mutex before waiting and does not allocate the shared image buffer during the wait. Keep the one active/pending IPP and single scan-service limits; do not claim durable or multi-document spooling. USB/IP still uses boot-time exclusive ownership and cannot infer vendor job boundaries.
+
+- Queue review fixes: while waiting, IPP reuses the bounded HTTP receive buffer to detect a terminal socket error or provably incomplete EOF without draining/spooling the document. A valid TCP half-close is not cancellation. A full buffer can still mask a clean FIN until normal body reading resumes, and the existing wait limit remains.
+- Force-cancel is disarmed inside the USB/RAW network backend finalizer before relinquishing ownership, serialized against its timer callback. Web kept and streaming scans treat explicit queue cancellation as a normal outcome. The QEMU smoke test covers partial uploads ending in FIN/reset with another job still holding USB, then a complete chunked upload half-closing and printing after the scan. The hardware cancel timer and last-page print/scan handoff still need physical validation.
+
+## 0.3.30 experimental USB/IP
+
+- `USBIP=1` with `MODE=normal` swaps the USB Host owner at boot; default `0` is unchanged. Keep the local USB driver and the exported USB device strictly exclusive. The existing OTA/restart/BOOT gate must also cover the import and cleanup states. Do not enable debug mode to test raw USB.
+- TCP 3240 is plaintext, not administrator authentication. Export requires an on-subnet station IPv4 connection and an enabled IP/MAC rule with both permissions on one entry. LAN writes to that ACL are blocked in USB/IP mode; use the physically entered setup AP. Keep printer/scan payloads and USB string descriptors out of logs.
+- USB/IP wire encoding is portable and tested by `host/usbip_wire_host`. `host/usbip_session_host` runs the production session loop against a fake TCP stream and USB controller; it tests import/control, chunking and cancellation, not electrical or driver compatibility. The ESP USB client task owns USB descriptors, interfaces, slots and DMA completions; never free a transfer lacking its callback. Only one hardware URB per endpoint; parallel endpoints, bounded PSRAM payloads. EP0 cancellation closes the tunnel. The normal QEMU profiles do not prove USB hardware behavior or Windows vendor driver compatibility.
+
 ## 0.3.27 mixed IP/MAC access control
 
 - The whitelist is disabled by default. Mixed IPv4, IPv6 and unicast MAC rules share the 12 slots, with OR matching per requested permission. The `acl_v1` blob keeps its existing layout and IP types; a new MAC family uses six bytes and zero padding. Older firmware cannot interpret a MAC rule and fails closed if MACs were saved. The setup hotspot can restore the list.

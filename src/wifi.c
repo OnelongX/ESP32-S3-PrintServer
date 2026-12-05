@@ -367,6 +367,17 @@ bool wifi_get_ip(char *buf, size_t n)
     return false;
 }
 
+bool wifi_ipv4_on_link(uint32_t local, uint32_t peer)
+{
+    esp_netif_ip_info_t info;
+    if (!wifi_connected() || wifi_setup_active() || !s_netif ||
+        !esp_netif_is_netif_up(s_netif) || esp_netif_get_ip_info(s_netif, &info) != ESP_OK ||
+        !local || local != info.ip.addr || local == peer || !info.netmask.addr) return false;
+    uint32_t hostmask = ~info.netmask.addr;
+    return (local & info.netmask.addr) == (peer & info.netmask.addr) &&
+           (peer & hostmask) != 0 && (peer & hostmask) != hostmask;
+}
+
 int wifi_rssi(void)
 {
     int rssi = 0;

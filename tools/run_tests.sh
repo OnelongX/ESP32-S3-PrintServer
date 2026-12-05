@@ -28,6 +28,8 @@ host/airprint_host selftest
 python3 tools/test_print_diagnostics.py
 host/oled_host selftest
 host/raw9100_host
+host/usbip_wire_host
+host/usbip_session_host
 host/net_printer_host
 host/wifi_setup_host
 host/status_led_host

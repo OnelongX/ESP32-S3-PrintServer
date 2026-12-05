@@ -96,7 +96,7 @@ typedef struct {
     bool scan_intr_pending;             // scan worker, then client task after the job releases ownership
 
     // job state
-    bool maintenance;                   // protected by s_p.lock
+    atomic_uint generation;             // change when the device is detached
     atomic_bool job_active;             // a print job or a scan holds the device
     atomic_bool cancel;
     TickType_t stall_limit;             // RAW only, 0 preserves the original wait
@@ -112,6 +112,7 @@ typedef struct {
 } printer_t;
 
 static printer_t s_p;
+static usb_job_gate_t s_jobs = USB_JOB_GATE_INIT;
 
 // ---------------------------------------------------------------------------
 // transfer callbacks (run in the client task)
@@ -815,8 +816,10 @@ static void client_event_cb(const usb_host_client_event_msg_t *msg, void *arg)
 {
     if (msg->event == USB_HOST_CLIENT_EVENT_NEW_DEV)
         s_p.pending_addr = msg->new_dev.address;
-    else if (msg->event == USB_HOST_CLIENT_EVENT_DEV_GONE && msg->dev_gone.dev_hdl == s_p.dev)
+    else if (msg->event == USB_HOST_CLIENT_EVENT_DEV_GONE && msg->dev_gone.dev_hdl == s_p.dev) {
         s_p.gone = true;
+        atomic_fetch_add(&s_p.generation, 1);
+    }
 }
 
 static void client_task(void *arg)
@@ -957,47 +960,63 @@ bool usb_printer_get_info(usb_printer_info_t *out)
 
 bool usb_printer_maintenance_begin(void)
 {
-    xSemaphoreTake(s_p.lock, portMAX_DELAY);
-    bool ok = !s_p.maintenance && !s_p.job_active;
-    if (ok) s_p.maintenance = true;
-    xSemaphoreGive(s_p.lock);
-    return ok;
+    return usb_job_gate_take(&s_jobs, 0, NULL, NULL);
 }
 
 void usb_printer_maintenance_end(void)
 {
-    xSemaphoreTake(s_p.lock, portMAX_DELAY);
-    s_p.maintenance = false;
-    xSemaphoreGive(s_p.lock);
+    usb_job_gate_give(&s_jobs);
 }
 
-// Claims the device for a print job or a scan.
-static bool claim_device(void)
+typedef struct { usb_job_stop_fn stop; void *ctx; unsigned generation; } claim_t;
+
+static bool abandoned(void *ctx)
 {
+    const claim_t *c = ctx;
+    return !usb_printer_connected() || s_p.scan_stuck || c->generation != atomic_load(&s_p.generation) ||
+           (c->stop && c->stop(c->ctx));
+}
+
+// Admit only while the original device remains attached. A reconnect must
+// not redirect queued data to a different device (even the same model).
+static bool claim_device(uint32_t wait_ms, usb_job_stop_fn stop, void *ctx)
+{
+    if (!s_p.lock) return false; // USB/IP owns the USB Host library.
+    claim_t claim = {stop, ctx, atomic_load(&s_p.generation)};
+    if (!usb_job_gate_take(&s_jobs, wait_ms, abandoned, &claim)) return false;
+    bool canceled = stop && stop(ctx);
     xSemaphoreTake(s_p.lock, portMAX_DELAY);
-    bool ok = s_p.connected && !s_p.gone && !s_p.scan_stuck && !s_p.job_active && !s_p.maintenance;
+    bool ok = !canceled && usb_printer_connected() && !s_p.scan_stuck &&
+              claim.generation == atomic_load(&s_p.generation);
     if (ok) {
         s_p.cancel = false;
         s_p.job_active = true;
     }
     xSemaphoreGive(s_p.lock);
+    if (!ok) usb_job_gate_give(&s_jobs);
     return ok;
 }
 
-static esp_err_t begin_print(bool raw, uint32_t stall_ms)
+static void release_claim(void)
 {
-    if (!claim_device())
+    s_p.job_active = false;
+    usb_job_gate_give(&s_jobs);
+}
+
+static esp_err_t begin_print(bool raw, uint32_t stall_ms, uint32_t wait_ms, usb_job_stop_fn stop, void *ctx)
+{
+    if (!claim_device(wait_ms, stop, ctx))
         return ESP_ERR_INVALID_STATE;
     // IEEE 1284.4 and IPP-over-USB do not carry a bare printer byte stream.
     if (raw && s_p.protocol != 1 && s_p.protocol != 2) {
-        s_p.job_active = false;
+        release_claim();
         return ESP_ERR_NOT_SUPPORTED;
     }
     // transfers cancelled by a previous job may still be returning
     for (int i = 0; i < 100 && uxQueueMessagesWaiting(s_p.out_free) < OUT_XFER_COUNT; i++)
         vTaskDelay(pdMS_TO_TICKS(10));
     if (uxQueueMessagesWaiting(s_p.out_free) < OUT_XFER_COUNT) {
-        s_p.job_active = false;
+        release_claim();
         return ESP_ERR_INVALID_STATE;
     }
     s_p.stall_limit = pdMS_TO_TICKS(stall_ms);
@@ -1016,12 +1035,22 @@ static esp_err_t begin_print(bool raw, uint32_t stall_ms)
 
 esp_err_t usb_printer_job_begin(void)
 {
-    return begin_print(false, 0);
+    return begin_print(false, 0, 0, NULL, NULL);
+}
+
+esp_err_t usb_printer_job_begin_wait(usb_job_stop_fn stop, void *ctx)
+{
+    return begin_print(false, 0, USB_JOB_WAIT_MS, stop, ctx);
 }
 
 esp_err_t usb_printer_raw_job_begin(uint32_t stall_ms)
 {
-    return begin_print(true, stall_ms);
+    return begin_print(true, stall_ms, 0, NULL, NULL);
+}
+
+esp_err_t usb_printer_raw_job_begin_wait(uint32_t stall_ms)
+{
+    return begin_print(true, stall_ms, USB_JOB_WAIT_MS, NULL, NULL);
 }
 
 static esp_err_t job_check(void)
@@ -1238,6 +1267,11 @@ int usb_printer_read(uint8_t *buf, size_t cap, uint32_t timeout_ms)
 
 void usb_printer_job_end(bool reset)
 {
+    usb_printer_job_end_with_hook(reset, NULL);
+}
+
+void usb_printer_job_end_with_hook(bool reset, void (*before_release)(void))
+{
     // the job's last bytes (end of page, end of job) are still in the
     // transfer being filled unless the driver synced at the end: send them.
     // Not after a cancel or a failed transfer (job_check stops the flush).
@@ -1262,7 +1296,8 @@ void usb_printer_job_end(bool reset)
     // Keep ownership until after a failed IPP/test job resets the printer.
     if (reset && s_p.protocol != 4 && usb_printer_connected())
         usb_printer_soft_reset();
-    s_p.job_active = false;
+    if (before_release) before_release();
+    release_claim();
 }
 
 void usb_printer_cancel(void)
@@ -1319,12 +1354,19 @@ bool usb_scanner_active(void)
     return s_p.scan_active;
 }
 
-esp_err_t usb_scanner_begin(void)
+static esp_err_t scan_begin(uint32_t wait_ms, usb_job_stop_fn stop, void *ctx)
 {
     if (!usb_scanner_present())
         return ESP_ERR_NOT_FOUND;
-    if (!claim_device())
+    if (!claim_device(wait_ms, stop, ctx))
         return ESP_ERR_INVALID_STATE;
+    // An aborted print can still be draining bulk OUT callbacks.
+    for (unsigned i = 0; i < 100 && atomic_load(&s_p.out_inflight) && usb_scanner_present(); ++i)
+        vTaskDelay(pdMS_TO_TICKS(10));
+    if (atomic_load(&s_p.out_inflight) || !usb_scanner_present() || (stop && stop(ctx))) {
+        release_claim();
+        return ESP_ERR_INVALID_STATE;
+    }
     s_p.scan_last_ep = 0;
     s_p.scan_active = true;  // stop new printer status polling while allocating scanner URBs
     // Wait for or abort any background printer IN poll so the shared ASIC is quiescent before scan StartJob.
@@ -1341,7 +1383,7 @@ esp_err_t usb_scanner_begin(void)
     if (err != ESP_OK) {
         free_scan_transfers();
         s_p.scan_active = false;
-        s_p.job_active = false;
+        release_claim();
         return err;
     }
     s_p.scan_out->device_handle = s_p.scan_in->device_handle = s_p.dev;
@@ -1363,6 +1405,9 @@ esp_err_t usb_scanner_begin(void)
     }
     return ESP_OK;
 }
+
+esp_err_t usb_scanner_begin(void) { return scan_begin(0, NULL, NULL); }
+esp_err_t usb_scanner_begin_wait(usb_job_stop_fn stop, void *ctx) { return scan_begin(USB_JOB_WAIT_MS, stop, ctx); }
 
 // The host flushes an errored pipe before running the callback, but leaves
 // it halted. Reopen it for the next request, without resending this packet
@@ -1520,5 +1565,5 @@ void usb_scanner_end(void)
     }
     s_p.scan_active = false;
     s_p.in_last = xTaskGetTickCount();     // resume the printer's status polling later
-    s_p.job_active = false;
+    release_claim();
 }

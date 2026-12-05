@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 504" fill="none">
+  <defs>
+    <radialGradient id="halo"><stop stop-color="#497f52" stop-opacity=".65"/><stop offset="1" stop-color="#244a35" stop-opacity="0"/></radialGradient>
+    <pattern id="grid" width="27" height="27" patternUnits="userSpaceOnUse"><path d="M27 0H0v27" stroke="#bdedc2" stroke-opacity=".14"/></pattern>
+    <radialGradient id="fade" gradientTransform="translate(.5 .5) scale(.49 .5)"><stop stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/></radialGradient>
+    <mask id="gridMask" maskContentUnits="objectBoundingBox"><path fill="url(#fade)" d="M0 0h1v1H0z"/></mask>
+    <linearGradient id="lid" x1="286" y1="118" x2="351" y2="241" gradientUnits="userSpaceOnUse"><stop stop-color="#fcfff1"/><stop offset="1" stop-color="#b5c2a8"/></linearGradient>
+    <linearGradient id="front" x1="155" y1="226" x2="405" y2="360" gradientUnits="userSpaceOnUse"><stop stop-color="#e2e9d4"/><stop offset="1" stop-color="#afbfa3"/></linearGradient>
+    <linearGradient id="side" x1="411" y1="260" x2="518" y2="188" gradientUnits="userSpaceOnUse"><stop stop-color="#94a88a"/><stop offset="1" stop-color="#667961"/></linearGradient>
+    <linearGradient id="bridge" x1="375" y1="340" x2="505" y2="422" gradientUnits="userSpaceOnUse"><stop stop-color="#e0fd94"/><stop offset="1" stop-color="#94bd57"/></linearGradient>
+    <linearGradient id="paper" x1="228" y1="252" x2="172" y2="388" gradientUnits="userSpaceOnUse"><stop stop-color="#a9b99e"/><stop offset=".38" stop-color="#e7efdb"/><stop offset="1" stop-color="#fefff5"/></linearGradient>
+    <filter id="blur" x="-30%" y="-90%" width="160%" height="280%"><feGaussianBlur stdDeviation="14"/></filter>
+  </defs>
+  <ellipse cx="346" cy="242" rx="291" ry="240" fill="url(#halo)"/>
+  <path d="M0 0h640v504H0z" fill="url(#grid)" mask="url(#gridMask)"/>
+  <g stroke="#a0cb8d" stroke-opacity=".22">
+    <path d="M86 342 301 218l278 108-217 126L86 342Z"/>
+    <path d="M38 354 304 199l318 124-263 152L38 354Z"/>
+    <path d="M514 82h14m-7-7v14M112 227h14m-7-7v14M580 249h14m-7-7v14M295 443h14m-7-7v14" stroke-opacity=".55"/>
+  </g>
+  <path d="m93 328 218-113 245 96-167 116z" fill="#03140e" opacity=".83" filter="url(#blur)"/>
+  <path d="M503 266c42-25 67 2 54 28-10 19-51 35-94 52l-21 12" stroke="#071810" stroke-width="9" stroke-linecap="round"/>
+  <path d="M503 264c42-25 67 2 54 28-10 19-51 35-94 52l-21 12" stroke="#7e9f77" stroke-width="2" stroke-linecap="round"/>
+  <path d="m489 264 16-8 8 8-16 10z" fill="#294237" stroke="#142921"/>
+  <!-- Printer: lid, front and right face. -->
+  <path d="M133 182 258 105q7-4 16-1l235 75q9 4 9 12v83q0 8-7 12l-111 67-267-126z" fill="url(#side)"/>
+  <path d="M128 192q0-10 10-6l262 80v86q0 9-11 6l-253-82q-8-3-8-12z" fill="url(#front)"/>
+  <path d="m133 247 266 86v19q0 9-11 6l-252-82q-8-3-8-12v-15z" fill="#99ad90"/>
+  <path d="m400 332 118-70v12q0 8-7 12l-111 67z" fill="#6d846c"/>
+  <path d="M135 176 257 103q8-5 17-3l234 74q11 4 10 10l-116 75q-5 4-15 1l-252-79q-7-2 0-5z" fill="url(#lid)" stroke="#f0f5de" stroke-opacity=".66"/>
+  <path d="m146 176 113-67q5-4 13-1l218 69-108 66z" fill="#ebf0e1" stroke="#a4b59c"/>
+  <path d="m151 177 230 70 111-67" stroke="#fcfff1" stroke-width="2" stroke-linecap="round"/>
+  <path d="m313 232 56 18 26 8 36-23-51-17q-6-2-11 1z" fill="#32493b"/>
+  <path d="m339 232 34-11 21 7-27 13z" fill="#182f25"/>
+  <path d="m347 231 25-8 14 4-22 11z" fill="#a9cd79"/>
+  <path d="m382 242 19-10m-12 13 17-9" stroke="#80977e" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="409" cy="239" r="2.4" fill="#c9fb7a"/>
+  <path d="m159 220 174 56q6 2 6 8v20l-187-60v-19q0-7 7-5z" fill="#142a21" stroke="#a0b397" stroke-width="2"/>
+  <path d="m159 239 171 54" stroke="#465f4c" stroke-width="4" stroke-linecap="round"/>
+  <path d="m422 294 73-44m-73 52 73-44m-73 52 73-44" stroke="#455f50" stroke-width="2" stroke-linecap="round"/>
+  <path d="M166 237q31 12 56 35l-84 75q-9 10-2 14l137 46q-1-9 9-18l42-97z" fill="#1a372a" opacity=".49" transform="translate(2 5)"/>
+  <path d="M169 238c-10 11-6 31-23 45l-56 49q-8 7-1 10l153 51q5 1 10-5l56-59c14-16 9-32 19-40z" fill="url(#paper)" stroke="#fdfff7" stroke-opacity=".75"/>
+  <path d="m158 280 137 46m-149-36 136 47m-149-36 96 32" stroke="#899c85" stroke-opacity=".53" stroke-width="2.1" stroke-linecap="round"/>
+  <path d="m113 324 35-29 49 16-34 30z" fill="#9ab697" opacity=".36"/>
+  <path d="m180 347 58 19m-63-14 58 19" stroke="#899c85" stroke-opacity=".53" stroke-width="2" stroke-linecap="round"/>
+  <!-- OnePrint bridge, kept distinct from the printer. -->
+  <path d="m338 385 70-43 136 41-77 62z" fill="#04150f" opacity=".81" filter="url(#blur)"/>
+  <path d="m348 375 64-39q5-3 10-1l108 36q5 2 5 7v17q0 5-5 8l-66 40q-5 3-11 1l-107-36q-4-1-4-6v-19q0-5 6-8z" fill="#41543a" stroke="#70915c"/>
+  <path d="m345 378 68-42q5-3 11-1l107 36q5 2 2 6l-70 42q-4 3-11 1l-107-36q-5-2 0-6z" fill="url(#bridge)" stroke="#e1f9ab" stroke-width="1.2"/>
+  <path d="m463 420 72-43v18q0 5-5 8l-66 40z" fill="#738d54"/>
+  <path d="m354 392 13 4m6 2 13 4" stroke="#9bbb72" stroke-width="2" stroke-linecap="round"/>
+  <path d="m483 420 18-11v-8l-18 11z" fill="#253b29"/>
+  <path d="m486 416 12-7v-4l-12 7z" fill="#14281e"/>
+  <path d="m433 350 63 21-25 15-62-20z" fill="#253c29" stroke="#547240" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="m429 362 12 4 9-5m-8 8 19 6 8-5" stroke="#d7fb91" stroke-width="1.6" stroke-linecap="round"/>
+  <circle cx="473" cy="376" r="1.8" fill="#f1ffce"/>
+  <path d="m374 379 6-4 9 3-6 4zm12 4 4-3 6 2-5 3z" fill="#3b5832"/>
+  <text x="393" y="390" transform="rotate(18 393 390)" fill="#253b26" font-size="12" font-weight="700" font-family="system-ui,sans-serif" letter-spacing=".2">OnePrint</text>
+  <g stroke="#dbf991" stroke-width="1.9" stroke-linecap="round">
+    <path d="M387 88a29 29 0 0 1 40 0m-34 7a20 20 0 0 1 28 0m-22 7a11.5 11.5 0 0 1 16 0"/><circle cx="407" cy="110" r="1.6" fill="#dbf991"/>
+  </g>
+</svg>

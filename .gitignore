@@ -77,3 +77,10 @@ __pycache__/
 *.p12
 *.pcap
 *.pcapng
+
+# HP firmware safety host harness
+/host/printer_fw_host
+/host/printer_fw_host.dSYM/
+
+/host/printer_fw_online_host
+/host/printer_fw_online_host.dSYM/

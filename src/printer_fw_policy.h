@@ -1,0 +1,16 @@
+// Portable admission policy. Hash pins are reviewed artifacts, NOT vendor signatures.
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+typedef struct {
+    uint16_t pid;
+    size_t length;
+    const char *model;
+    uint8_t sha256[32];
+} printer_fw_profile_t;
+const printer_fw_profile_t *printer_fw_profile(uint16_t vid, uint16_t pid);
+// 1 = found, 0 = absent, -1 = malformed/duplicate/oversized. Decode exactly once.
+int printer_fw_query(const char *path, const char *key, char *out, size_t cap);
+bool printer_fw_parse_pid(const char *path, uint16_t *pid);
+const char *printer_fw_payload_error(uint16_t vid, uint16_t pid, size_t length, const uint8_t digest[32]);

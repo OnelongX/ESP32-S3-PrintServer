@@ -369,6 +369,8 @@ static void network_task(void *arg)
     if (wifi_start() == ESP_OK) {
         s_settings_hooks.access_setup_only = s_usbip_mode;
         management_init(&s_settings_hooks);
+        if (!s_usbip_mode)
+            printer_fw_start();
         bool raw_ok = s_usbip_mode || strcmp(MODE, "dev") == 0 || strcmp(RAW9100, "1") != 0 ||
                       raw9100_start(NULL) == ESP_OK;
         bool usbip_ok = !s_usbip_mode || usbip_start() == ESP_OK;

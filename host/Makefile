@@ -15,7 +15,7 @@ INC = -I../components/canon_bjl/include -I../components/airprint/include -I../co
       -I../components/scanner/include -I../components/scanner -I../components/webui/include \
       -I../components/oled/include
 
-all: usbip_wire_host usbip_session_host capt_host bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host
+all: printer_fw_online_host printer_fw_host usbip_wire_host usbip_session_host capt_host bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host
 
 bjl_host: bjl_host.c $(BJL) $(PRINTERS) $(JPEG_ENC) ../components/airprint/printer_driver.c ../components/canon_bjl/include/*.h \
           ../components/airprint/include/printer_driver.h
@@ -72,8 +72,17 @@ brother_scan_host: brother_scan_host.c ../components/scanner/brother_scan.c ../c
 wifi_setup_host: wifi_setup_host.c ../src/wifi_setup_form.c ../src/wifi_setup_form.h
 	$(CC) $(CFLAGS) -I../src wifi_setup_host.c ../src/wifi_setup_form.c -o $@
 
+# Host crypto adapter uses OpenSSL, firmware uses ESP-IDF mbedTLS.
+CRYPTO_CFLAGS ?= $(shell pkg-config --cflags libcrypto 2>/dev/null)
+CRYPTO_LIBS ?= $(shell pkg-config --libs libcrypto 2>/dev/null || echo -lcrypto)
+printer_fw_online_host: printer_fw_online_host.c printer_fw_online_platform.h ../src/printer_fw_online.c ../src/printer_fw_online.h ../src/printer_fw_policy.c ../src/printer_fw_policy.h
+	$(CC) $(CFLAGS) -I. printer_fw_online_host.c ../src/printer_fw_policy.c -o $@
+
+printer_fw_host: ../src/printer_fw_online.h printer_fw_host.c printer_fw_test_platform.h ../src/printer_fw_store.c ../src/printer_fw_policy.c ../src/printer_fw_policy.h
+	$(CC) $(CFLAGS) -Wno-deprecated-declarations $(CRYPTO_CFLAGS) -I. printer_fw_host.c ../src/printer_fw_policy.c $(CRYPTO_LIBS) -o $@
+
 status_led_host: status_led_host.c ../src/led_state.h
 	$(CC) $(CFLAGS) -I../src status_led_host.c -o $@
 
 clean:
-	rm -rf usbip_wire_host usbip_session_host capt_host capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host out *.prn *.png *.raw
+	rm -rf printer_fw_online_host printer_fw_host usbip_wire_host usbip_session_host capt_host capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host out *.prn *.png *.raw

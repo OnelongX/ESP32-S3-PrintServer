@@ -17,6 +17,8 @@ try {
   });
   const unexpected=[];
   let diagFail=false;
+  let fwPosts=0;
+  let fwStatus={auto_enabled:false,auto_attempts:0,download_state:'idle',download_received:0,download_total:0,download_error:'',supported:true,stored:true,vid:0x03f0,pid:0,name:'legacy.dl',size:129143,crc32:'12345678',usb_needs_fw:true,last_upload:'idle',last_error:'',busy:false,eligible:false,model:'',blocked_reason:'legacy wildcard firmware blocked; re-upload with an explicit model'};
   let pollReply=null, polls=0, ippState=7, printPosts=0, cancelStatus=503, cancelPosts=0;
   const settingsToken = '1'.repeat(32);
   const networkSettings = { token:settingsToken, mode:'dhcp', name:'', hostname:'', defaultHostname:'demo-bridge', ip:'', mask:'', gateway:'', dns:'' };
@@ -44,6 +46,26 @@ try {
     {s:8,kind:'ids',a:0x04f9,b:0x1234,label:''}]};
   await page.context().route('**/*',async route=>{
     const req=route.request(),u=new URL(req.url()),path=u.pathname;
+    if (u.origin==='http://workbench.test' && path==='/api/printer-fw/auto') {
+        assert.equal(req.method(),'POST');assert.equal(req.postData(),null);
+        fwStatus={...fwStatus,auto_enabled:u.searchParams.get('enabled')==='1'};
+        return route.fulfill({json:fwStatus});
+      }
+      if (u.origin==='http://workbench.test' && path==='/api/printer-fw/retry') {
+        assert.equal(req.method(),'POST');assert.ok(fwStatus.auto_enabled);
+        fwStatus={...fwStatus,download_state:'downloading',download_received:64000,download_total:129143,busy:true};
+        return route.fulfill({status:202,json:fwStatus});
+      }
+      if (u.origin==='http://workbench.test' && path==='/api/printer-fw') {
+        if(req.method()==='POST') {
+          fwPosts++;
+          assert.equal(u.searchParams.get('pid'),'4117');
+          if(fwPosts===1) return route.fulfill({status:400,json:{error:'incomplete or unreviewed firmware for selected model; old firmware preserved'}});
+          fwStatus={...fwStatus,pid:0x4117,eligible:true,model:'HP LaserJet 1018',name:'reviewed.dl',blocked_reason:''};
+          return route.fulfill({status:200,json:{...fwStatus,busy:true}});
+        }
+        return route.fulfill({status:200,json:fwStatus});
+    }
     if (u.origin==='http://workbench.test' && req.method()==='POST') {
       if (path==='/api/settings/network' || path==='/api/settings/access') {
         assert.equal(req.headers()['content-type'],'application/x-espprint-settings');
@@ -128,7 +150,6 @@ try {
       if(path==='/api/settings/access') return route.fulfill({json:accessSettings});
       if(path==='/api/printer-target') return route.fulfill({status:200, json:{...targetCfg, drivers:targetDrivers}});
       if(path==='/api/scan-target') return route.fulfill({status:200, json:scanTargetCfg});
-      if(path==='/api/printer-fw') return route.fulfill({status:200, json:{supported:false,stored:false,vid:0,pid:0,name:'',size:0,crc32:'00000000',usb_needs_fw:false,last_upload:'idle',last_error:''}});
       if(path==='/api/state') { polls++; return route.fulfill({status:pollReply?200:503,json:pollReply||{}}); }
       if(path==='/update/status') return route.fulfill({contentType:'text/plain',body:'test\ntest\ntest\ntest'});
       if(path==='/' || /^\/assets\/[\w.-]+\.(m?js|css)$/.test(path)) return route.fulfill({contentType:path==='/'?'text/html; charset=utf-8':path.endsWith('.css')?'text/css':'text/javascript',body:await readFile(new URL('../dist'+(path==='/'?'/index.html':path),import.meta.url))});
@@ -233,14 +254,14 @@ try {
       await page.getByRole('dialog',{name:'选择要打印的文件'}).getByText('暂无文件，请先上传。').waitFor();
       await page.getByRole('button',{name:'关闭',exact:true}).click();
       await push(initial);
-      await main.locator('input[type=file]').setInputFiles({name:'验收样例.png',mimeType:name==='mobile'?'application/octet-stream':'image/png',buffer:png});
+      await main.locator('input[type=file][accept="application/pdf,image/*"]').setInputFiles({name:'验收样例.png',mimeType:name==='mobile'?'application/octet-stream':'image/png',buffer:png});
       const dialog=page.getByRole('dialog',{name:'打印：验收样例.png'});
       await dialog.getByRole('button',{name:'适合页面'}).waitFor();
       await dialog.getByRole('button',{name:'黑白',exact:true}).waitFor();
       await dialog.locator('canvas.sheet').waitFor();
       await dialog.getByRole('button',{name:'关闭',exact:true}).click();
       // An unreadable photo must not be saved or silently submitted to IPP.
-      await main.locator('input[type=file]').setInputFiles({name:'损坏的照片.heic',mimeType:'application/octet-stream',buffer:Buffer.from('not an image')});
+      await main.locator('input[type=file][accept="application/pdf,image/*"]').setInputFiles({name:'损坏的照片.heic',mimeType:'application/octet-stream',buffer:Buffer.from('not an image')});
       await page.getByText(/无法读取这张 HEIC\/HEIF 照片/).waitFor();
       assert.equal(await page.getByRole('dialog').count(),0);
       // Abort *after* add succeeds to exercise the transaction rollback path.
@@ -254,7 +275,7 @@ try {
       });
       for (const [state,expected] of [[7,/打印已取消/],[9,/「仅打印.png」已打印 1 页/]]) {
         ippState=state;
-        await main.locator('input[type=file]').setInputFiles({name:'仅打印.png',mimeType:'image/png',buffer:png});
+        await main.locator('input[type=file][accept="application/pdf,image/*"]').setInputFiles({name:'仅打印.png',mimeType:'image/png',buffer:png});
         const transient=page.getByRole('dialog',{name:'打印：仅打印.png'});
         await transient.locator('canvas.sheet').waitFor();
         await page.getByText(/未保存到本地文件/).first().waitFor();
@@ -282,7 +303,7 @@ try {
       // Network job remains usable when the default USB target is unavailable.
       await push({...initial,printer:{...initial.printer,connected:false,state:'stopped'}});
       assert.equal(await main.getByRole('button',{name:'上传并打印'}).isEnabled(),true);
-      await main.locator('input[type=file]').setInputFiles({name:'网络样例.png',mimeType:'image/png',buffer:png});
+      await main.locator('input[type=file][accept="application/pdf,image/*"]').setInputFiles({name:'网络样例.png',mimeType:'image/png',buffer:png});
       const netPrint=page.getByRole('dialog',{name:'打印：网络样例.png'});
       await netPrint.getByLabel('目标打印机').selectOption('2');
       assert.equal(await netPrint.getByRole('button',{name:'标准 · 600 dpi'}).isDisabled(),true);
@@ -296,6 +317,62 @@ try {
       await printers.getByText('二楼前台',{exact:true}).waitFor({state:'hidden'});
       await push(initial);
       assert.ok(await page.evaluate(()=>document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth));
+      // Firmware upload is explicit, blocked legacy state is visible, server rejection is readable.
+      const fwSection=main.locator('section').filter({has:page.getByRole('heading',{name:'冷启动打印机固件槽（HP 1018 / 1020）'})});
+      await fwSection.getByText(/旧固件未绑定型号/).waitFor();
+      assert.equal(await fwSection.getByRole('button',{name:/更换固件/}).isDisabled(),true);
+      const fwSelect=fwSection.getByLabel('冷启动固件目标型号');
+      assert.equal(await fwSelect.locator('option').count(),3);
+      await fwSelect.selectOption(String(0x4117));
+      assert.equal(await fwSection.getByRole('button',{name:/更换固件/}).isEnabled(),true);
+      await fwSection.locator('input[type=file]').setInputFiles({name:'wrong-model.dl',mimeType:'application/octet-stream',buffer:Buffer.from('synthetic')});
+      await page.getByText(/固件写入失败：.*原缓存未更改/).waitFor();
+      await fwSection.getByText(/旧固件未绑定型号/).waitFor();
+      await fwSection.locator('input[type=file]').setInputFiles({name:'reviewed.dl',mimeType:'application/octet-stream',buffer:Buffer.from('synthetic')});
+      await fwSection.getByText(/型号及文件版本校验通过/).waitFor();
+      assert.equal(fwPosts,2);
+      await fwSection.getByText(/设备正忙，缓存状态暂不可读/).waitFor();
+      assert.equal(await fwSection.getByRole('button',{name:/更换固件/}).isDisabled(),true);
+      await fwSection.getByRole('button',{name:'刷新固件状态'}).click();
+      await fwSection.getByText(/设备正忙，缓存状态暂不可读/).waitFor({state:'hidden'});
+      assert.equal(await fwSection.getByRole('button',{name:/更换固件/}).isEnabled(),true);
+      assert.ok(await page.evaluate(()=>document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth));
+      // Actual opt-in/progress/cancel/fallback interaction, not only mocked endpoints.
+      const enableAuto=fwSection.getByRole('button',{name:'开启自动获取'});
+      assert.equal(await enableAuto.isDisabled(),true);
+      await fwSection.getByRole('checkbox',{name:/我有权使用该固件/}).check();
+      await enableAuto.click();
+      await fwSection.getByRole('button',{name:'关闭自动获取'}).waitFor();
+      assert.equal(fwStatus.auto_enabled,true);
+      await fwSection.getByRole('button',{name:'立即重试自动获取'}).click();
+      await fwSection.getByRole('progressbar',{name:'冷启动固件下载进度'}).waitFor();
+      assert.equal(await fwSection.getByRole('progressbar').getAttribute('value'),'64000');
+      assert.equal(await fwSection.getByRole('button',{name:'立即重试自动获取'}).isDisabled(),true);
+      // Consent withdrawal stays available while the download owns the slot.
+      const disableAuto=fwSection.getByRole('button',{name:'关闭自动获取'});
+      assert.equal(await disableAuto.isEnabled(),true);
+      await disableAuto.click();
+      await enableAuto.waitFor();
+      assert.equal(fwStatus.auto_enabled,false);
+      fwStatus={...fwStatus,busy:false,download_state:'failed',download_error:'download incomplete'};
+      await fwSection.getByRole('button',{name:'刷新固件状态'}).click();
+      await fwSection.getByText(/固件下载不完整/).waitFor();
+      assert.equal(await fwSection.getByRole('button',{name:/更换固件/}).isEnabled(),true);
+      // Cache acquisition and historical USB delivery are separate, including reattachment.
+      fwStatus={...fwStatus,download_state:'cached',download_error:'',last_upload:'ok',usb_needs_fw:false};
+      await fwSection.getByRole('button',{name:'刷新固件状态'}).click();
+      await fwSection.getByText(/最近一次 USB 固件传输完成/).waitFor();
+      assert.ok(!(await fwSection.innerText()).includes('已缓存，等待自动下发'));
+      await fwSection.getByText(/不代表打印机已接受或打印成功/).waitFor();
+      fwStatus={...fwStatus,usb_needs_fw:true};
+      await fwSection.getByRole('button',{name:'刷新固件状态'}).click();
+      await fwSection.getByText(/当前连接仍需固件/).waitFor();
+      fwStatus={...fwStatus,last_upload:'uploading',busy:true};
+      await fwSection.getByRole('button',{name:'刷新固件状态'}).click();
+      await fwSection.getByText(/正在通过 USB 下发固件/).waitFor();
+      fwStatus={...fwStatus,last_upload:'failed',last_error:'USB attachment changed',busy:false};
+      await fwSection.getByRole('button',{name:'刷新固件状态'}).click();
+      await fwSection.getByText(/最近 USB 固件下发未成功/).waitFor();
       // Configurable printer target switching: default USB -> Net TCP 9100 -> back to USB.
       await main.getByText('当前：USB 直连').waitFor();
       await main.getByRole('button',{name:'网络打印机（TCP 9100）'}).click();
@@ -372,7 +449,7 @@ try {
       await card.getByRole('button',{name:'扫描反面'}).waitFor();
       await card.getByRole('button',{name:'完成'}).click();
       await main.getByRole('button',{name:'移除',exact:true}).click();
-      await main.locator('input[type=file]').setInputFiles([
+      await main.locator('input[type=file][accept="application/pdf,image/*"]').setInputFiles([
         {name:'多页1.png',mimeType:'image/png',buffer:png},
         {name:'多页2.png',mimeType:'image/png',buffer:png},
         {name:'保留.png',mimeType:'image/png',buffer:png},

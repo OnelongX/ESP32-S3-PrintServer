@@ -19,6 +19,8 @@ echo "== host unit tests"
 make -C host -s
 host/bjl_host selftest
 host/capt_host
+host/printer_fw_host
+host/printer_fw_online_host
 python3 tools/test_capt_evidence.py
 python3 tools/test_branding.py
 python3 tools/test_bjl_decode.py

@@ -14,6 +14,9 @@
   import { formatSize, isSupported, prepareFile, saveFile } from '../lib/files.svelte';
   import {
     DEFAULT_TARGET_DRIVERS,
+    PRINTER_FW_MODELS,
+    printerFwMessage,
+    printerFwDeliveryLabel,
     deletePrinterFw,
     driverLabel,
     fetchPrinterFwStatus,
@@ -21,6 +24,8 @@
     saveTargetConfig,
     testTargetConnection,
     uploadPrinterFw,
+    setPrinterFwAuto,
+    retryPrinterFw,
     validateNetTarget,
     type PrinterFwStatus,
     type TargetDriver,
@@ -44,6 +49,11 @@
   let fwInput = $state<HTMLInputElement>();
   let fwStatus = $state<PrinterFwStatus | null>(null);
   let fwBusy = $state(false);
+  let fwPid = $state(0);
+  let fwConsent = $state(false);
+  let fwReadPending = false;
+  let fwRevision = 0;
+  const downloadLabels: Record<string, string> = { idle: '待机', queued: '等待下载', downloading: '正在下载', saving: '校验通过，正在保存', cached: '已缓存', failed: '未完成' };
 
   onMount(() => {
     void fetchTargetConfig()
@@ -65,9 +75,20 @@
         }
       })
       .catch(() => {});
-    void fetchPrinterFwStatus()
-      .then((fw) => (fwStatus = fw))
-      .catch(() => {});
+    let stopped = false;
+    const pollFw = async () => {
+      if (fwBusy || fwReadPending) return;
+      fwReadPending = true;
+      const revision = fwRevision;
+      try {
+        const fw = await fetchPrinterFwStatus();
+        if (!stopped && revision === fwRevision) fwStatus = fw;
+      } catch { /* Manual refresh reports errors; background polling stays quiet. */ }
+      finally { fwReadPending = false; }
+    };
+    void pollFw();
+    const timer = setInterval(() => { void pollFw(); }, 2000);
+    return () => { stopped = true; clearInterval(timer); };
   });
 
   $effect(() => {
@@ -259,13 +280,27 @@
     }
   }
 
+  async function refreshFw() {
+    if (fwReadPending) return;
+    fwRevision++;
+    fwBusy = true;
+    try {
+      fwStatus = await fetchPrinterFwStatus();
+    } catch (err) {
+      toast(`固件状态读取失败：${displayError(err, '请稍后重试')}`, 'error');
+    } finally {
+      fwBusy = false;
+    }
+  }
+
   async function onFwFile(e: Event) {
     const file = (e.target as HTMLInputElement).files?.[0];
     (e.target as HTMLInputElement).value = '';
     if (!file) return;
+    fwRevision++;
     fwBusy = true;
     try {
-      fwStatus = await uploadPrinterFw(file);
+      fwStatus = await uploadPrinterFw(file, fwPid);
       toast(`已写入打印机固件槽「${fwStatus.name}」（${formatSize(fwStatus.size)}）`, 'ok');
     } catch (err) {
       toast(`固件写入失败：${displayError(err, '请检查文件或设备状态')}`, 'error');
@@ -274,11 +309,33 @@
     }
   }
 
+  async function changeFwAuto() {
+    if (!fwStatus || (!fwStatus.auto_enabled && !fwConsent)) return;
+    fwRevision++;
+    fwBusy = true;
+    try {
+      const enabled = !fwStatus.auto_enabled;
+      fwStatus = await setPrinterFwAuto(enabled);
+      toast(enabled ? '已开启自动获取；匹配打印机缺少缓存时由 S3 下载' : '已关闭联网获取；已校验缓存仍可自动下发', 'ok');
+    } catch (err) {
+      toast(displayError(err, '自动获取设置保存失败'), 'error');
+    } finally { fwBusy = false; }
+  }
+
+  async function retryFw() {
+    fwRevision++;
+    fwBusy = true;
+    try { fwStatus = await retryPrinterFw(); }
+    catch (err) { toast(displayError(err, '自动获取重试失败'), 'error'); }
+    finally { fwBusy = false; }
+  }
+
   async function clearFw() {
+    fwRevision++;
     fwBusy = true;
     try {
       fwStatus = await deletePrinterFw();
-      toast('已清空冷启动固件槽', 'ok');
+      toast(fwStatus.auto_enabled ? '已清空缓存；自动获取仍开启，匹配打印机可能触发重新下载' : '已清空冷启动固件槽', 'ok');
     } catch (err) {
       toast(`清除失败：${displayError(err, '请重试')}`, 'error');
     } finally {
@@ -456,27 +513,73 @@
   {#if fwStatus?.supported}
     <section class="card card-pad target">
       <div class="row wrap">
-        <h2 class="grow">冷启动打印机固件槽（HP 1020 / 1018 / 1005）</h2>
-        <span class="pill {fwStatus.stored ? 'ok' : ''}">{fwStatus.stored ? `已缓存 · ${formatSize(fwStatus.size)}` : '未上传'}</span>
+        <h2 class="grow">冷启动打印机固件槽（HP 1018 / 1020）</h2>
+        <span class="pill {fwStatus.eligible ? 'ok' : ''}">{fwStatus.busy ? '设备正忙' : fwStatus.stored ? `已缓存 · ${formatSize(fwStatus.size)}` : '未上传'}</span>
       </div>
+      {#if fwStatus.busy}
+        <p class="small" role="status">设备正忙，缓存状态暂不可读；请稍后刷新固件状态。</p>
+      {/if}
+      <p class="small" role="status">USB 下发：{printerFwDeliveryLabel(fwStatus)}</p>
+      {#if fwStatus.last_upload === 'failed'}
+        <p class="small err" role="status">最近下发未成功：{printerFwMessage(fwStatus.last_error)}</p>
+      {/if}
       {#if fwStatus.stored}
         <p class="small">
-          当前已存入 <code>{fwStatus.name}</code>（CRC32 <code>{fwStatus.crc32}</code>{fwStatus.last_upload !== 'idle' ? ` · 最近下发：${fwStatus.last_upload}` : ''}）。当检测到未就绪的 HP 1020/1018 接入 USB 时将自动灌入固件。
+          已缓存 <code>{fwStatus.name}</code> · 绑定：{fwStatus.model || '未核验型号'}
+          （USB {fwStatus.vid.toString(16).padStart(4, '0')}:{fwStatus.pid.toString(16).padStart(4, '0')}，
+          CRC32 <code>{fwStatus.crc32}</code>，仅用于存储完整性检查）。
         </p>
-      {:else}
-        <p class="muted small">
-          开源固件不包含任何厂商专有二进制。若连接断电失忆型机器（如 HP LaserJet 1020 / 1018），可在此上传用户自行准备的 <code>sihp1020.dl</code> 存入 ESP32 Flash 独立冷启动槽。
-        </p>
+        {#if fwStatus.eligible}
+          <p class="small ok-note">型号及文件版本校验通过；仅向匹配且需要冷启动固件的 USB 打印机自动下发，不代表已通过实机打印验收。</p>
+        {:else}
+          <p class="small err" role="status">禁止自动下发：{printerFwMessage(fwStatus.blocked_reason) || '绑定状态未知，请更新设备固件并重新上传'}</p>
+        {/if}
       {/if}
+      <p class="muted small">
+        请选择目标型号，再上传自行准备的 .dl 文件。仅接受已核验的 1018 / 1020 文件版本，按型号、大小和 SHA-256 校验；不按文件名猜测型号，哈希不等于厂商认证。
+        一个固件槽只能保存一个型号；替换写入期间断电可能丢失缓存。P1007 / P1008 暂未开放，文件不会内置于 OnePrint OTA 包。
+      </p>
+      {#if typeof fwStatus.auto_enabled === 'boolean'}
+        <p class="small">自动获取：{downloadLabels[fwStatus.download_state || 'idle'] || '状态未知'} · 本次连接已尝试 {fwStatus.auto_attempts || 0} 次</p>
+        {#if fwStatus.download_total && ['queued', 'downloading', 'saving'].includes(fwStatus.download_state || '')}
+          <progress aria-label="冷启动固件下载进度" max={fwStatus.download_total} value={fwStatus.download_received || 0}></progress>
+          <p class="small">{formatSize(fwStatus.download_received || 0)} / {formatSize(fwStatus.download_total)}</p>
+        {/if}
+        {#if fwStatus.download_error}
+          <p class="small err" role="status">{printerFwMessage(fwStatus.download_error)}</p>
+        {/if}
+        <p class="muted small">在线来源：oleg.wl500g.info/hplj（第三方 HTTP 镜像，非厂商认证来源，可能不可用）。S3 自行下载，仅接受固定大小及 SHA-256 的已核验文件；缓存后可断网使用。每次连接最多连续尝试 3 次，失败间隔至少 60 秒；可手动重试。不向下载源发送打印内容。</p>
+        {#if !fwStatus.auto_enabled}
+          <label class="small row"><input type="checkbox" bind:checked={fwConsent} disabled={fwBusy} />我有权使用该固件，并允许 OnePrint 从上述第三方来源自动下载。</label>
+        {/if}
+        <div class="row wrap">
+          <button type="button" class="btn ghost" onclick={changeFwAuto} disabled={fwBusy || (!fwStatus.auto_enabled && (fwStatus.busy || !fwConsent))}>
+            {fwStatus.auto_enabled ? '关闭自动获取' : '开启自动获取'}
+          </button>
+          {#if fwStatus.auto_enabled}
+            <button type="button" class="btn ghost" onclick={retryFw} disabled={fwBusy || fwStatus.busy || !fwStatus.usb_needs_fw}>立即重试自动获取</button>
+          {/if}
+        </div>
+      {/if}
+      <label class="field">
+        <span>冷启动固件目标型号</span>
+        <select bind:value={fwPid} disabled={fwBusy || fwStatus.busy}>
+          <option value={0}>请明确选择型号</option>
+          {#each PRINTER_FW_MODELS as model}
+            <option value={model.pid}>{model.model}</option>
+          {/each}
+        </select>
+      </label>
       <div class="row wrap">
-        <button type="button" class="btn" onclick={() => fwInput?.click()} disabled={fwBusy}>
+        <button type="button" class="btn ghost" onclick={refreshFw} disabled={fwBusy}>刷新固件状态</button>
+        <button type="button" class="btn" onclick={() => fwInput?.click()} disabled={fwBusy || fwStatus.busy || !fwPid}>
           <Upload size={17} /> {fwBusy ? '处理中…' : fwStatus.stored ? '更换固件 (.dl)' : '上传固件 (.dl)'}
         </button>
         {#if fwStatus.stored}
-          <button type="button" class="btn ghost" onclick={clearFw} disabled={fwBusy}>清除固件槽</button>
+          <button type="button" class="btn ghost" onclick={clearFw} disabled={fwBusy || fwStatus.busy}>清除固件槽</button>
         {/if}
       </div>
-      <input bind:this={fwInput} type="file" accept=".dl,.bin,application/octet-stream" hidden onchange={onFwFile} />
+      <input bind:this={fwInput} type="file" accept=".dl,application/octet-stream" hidden onchange={onFwFile} />
     </section>
   {/if}
 

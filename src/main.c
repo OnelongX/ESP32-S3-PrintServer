@@ -362,6 +362,7 @@ static void network_task(void *arg)
     bool debug = (bool)(intptr_t)arg;
     if (wifi_start() == ESP_OK) {
         management_init(&s_settings_hooks);
+        printer_fw_start();
         bool raw_ok = strcmp(MODE, "dev") == 0 || strcmp(RAW9100, "1") != 0 || raw9100_start(NULL) == ESP_OK;
         if (!raw_ok)
             ESP_LOGE(TAG, "RAW 9100 failed to start");

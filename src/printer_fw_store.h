@@ -17,3 +17,8 @@ void printer_fw_on_disconnect(void);
 
 // Handles GET / POST / DELETE on /api/printer-fw; returns true if handled.
 bool printer_fw_http(airprint_http_t *h, const char *method, const char *path);
+
+// Start once after NVS/network initialization; cached delivery itself needs no Internet.
+void printer_fw_start(void);
+// One supervisor tick; also exercised by the deterministic host harness.
+void printer_fw_poll(void);

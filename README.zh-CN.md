@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/banner.svg" alt="ESP32-S3-N16R8 局域网打印/扫描桥" width="100%" />
+<img src="docs/banner.svg" alt="OnePrint · ESP32-S3 局域网打印/扫描桥" width="100%" />
 
 <br/>
 
@@ -21,7 +21,7 @@
 
 ---
 
-# ESP32-S3-N16R8 局域网打印 / 扫描桥
+# OnePrint · ESP32-S3 局域网打印 / 扫描桥
 
 基于 [ngxson/esp32-usb-to-airprint](https://github.com/ngxson/esp32-usb-to-airprint)（MIT，上游基准提交见 [`UPSTREAM_REVISION`](UPSTREAM_REVISION)）。在保留原生 AirPrint、AirScan 和网页工作台基础上，新增 **TCP 9100 (RAW/JetDirect)**、**中文全功能工作台**、**手机 WPA2 热点配网**、**只读 USB 诊断**、**ECDSA P-256 签名 OTA** 与 **Brother MFC-7360 / 7470D 驱动**（独立目录维护，不改动现有 `mfc7360-console`）。
 
@@ -39,13 +39,20 @@
 
 ---
 
+
+## OnePrint 名称与升级兼容
+
+新默认构建的 AirPrint 发现名称为 **OnePrint**，默认地址为 **`oneprint.local`**，配网热点为 **`OnePrint-Setup-XXXXXX`**。已保存的发现名称、主机名及自定义 `.env` 编译配置继续优先，**升级不会自动改掉旧设备名称**。旧设备仍可用原 IP／地址访问，在「设备设置」或配网页中手动修改；已保存的名称字段留空时使用固件默认值。
+
+对客户分发的后续 OTA 测试文件采用 `OnePrint-esp32s3-n16r8-<版本>-ota-unsigned.bin` / `-ota-manual.zip` 命名。ZIP 需先解压，仅将应用 `.bin` 按物理授权流程上传。为兼容旧版升级，内部构建名 `usb_host_probe.bin`、镜像标识、签名信任锚、接口／认证标识及配置存储格式保持不变。**改名不代表增加机型支持或解决已有验收问题**；先前已生成的测试包不变。
+
 ## 支持协议一览
 
 | 功能 | 客户端配置 | 对 USB 打印机的要求 |
 | :--- | :--- | :--- |
 | **RAW / JetDirect** | Windows：添加标准 TCP/IP 端口（填 ESP32 的 IP）、协议 **RAW**、端口 **9100**、关闭 SNMP 状态查询，选择打印机对应原厂驱动 | USB 打印机类 **`7/1/1`** 或 **`7/1/2`**；发送的是驱动生成的打印机数据，不是 PDF 或普通文档。只做单向输出，不转发打印机状态或响应 |
-| **AirPrint / IPP / 安卓 Mopria** | iPhone、iPad、Mac 及 Android 系统原生打印服务直接发现 `ESP32 Print Bridge`（IPv4/IPv6 Link-Local 双栈 mDNS + `URF` / `pwg-raster`） | 支持自动识别 **USB 直连（默认）**，也支持在网页后台切换为 **局域网 TCP 9100 桥接**，让老网口/老 Wi-Fi 打印机秒获 AirPrint 与安卓打印能力（见下文） |
-| **AirScan / eSCL、网页扫描** | 在 Mac「图像捕捉」选择扫描仪，或浏览器访问 `http://esp32-print-bridge.local/`；支持 **彩色 / 单通道黑白灰度 JPEG**、**纸底提白增强** 与 **多页连扫一键合并 PDF** | **USB 扫描**（Canon / 指定 Brother 平板）与 **网络扫描（HTTP eSCL / AirScan）** 与打印目标完全解耦：除非同时指向同一台 USB 设备，否则打印与扫描**互不冲突、可并行工作**（🧪 网络 eSCL 已过宿主机回环与并发单测；暂仅支持 HTTP eSCL，不支持 HTTPS 与 ADF） |
+| **AirPrint / IPP / 安卓 Mopria** | iPhone、iPad、Mac 及 Android 系统原生打印服务直接发现 `OnePrint`（IPv4/IPv6 Link-Local 双栈 mDNS + `URF` / `pwg-raster`） | 支持自动识别 **USB 直连（默认）**，也支持在网页后台切换为 **局域网 TCP 9100 桥接**，让老网口/老 Wi-Fi 打印机秒获 AirPrint 与安卓打印能力（见下文） |
+| **AirScan / eSCL、网页扫描** | 在 Mac「图像捕捉」选择扫描仪，或浏览器访问 `http://oneprint.local/`；支持 **彩色 / 单通道黑白灰度 JPEG**、**纸底提白增强** 与 **多页连扫一键合并 PDF** | **USB 扫描**（Canon / 指定 Brother 平板）与 **网络扫描（HTTP eSCL / AirScan）** 与打印目标完全解耦：除非同时指向同一台 USB 设备，否则打印与扫描**互不冲突、可并行工作**（🧪 网络 eSCL 已过宿主机回环与并发单测；暂仅支持 HTTP eSCL，不支持 HTTPS 与 ADF） |
 
 > [!NOTE]
 > 未知机型不会广播 AirPrint/AirScan，也不会通过 IPP 或板载测试页发送 Canon 数据。若其 USB 打印接口为 `7/1/1` 或 `7/1/2`，仍可尝试由电脑原厂驱动生成数据后走 **9100** 打印。上游实机验证的是 Canon **MG2550S**；兼容表中的其他机型标记不代表已经在本板完成真机验收。
@@ -119,14 +126,14 @@
 
 ## 手机热点配网
 
-1. **连接初始热点**：首次开机无已保存 Wi-Fi 时，板子会开启 **`ESPPrint-Setup-XXXXXX`** 热点，初始 WPA2 密码为 **`12345678`**（无需接串口查看）。
+1. **连接初始热点**：首次开机无已保存 Wi-Fi 时，板子会开启 **`OnePrint-Setup-XXXXXX`** 热点，初始 WPA2 密码为 **`12345678`**（无需接串口查看）。
 2. **网页提交路由器凭据**：手机连上热点后（提示「无互联网」选保持连接），浏览器打开 **`http://192.168.4.1/`**（非 HTTPS）。在列表中选择 **2.4 GHz** Wi-Fi 并输入密码（找不到可点「重新搜索」或「手动添加 / 隐藏网络」）。设备测试连接并取得 IPv4 地址后才写入 NVS；失败可重试，不会覆盖原有配置。默认 DHCP；初次配网也可展开「高级：IPv4 与设备名称」。
-3. **改回日常上网**：配网成功后页面会短暂提示局域网 IP，热点自动关闭；手机切回同一 Wi-Fi 后访问配网页显示的 IP，或通过 `<主机名>.local` 打开网页（默认 `esp32-print-bridge.local`）。
+3. **改回日常上网**：配网成功后页面会短暂提示局域网 IP，热点自动关闭；手机切回同一 Wi-Fi 后访问配网页显示的 IP，或通过 `<主机名>.local` 打开网页（默认 `oneprint.local`）。
 4. **修改热点默认密码**：建议首次配网即点击页底 **「热点管理 · 修改热点密码」**（`http://192.168.4.1/manage`），修改 8–63 位 WPA2 密码，避免他人近场蹭连。该入口仅在热点开启期间可用。
 5. **重新触发配网**：板子空闲时（OLED 若熄灭先短按唤醒），长按 **`BOOT` 约 6 秒后松开** 即可重启并开启热点（或开机旧网络 30 秒连不上也会自动开启）。
 
 6. **通过配网热点修改或恢复 IP、发现名称**：进入配网热点后，点「修改已保存网络的 IP 与设备名称」，无需重新输入 Wi-Fi 密码。选 DHCP 自动获取；或选静态 IPv4，填写未占用的同网段地址、掩码与网关，DNS 留空时使用网关。建议从 DHCP 地址池外选址或先在路由器预留地址。发现名称支持中文（最多 63 个 UTF-8 字节），用于 AirPrint/IPP 和支持 eSCL 的机型发现；主机名用于 DHCP 和 `<主机名>.local`（最多 32 个字母、数字或连字符）。两项都可留空使用默认值。旧配网记录升级后仍可用，不会自动改名。静态地址不能填与热点相同的 `192.168.4.1`，格式检查也不保证地址未被占用。如果新地址无法访问，可再长按 BOOT 进入配网并切回 DHCP。
-7. **通过配网热点恢复设备访问控制（默认关闭）**：连接 `ESPPrint-Setup` 后，打开 `http://192.168.4.1/access`。可保存最多 12 条 IPv4 / IPv6 / MAC 客户端地址，每条可分别允许打印和扫描。添加地址后，选择「开启」，保存并点「返回已保存的 Wi-Fi」；关闭时可保留名单备用。名单保存到设备，重启后仍生效。启用后，未获权限的设备不能用 AirPrint/IPP（包括网页打印）、TCP 9100、网页扫描或 eSCL/AirScan；但仍可能通过 Bonjour 看到打印桥。这个功能不新增扫描协议支持，也不影响本机按键操作。
+7. **通过配网热点恢复设备访问控制（默认关闭）**：连接 `OnePrint-Setup` 后，打开 `http://192.168.4.1/access`。可保存最多 12 条 IPv4 / IPv6 / MAC 客户端地址，每条可分别允许打印和扫描。添加地址后，选择「开启」，保存并点「返回已保存的 Wi-Fi」；关闭时可保留名单备用。名单保存到设备，重启后仍生效。启用后，未获权限的设备不能用 AirPrint/IPP（包括网页打印）、TCP 9100、网页扫描或 eSCL/AirScan；但仍可能通过 Bonjour 看到打印桥。这个功能不新增扫描协议支持，也不影响本机按键操作。
 
    MAC 规则使用连接所在接口的 IPv4 ARP / IPv6 邻居缓存识别同一二层网络的客户端；换 IP 不用重新添加，但跨路由、访客隔离、无法解析邻居或轮替 MAC 时不能依赖它。iPhone 可使用当前 Wi-Fi 的固定私有地址，不用关闭隐私功能。解析失败时不会按 MAC 放行，独立匹配的 IP 规则仍然有效。MAC 可被冒用，不是身份认证。请先更改配网热点默认密码，不要把服务暴露到互联网。若填错仍可按 BOOT 回热点修正或关闭。
 
@@ -142,7 +149,7 @@ GPIO48 上的一颗 **WS2812 RGB 灯** 用颜色和节奏指示系统状态（�
 | RGB 灯状态 | 当前工作模式 |
 | :--- | :--- |
 | 🔵 **蓝色慢闪** | 正在连接 Wi‑Fi，或网络服务尚未就绪 |
-| 🔵 **蓝色常亮** | 配网热点（`ESPPrint-Setup-XXXXXX`）已开启 |
+| 🔵 **蓝色常亮** | 配网热点（`OnePrint-Setup-XXXXXX`）已开启 |
 | 🟡 **黄色常亮** | 已联网，但未检测到已支持的 USB 打印机 |
 | 🟢 **绿色常亮** | 已联网，USB 打印机就绪待命 |
 | 🟢 **绿色闪烁** | 正在打印（9100、AirPrint 或内置测试页） |
@@ -172,10 +179,10 @@ GPIO48 上的一颗 **WS2812 RGB 灯** 用颜色和节奏指示系统状态（�
 
 ```powershell
 # 1. 使用内置工具一键推送并等待状态确认
-python tools/signed_ota.py esp32-print-bridge.local next.espota
+python tools/signed_ota.py oneprint.local next.espota
 
 # 2. 或使用 curl 直接提交裸二进制请求体
-$bridge = 'http://esp32-print-bridge.local'
+$bridge = 'http://oneprint.local'
 curl.exe --fail-with-body -H "Content-Type: application/octet-stream" --data-binary "@next.espota" "$bridge/update/signed"
 curl.exe "$bridge/update/status"
 ```

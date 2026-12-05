@@ -300,11 +300,11 @@ done:
 
 static const char page[] =
     "<!doctype html><html lang=zh-CN><meta charset=utf-8>"
-    "<meta name=viewport content='width=device-width,initial-scale=1'><title>固件更新</title>"
+    "<meta name=viewport content='width=device-width,initial-scale=1'><title>固件更新 · OnePrint</title>"
     "<style>body{font:1rem system-ui;max-width:34rem;margin:2rem auto;padding:0 1rem}"
     "label{display:block;margin:1rem 0}input,button{display:block;font:inherit;margin-top:.35rem}"
     "progress{width:100%;margin:1rem 0}</style>"
-    "<h1>固件更新 · OTA</h1><p id=current>正在读取版本…</p>"
+    "<h1>OnePrint · 固件更新</h1><p id=current>正在读取版本…</p>"
     "<p>推荐：选择更高版本的 .espota 签名包，无需串口、按键或验证码。请保持供电。备用方式（裸 .bin）：打开本地串口（115200），长按 BOOT 约 3 秒后松开，查看一次性验证码。"
     "不要长按至 6 秒（那会进入 Wi-Fi 配网）。更新时请不要断电。</p>"
     "<p>仅在可信局域网内使用。裸镜像请选择实机版 <code>usb_host_probe.bin</code>，不要选择合并镜像或 QEMU 文件。</p>"

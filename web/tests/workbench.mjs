@@ -142,6 +142,9 @@ try {
   await page.addInitScript(()=>{window.EventSource=class extends EventTarget{
     constructor(){super();window.stream=this;} close(){} };});
   await page.goto('http://workbench.test/');
+  await page.waitForFunction(() => document.title === '工作台 · OnePrint');
+  assert.match(await page.locator('.sidebar .brand').innerText(), /OnePrint/);
+  assert.match(await page.locator('.desk header').innerText(), /OnePrint/);
   const main=page.locator('main'); const push=s=>page.evaluate(data=>window.stream.dispatchEvent(new MessageEvent('state',{data:JSON.stringify(data)})),s);
   await main.getByText('正在读取打印桥状态…').waitFor();
   await push(initial); await main.getByRole('heading',{name:initial.printer.model}).waitFor();
@@ -210,6 +213,7 @@ try {
   for(const [route,label] of [['printer','文件打印'],['scanner','网页扫描'],['files','本地文件'],['process','文档处理']]){
     await main.getByRole('link',{name:new RegExp(label)}).click();
     await page.waitForFunction(title=>document.title.startsWith(title),label); assert.equal(new URL(page.url()).hash,'#/'+route);
+    assert.equal(await page.title(), label + ' · OnePrint');
     if (route==='printer') {
       const net = main.locator('section').filter({has:page.getByRole('heading',{name:'打印桥网络'})});
       await net.getByText(`发现名称：${initial.printer.name}`, {exact:true}).waitFor();
@@ -430,6 +434,7 @@ try {
   const link=name==='desktop'?page.getByRole('navigation').getByRole('link',{name:/USB 诊断/}):main.getByRole('link',{name:/USB 诊断/});
   const [tab]=await Promise.all([page.context().waitForEvent('page'),link.click()]);
   await tab.getByRole('heading',{name:'USB 诊断'}).waitFor();
+  assert.equal(await tab.title(), 'USB 诊断 · OnePrint');
   await tab.getByText('扫描失败 · 初始化扫描作业 · 等待超时 · 端点 0x88').waitFor();
   await tab.getByText('已接管扫描接口 1 · OUT 0x03 / IN 0x82').waitFor();
   await tab.getByText(/页尾结束标记还差 1 字节/).waitFor();

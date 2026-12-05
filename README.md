@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/banner.svg" alt="ESP32-S3 Print &amp; Scan Server Banner" width="100%" />
+<img src="docs/banner.svg" alt="OnePrint Print &amp; Scan Server Banner" width="100%" />
 
 <br/>
 
@@ -28,6 +28,13 @@ A fork of [ngxson/esp32-usb-to-airprint](https://github.com/ngxson/esp32-usb-to-
 > **Before flashing**, check the honest [hardware validation status and known issues](README.zh-CN.md#当前状态与已知问题). This project welcomes PRs for additional printers—every new driver should be verified on **real printer hardware**, not only in emulation (see [Adding a printer](#adding-a-printer)).
 
 ---
+
+
+## OnePrint naming and upgrades
+
+New default builds advertise **OnePrint**, resolve as **`oneprint.local`**, and offer a **`OnePrint-Setup-XXXXXX`** setup hotspot. Saved discovery names/hostnames and custom `.env` build overrides are preserved; upgrading does not automatically rename a configured device. Use its existing IP/address, or edit its name/hostname in Device Settings (or setup portal). Blank saved name fields use the firmware defaults.
+
+Customer-facing OTA artifacts use the `OnePrint-esp32s3-n16r8-<version>-ota-unsigned.bin` / `-ota-manual.zip` naming convention. A ZIP must be extracted; upload only its app `.bin`, using physical authorization. Internal build names such as `usb_host_probe.bin`, image profile markers, signing trust, API/authentication identifiers and stored settings remain unchanged for upgrade compatibility. The rename does not change printer compatibility or resolve outstanding validation issues. Previously generated test packages are unchanged.
 
 ## Gallery
 
@@ -119,7 +126,7 @@ The RGB LED on `GPIO48` is independent of the board's red power LED:
 | Color & Pattern | Meaning |
 | :--- | :--- |
 | 🔵 **Slow blue blink** | Connecting to saved Wi-Fi or waiting for network services |
-| 🔵 **Solid blue** | Setup hotspot (`ESPPrint-Setup-XXXXXX`) is active |
+| 🔵 **Solid blue** | Setup hotspot (`OnePrint-Setup-XXXXXX`) is active |
 | 🟡 **Solid yellow** | Online on Wi-Fi, no supported USB printer attached |
 | 🟢 **Solid green** | Online and USB printer ready |
 | 🟢 **Green blink** | Actively printing (IPP, TCP 9100, or test page) |
@@ -162,8 +169,8 @@ On first build, `.env.example` is copied to `.env` (git-ignored) and baked into 
 ```ini
 WIFI_SSID=
 WIFI_PASSWORD=
-PRINTER_NAME=ESP32 Print Bridge
-HOSTNAME=esp32-print-bridge
+PRINTER_NAME=OnePrint
+HOSTNAME=oneprint
 MODE=normal   # normal | debug | dev
 RAW9100=1     # 1 = enable TCP 9100, 0 = disable
 LAN_TOKEN=    # optional token protecting /update* and scan actions
@@ -188,10 +195,10 @@ LAN_TOKEN=    # optional token protecting /update* and scan actions
 
 ### Step 3: Browser Wi-Fi Provisioning (`http://192.168.4.1/`)
 
-1. On a fresh board (or after holding `BOOT` for ≥ 6 s while idle, or ~30 s Wi-Fi failure), connect your phone/PC to the **`ESPPrint-Setup-XXXXXX`** hotspot using the initial WPA2 password **`12345678`**.
+1. On a fresh board (or after holding `BOOT` for ≥ 6 s while idle, or ~30 s Wi-Fi failure), connect your phone/PC to the **`OnePrint-Setup-XXXXXX`** hotspot using the initial WPA2 password **`12345678`**.
 2. Open **`http://192.168.4.1/`** (plain HTTP). Pick your **2.4 GHz** Wi-Fi network (or enter hidden network credentials) and submit. The bridge validates DHCP IPv4 before saving to NVS, then closes the setup hotspot and launches print/scan services.
 3. Click **`/manage`** at the bottom of the portal to change the default `12345678` hotspot password immediately after initial setup.
-4. Rejoin your main Wi-Fi and open **`http://esp32-print-bridge.local/`** (or the board's IP).
+4. Rejoin your main Wi-Fi and open **`http://oneprint.local/`** (or the board's IP).
 
 ---
 
@@ -204,10 +211,10 @@ Starting from `0.3.13-ota-base`, firmware signed with the maintainer's **ECDSA P
 - **Browser UI**: Open **`/update`** on the device workbench and upload `next.espota`.
 - **CLI (`tools/signed_ota.py` or `curl`)**:
   ```powershell
-  python tools/signed_ota.py esp32-print-bridge.local next.espota
+  python tools/signed_ota.py oneprint.local next.espota
   # Or directly:
-  curl.exe --fail-with-body -H "Content-Type: application/octet-stream" --data-binary "@next.espota" "http://esp32-print-bridge.local/update/signed"
-  curl.exe "http://esp32-print-bridge.local/update/status"
+  curl.exe --fail-with-body -H "Content-Type: application/octet-stream" --data-binary "@next.espota" "http://oneprint.local/update/signed"
+  curl.exe "http://oneprint.local/update/status"
   ```
 - Firmware enforces strictly higher `MAJOR.MINOR.PATCH` versions (anti-rollback), writes the inactive OTA slot, and confirms boot once Wi-Fi, IPP, and HTTP stay healthy for 20 s (auto-rolling back after 180 s on crash).
 

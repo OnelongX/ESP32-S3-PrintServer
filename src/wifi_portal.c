@@ -123,7 +123,7 @@ void wifi_portal_poll_scan(esp_err_t (*scan)(setup_networks_t *))
 // web-asset filesystem needed. The CSP still disallows all scripts.
 static const char head[] = "<!doctype html><html lang=zh-CN><head><meta charset=utf-8>"
     "<meta name=viewport content='width=device-width,initial-scale=1'><meta name=color-scheme content=light>"
-    "<title>无线设置 · 打印桥</title><style>"
+    "<title>无线设置 · OnePrint</title><style>"
     "*{box-sizing:border-box}html{min-height:100%;background:#edf4f3}body{margin:0;color:#172f36;"
     "font:16px/1.6 system-ui,sans-serif;background:radial-gradient(ellipse at top,#d4ede5,transparent 58%)}"
     "main{max-width:32rem;margin:auto;padding:clamp(1rem,6vh,4rem) 1rem 2rem}.brand{display:flex;align-items:center;"
@@ -148,9 +148,9 @@ static const char head[] = "<!doctype html><html lang=zh-CN><head><meta charset=
     ".item b{white-space:pre-wrap;overflow-wrap:anywhere;min-width:0}.item small{white-space:nowrap;font-size:.74rem;font-weight:500}"
     "hr{border:0;border-top:1px solid #dae5e0;margin:.6rem 0 1rem}"
     "small,footer{color:#52686b}footer{font-size:.8rem;text-align:center}</style>";
-static const char shell[] = "</head><body><main><div class=brand><span class=mark aria-hidden=true>EP</span>"
-    "局域网打印桥<span class=chip>本地配网</span></div><section>";
-static const char foot[] = "</section><footer>打印桥 · 无线设置</footer></main></body></html>";
+static const char shell[] = "</head><body><main><div class=brand><span class=mark aria-hidden=true>OP</span>"
+    "OnePrint<span class=chip>本地配网</span></div><section>";
+static const char foot[] = "</section><footer>OnePrint · 无线设置</footer></main></body></html>";
 
 static esp_err_t chunk(httpd_req_t *r, const char *s) { return httpd_resp_sendstr_chunk(r, s); }
 #define SEND(s) do { if (chunk(r, (s)) != ESP_OK) return ESP_FAIL; } while (0)

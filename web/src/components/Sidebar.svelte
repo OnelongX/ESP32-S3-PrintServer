@@ -9,7 +9,7 @@
   const links = [{ id: '', label: '工作台', icon: LayoutDashboard }, ...sections];
 </script>
 <nav class="sidebar" aria-label="主导航">
-  <div class="brand"><span><Printer size={23}/></span><strong>局域网打印桥<small>ESP32-S3</small></strong></div>
+  <div class="brand"><span><Printer size={23}/></span><strong>OnePrint<small>ESP32-S3</small></strong></div>
   {#each links as it}
     <a href={'#/' + it.id} aria-current={current === it.id ? 'page' : undefined}><it.icon size={19}/>{it.label}</a>
   {/each}

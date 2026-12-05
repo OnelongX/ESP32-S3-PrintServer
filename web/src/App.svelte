@@ -41,7 +41,7 @@
   });
 
   $effect(() => {
-    document.title = `${section?.label ?? '工作台'} · 局域网打印桥`;
+    document.title = `${section?.label ?? '工作台'} · OnePrint`;
   });
 </script>
 

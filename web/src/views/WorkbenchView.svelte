@@ -12,7 +12,7 @@
   const state = $derived(overview(device));
 </script>
 <div class="desk">
-  <header><small>ESP32-S3 &nbsp;/&nbsp; 局域网打印桥</small><h1>工作台</h1></header>
+  <header><small>OnePrint &nbsp;/&nbsp; ESP32-S3</small><h1>工作台</h1></header>
   <section class="device" aria-label="设备状态">
     <div class="device-head"><span>当前设备</span><b><i class="dot"></i>打印桥{state.bridge}</b></div>
     <h2>{state.model}</h2>

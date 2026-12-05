@@ -126,7 +126,7 @@ static esp_err_t setup_ap(void)
     wifi_config_t ap = {0};
     _Static_assert(sizeof(ap.ap.password) == WIFI_SETUP_AP_PASSWORD_SIZE, "unexpected AP password field size");
     ESP_RETURN_ON_ERROR(wifi_setup_ap_load((char *)ap.ap.password), TAG, "AP credentials");
-    int ssid_len = snprintf((char *)ap.ap.ssid, sizeof(ap.ap.ssid), "ESPPrint-Setup-%02X%02X%02X", mac[3], mac[4], mac[5]);
+    int ssid_len = snprintf((char *)ap.ap.ssid, sizeof(ap.ap.ssid), "OnePrint-Setup-%02X%02X%02X", mac[3], mac[4], mac[5]);
     ap.ap.ssid_len = (uint8_t)ssid_len;
     ap.ap.authmode = WIFI_AUTH_WPA2_PSK;
     ap.ap.channel = 1;

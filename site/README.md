@@ -6,7 +6,7 @@
 
 - 双击 `index.html` 即可离线预览（GitHub 文档链接需要联网）。也可运行 `python -m http.server 8000 --bind 127.0.0.1 --directory site`，从浏览器访问 `http://127.0.0.1:8000/`。
 - 发布时，将 `site/` 作为静态站根目录，原样上传到支持 HTTPS 的静态托管服务。无需安装依赖、运行构建、部署 API 或开放任何 OnePrint 设备端口。支持部署到站点子路径。
-- 域名确定后，可补 `canonical`、`og:url`，并添加采用公网绝对地址的 `og:image`。不要使用设备管理地址作为官网地址。
+- 官方域名为 [`https://oneprint.cloud/`](https://oneprint.cloud/)。页面已配置 `canonical` 与 `og:url`；如后续加入分享图，使用该域名下的公网绝对地址，不要使用设备管理地址。
 
 ## 内容维护
 

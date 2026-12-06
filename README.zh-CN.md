@@ -11,7 +11,7 @@
 [![CI 状态](https://img.shields.io/github/actions/workflow/status/OnelongX/ESP32-S3-PrintServer/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/OnelongX/ESP32-S3-PrintServer/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-MIT-22C55E?style=for-the-badge)](LICENSE)
 
-[English](README.md) · **简体中文**
+[English](README.md) · **简体中文** · [官网](https://oneprint.cloud/)
 
 [快速开始](#快速开始) · [兼容范围](#打印机兼容范围) · [硬件与按键](#硬件与按键) · [故障排查](#故障排查) · [OTA 升级](#网页固件更新ota) · [开发与测试](#开发与测试)
 

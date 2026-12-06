@@ -118,6 +118,11 @@ static void usb_status(void *ctx, airprint_status_t *st)
         return;
     }
     st->busy = usb_printer_job_active() && !s_job_running;     // local test page or scan
+    if (!printer_fw_ready_for_jobs()) {
+        // Do not advertise Ready, but leave queued submission available.
+        snprintf(st->message, sizeof(st->message), "Printer firmware initialization pending");
+        return;
+    }
     bool scanning = usb_scanner_active();
     if (scanning)
         snprintf(st->message, sizeof(st->message), "Scanning");
@@ -168,6 +173,10 @@ static int usb_job_open(const printer_driver_t *expected, airprint_stop_fn stop,
     if (management_restarting() || web_ota_busy()) return -1;
     esp_err_t err = stop ? usb_printer_job_begin_wait(stop, stop_ctx) : usb_printer_job_begin();
     if (err != ESP_OK) {
+        if (err == ESP_ERR_TIMEOUT && stop) {
+            ESP_LOGW(TAG, "timed out waiting for HP firmware initialization");
+            return AIRPRINT_OPEN_FW_TIMEOUT;
+        }
         ESP_LOGW(TAG, "printer not available: %s", esp_err_to_name(err));
         return -1;
     }

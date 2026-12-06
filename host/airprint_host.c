@@ -100,6 +100,13 @@ static int job_open(void *ctx)
     return s_out ? 0 : -1;
 }
 
+// Host-only injection: exercise the typed admission failure without real USB.
+static int firmware_timeout_open(void *ctx, const printer_driver_t *driver, airprint_stop_fn stop, void *stop_ctx)
+{
+    (void)ctx; (void)driver; (void)stop; (void)stop_ctx;
+    return AIRPRINT_OPEN_FW_TIMEOUT;
+}
+
 static int s_slow_us;    // AIRPRINT_HOST_SLOW_US: delay per write, emulates a slow printer
 static long s_fail_after = -1;  // host-only deterministic backend write failure
 static long s_written;
@@ -281,6 +288,7 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
     cfg.get_status = get_status;
     cfg.job_open = job_open;
+    if (getenv("AIRPRINT_HOST_FW_TIMEOUT")) cfg.job_wait_open = firmware_timeout_open;
     cfg.job_write = job_write;
     cfg.job_sync = job_sync;
     cfg.job_close = job_close;

@@ -96,42 +96,6 @@ test('printer firmware errors describe why the slot is blocked or preserved', as
 });
 
 
-test('automatic firmware controls use authenticated empty POST and never send a source URL', async () => {
-  const api = await import('../src/lib/target.ts');
-  assert.equal(typeof api.setPrinterFwAuto, 'function');
-  assert.equal(typeof api.retryPrinterFw, 'function');
-  const original = globalThis.fetch;
-  const requests: string[] = [];
-  globalThis.fetch = async (url, init) => {
-    requests.push(String(url));
-    assert.equal(init?.method, 'POST');
-    assert.equal(init?.body, undefined);
-    assert.ok(!String(url).includes('url='));
-    return new Response('{"auto_enabled":true}');
-  };
-  try {
-    await api.setPrinterFwAuto(true);
-    await api.setPrinterFwAuto(false);
-    await api.retryPrinterFw();
-    assert.deepEqual(requests, ['/api/printer-fw/auto?enabled=1', '/api/printer-fw/auto?enabled=0', '/api/printer-fw/retry']);
-    await assert.rejects(() => api.setPrinterFwAuto('yes' as unknown as boolean), /开关/);
-    assert.equal(requests.length, 3);
-  } finally { globalThis.fetch = original; }
-});
-
-test('online firmware failures explain safe fallback and consent persistence errors', async () => {
-  assert.match(printerFwMessage('download incomplete'), /下载.*完整.*手动上传/);
-  assert.match(printerFwMessage('download canceled'), /取消/);
-  assert.match(printerFwMessage('download HTTP status rejected (redirects disabled)'), /下载源/);
-  assert.match(printerFwMessage('automatic firmware setting save failed'), /保存.*失败/);
-  const api = await import('../src/lib/target.ts');
-  const original = globalThis.fetch;
-  globalThis.fetch = async () => new Response('{"error":"automatic firmware setting save failed"}', { status: 500 });
-  try { await assert.rejects(() => api.setPrinterFwAuto(true), /保存.*失败/); }
-  finally { globalThis.fetch = original; }
-});
-
-
 test('firmware delivery status distinguishes cache acquisition from historical USB transmission', async () => {
   const api = await import('../src/lib/target.ts');
   assert.equal(typeof api.printerFwDeliveryLabel, 'function');
@@ -147,4 +111,14 @@ test('firmware delivery status distinguishes cache acquisition from historical U
   assert.match(api.printerFwDeliveryLabel({...base, last_upload:'ok'}), /当前连接仍需固件/);
   assert.doesNotMatch(api.printerFwDeliveryLabel({...base, last_upload:'idle', usb_needs_fw:false}), /传输完成/);
   assert.match(api.printerFwMessage('upload timed out; old firmware preserved'), /上传超时.*原缓存未更改/);
+});
+
+
+test('HP initialization and current model status never imply an unconfirmed printer is ready', async () => {
+  const api = await import('../src/lib/target.ts');
+  const base = { last_upload: 'sent_unconfirmed', usb_needs_fw: true, connected_vid: 0x03f0, connected_pid: 0x4117 } as import('../src/lib/target.ts').PrinterFwStatus;
+  assert.match(api.printerFwDeliveryLabel(base), /已下发，待确认/);
+  assert.match(api.printerFwDeliveryLabel({...base, last_upload:'ready', usb_needs_fw:false}), /已确认.*就绪/);
+  assert.match(api.printerFwDeliveryLabel({...base, last_upload:'ready'}), /当前连接仍需固件/);
+  assert.match(api.printerFwDeliveryLabel({...base, last_upload:'checking'}), /等待打印机就绪/);
 });

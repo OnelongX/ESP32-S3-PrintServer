@@ -137,6 +137,7 @@ const STATUS_TEXT: Record<number, string> = {
 
 const STATUS_DETAIL = new Map([
   ['Printer not connected', '未连接打印机'], ['Printer is busy', '打印机忙'],
+  ['Printer firmware initialization timed out', '等待打印机固件初始化超时，请在打印机页面查看下发状态。'],
   ['Missing last-document', '打印请求缺少结束标记'], ['Job does not accept documents', '此作业不再接收文档'],
 ]);
 

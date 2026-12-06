@@ -216,7 +216,7 @@ esp_err_t print_job_test_page(bool dry_run, int dpi, print_stats_t *stats)
         printer_target_get(&cfg);
         snprintf(label, sizeof(label), "NET: %s:%u", cfg.host, (unsigned)cfg.port);
     } else if (!dry_run) {
-        if ((err = usb_printer_job_begin()) != ESP_OK) {
+        if ((err = usb_printer_job_begin_wait(NULL, NULL)) != ESP_OK) {
             ESP_LOGE(TAG, "printer not ready: %s", esp_err_to_name(err));
             return err;
         }

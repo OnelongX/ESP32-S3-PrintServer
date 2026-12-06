@@ -11,6 +11,13 @@ User-facing setup is in README.md. This file is the technical record: how the fi
 - **Optimisations must not change output.** Pure speed changes must keep the reference CRCs below unchanged.
 - **Don't edit a script while it runs.** bash reads scripts as it goes; an edit during `qemu_selftest.sh` broke a run with a syntax error.
 
+## 2026-12-06 HP cold-boot optimization (local candidate)
+
+- User-provided uploads only; production downloader is unlinked and old online routes return 410. Exact 1018/1020 model, length and SHA-256 pins unchanged. Online/manual and merge records below are historical, not the current workflow.
+- Use the existing USB FIFO for the initializer, wait for firmware evidence before claiming ordinary print admission, and do not retry after an attempted OUT write on the same attachment. Strict USB device-ID decoding and a nonempty `FWVER` indicate firmware only, not media/engine state or output. The supervisor runs outside exclusive USB/IP; no Flash hashing in the USB client connection callback.
+- Split the existing 512 KiB `prn_fw` internally; verify inactive bank before publishing a sequenced CRC commit marker. Legacy PFW1 is read at offset zero until the first commit. A tombstone prevents interrupted replacement from undoing deletion. No scatter layout, partition table, OTA identity or licensing changes.
+- Focused strict ASan/UBSan host 1571/0 normal and NDEBUG; genuine offline file cases 1592/0 for each model/mode. Review added pre-write device-ID confirmation, limited print gating to the reviewed pair, guarded the legacy delete marker, and disabled cache mutations during OTA confirmation. Both firmware builds and symbol checks pass, web 28/0 and mocked mobile/desktop pass. Full native and the QEMU subset exit 1; exact observations and scope are in `docs/hp-coldboot-optimization-validation.md`. Physical acceptance, deployment and publication remain open.
+
 ## 2026-12-06 requested HP / USB-IP source integration
 
 - User requested merging `fix/hp-coldboot-safety` into main after updating main to `17322cc`. Retain both USB/IP/queue and HP changes; the HP supervisor starts only outside USB/IP mode. Historical candidate records below retain their original acceptance limits; this merge does not declare a customer-qualified release.

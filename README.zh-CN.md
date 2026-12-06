@@ -114,16 +114,14 @@ OnePrint 的打印协议转换由 **ESP32-S3 独立完成**，运行时不依赖
 
 ## HP 冷启动固件
 
-部分 HP 激光机断电后需要重新下发 RAM 固件。OnePrint 可缓存有权使用的文件，再通过 USB 下发；**这是打印机 RAM 固件，不是 ESP32 OTA 固件**。
+部分 HP 激光机断电后需要重新下发 RAM 固件。OnePrint 可以缓存用户上传的 `.dl` 文件，再通过 USB 下发。**这是打印机 RAM 固件，不是 ESP32 OTA 固件。** 不从网上自动下载，安装包也不包含该文件。
 
-1. 在“打印机”页找到冷启动固件槽，手动上传 `.dl` 时明确选择正确型号。
-2. **在线自动获取默认关闭**，需确认使用权并接受固定第三方 **HTTP** 来源风险；不接受任意 URL 或重定向。
-3. 仅准入已核验的 **HP LaserJet 1018（`03f0:4117`）/ 1020（`03f0:2b17`）**，严格校验型号、长度和 SHA-256。**P1007/P1008 及其他未核验文件仍禁止下发**。固定哈希不是 HP 签名或授权保证。
-4. 匹配缓存可离线下发。关闭在线获取不等于删除缓存，也不禁止该缓存继续通过 USB 下发。
+1. 打开 **打印机 → 冷启动打印机固件槽**。已连接时按 USB 自动选型；未连接时手动选型号。
+2. 上传有权使用的文件。仅准入已核验的 **HP LaserJet 1018（`03f0:4117`）和 1020（`03f0:2b17`）** 文件，按 USB 身份、大小及 SHA-256 校验。P1007/P1008 等未核验文件仍被拦截，哈希不是 HP 签名。
+3. 后续冷启动使用本地缓存，打印任务等初始化确认后再走 USB。**「已下发，待确认」表示尚未放行打印**；固件就绪也不代表实际出纸。
+4. 更换文件时，在原 `prn_fw` 分区内先写备用槽并回读校验，再启用新缓存；仍只有一份文件生效。旧板没有合适的分区时，页面会说明原因。
 
-**已缓存 ≠ USB 传输完成 ≠ 打印机接受 ≠ 打印成功。** 缓存只有一个槽，不是双槽原子替换；开始擦写后断电可能使缓存失效。厂商固件不内置于源码、网页或 OTA，PPD 文件也不会自动变成 S3 驱动。
-
-使用前请阅读[在线获取说明](docs/hp-online-firmware.md)、[手动上传与老缓存迁移](docs/hp-coldboot-safety.md)、[验证记录](docs/hp-online-validation.md)。当前尚未通过 HP 实机冷启动及打印验收。自动固件监控仅在普通 USB 模式启动，不与独占 USB/IP 模式同时运行。
+见[使用和迁移说明](docs/hp-coldboot-safety.md)及[本轮验证记录](docs/hp-coldboot-optimization-validation.md)。HP 实机冷启动和完整出纸仍待验收。此功能需要 OnePrint 接管 USB，在独占 USB/IP 模式不工作。
 
 ## 硬件与按键
 
@@ -209,7 +207,7 @@ HTTP `202` 仅表示已接受，需查看 `/update/status` 的**目标版本、�
 - **完整 native 集成尚未全通过**：仍记录有 IPP Everywhere JPEG 失败、URF/PWG 输出差异、扫描 unread bytes 违规，以及 `components/airprint/ipp.c:189` 的 UBSAN NULL 参数诊断。
 - **通用 QEMU 验收仍未通过**：曾观察到 600 dpi IPP 失败/停滞及 300 dpi 扫描内存不足；请按日期与镜像查阅记录，不拼接不同轮次的结果。QEMU 不覆盖实体 USB OTG 或打印机 RAM 固件下发。
 
-[HP 在线验证](docs/hp-online-validation.md)、[冷启动验证](docs/hp-coldboot-validation.md)、[CAPT 验证](docs/capt-validation.md)和[工程记录](AGENTS.md)分别说明专项通过、总体遗留失败与实机证据。某个子集通过或主分支 CI 绿灯不能覆盖上述限制。
+[本轮 HP 冷启动验证](docs/hp-coldboot-optimization-validation.md)、[历史 HP 验证](docs/hp-coldboot-validation.md)、[CAPT 验证](docs/capt-validation.md)和[工程记录](AGENTS.md)分别说明专项通过、总体遗留失败与实机证据。某个子集通过或主分支 CI 绿灯不能覆盖上述限制。
 
 ## 安全与隐私
 

@@ -7,8 +7,10 @@ static unsigned checks, failures;
 static unsigned char flash[0x80000], body[129143];
 static esp_partition_t slot = {sizeof flash};
 static usb_printer_info_t device;
-static bool connected, busy, alloc_fail, read_fail, spawn_fail, corrupt_after_header;
-static unsigned begin_calls, end_calls, header_writes;
+static bool connected, busy, alloc_fail, read_fail, spawn_fail, corrupt_after_header, wait_begin_succeeds;
+static unsigned wait_begin_calls, end_calls, header_writes, probe_calls, probe_ready_after;
+static bool partition_missing, canceled_during_probe, ota_pending, preprobe_fails, preprobe_loaded;
+static void (*probe_hook)(void);
 static size_t last_write_offset;
 static int64_t timer_step=1;
 static void (*write_hook)(void), (*flush_hook)(void);
@@ -16,26 +18,11 @@ static size_t erase_calls, usb_bytes, write_calls;
 static int64_t now;
 static void (*worker)(void*);
 static void (*begin_hook)(void), (*read_hook)(void);
-static int write_fail_after = -1;
+static int write_fail_after = -1, erase_fail_after = -1;
 static unsigned digest_mode;
 static unsigned cancel_calls;
 static bool late_final_read, late_hash_finish;
-static bool online, consent_saved, consent_fail, usb_maintenance, net_maintenance, gate_fail, net_gate_fail;
-static unsigned fetch_calls;
-static const char *fetch_error;
-static void (*fetch_hook)(void);
-bool printer_fw_auto_load(void) { return consent_saved; }
-bool printer_fw_auto_save(bool enabled) { if(consent_fail)return false;consent_saved=enabled;return true; }
-const char *printer_fw_source(uint16_t vid,uint16_t pid) { return printer_fw_profile(vid,pid)?"http://fixed-source/sihp.dl":NULL; }
-const char *printer_fw_download(const printer_fw_profile_t*p,uint8_t*data,printer_fw_progress_t progress,void*arg) {
- fetch_calls++;CHECK(usb_maintenance && net_maintenance);CHECK(atomic_load(&s_owner)==PFW_FETCH);
- if(!progress(0,p->length,arg))return "download canceled";
- if(fetch_hook){void(*f)(void)=fetch_hook;fetch_hook=NULL;f();}
- if(!progress(p->length/2,p->length,arg))return "download canceled";
- if(fetch_error)return fetch_error;
- memset(data,0x5a,p->length);return progress(p->length,p->length,arg)?NULL:"download canceled";
-}
-static bool wifi_connected(void) { return online; }
+static bool usb_maintenance, net_maintenance, gate_fail, net_gate_fail;
 static bool usb_printer_maintenance_begin(void) { if(gate_fail || usb_maintenance || busy)return false;usb_maintenance=true;return true; }
 static void usb_printer_maintenance_end(void) { CHECK(usb_maintenance);usb_maintenance=false; }
 static bool net_printer_maintenance_begin(void) { if(net_gate_fail || net_maintenance)return false;net_maintenance=true;return true; }
@@ -46,14 +33,41 @@ static void (*partition_hook)(void), (*flash_hook)(void);
 static const char *auth_token=LAN_TOKEN;
 static bool hook_header_only;
 static int usb_write_result, usb_flush_result;
-static const esp_partition_t *esp_partition_find_first(int a,int b,const char*c) { (void)a;(void)b;(void)c;return &slot; }
+static const esp_partition_t *esp_partition_find_first(int a,int b,const char*c) { (void)a;(void)b;(void)c;return partition_missing?NULL:&slot; }
 static int esp_partition_read(const esp_partition_t*p,size_t o,void*b,size_t n) { if(read_fail || o+n>p->size)return ESP_FAIL;memcpy(b,flash+o,n);if(partition_hook && o>=sizeof(pfw_header_t)){void(*f)(void)=partition_hook;partition_hook=NULL;f();}return 0; }
-static int esp_partition_write(const esp_partition_t*p,size_t o,const void*b,size_t n) { write_calls++;last_write_offset=o;if(o==0)header_writes++;else CHECK(((pfw_header_t*)flash)->magic!=PFW_MAGIC);if(write_fail_after==0 || o+n>p->size)return ESP_FAIL;if(write_fail_after>0)write_fail_after--;memcpy(flash+o,b,n);if(o==0 && corrupt_after_header)flash[sizeof(pfw_header_t)+32]^=1;if(flash_hook && (!hook_header_only || o==0)){void(*f)(void)=flash_hook;flash_hook=NULL;f();}return 0; }
-static int esp_partition_erase_range(const esp_partition_t*p,size_t o,size_t n) { CHECK(o+n<=p->size);erase_calls++;memset(flash+o,255,n);return 0; }
+static unsigned partial_write;
+static int esp_partition_write(const esp_partition_t*p,size_t o,const void*b,size_t n) {
+ write_calls++;last_write_offset=o;
+ bool header=o%PFW_BANK_SIZE==0, marker=o%PFW_BANK_SIZE==PFW_BANK_DATA;
+ if(header)header_writes++;
+ if(o+n>p->size)return ESP_FAIL;
+ bool fail=write_fail_after==0;
+ if(write_fail_after>0)write_fail_after--;
+ size_t written=fail?(partial_write<n?partial_write:n):n;
+ const uint8_t *in=b;
+ for(size_t i=0;i<written;i++){if ((flash[o+i]&in[i])!=in[i]) return ESP_FAIL;flash[o+i]&=in[i];}
+ if(fail)return ESP_FAIL;
+ if(header && corrupt_after_header)flash[o+sizeof(pfw_header_t)+32]^=1;
+ if(flash_hook && (!hook_header_only || header || marker)){void(*f)(void)=flash_hook;flash_hook=NULL;f();}
+ return ESP_OK;
+}
+static int esp_partition_erase_range(const esp_partition_t*p,size_t o,size_t n) { CHECK(o+n<=p->size && o%PFW_SECTOR_SIZE==0 && n%PFW_SECTOR_SIZE==0);erase_calls++;if(erase_fail_after==0){memset(flash+o,255,n/2);return ESP_FAIL;}if(erase_fail_after>0)erase_fail_after--;memset(flash+o,255,n);return 0; }
 static int64_t esp_timer_get_time(void) { now+=timer_step;return now; }
 static const char *esp_err_to_name(int e) { (void)e;return "synthetic error"; }
 static bool usb_printer_get_info(usb_printer_info_t*out) { *out=device;return connected; }
-static int usb_printer_raw_job_begin(uint32_t n) { (void)n;begin_calls++;CHECK(atomic_load(&s_owner)==PFW_USB);CHECK(!usb_maintenance && !net_maintenance);if(begin_hook)begin_hook();return busy?ESP_FAIL:ESP_OK; }
+static int usb_printer_firmware_begin(uint32_t n) { (void)n;wait_begin_calls++;CHECK(atomic_load(&s_owner)==PFW_USB);CHECK(!usb_maintenance && !net_maintenance);if(begin_hook)begin_hook();if(busy && wait_begin_succeeds){busy=false;return ESP_OK;}return busy?ESP_ERR_TIMEOUT:ESP_OK; }
+static bool usb_printer_job_ready(void) { return connected && !canceled_during_probe; }
+static int usb_printer_refresh_device_id(void) {
+ if (!usb_bytes) {
+  if (preprobe_fails) return ESP_FAIL;
+  strcpy(device.device_id,preprobe_loaded?"MFG:HP;MDL:LaserJet 1018;FWVER:1;":"MFG:HP;MDL:LaserJet 1018;");
+  return ESP_OK;
+ }
+ probe_calls++;
+ if(probe_hook){void(*f)(void)=probe_hook;probe_hook=NULL;f();return ESP_FAIL;}
+ if(!probe_ready_after || probe_calls<probe_ready_after)return ESP_FAIL;
+ strcpy(device.device_id,"MFG:HP;FWVER:1.0;");return ESP_OK;
+}
 static void usb_printer_job_end(bool b) { (void)b;end_calls++; }
 static int usb_printer_write(const uint8_t*b,size_t n) { (void)b;CHECK(atomic_load(&s_owner)==PFW_USB);usb_bytes+=n;if(write_hook){void(*f)(void)=write_hook;write_hook=NULL;f();}return usb_write_result; }
 static void usb_printer_cancel(void) { cancel_calls++; }
@@ -62,6 +76,7 @@ static bool usb_printer_job_active(void) { return busy; }
 static bool net_printer_job_active(void) { return false; }
 static bool scan_service_active(void) { return false; }
 static bool web_ota_busy(void) { return false; }
+static bool ota_confirmation_pending(void) { return ota_pending; }
 static int xTaskCreatePinnedToCore(void(*f)(void*),const char*n,unsigned s,void*a,int p,void*h,int c) { (void)n;(void)s;(void)a;(void)p;(void)h;(void)c;if(spawn_fail)return 0;worker=f;return pdPASS; }
 static void vTaskDelete(void*p) { (void)p; }
 static void events_poke(void) {}
@@ -77,15 +92,13 @@ static int mbedtls_sha256_update(mbedtls_sha256_context*c,const unsigned char*b,
 static int mbedtls_sha256_finish(mbedtls_sha256_context*c,unsigned char*out) { if(late_hash_finish)now+=PFW_UPLOAD_TIMEOUT_US;if(digest_mode==4)return -1;int ok=SHA256_Final(out,c)?0:-1;if(ok==0 && digest_mode==1)memcpy(out,printer_fw_profile(0x03f0,0x4117)->sha256,32);return ok; }
 
 static void reset(void) {
- online=consent_saved=consent_fail=usb_maintenance=net_maintenance=gate_fail=net_gate_fail=false;
- fetch_calls=0;fetch_error=NULL;fetch_hook=NULL;atomic_store(&s_auto_enabled,false);
- s_auto_attempts=0;s_next_attempt_us=0;s_download_received=s_download_total=0;
- snprintf(s_download_state,sizeof s_download_state,"idle");s_download_error[0]=0;
+ usb_maintenance=net_maintenance=gate_fail=net_gate_fail=partition_missing=canceled_during_probe=ota_pending=preprobe_fails=preprobe_loaded=false;
+ probe_calls=probe_ready_after=0;probe_hook=NULL;
  memset(flash,255,sizeof flash);memset(body,0x5a,sizeof body);memset(&device,0,sizeof device);
- connected=busy=alloc_fail=read_fail=spawn_fail=corrupt_after_header=false;
- erase_calls=usb_bytes=write_calls=begin_calls=end_calls=header_writes=0;last_write_offset=999;
- write_fail_after=-1;worker=NULL;begin_hook=read_hook=write_hook=flush_hook=NULL;digest_mode=0;
- late_final_read=late_hash_finish=false;cancel_calls=0;partition_hook=flash_hook=NULL;hook_header_only=false;auth_token=LAN_TOKEN;atomic_flag_clear(&s_consent_owner);usb_write_result=usb_flush_result=0;now=0;timer_step=1;atomic_store(&s_owner,PFW_IDLE);printer_fw_on_disconnect();set_upload_state("idle","");
+ connected=busy=alloc_fail=read_fail=spawn_fail=corrupt_after_header=wait_begin_succeeds=false;
+ erase_calls=usb_bytes=write_calls=wait_begin_calls=end_calls=header_writes=0;last_write_offset=999;
+ write_fail_after=erase_fail_after=-1;partial_write=0;worker=NULL;begin_hook=read_hook=write_hook=flush_hook=NULL;digest_mode=0;
+ late_final_read=late_hash_finish=false;cancel_calls=0;partition_hook=flash_hook=NULL;hook_header_only=false;auth_token=LAN_TOKEN;usb_write_result=usb_flush_result=0;now=0;timer_step=1;atomic_store(&s_owner,PFW_IDLE);printer_fw_on_disconnect();set_upload_state("idle","");
 }
 static airprint_http_t post(const char*path) { airprint_http_t h={.body=body,.length=sizeof body};CHECK(printer_fw_http(&h,"POST",path));return h; }
 static airprint_http_t request(const char*method) { airprint_http_t h={0};CHECK(printer_fw_http(&h,method,"/api/printer-fw"));return h; }
@@ -96,6 +109,7 @@ static void seed(uint16_t pid) {
 static void attach(void) { connected=true;device.vid=0x03f0;device.pid=0x4117; }
 static void detach_reattach(void) { printer_fw_on_disconnect();connected=true; }
 static void install_partition_detach(void) { partition_hook=detach_reattach; }
+static void swap_at_marker(void) { if (last_write_offset % PFW_BANK_SIZE == PFW_BANK_DATA) detach_reattach(); else flash_hook=swap_at_marker; }
 static void replace_model(void) { printer_fw_on_disconnect();device.pid=0x2b17; }
 static void identity_only_change(void) { device.pid=0x2b17; }
 static void run_worker(void) { CHECK(worker!=NULL);if(worker){void(*f)(void*)=worker;worker=NULL;f(NULL);}CHECK(atomic_load(&s_owner)==PFW_IDLE); }
@@ -124,6 +138,14 @@ static void policy_tests(void) {
  char out[8];CHECK(printer_fw_query("?name=12345678","name",out,sizeof out)==-1);
  CHECK(printer_fw_query("?name=one&name=two","name",out,sizeof out)==-1);
  CHECK(printer_fw_query("?name=%00","name",out,sizeof out)==-1);
+ uint8_t id[]={0,10,'F','W','V','E','R',':','1',';'};
+ char reply[9];
+ CHECK(printer_fw_decode_device_id(id,sizeof id,reply,sizeof reply));
+ CHECK(!strcmp(reply,"FWVER:1;"));
+ CHECK(!printer_fw_decode_device_id(id,sizeof id-1,reply,sizeof reply));
+ CHECK(!printer_fw_decode_device_id(id,sizeof id,reply,sizeof reply-1));
+ id[8]=0;CHECK(!printer_fw_decode_device_id(id,sizeof id,reply,sizeof reply));
+ id[1]=1;CHECK(!printer_fw_decode_device_id(id,sizeof id,reply,sizeof reply));
 }
 static void digest_tests(void) {
  static const uint8_t expected[32]={0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad};
@@ -146,13 +168,13 @@ static void http_tests(void) {
  }
  reset();h=(airprint_http_t){.body=body,.length=1024};CHECK(printer_fw_http(&h,"POST","/api/printer-fw?pid=4117"));CHECK(!strcmp(h.status,"400 Bad Request"));CHECK(!erase_calls);
  // Synthetic acceptance only: digest adapter substitutes a policy hash, never vendor bytes.
- reset();digest_mode=1;h=post("/api/printer-fw?pid=4117");CHECK(!strcmp(h.status,"200 OK"));CHECK(erase_calls==1);CHECK(last_write_offset==0);CHECK(header_writes==1);CHECK(((pfw_header_t*)flash)->pid==0x4117);CHECK(strstr(h.response,"\"eligible\":true"));
+ reset();digest_mode=1;h=post("/api/printer-fw?pid=4117");CHECK(!strcmp(h.status,"200 OK"));CHECK(erase_calls==2);CHECK(last_write_offset==PFW_BANK_SIZE+PFW_BANK_DATA);CHECK(header_writes==1);CHECK(((pfw_header_t*)(flash+PFW_BANK_SIZE))->pid==0x4117);CHECK(strstr(h.response,"\"eligible\":true"));
  reset();digest_mode=1;write_fail_after=0;h=post("/api/printer-fw?pid=4117");CHECK(!strcmp(h.status,"500 Internal Server Error"));CHECK(((pfw_header_t*)flash)->magic!=PFW_MAGIC);CHECK(atomic_load(&s_owner)==PFW_IDLE);
  reset();digest_mode=1;write_fail_after=32;h=post("/api/printer-fw?pid=4117");CHECK(!strcmp(h.status,"500 Internal Server Error"));CHECK(((pfw_header_t*)flash)->magic!=PFW_MAGIC);
  reset();digest_mode=1;corrupt_after_header=true;h=post("/api/printer-fw?pid=4117");CHECK(!strcmp(h.status,"500 Internal Server Error"));CHECK(((pfw_header_t*)flash)->magic!=PFW_MAGIC);
  reset();seed(0);h=request("GET");CHECK(strstr(h.response,"\"stored\":true"));CHECK(strstr(h.response,"\"eligible\":false"));CHECK(strstr(h.response,"legacy wildcard"));CHECK(!erase_calls);
  reset();seed(0x4117);h=request("HEAD");CHECK(strstr(h.response,"SHA-256 not reviewed"));
- reset();digest_mode=1;attach();read_hook=attempt_overlap;h=post("/api/printer-fw?pid=4117");CHECK(!strcmp(h.status,"200 OK"));CHECK(worker!=NULL);run_worker();CHECK(usb_bytes==sizeof body);
+ reset();digest_mode=1;attach();read_hook=attempt_overlap;h=post("/api/printer-fw?pid=4117");CHECK(!strcmp(h.status,"200 OK"));CHECK(!worker);printer_fw_poll();CHECK(worker!=NULL);run_worker();CHECK(usb_bytes==sizeof body);
 }
 static void probe_manual_gates(void) {
  CHECK(usb_maintenance && net_maintenance);
@@ -165,7 +187,7 @@ static void manual_safety_tests(void) {
  static unsigned char previous[sizeof flash];airprint_http_t h;
  reset();digest_mode=1;attach();read_hook=probe_manual_gates;flash_hook=probe_manual_gates;
  h=post("/api/printer-fw?pid=4117");CHECK(!strcmp(h.status,"200 OK"));
- CHECK(!usb_maintenance && !net_maintenance);CHECK(worker);run_worker();CHECK(usb_bytes==sizeof body);
+ CHECK(!usb_maintenance && !net_maintenance);CHECK(!worker);printer_fw_poll();CHECK(worker);run_worker();CHECK(usb_bytes==sizeof body);
  // Admission failures must roll back only gates acquired by this request.
  for(unsigned i=0;i<4;i++) {
   reset();seed(0);memcpy(previous,flash,sizeof flash);digest_mode=1;
@@ -203,108 +225,144 @@ static void manual_safety_tests(void) {
   CHECK(!usb_maintenance && !net_maintenance);CHECK(atomic_load(&s_owner)==PFW_IDLE);CHECK(!worker);
  }
 }
+static void cancel_during_probe(void) { canceled_during_probe=true; }
+static void coldboot_wait_and_readiness_tests(void) {
+ reset();digest_mode=1;seed(0x4117);attach();busy=true;wait_begin_succeeds=true;
+ printer_fw_maybe_upload_async(&device);run_worker();
+ CHECK(wait_begin_calls==1 && usb_bytes==sizeof body);
+ CHECK(!strcmp(s_last_upload,"sent_unconfirmed"));CHECK(probe_calls==8);
+ CHECK(printer_fw_needs_upload(device.vid,device.pid,device.device_id));
+ CHECK(!printer_fw_ready_for_jobs());
+ now+=PFW_RETRY_US;printer_fw_poll();CHECK(!worker);CHECK(usb_bytes==sizeof body);
+ reset();digest_mode=1;seed(0x4117);attach();probe_ready_after=2;
+ printer_fw_poll();run_worker();CHECK(probe_calls==2);CHECK(!strcmp(s_last_upload,"ready"));CHECK(printer_fw_ready_for_jobs());
+ reset();digest_mode=1;seed(0x4117);attach();busy=true;
+ printer_fw_poll();run_worker();CHECK(!usb_bytes && !probe_calls);CHECK(!strcmp(s_last_upload,"failed"));
+ reset();digest_mode=1;seed(0x4117);attach();probe_hook=detach_reattach;
+ printer_fw_poll();run_worker();CHECK(!printer_fw_ready_for_jobs());CHECK(!s_write_attempted);
+ reset();digest_mode=1;seed(0x4117);attach();probe_hook=cancel_during_probe;
+ printer_fw_poll();run_worker();CHECK(!strcmp(s_last_upload,"failed"));
+ now+=PFW_RETRY_US;printer_fw_poll();CHECK(!worker);
+ reset();digest_mode=1;seed(0x4117);attach();usb_write_result=ESP_FAIL;
+ printer_fw_poll();run_worker();CHECK(strstr(s_last_error,"not retried"));
+ now+=PFW_RETRY_US;printer_fw_poll();CHECK(!worker);CHECK(usb_bytes==PFW_SECTOR_SIZE);
+ reset();digest_mode=1;seed(0x4117);attach();busy=true;
+ printer_fw_poll();run_worker();CHECK(!usb_bytes);busy=false;
+ now+=PFW_RETRY_US;printer_fw_poll();CHECK(worker);run_worker();CHECK(usb_bytes==sizeof body);
+ CHECK(!printer_fw_needs_upload(0x03f0,0x4117,"MFG:HP;FWVER:1.0"));
+ CHECK(printer_fw_needs_upload(0x03f0,0x4117,"MFG:HP;FWVER:1\r2;"));
+ CHECK(printer_fw_needs_upload(0x03f0,0x4117,"XFWVER:1.0;"));
+ CHECK(printer_fw_needs_upload(0x03f0,0x4117,"MDL:contains FWVER:1.0;FWVER:  ;"));
+ CHECK(!printer_fw_needs_upload(0x03f0,0x4117," MFG:HP; fwver:1.0;"));
+ reset();digest_mode=1;seed(0x4117);attach();preprobe_fails=true;
+ printer_fw_poll();run_worker();CHECK(!usb_bytes && !printer_fw_ready_for_jobs());
+ reset();digest_mode=1;seed(0x4117);attach();preprobe_loaded=true;
+ printer_fw_poll();run_worker();CHECK(!usb_bytes && printer_fw_ready_for_jobs());
+ reset();attach();device.pid=0x4017;CHECK(printer_fw_ready_for_jobs());
+}
+
 static void usb_tests(void) {
  reset();seed(0);attach();printer_fw_maybe_upload_async(&device);CHECK(!worker);CHECK(!usb_bytes);
  reset();seed(0x4117);attach();printer_fw_maybe_upload_async(&device);CHECK(!worker);CHECK(!usb_bytes);
- reset();digest_mode=1;seed(0x4117);attach();printer_fw_maybe_upload_async(&device);CHECK(worker);attempt_overlap();run_worker();CHECK(usb_bytes==sizeof body);CHECK(begin_calls==1 && end_calls==1);CHECK(!strcmp(s_last_upload,"ok"));CHECK(!printer_fw_needs_upload(device.vid,device.pid,device.device_id));
+ reset();digest_mode=1;seed(0x4117);attach();printer_fw_maybe_upload_async(&device);CHECK(worker);attempt_overlap();run_worker();CHECK(usb_bytes==sizeof body);CHECK(wait_begin_calls==1 && end_calls==1);CHECK(!strcmp(s_last_upload,"sent_unconfirmed"));CHECK(printer_fw_needs_upload(device.vid,device.pid,device.device_id));
  reset();digest_mode=1;seed(0x4117);attach();spawn_fail=true;printer_fw_maybe_upload_async(&device);CHECK(!worker);CHECK(atomic_load(&s_owner)==PFW_IDLE);
  void (*hooks[])(void)={detach_reattach,replace_model,identity_only_change,attempt_overlap};
  for(size_t i=0;i<sizeof hooks/sizeof hooks[0];i++){
   reset();digest_mode=1;seed(0x4117);attach();begin_hook=hooks[i];printer_fw_maybe_upload_async(&device);run_worker();CHECK(end_calls==1);
-  if(i==3){CHECK(usb_bytes==sizeof body);CHECK(!strcmp(s_last_upload,"ok"));}else{CHECK(!usb_bytes);CHECK(!strcmp(s_last_upload,"failed"));CHECK(!s_uploaded_pid);}
+  if(i==3){CHECK(usb_bytes==sizeof body);CHECK(!strcmp(s_last_upload,"sent_unconfirmed"));}else{CHECK(!usb_bytes);CHECK(i<2?!s_last_upload[0]:!strcmp(s_last_upload,"failed"));CHECK(!s_write_attempted);}
  }
- reset();digest_mode=1;seed(0x4117);attach();printer_fw_maybe_upload_async(&device);detach_reattach();run_worker();CHECK(!begin_calls);CHECK(!usb_bytes);
- reset();digest_mode=1;seed(0x4117);attach();write_hook=detach_reattach;printer_fw_maybe_upload_async(&device);run_worker();CHECK(usb_bytes==PFW_SECTOR_SIZE);CHECK(!s_uploaded_pid);CHECK(!strcmp(s_last_upload,"failed"));
- reset();digest_mode=1;seed(0x4117);attach();flush_hook=detach_reattach;printer_fw_maybe_upload_async(&device);run_worker();CHECK(!s_uploaded_pid);CHECK(!strcmp(s_last_upload,"failed"));
- reset();digest_mode=1;seed(0x4117);attach();flush_hook=identity_only_change;printer_fw_maybe_upload_async(&device);run_worker();CHECK(!s_uploaded_pid);CHECK(!strcmp(s_last_upload,"failed"));
+ reset();digest_mode=1;seed(0x4117);attach();printer_fw_maybe_upload_async(&device);detach_reattach();run_worker();CHECK(!wait_begin_calls);CHECK(!usb_bytes);
+ reset();digest_mode=1;seed(0x4117);attach();write_hook=detach_reattach;printer_fw_maybe_upload_async(&device);run_worker();CHECK(usb_bytes==PFW_SECTOR_SIZE);CHECK(!s_write_attempted);CHECK(!s_last_upload[0]);
+ reset();digest_mode=1;seed(0x4117);attach();flush_hook=detach_reattach;printer_fw_maybe_upload_async(&device);run_worker();CHECK(!s_write_attempted);CHECK(!s_last_upload[0]);
+ reset();digest_mode=1;seed(0x4117);attach();flush_hook=identity_only_change;printer_fw_maybe_upload_async(&device);run_worker();CHECK(s_write_attempted);CHECK(!strcmp(s_last_upload,"failed"));
  reset();digest_mode=1;seed(0x4117);attach();strcpy(device.device_id,"MFG:HP;FWVER:1;");printer_fw_maybe_upload_async(&device);CHECK(!worker);
  // A detach while the slot read is in progress must be checked before the write.
  reset();digest_mode=1;seed(0x4117);attach();printer_fw_maybe_upload_async(&device);begin_hook=NULL;partition_hook=NULL;
  // Install the read hook only after the worker has validated the stored payload.
  begin_hook=install_partition_detach;run_worker();CHECK(!usb_bytes);CHECK(cancel_calls==1);
- reset();digest_mode=1;seed(0x4117);attach();usb_write_result=ESP_FAIL;printer_fw_maybe_upload_async(&device);run_worker();CHECK(cancel_calls==1);CHECK(end_calls==1);CHECK(!s_uploaded_pid);
- reset();digest_mode=1;seed(0x4117);attach();usb_flush_result=ESP_FAIL;printer_fw_maybe_upload_async(&device);run_worker();CHECK(cancel_calls==1);CHECK(!s_uploaded_pid);
+ reset();digest_mode=1;seed(0x4117);attach();usb_write_result=ESP_FAIL;printer_fw_maybe_upload_async(&device);run_worker();CHECK(cancel_calls==1);CHECK(end_calls==1);CHECK(s_write_attempted);
+ reset();digest_mode=1;seed(0x4117);attach();usb_flush_result=ESP_FAIL;printer_fw_maybe_upload_async(&device);run_worker();CHECK(cancel_calls==1);CHECK(s_write_attempted);
  reset();CHECK(!printer_fw_needs_upload(0x04a9,0x4117,""));CHECK(printer_fw_needs_upload(0x03f0,0x4817,""));
 }
-static airprint_http_t control(const char *path) { airprint_http_t h={0};CHECK(printer_fw_http(&h,"POST",path));return h; }
-static void enable(void) { airprint_http_t h=control("/api/printer-fw/auto?enabled=1");CHECK(!strcmp(h.status,"200 OK"));CHECK(consent_saved);CHECK(atomic_load(&s_auto_enabled)); }
-static void disable_in_fetch(void) { airprint_http_t h=control("/api/printer-fw/auto?enabled=0");CHECK(!strcmp(h.status,"200 OK")); }
-static void slow_operation(void) { now+=45*INT64_C(1000000); }
-static void online_tests(void) {
- static unsigned char previous[sizeof flash];airprint_http_t h;
- reset();attach();online=true;printer_fw_poll();CHECK(!worker);CHECK(!fetch_calls);
- reset();attach();enable();printer_fw_poll();CHECK(!worker);CHECK(s_auto_attempts==0);
- reset();attach();online=true;enable();CHECK(worker);digest_mode=1;run_worker();CHECK(fetch_calls==1);CHECK(!usb_bytes);CHECK(!usb_maintenance && !net_maintenance);CHECK(((pfw_header_t*)flash)->pid==0x4117);
- now+=PFW_RETRY_US;printer_fw_poll();CHECK(worker);run_worker();CHECK(usb_bytes==sizeof body);CHECK(!strcmp(s_last_upload,"ok"));
- reset();seed(0x4117);digest_mode=1;attach();online=true;enable();CHECK(worker);run_worker();CHECK(!fetch_calls);CHECK(usb_bytes==sizeof body);
- // Existing cache is useful with consent disabled and no network.
- reset();seed(0x4117);digest_mode=1;attach();printer_fw_poll();CHECK(worker);run_worker();CHECK(!fetch_calls);CHECK(usb_bytes==sizeof body);
- for(unsigned i=0;i<7;i++) {
-  reset();seed(0);memcpy(previous,flash,sizeof flash);attach();online=true;enable();
-  if(i==0)fetch_error="download incomplete";
-  if(i==1)fetch_hook=detach_reattach;
-  if(i==2)fetch_hook=replace_model;
-  if(i==3)fetch_hook=disable_in_fetch;
-  if(i==4)alloc_fail=true;
-  if(i==5)fetch_hook=identity_only_change;
-  // i=6 downloads synthetic bytes with real SHA: must reject before erase.
-  if(i<6)digest_mode=1;
-  run_worker();CHECK(!erase_calls);CHECK(!usb_bytes);CHECK(!memcmp(previous,flash,sizeof flash));CHECK(!usb_maintenance && !net_maintenance);
- }
- reset();attach();online=true;enable();gate_fail=true;run_worker();CHECK(!fetch_calls);CHECK(!erase_calls);CHECK(!usb_maintenance);
- reset();attach();online=true;enable();net_gate_fail=true;run_worker();CHECK(!fetch_calls);CHECK(!erase_calls);CHECK(!usb_maintenance && !net_maintenance);
- reset();attach();online=true;enable();fetch_error="download read failed";run_worker();CHECK(s_auto_attempts==1);
- printer_fw_poll();CHECK(!worker);CHECK(fetch_calls==1);
- for(unsigned i=0;i<2;i++){now+=PFW_RETRY_US;printer_fw_poll();CHECK(worker);run_worker();}
- now+=PFW_RETRY_US;printer_fw_poll();CHECK(!worker);CHECK(fetch_calls==3);
- h=control("/api/printer-fw/retry");CHECK(!strcmp(h.status,"202 Accepted"));CHECK(worker);run_worker();CHECK(fetch_calls==4);
- // Cooldown begins at failure completion, not before a slow network/USB call.
- reset();attach();online=true;enable();timer_step=0;fetch_hook=slow_operation;fetch_error="download read failed";run_worker();
- CHECK(s_next_attempt_us>=now+PFW_RETRY_US);now+=PFW_RETRY_US-1;printer_fw_poll();CHECK(!worker);
- reset();seed(0x4117);digest_mode=1;attach();printer_fw_poll();timer_step=0;write_hook=slow_operation;usb_write_result=ESP_FAIL;run_worker();
- CHECK(s_next_attempt_us>=now+PFW_RETRY_US);now+=PFW_RETRY_US-1;printer_fw_poll();CHECK(!worker);
- // An old failed worker must not impose its cooldown on a new attachment.
- reset();attach();online=true;enable();fetch_hook=detach_reattach;run_worker();CHECK(s_next_attempt_us==0);
- // Third download attempt must still be followed by delivery of its newly cached data.
- reset();attach();online=true;enable();fetch_error="download read failed";run_worker();
- now+=PFW_RETRY_US;printer_fw_poll();run_worker();now+=PFW_RETRY_US;fetch_error=NULL;digest_mode=1;printer_fw_poll();run_worker();
- printer_fw_poll();CHECK(worker);run_worker();CHECK(usb_bytes==sizeof body);
- reset();consent_fail=true;h=control("/api/printer-fw/auto?enabled=1");CHECK(!strcmp(h.status,"500 Internal Server Error"));CHECK(!atomic_load(&s_auto_enabled));CHECK(!worker);
- const char *bad[]={"/api/printer-fw/auto","/api/printer-fw/auto?enabled=2","/api/printer-fw/auto?enabled=1&enabled=0","/api/printer-fw/auto?enabled=1&%65nabled=1"};
- for(size_t i=0;i<sizeof bad/sizeof bad[0];i++){reset();h=control(bad[i]);CHECK(!strcmp(h.status,"400 Bad Request"));CHECK(!consent_saved);}
- reset();h=control("/api/printer-fw/retry");CHECK(!strcmp(h.status,"409 Conflict"));
- reset();attach();online=true;busy=true;h=control("/api/printer-fw/auto?enabled=1");CHECK(!strcmp(h.status,"409 Conflict"));CHECK(!worker);
- reset();online=true;attach();device.pid=0x4817;enable();printer_fw_poll();CHECK(!worker);CHECK(!fetch_calls);
- reset();attach();online=true;enable();h=request("GET");CHECK(strstr(h.response,"\"auto_enabled\":true"));CHECK(strstr(h.response,"download_state"));CHECK(strstr(h.response,"download_received"));
- fetch_hook=attempt_overlap;digest_mode=1;run_worker();CHECK(!usb_maintenance && !net_maintenance);
-}
-static void control_safety_tests(void) {
- airprint_http_t h;
+static void cache_only_tests(void) {
  const char *paths[]={"/api/printer-fw/auto?enabled=1","/api/printer-fw/auto?enabled=0","/api/printer-fw/retry"};
  for(size_t i=0;i<sizeof paths/sizeof paths[0];i++) {
-  reset();auth_token="wrong";h=control(paths[i]);CHECK(!strcmp(h.status,"401 Unauthorized"));CHECK(!consent_saved);CHECK(!worker);CHECK(!erase_calls);
-  reset();h=(airprint_http_t){.body=body,.length=1};CHECK(printer_fw_http(&h,"POST",paths[i]));CHECK(!strcmp(h.status,"400 Bad Request"));CHECK(!consent_saved);
-  reset();h=(airprint_http_t){0};CHECK(printer_fw_http(&h,"GET",paths[i]));CHECK(!strcmp(h.status,"405 Method Not Allowed"));CHECK(!consent_saved);
+  reset();attach();airprint_http_t h={0};CHECK(printer_fw_http(&h,"POST",paths[i]));
+  CHECK(!strcmp(h.status,"410 Gone"));CHECK(!worker);CHECK(!erase_calls);
  }
- reset();printer_fw_start();CHECK(!atomic_load(&s_auto_enabled));CHECK(worker==fw_supervisor);
- reset();consent_saved=true;printer_fw_start();CHECK(atomic_load(&s_auto_enabled));CHECK(worker==fw_supervisor);
- reset();consent_saved=true;spawn_fail=true;printer_fw_start();CHECK(!strcmp(s_download_state,"failed"));CHECK(!worker);
- // Withdrawal during payload or header write invalidates the candidate and cannot send to USB.
- for(unsigned i=0;i<2;i++) {
-  reset();attach();online=true;enable();digest_mode=1;flash_hook=disable_in_fetch;hook_header_only=i==1;
-  run_worker();CHECK(erase_calls==2);CHECK(((pfw_header_t*)flash)->magic!=PFW_MAGIC);CHECK(!usb_bytes);CHECK(!usb_maintenance && !net_maintenance);CHECK(!strcmp(s_download_state,"failed"));
+ reset();printer_fw_start();CHECK(worker==fw_supervisor);
+ reset();spawn_fail=true;printer_fw_start();CHECK(!strcmp(s_last_upload,"failed"));CHECK(!worker);
+}
+static void replacement_tests(void) {
+ static uint8_t old[0x40000];
+ for (int fail=0;fail<=34;fail++) {
+  reset();seed(0);memcpy(old,flash,sizeof old);digest_mode=1;write_fail_after=fail;
+  airprint_http_t h=post("/api/printer-fw?pid=4117");
+  CHECK(!memcmp(old,flash,sizeof old));
+  CHECK(!strcmp(h.status,fail<34?"500 Internal Server Error":"200 OK"));
+  h=request("GET");CHECK(strstr(h.response,fail<34?"legacy wildcard":"\"eligible\":true"));
  }
- reset();attach();online=true;enable();fetch_error="download incomplete";run_worker();
- consent_fail=true;h=control("/api/printer-fw/auto?enabled=0");CHECK(!strcmp(h.status,"500 Internal Server Error"));CHECK(atomic_load(&s_auto_enabled));CHECK(consent_saved);
+ for (unsigned bytes=0;bytes<sizeof(pfw_commit_t);bytes++) {
+  reset();seed(0);digest_mode=1;write_fail_after=33;partial_write=bytes;
+  airprint_http_t h=post("/api/printer-fw?pid=4117");
+  CHECK(!strcmp(h.status,"500 Internal Server Error"));
+  h=request("GET");CHECK(strstr(h.response,"legacy wildcard"));
+ }
+ reset();seed(0);digest_mode=1;CHECK(!strcmp(post("/api/printer-fw?pid=4117").status,"200 OK"));
+ CHECK(!strcmp(post("/api/printer-fw?pid=4117&name=second.dl").status,"200 OK"));
+ airprint_http_t h=request("GET");CHECK(strstr(h.response,"second.dl"));
+ h=request("DELETE");CHECK(!strcmp(h.status,"200 OK"));CHECK(strstr(h.response,"\"stored\":false"));
+ reset();seed(0);memcpy(old,flash,sizeof old);attach();identity_only_change();digest_mode=1;
+ h=post("/api/printer-fw?pid=4117");CHECK(!strcmp(h.status,"409 Conflict"));CHECK(!erase_calls);
+ reset();seed(0);memcpy(old,flash,sizeof old);attach();read_hook=detach_reattach;digest_mode=1;
+ h=post("/api/printer-fw?pid=4117");CHECK(!strcmp(h.status,"409 Conflict"));CHECK(!memcmp(old,flash,sizeof old));
+ // Reused inactive bank can contain a previous commit marker: fail during
+ // either erase, then select again using only flash (as at restart).
+ for (int fail=0;fail<2;fail++) {
+  reset();digest_mode=1;
+  CHECK(!strcmp(post("/api/printer-fw?pid=4117&name=first.dl").status,"200 OK"));
+  CHECK(!strcmp(post("/api/printer-fw?pid=4117&name=second.dl").status,"200 OK"));
+  memcpy(old,flash,sizeof old);erase_fail_after=fail;
+  h=post("/api/printer-fw?pid=4117&name=third.dl");CHECK(!strcmp(h.status,"500 Internal Server Error"));
+  CHECK(!memcmp(old,flash,sizeof old));h=request("GET");CHECK(strstr(h.response,"second.dl"));
+ }
+ reset();seed(0);digest_mode=1;
+ CHECK(!strcmp(post("/api/printer-fw?pid=4117").status,"200 OK"));
+ CHECK(!strcmp(request("DELETE").status,"200 OK"));
+ write_fail_after=33;partial_write=9;
+ CHECK(!strcmp(post("/api/printer-fw?pid=4117").status,"500 Internal Server Error"));
+ h=request("GET");CHECK(strstr(h.response,"\"stored\":false"));
+ reset();seed(0);digest_mode=1;
+ ((pfw_header_t*)flash)->length=PFW_BANK_SIZE;
+ h=post("/api/printer-fw?pid=4117");CHECK(!strcmp(h.status,"409 Conflict"));CHECK(!h.pos && !erase_calls);
+ CHECK(!strcmp(request("DELETE").status,"200 OK"));
+ CHECK(!strcmp(post("/api/printer-fw?pid=4117").status,"200 OK"));
+ reset();seed(0);digest_mode=1;attach();flash_hook=swap_at_marker;hook_header_only=true;
+ h=post("/api/printer-fw?pid=4117");CHECK(!strcmp(h.status,"200 OK"));CHECK(!worker && !usb_bytes);
+ // The exact-model cache is independent of the original request's USB session.
+ // The later supervisor may initialize the new attachment after re-probing it.
+ preprobe_loaded=true;printer_fw_poll();run_worker();CHECK(!usb_bytes);
+ reset();seed(0);digest_mode=1;ota_pending=true;
+ CHECK(!strcmp(post("/api/printer-fw?pid=4117").status,"409 Conflict"));
+ CHECK(!strcmp(request("DELETE").status,"409 Conflict"));CHECK(!erase_calls);
+ reset();
+ pfw_header_t h0={.magic=PFW_MAGIC,.vid=0x03f0,.length=sizeof flash-sizeof h0};
+ h0.crc32=crc32_update(0,flash+sizeof h0,h0.length);memcpy(flash,&h0,sizeof h0);
+ CHECK(!strcmp(request("DELETE").status,"409 Conflict"));CHECK(!erase_calls);
+ h=request("GET");CHECK(strstr(h.response,"legacy wildcard"));
+ reset();seed(0);digest_mode=1;read_hook=attach;
+ h=post("/api/printer-fw?pid=4117");CHECK(!strcmp(h.status,"409 Conflict"));CHECK(!erase_calls);
+ reset();partition_missing=true;h=request("GET");CHECK(strstr(h.response,"\"supported\":false"));
+ CHECK(!strcmp(post("/api/printer-fw?pid=4117").status,"503 Service Unavailable"));
 }
 static void reviewed_file_test(const char *path,const char *pid_text) {
  reset();char query[80];snprintf(query,sizeof query,"/api/printer-fw?pid=%s",pid_text);uint16_t pid;
  CHECK(printer_fw_parse_pid(query,&pid));const printer_fw_profile_t *profile=printer_fw_profile(0x03f0,pid);if(!profile)return;
  FILE *f=fopen(path,"rb");CHECK(f!=NULL);if(!f)return;
  size_t n=fread(body,1,sizeof body,f);CHECK(!ferror(f));CHECK(feof(f) || fgetc(f)==EOF);fclose(f);CHECK(n==profile->length);
- airprint_http_t h={.body=body,.length=(int64_t)n};CHECK(printer_fw_http(&h,"POST",query));CHECK(!strcmp(h.status,"200 OK"));CHECK(!usb_bytes);CHECK(!worker);CHECK(strstr(h.response,"\"eligible\":true"));CHECK(!memcmp(flash+sizeof(pfw_header_t),body,n));
+ airprint_http_t h={.body=body,.length=(int64_t)n};CHECK(printer_fw_http(&h,"POST",query));CHECK(!strcmp(h.status,"200 OK"));CHECK(!usb_bytes);CHECK(!worker);CHECK(strstr(h.response,"\"eligible\":true"));CHECK(!memcmp(flash+PFW_BANK_SIZE+sizeof(pfw_header_t),body,n));
  static unsigned char saved[sizeof flash];memcpy(saved,flash,sizeof flash);size_t before=erase_calls;body[n/2]^=1;
  h=(airprint_http_t){.body=body,.length=(int64_t)n};CHECK(printer_fw_http(&h,"POST",query));CHECK(!strcmp(h.status,"400 Bad Request"));CHECK(erase_calls==before);CHECK(!memcmp(saved,flash,sizeof flash));
  printf("Optional reviewed-artifact test: model=%s size=%zu; offline only, no USB\n",profile->model,n);
 }
-int main(int argc,char **argv) { reset();policy_tests();digest_tests();http_tests();manual_safety_tests();usb_tests();online_tests();control_safety_tests();if(argc==3)reviewed_file_test(argv[1],argv[2]);printf("printer firmware: %u checks, %u failures\n",checks,failures);return failures?1:0; }
+int main(int argc,char **argv) { reset();policy_tests();digest_tests();http_tests();manual_safety_tests();coldboot_wait_and_readiness_tests();usb_tests();cache_only_tests();replacement_tests();if(argc==3)reviewed_file_test(argv[1],argv[2]);printf("printer firmware: %u checks, %u failures\n",checks,failures);return failures?1:0; }

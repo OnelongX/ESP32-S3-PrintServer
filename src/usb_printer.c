@@ -8,6 +8,8 @@
 // usb_printer_write()/flush()/wait_response(). A scan uses the device's
 // vendor interface through usb_scanner_*(); it holds the device like a job.
 #include "usb_printer.h"
+#include "printer_fw_store.h"
+#include "printer_fw_policy.h"
 #include "usb_diag.h"
 #include "usb_scan_wait.h"
 #include "brother_scan.h"
@@ -57,7 +59,7 @@ typedef struct {
     atomic_bool gone;
     atomic_bool connected;
     usb_device_handle_t dev;
-    uint8_t intf, alt, ep_out, ep_in, protocol;
+    uint8_t intf, alt, ep_out, ep_in, protocol, config_index;
     bool claimed;
     usb_printer_info_t info;
 
@@ -603,6 +605,20 @@ static bool find_scanner_interface(const usb_config_desc_t *cfg, bool brother)
     return found && s_p.scan_mps > 0;
 }
 
+// Keep older USB identity matching tolerant outside the guarded HP path.
+static bool decode_attach_id(const uint8_t *data, size_t got, usb_printer_info_t *info)
+{
+    if (printer_fw_decode_device_id(data, got, info->device_id, sizeof(info->device_id))) return true;
+    if (printer_fw_coldboot_model(info->vid, info->pid) || got <= 2) return false;
+    size_t len = ((size_t)data[0] << 8) | data[1];
+    if (len < 2 || len > got) len = got;
+    len -= 2;
+    if (len >= sizeof(info->device_id)) len = sizeof(info->device_id)-1;
+    memcpy(info->device_id, data + 2, len);
+    info->device_id[len] = 0;
+    return true;
+}
+
 static void open_device(uint8_t addr)
 {
     if (s_p.dev) {
@@ -625,6 +641,7 @@ static void open_device(uint8_t addr)
     usb_host_get_device_descriptor(s_p.dev, &dd);
     usb_host_get_active_config_descriptor(s_p.dev, &cfg);
     usb_host_device_info(s_p.dev, &di);
+    s_p.config_index = cfg->bConfigurationValue - 1;
 
     usb_printer_info_t info = {.vid = dd->idVendor, .pid = dd->idProduct};
     usb_diag_event(UD_IDS, info.vid, info.pid);
@@ -678,18 +695,11 @@ static void open_device(uint8_t addr)
         size_t got = 0;
         uint8_t req = USB_BM_REQUEST_TYPE_DIR_IN | USB_BM_REQUEST_TYPE_TYPE_CLASS | USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
         if (ctrl_request(req, PRN_REQ_GET_DEVICE_ID, cfg->bConfigurationValue - 1, (s_p.intf << 8) | s_p.alt,
-                         sizeof(idbuf) - 1, idbuf, &got) == ESP_OK && got > 2) {
-            size_t len = ((size_t)idbuf[0] << 8 | idbuf[1]);
-            if (len < 2 || len > got)
-                len = got;
-            len -= 2;
-            if (len >= sizeof(info.device_id))
-                len = sizeof(info.device_id) - 1;
-            memcpy(info.device_id, idbuf + 2, len);
-            info.device_id[len] = 0;
+                         sizeof(idbuf) - 1, idbuf, &got) == ESP_OK &&
+            decode_attach_id(idbuf, got, &info)) {
             ESP_LOGI(TAG, "IEEE 1284 ID: %s", info.device_id);
         } else {
-            ESP_LOGW(TAG, "GET_DEVICE_ID failed");
+            ESP_LOGW(TAG, "GET_DEVICE_ID failed or returned a truncated/malformed ID");
         }
         if (!printer_driver_match_usb(info.vid, info.pid, info.device_id, info.product) && has_ipp) {
             ESP_LOGI(TAG, "no legacy driver for %04x:%04x; switching to IPP-over-USB 7/1/4 (interface %d)",
@@ -731,16 +741,11 @@ static void open_device(uint8_t addr)
             size_t got = 0;
             uint8_t req = USB_BM_REQUEST_TYPE_DIR_IN | USB_BM_REQUEST_TYPE_TYPE_CLASS | USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
             if (ctrl_request(req, PRN_REQ_GET_DEVICE_ID, cfg->bConfigurationValue - 1, (s_p.intf << 8) | s_p.alt,
-                             sizeof(idbuf) - 1, idbuf, &got) == ESP_OK && got > 2) {
-                size_t len = ((size_t)idbuf[0] << 8 | idbuf[1]);
-                if (len < 2 || len > got)
-                    len = got;
-                len -= 2;
-                if (len >= sizeof(info.device_id))
-                    len = sizeof(info.device_id) - 1;
-                memcpy(info.device_id, idbuf + 2, len);
-                info.device_id[len] = 0;
+                             sizeof(idbuf) - 1, idbuf, &got) == ESP_OK &&
+                decode_attach_id(idbuf, got, &info)) {
                 ESP_LOGI(TAG, "IEEE 1284 ID: %s", info.device_id);
+            } else {
+                ESP_LOGW(TAG, "GET_DEVICE_ID failed or returned a truncated/malformed ID");
             }
         }
     }
@@ -1003,10 +1008,33 @@ static void release_claim(void)
     usb_job_gate_give(&s_jobs);
 }
 
-static esp_err_t begin_print(bool raw, uint32_t stall_ms, uint32_t wait_ms, usb_job_stop_fn stop, void *ctx)
+static esp_err_t begin_print(bool raw, bool firmware, uint32_t stall_ms, uint32_t wait_ms,
+                             usb_job_stop_fn stop, void *ctx)
 {
-    if (!claim_device(wait_ms, stop, ctx))
+    if (!s_p.lock) return ESP_ERR_INVALID_STATE;
+    const TickType_t start = xTaskGetTickCount(), budget = pdMS_TO_TICKS(wait_ms);
+    const unsigned generation = atomic_load(&s_p.generation);
+    if (!firmware) {
+        // Cold-boot waiters must not take a USB queue slot ahead of the initializer.
+        while (!printer_fw_ready_for_jobs()) {
+            if (!usb_printer_connected() || generation != atomic_load(&s_p.generation) ||
+                (stop && stop(ctx))) return ESP_ERR_INVALID_STATE;
+            TickType_t elapsed = xTaskGetTickCount() - start;
+            if (elapsed >= budget) return ESP_ERR_TIMEOUT;
+            TickType_t tick = pdMS_TO_TICKS(50);
+            TickType_t remaining = budget - elapsed;
+            if (!tick || tick > remaining) tick = remaining;
+            vTaskDelay(tick);
+        }
+        TickType_t elapsed = xTaskGetTickCount() - start;
+        wait_ms = elapsed < budget ? (uint32_t)pdTICKS_TO_MS(budget - elapsed) : 0;
+    }
+    if (generation != atomic_load(&s_p.generation) || !claim_device(wait_ms, stop, ctx))
         return ESP_ERR_INVALID_STATE;
+    if (generation != atomic_load(&s_p.generation) || (!firmware && !printer_fw_ready_for_jobs())) {
+        release_claim();
+        return ESP_ERR_INVALID_STATE;
+    }
     // IEEE 1284.4 and IPP-over-USB do not carry a bare printer byte stream.
     if (raw && s_p.protocol != 1 && s_p.protocol != 2) {
         release_claim();
@@ -1035,22 +1063,22 @@ static esp_err_t begin_print(bool raw, uint32_t stall_ms, uint32_t wait_ms, usb_
 
 esp_err_t usb_printer_job_begin(void)
 {
-    return begin_print(false, 0, 0, NULL, NULL);
+    return begin_print(false, false, 0, 0, NULL, NULL);
 }
 
 esp_err_t usb_printer_job_begin_wait(usb_job_stop_fn stop, void *ctx)
 {
-    return begin_print(false, 0, USB_JOB_WAIT_MS, stop, ctx);
+    return begin_print(false, false, 0, USB_JOB_WAIT_MS, stop, ctx);
 }
 
-esp_err_t usb_printer_raw_job_begin(uint32_t stall_ms)
+esp_err_t usb_printer_firmware_begin(uint32_t stall_ms)
 {
-    return begin_print(true, stall_ms, 0, NULL, NULL);
+    return begin_print(true, true, stall_ms, USB_JOB_WAIT_MS, NULL, NULL);
 }
 
 esp_err_t usb_printer_raw_job_begin_wait(uint32_t stall_ms)
 {
-    return begin_print(true, stall_ms, USB_JOB_WAIT_MS, NULL, NULL);
+    return begin_print(true, false, stall_ms, USB_JOB_WAIT_MS, NULL, NULL);
 }
 
 static esp_err_t job_check(void)
@@ -1314,6 +1342,26 @@ esp_err_t usb_printer_soft_reset(void)
         return ESP_ERR_NOT_SUPPORTED;
     uint8_t req = USB_BM_REQUEST_TYPE_DIR_OUT | USB_BM_REQUEST_TYPE_TYPE_CLASS | USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
     return ctrl_request(req, PRN_REQ_SOFT_RESET, 0, s_p.intf, 0, NULL, NULL);
+}
+
+esp_err_t usb_printer_refresh_device_id(void)
+{
+    if (!usb_printer_job_ready()) return ESP_ERR_INVALID_STATE;
+    // The caller owns the current device and therefore pins its interface.
+    uint8_t data[sizeof(s_p.info.device_id) + 2];
+    size_t got = 0;
+    uint8_t req = USB_BM_REQUEST_TYPE_DIR_IN | USB_BM_REQUEST_TYPE_TYPE_CLASS | USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
+    esp_err_t err = ctrl_request(req, PRN_REQ_GET_DEVICE_ID, s_p.config_index, (s_p.intf << 8) | s_p.alt,
+                                 sizeof(data), data, &got);
+    if (err != ESP_OK) return err;
+    char id[sizeof(s_p.info.device_id)];
+    // No positive evidence from a short, malformed, embedded-NUL or truncated reply.
+    if (!printer_fw_decode_device_id(data, got, id, sizeof(id)) || !id[0]) return ESP_ERR_INVALID_SIZE;
+    xSemaphoreTake(s_p.lock, portMAX_DELAY);
+    bool present = usb_printer_connected() && !s_p.cancel;
+    if (present) strcpy(s_p.info.device_id, id);
+    xSemaphoreGive(s_p.lock);
+    return present ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
 esp_err_t usb_printer_port_status(uint8_t *status)

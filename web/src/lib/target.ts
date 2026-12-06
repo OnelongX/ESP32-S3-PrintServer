@@ -178,13 +178,11 @@ export interface PrinterFwStatus {
   eligible: boolean;
   model: string;
   blocked_reason: string;
-  auto_enabled?: boolean;
-  auto_attempts?: number;
-  download_state?: 'idle' | 'queued' | 'downloading' | 'saving' | 'cached' | 'failed';
-  download_received?: number;
-  download_total?: number;
-  download_error?: string;
-  last_upload: 'idle' | 'uploading' | 'ok' | 'failed';
+  connected_vid?: number;
+  connected_pid?: number;
+  connected_model?: string;
+  dual_slot?: boolean;
+  last_upload: 'idle' | 'queued' | 'uploading' | 'checking' | 'sent_unconfirmed' | 'ready' | 'ok' | 'failed';
   last_error: string;
 }
 
@@ -211,9 +209,12 @@ export const PRINTER_FW_MODELS = [
   { pid: 0x2b17, model: 'HP LaserJet 1020' },
 ] as const;
 
-// last_upload is a historical record and survives detach; never imply acceptance
-// or current-device success from it. A new attachment's needs flag takes priority.
+// Legacy device builds may still report historical `ok`; never treat it as readiness.
 export function printerFwDeliveryLabel(status: PrinterFwStatus): string {
+  if (status.last_upload === 'queued') return '正在初始化，等待 USB 空闲';
+  if (status.last_upload === 'checking') return '固件已发送，等待打印机就绪';
+  if (status.last_upload === 'sent_unconfirmed') return '已下发，待确认；未放行打印';
+  if (status.last_upload === 'ready' && !status.usb_needs_fw) return '已确认固件就绪（请以实际出纸为准）';
   if (status.last_upload === 'uploading') return '正在通过 USB 下发固件';
   if (status.last_upload === 'failed') return '最近 USB 固件下发未成功';
   if (status.usb_needs_fw) return '当前连接仍需固件，等待下发';
@@ -224,13 +225,13 @@ export function printerFwDeliveryLabel(status: PrinterFwStatus): string {
 export function printerFwMessage(reason: string): string {
   if (!reason) return '';
   if (reason.includes('upload timed out')) return '上传超时，原缓存未更改，请待设备空闲后重试';
-  if (reason.includes('automatic firmware setting save failed')) return '自动获取设置保存失败，开关未更改，请重试';
-  if (reason.includes('download canceled')) return '自动下载已取消（连接变化、关闭自动获取或设备开始其他操作）；未确认下发成功';
-  if (reason.includes('download incomplete')) return '固件下载不完整，原缓存未更改；可重试或手动上传';
-  if (reason.includes('download HTTP') || reason.includes('download headers')) return '下载源响应异常或发生跳转，未接受文件；可重试或手动上传';
-  if (reason.includes('download timed out') || reason.includes('download connection') || reason.includes('download read')) return '固件下载超时或网络连接失败，原缓存未更改；可重试或手动上传';
-  if (reason.includes('download oversized')) return '下载文件超过规定大小，原缓存未更改；请手动上传已核验版本';
-  if (reason.includes('cannot spawn download') || reason.includes('cannot spawn firmware supervisor') || reason.includes('download client allocation')) return '无法启动自动获取，设备资源不足；请稍后重试或手动上传';
+  if (reason.includes('app update confirmation pending')) return 'OnePrint 正在确认系统更新，请稍后再更改打印机固件缓存';
+  if (reason.includes('legacy firmware overlaps delete marker')) return '旧缓存占用了删除标记所在区域，未清除；请联系维护人员';
+  if (reason.includes('cannot confirm USB printer ID')) return '读取打印机 USB 身份失败，未下发固件；请检查 USB 连接';
+  if (reason.includes('cannot spawn firmware supervisor')) return '无法启动冷启动固件任务，请检查设备状态';
+  if (reason.includes('not retried automatically')) return 'USB 下发已中断，本次连接不会自动重发。请重启打印机，待重新识别后再试';
+  if (reason.includes('firmware model does not match')) return '固件目标与当前 USB 打印机不匹配，未更改缓存';
+  if (reason.includes('firmware USB queue unavailable')) return '等待初始化获取 USB 超时或队列不可用，请检查打印机并重试';
   if (reason.includes('USB attachment changed')) return 'USB 连接已变化或打印机不再需要固件，未确认下发成功';
   if (reason.includes('invalid firmware slot')) return '固件缓存无效，请重新上传已核验版本';
   if (reason.includes('cannot spawn upload task')) return '无法创建固件下发任务，请待设备空闲后重试';
@@ -241,7 +242,8 @@ export function printerFwMessage(reason: string): string {
   if (reason.includes('incomplete or unreviewed')) return '文件接收不完整，或不是所选型号的已核验固件版本；原缓存未更改';
   if (reason.includes('explicit reviewed printer model')) return '请明确选择已核验的打印机型号（1018 或 1020）';
   if (reason.includes('out of memory')) return '设备内存不足，原缓存未更改，请待设备空闲后重试';
-  if (reason.includes('flash write or verification failed')) return 'Flash 写入或回读校验失败，固件槽可能需要重新上传';
+  if (reason.includes('legacy firmware may exceed')) return '无法准备备用槽。若旧缓存跨越两个槽，请先确认不再需要旧缓存，再手动清除';
+  if (reason.includes('flash write or verification failed')) return 'Flash 写入或回读校验失败，请刷新并检查已提交的缓存';
   if (reason.includes('printer busy')) return '设备正忙，请稍后重试';
   if (reason.includes('invalid firmware name')) return '固件文件名无效或过长，请缩短文件名后重试';
   if (reason.includes('partition unavailable')) return '设备没有可用的打印机固件分区';
@@ -263,26 +265,10 @@ export async function uploadPrinterFw(file: File, pid: number): Promise<PrinterF
   return js as PrinterFwStatus;
 }
 
-async function printerFwControl(path: string): Promise<PrinterFwStatus> {
-  const r = await fetchAuth(path, { method: 'POST' });
-  const js = await r.json().catch(() => null);
-  if (!r.ok || !js) throw new Error(js?.error ? printerFwMessage(js.error) : `固件自动获取操作失败（HTTP ${r.status}）`);
-  return js as PrinterFwStatus;
-}
-
-export async function setPrinterFwAuto(enabled: boolean): Promise<PrinterFwStatus> {
-  if (typeof enabled !== 'boolean') throw new Error('自动获取开关必须为开启或关闭');
-  return printerFwControl(`/api/printer-fw/auto?enabled=${enabled ? '1' : '0'}`);
-}
-
-export async function retryPrinterFw(): Promise<PrinterFwStatus> {
-  return printerFwControl('/api/printer-fw/retry');
-}
-
 export async function deletePrinterFw(): Promise<PrinterFwStatus> {
   const r = await fetchAuth('/api/printer-fw', { method: 'DELETE' });
   const js = await r.json().catch(() => null);
-  if (!r.ok || !js) throw new Error(js?.error || `清除固件失败（HTTP ${r.status}）`);
+  if (!r.ok || !js) throw new Error(js?.error ? printerFwMessage(js.error) : `清除固件失败（HTTP ${r.status}）`);
   return js as PrinterFwStatus;
 }
 

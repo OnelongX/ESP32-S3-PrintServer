@@ -47,7 +47,10 @@ esp_err_t usb_printer_job_begin(void);
 // Bounded wait, preserving FIFO order against RAW and scan submissions.
 esp_err_t usb_printer_job_begin_wait(usb_job_stop_fn stop, void *ctx);
 // Raw writes are only valid on USB printer-class protocol 1 or 2.
-esp_err_t usb_printer_raw_job_begin(uint32_t stall_ms);
+// Initializer only: queues for USB but bypasses the firmware readiness gate.
+esp_err_t usb_printer_firmware_begin(uint32_t stall_ms);
+// Call while holding the USB job. Refreshes the IEEE 1284 ID on a complete reply.
+esp_err_t usb_printer_refresh_device_id(void);
 esp_err_t usb_printer_raw_job_begin_wait(uint32_t stall_ms);
 bool usb_printer_job_ready(void);
 // Buffered write; blocks while the printer is busy (it NAKs until it has room).

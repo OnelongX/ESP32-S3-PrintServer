@@ -113,9 +113,8 @@ static void led_state_task(void *arg)
 static void on_printer(bool connected, const usb_printer_info_t *info)
 {
     if (connected) {
-        ESP_LOGI(TAG, "printer ready: %s %s", info->manufacturer, info->product);
+        ESP_LOGI(TAG, "printer attached: %s %s", info->manufacturer, info->product);
         print_job_set_printer(info);
-        printer_fw_maybe_upload_async(info);
         scan_service_recalibrate();     // maybe powered off and on: calibrate again
     } else {
         printer_fw_on_disconnect();

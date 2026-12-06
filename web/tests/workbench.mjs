@@ -18,7 +18,7 @@ try {
   const unexpected=[];
   let diagFail=false;
   let fwPosts=0;
-  let fwStatus={auto_enabled:false,auto_attempts:0,download_state:'idle',download_received:0,download_total:0,download_error:'',supported:true,stored:true,vid:0x03f0,pid:0,name:'legacy.dl',size:129143,crc32:'12345678',usb_needs_fw:true,last_upload:'idle',last_error:'',busy:false,eligible:false,model:'',blocked_reason:'legacy wildcard firmware blocked; re-upload with an explicit model'};
+  let fwStatus={auto_enabled:false,auto_attempts:0,download_state:'idle',download_received:0,download_total:0,download_error:'',supported:true,stored:true,vid:0x03f0,pid:0,name:'legacy.dl',size:129143,crc32:'12345678',usb_needs_fw:false,last_upload:'idle',last_error:'',busy:false,eligible:false,model:'',blocked_reason:'legacy wildcard firmware blocked; re-upload with an explicit model'};
   let pollReply=null, polls=0, ippState=7, printPosts=0, cancelStatus=503, cancelPosts=0;
   const settingsToken = '1'.repeat(32);
   const networkSettings = { token:settingsToken, mode:'dhcp', name:'', hostname:'', defaultHostname:'demo-bridge', ip:'', mask:'', gateway:'', dns:'' };
@@ -46,16 +46,6 @@ try {
     {s:8,kind:'ids',a:0x04f9,b:0x1234,label:''}]};
   await page.context().route('**/*',async route=>{
     const req=route.request(),u=new URL(req.url()),path=u.pathname;
-    if (u.origin==='http://workbench.test' && path==='/api/printer-fw/auto') {
-        assert.equal(req.method(),'POST');assert.equal(req.postData(),null);
-        fwStatus={...fwStatus,auto_enabled:u.searchParams.get('enabled')==='1'};
-        return route.fulfill({json:fwStatus});
-      }
-      if (u.origin==='http://workbench.test' && path==='/api/printer-fw/retry') {
-        assert.equal(req.method(),'POST');assert.ok(fwStatus.auto_enabled);
-        fwStatus={...fwStatus,download_state:'downloading',download_received:64000,download_total:129143,busy:true};
-        return route.fulfill({status:202,json:fwStatus});
-      }
       if (u.origin==='http://workbench.test' && path==='/api/printer-fw') {
         if(req.method()==='POST') {
           fwPosts++;
@@ -337,42 +327,16 @@ try {
       await fwSection.getByText(/设备正忙，缓存状态暂不可读/).waitFor({state:'hidden'});
       assert.equal(await fwSection.getByRole('button',{name:/更换固件/}).isEnabled(),true);
       assert.ok(await page.evaluate(()=>document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth));
-      // Actual opt-in/progress/cancel/fallback interaction, not only mocked endpoints.
-      const enableAuto=fwSection.getByRole('button',{name:'开启自动获取'});
-      assert.equal(await enableAuto.isDisabled(),true);
-      await fwSection.getByRole('checkbox',{name:/我有权使用该固件/}).check();
-      await enableAuto.click();
-      await fwSection.getByRole('button',{name:'关闭自动获取'}).waitFor();
-      assert.equal(fwStatus.auto_enabled,true);
-      await fwSection.getByRole('button',{name:'立即重试自动获取'}).click();
-      await fwSection.getByRole('progressbar',{name:'冷启动固件下载进度'}).waitFor();
-      assert.equal(await fwSection.getByRole('progressbar').getAttribute('value'),'64000');
-      assert.equal(await fwSection.getByRole('button',{name:'立即重试自动获取'}).isDisabled(),true);
-      // Consent withdrawal stays available while the download owns the slot.
-      const disableAuto=fwSection.getByRole('button',{name:'关闭自动获取'});
-      assert.equal(await disableAuto.isEnabled(),true);
-      await disableAuto.click();
-      await enableAuto.waitFor();
-      assert.equal(fwStatus.auto_enabled,false);
-      fwStatus={...fwStatus,busy:false,download_state:'failed',download_error:'download incomplete'};
-      await fwSection.getByRole('button',{name:'刷新固件状态'}).click();
-      await fwSection.getByText(/固件下载不完整/).waitFor();
-      assert.equal(await fwSection.getByRole('button',{name:/更换固件/}).isEnabled(),true);
-      // Cache acquisition and historical USB delivery are separate, including reattachment.
-      fwStatus={...fwStatus,download_state:'cached',download_error:'',last_upload:'ok',usb_needs_fw:false};
-      await fwSection.getByRole('button',{name:'刷新固件状态'}).click();
-      await fwSection.getByText(/最近一次 USB 固件传输完成/).waitFor();
-      assert.ok(!(await fwSection.innerText()).includes('已缓存，等待自动下发'));
-      await fwSection.getByText(/不代表打印机已接受或打印成功/).waitFor();
-      fwStatus={...fwStatus,usb_needs_fw:true};
-      await fwSection.getByRole('button',{name:'刷新固件状态'}).click();
-      await fwSection.getByText(/当前连接仍需固件/).waitFor();
-      fwStatus={...fwStatus,last_upload:'uploading',busy:true};
-      await fwSection.getByRole('button',{name:'刷新固件状态'}).click();
-      await fwSection.getByText(/正在通过 USB 下发固件/).waitFor();
-      fwStatus={...fwStatus,last_upload:'failed',last_error:'USB attachment changed',busy:false};
-      await fwSection.getByRole('button',{name:'刷新固件状态'}).click();
-      await fwSection.getByText(/最近 USB 固件下发未成功/).waitFor();
+      assert.equal(await fwSection.getByRole('button',{name:'开启自动获取'}).count(),0);
+      fwStatus={...fwStatus,connected_vid:0x03f0,connected_pid:0x4117,connected_model:'HP LaserJet 1018',usb_needs_fw:true,busy:false,last_upload:'sent_unconfirmed'};
+      await fwSection.getByText(/当前 USB：HP LaserJet 1018/).waitFor();
+      await fwSection.getByText(/已下发，待确认/).waitFor();
+      assert.equal(await fwSection.getByLabel('冷启动固件目标型号').count(),0);
+      fwStatus={...fwStatus,last_upload:'ready',usb_needs_fw:false};
+      await fwSection.getByText(/已确认固件就绪/).waitFor();
+      fwStatus={...fwStatus,supported:false};
+      await fwSection.getByText(/冷启动固件分区不可用/).waitFor();
+      assert.equal(await fwSection.getByRole('button',{name:/更换固件/}).count(),0);
       // Configurable printer target switching: default USB -> Net TCP 9100 -> back to USB.
       await main.getByText('当前：USB 直连').waitFor();
       await main.getByRole('button',{name:'网络打印机（TCP 9100）'}).click();

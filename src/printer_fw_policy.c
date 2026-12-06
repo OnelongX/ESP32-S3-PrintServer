@@ -15,6 +15,18 @@ const printer_fw_profile_t *printer_fw_profile(uint16_t vid, uint16_t pid)
         if (profiles[i].pid == pid) return &profiles[i];
     return NULL;
 }
+bool printer_fw_decode_device_id(const uint8_t *data, size_t got, char *out, size_t cap)
+{
+    if (!data || !out || cap < 2 || got < 2) return false;
+    size_t declared = ((size_t)data[0] << 8) | data[1];
+    if (declared < 2 || declared > got) return false;
+    size_t len = declared - 2;
+    if (len >= cap || memchr(data + 2, 0, len)) return false;
+    memcpy(out, data + 2, len);
+    out[len] = 0;
+    return true;
+}
+
 static int hex(unsigned char c)
 {
     if (c>='0' && c<='9') return c-'0';
@@ -78,7 +90,7 @@ const char *printer_fw_payload_error(uint16_t vid, uint16_t pid, size_t length, 
 {
     if (!pid) return "legacy wildcard firmware blocked; re-upload with an explicit model";
     const printer_fw_profile_t *p=printer_fw_profile(vid,pid);
-    if (!p) return "firmware model not reviewed; automatic download blocked";
+    if (!p) return "firmware model not reviewed; automatic USB delivery blocked";
     if (length!=p->length) return "firmware length does not match selected model";
     if (!digest || memcmp(digest,p->sha256,32)) return "firmware SHA-256 not reviewed for selected model";
     return NULL;

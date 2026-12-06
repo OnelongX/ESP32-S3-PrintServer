@@ -78,7 +78,7 @@ CRYPTO_LIBS ?= $(shell pkg-config --libs libcrypto 2>/dev/null || echo -lcrypto)
 printer_fw_online_host: printer_fw_online_host.c printer_fw_online_platform.h ../src/printer_fw_online.c ../src/printer_fw_online.h ../src/printer_fw_policy.c ../src/printer_fw_policy.h
 	$(CC) $(CFLAGS) -I. printer_fw_online_host.c ../src/printer_fw_policy.c -o $@
 
-printer_fw_host: ../src/printer_fw_online.h printer_fw_host.c printer_fw_test_platform.h ../src/printer_fw_store.c ../src/printer_fw_policy.c ../src/printer_fw_policy.h
+printer_fw_host: printer_fw_host.c printer_fw_test_platform.h ../src/printer_fw_store.c ../src/printer_fw_policy.c ../src/printer_fw_policy.h
 	$(CC) $(CFLAGS) -Wno-deprecated-declarations $(CRYPTO_CFLAGS) -I. printer_fw_host.c ../src/printer_fw_policy.c $(CRYPTO_LIBS) -o $@
 
 status_led_host: status_led_host.c ../src/led_state.h

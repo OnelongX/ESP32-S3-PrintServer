@@ -5,6 +5,7 @@ const label = (labels: Labels, key: string, fallback: string) => Object.prototyp
 const PRINTER: Labels = {
   'Ready': '就绪', 'Scanning': '正在扫描', 'Printing': '正在打印',
   'Printer not connected': '未连接打印机', 'Printer is busy': '打印机忙',
+  'Printer firmware initialization pending': '正在初始化，等待打印机固件就绪',
   'Out of paper': '缺纸', 'Paper jam': '卡纸', 'Cover open': '机盖未关',
   'Ink low': '墨量不足', 'Ink cartridge empty or missing': '墨盒已用尽或未安装',
   'Reconnect printer USB after scan timeout': '扫描超时，请拔插打印机 USB 线',

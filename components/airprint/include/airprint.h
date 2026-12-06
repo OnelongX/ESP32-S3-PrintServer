@@ -38,6 +38,10 @@ typedef struct {
 typedef struct airprint_queue airprint_queue_t;
 typedef bool (*airprint_stop_fn)(void *ctx);
 
+// Optional explicit result from job_wait_open(); other nonzero results remain
+// generic backend failures.
+#define AIRPRINT_OPEN_FW_TIMEOUT (-2)
+
 typedef struct {
     const char *name;           // printer-name, e.g. "Canon MG2500 (ESP32)"
     const char *make_model;     // "Canon MG2500 series"

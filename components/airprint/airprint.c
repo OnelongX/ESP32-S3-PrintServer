@@ -1235,7 +1235,7 @@ static bool print_wait_stopped(void *arg)
 }
 
 // Prints the document in the request body. Returns an IPP status.
-static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg)
+static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, const char **message)
 {
     if (cfg->job_wait_open) {
         pthread_mutex_lock(&s_lock);
@@ -1250,7 +1250,10 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg)
         pthread_mutex_lock(&s_lock);
         bool canceled = j->cancel;
         if (!canceled && !c->body_broken) j->reason = "printer-stopped";
-        j->diagnostic = canceled ? "canceled" : c->body_broken ? "read-error" : "backend-open-error";
+        bool fw_timeout = !canceled && !c->body_broken && opened == AIRPRINT_OPEN_FW_TIMEOUT;
+        j->diagnostic = canceled ? "canceled" : c->body_broken ? "read-error" :
+                        fw_timeout ? "firmware-init-timeout" : "backend-open-error";
+        if (fw_timeout) *message = "Printer firmware initialization timed out";
         if (c->body_broken) {
             j->input_failed = true;
             j->body_remaining = c->chunked ? -1 : c->remaining;
@@ -1549,7 +1552,7 @@ static void handle_ipp(conn_t *c)
             snprintf(j->format, sizeof(j->format), "%s", fmt[0] ? fmt : "application/octet-stream");
             pthread_mutex_unlock(&s_lock);
             if (req->op == IPP_OP_PRINT_JOB)
-                status = print_document(c, j, cfg);
+                status = print_document(c, j, cfg, &message);
             pthread_mutex_lock(&s_lock);
             ipp_out_group(&body, IPP_TAG_JOB);
             add_job_attrs(&body, c, j, NULL);
@@ -1576,7 +1579,7 @@ static void handle_ipp(conn_t *c)
             if (status == IPP_OK) j->opening = true;
             pthread_mutex_unlock(&s_lock);
             if (status == IPP_OK)
-                status = print_document(c, j, cfg);
+                status = print_document(c, j, cfg, &message);
             if (j) {
                 pthread_mutex_lock(&s_lock);
                 ipp_out_group(&body, IPP_TAG_JOB);

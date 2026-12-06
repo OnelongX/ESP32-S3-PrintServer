@@ -110,16 +110,14 @@ Set `USBIP=1` and `MODE=normal` in the local build configuration and rebuild to 
 
 ## HP cold-boot firmware
 
-Some HP lasers need RAM firmware again after power loss. OnePrint can cache a permitted file and deliver it over USB; **printer RAM firmware is not ESP32 OTA firmware**.
+OnePrint can cache a user-provided `.dl` and send it to the exact USB printer after power loss. **This is printer RAM firmware, not ESP32 OTA firmware.** OnePrint does not download it from the Internet or bundle it in firmware.
 
-1. In **Printer**, find the cold-boot firmware slot. Manual `.dl` upload requires selecting the exact model.
-2. Optional **automatic acquisition is off by default**. Enable it only after confirming usage rights and accepting the fixed third-party **HTTP** source risk. No arbitrary URLs or redirects are accepted.
-3. Only the reviewed **HP LaserJet 1018 (`03f0:4117`) / 1020 (`03f0:2b17`)** files are admitted by exact model, length and SHA-256. **P1007/P1008 and other unreviewed files remain blocked.** Hash pinning is not an HP signature or a licensing guarantee.
-4. Matching cache can be used offline. Disabling online acquisition does not delete cache or disable its USB delivery.
+1. In **Printer → Cold-start firmware slot**, the attached model is selected automatically. With USB disconnected, select the exact model yourself.
+2. Upload a file you have permission to use. Only reviewed **HP LaserJet 1018 (`03f0:4117`) and 1020 (`03f0:2b17`)** files are admitted, by USB identity, length and SHA-256. P1007/P1008 and other unreviewed cold-start firmware remain blocked. The hash is not an HP signature.
+3. Subsequent cold starts use the cache without Internet access. USB print jobs wait for firmware evidence. **Sent, unconfirmed** means printing has not been released; even confirmed firmware does not prove paper output.
+4. Replacements are verified in a second bank before activation, within the existing `prn_fw` partition. Only one file is active at a time. Devices without a suitable partition show why uploading is unavailable.
 
-**Cached ≠ USB transfer complete ≠ printer acceptance ≠ successful printing.** The single cache slot is not an atomic two-slot replacement: power loss after erasing starts can invalidate it. Vendor payloads are not bundled into source, web assets or OTA packages; PPD files do not become S3 drivers.
-
-Read the [online acquisition guide](docs/hp-online-firmware.md), [manual upload / migration safety](docs/hp-coldboot-safety.md) and [validation record](docs/hp-online-validation.md) before use. This feature has not passed physical HP cold-boot/print acceptance. The automatic firmware supervisor runs only in normal USB ownership mode, not exclusive USB/IP mode.
+See [use and migration](docs/hp-coldboot-safety.md) and the [current validation record](docs/hp-coldboot-optimization-validation.md). Physical cold-start and complete print acceptance are still pending. This service needs OnePrint to own the USB printer; it does not run in exclusive USB/IP mode.
 
 ## Hardware & controls
 
@@ -205,7 +203,7 @@ Open **`/usb-diagnostics.html`** (API: `GET /api/usb-diagnostics`) for the last 
 - **Full native integration is not clean:** IPP Everywhere JPEG failure, URF/PWG output differences, scanner unread-byte violations and a UBSAN null-argument diagnostic at `components/airprint/ipp.c:189` remain recorded.
 - **General QEMU acceptance remains open:** 600 dpi IPP failure/stall and 300 dpi scan memory failures have been observed; consult the dated run records rather than combining results from different images. QEMU does not validate physical USB OTG or printer RAM-firmware delivery.
 
-The [HP online validation record](docs/hp-online-validation.md), [cold-boot validation](docs/hp-coldboot-validation.md), [CAPT validation](docs/capt-validation.md) and [engineering record](AGENTS.md) separate focused passes, general failures and physical evidence. A green subset or main-branch CI badge does not override these limitations.
+The [HP cold-boot optimization validation](docs/hp-coldboot-optimization-validation.md), [historical HP validation](docs/hp-coldboot-validation.md), [CAPT validation](docs/capt-validation.md) and [engineering record](AGENTS.md) separate focused passes, general failures and physical evidence. A green subset or main-branch CI badge does not override these limitations.
 
 ## Security and privacy
 

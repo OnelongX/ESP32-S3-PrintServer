@@ -190,6 +190,41 @@ def test_callback_failures():
                 proc.wait()
 
 
+def test_firmware_timeout():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+    proc = subprocess.Popen([str(ROOT / 'host/airprint_host'), str(port)],
+                            cwd=ROOT / 'host', env=os.environ | {'AIRPRINT_HOST_FW_TIMEOUT': '1'},
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(100):
+            try:
+                state(port)
+                break
+            except OSError:
+                time.sleep(.05)
+        else:
+            raise AssertionError('firmware-timeout host server did not start')
+        conn = HTTPConnection('127.0.0.1', port, timeout=5)
+        try:
+            conn.request('POST', '/ipp/print', request(document()), {'Content-Type': 'application/ipp'})
+            reply = conn.getresponse()
+            assert reply.status == 200
+            ipp = reply.read()
+        finally:
+            conn.close()
+        assert ipp[2:4] == b'\x05\x07' and b'Printer firmware initialization timed out' in ipp, ipp
+        job = state(port)['printer']['jobs'][0]
+        assert job['state'] == 'aborted' and job['pages'] == 0, job
+        assert job['diagnostic']['result'] == 'firmware-init-timeout' and job['diagnostic']['bytes_out'] == 0, job
+        print('PASS print diagnostics: firmware admission timeout returns a specific IPP error and writes zero bytes')
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
 if __name__ == '__main__':
     main()
     test_callback_failures()
+    test_firmware_timeout()

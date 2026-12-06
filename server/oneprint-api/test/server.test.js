@@ -68,4 +68,3 @@ test("supports conditional requests and rejects unknown or unsafe paths", async 
   assert.equal((await fetch(`${base}/firmware/v1/../adapters/03f0-2b17.json`)).status, 404);
   assert.equal((await fetch(`${base}/api/v1/ota/esp32s3-n16r8/beta.json`)).status, 404);
 });
-

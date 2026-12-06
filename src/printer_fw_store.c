@@ -18,7 +18,7 @@
 #include "esp_ota_ops.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
-#include "mbedtls/sha256.h"
+#include "psa/crypto.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "local_config.h"
@@ -27,6 +27,19 @@
 #include "web_ota.h"
 #include "wifi.h"
 #endif
+// Use the public PSA interface on ESP-IDF 5 and 6; Mbed TLS 4 no longer
+// exports the legacy SHA-256 header. Every operation is aborted on exit.
+static bool fw_hash_start(psa_hash_operation_t *sha)
+{
+    return psa_crypto_init()==PSA_SUCCESS && psa_hash_setup(sha,PSA_ALG_SHA_256)==PSA_SUCCESS;
+}
+
+static bool fw_hash_finish(psa_hash_operation_t *sha, uint8_t digest[32])
+{
+    size_t n=0;
+    return psa_hash_finish(sha,digest,32,&n)==PSA_SUCCESS && n==32;
+}
+
 #ifndef LAN_TOKEN
 #define LAN_TOKEN ""
 #endif
@@ -208,9 +221,8 @@ static bool load_valid_bank(const esp_partition_t *part, const pfw_bank_t *bank,
         h.length<PFW_MIN_BYTES || h.length>bank->limit-sizeof h) return false;
     uint8_t *buf=malloc(PFW_SECTOR_SIZE);
     if (!buf) return false;
-    mbedtls_sha256_context sha;
-    mbedtls_sha256_init(&sha);
-    bool ok=mbedtls_sha256_starts(&sha,0)==0;
+    psa_hash_operation_t sha=PSA_HASH_OPERATION_INIT;
+    bool ok=fw_hash_start(&sha);
     uint32_t crc=0;
     for (size_t pos=0;ok && pos<h.length;) {
         size_t n=h.length-pos;
@@ -218,12 +230,12 @@ static bool load_valid_bank(const esp_partition_t *part, const pfw_bank_t *bank,
         ok=esp_partition_read(part,bank->base+sizeof h+pos,buf,n)==ESP_OK;
         if (ok) {
             crc=crc32_update(crc,buf,n);
-            ok=mbedtls_sha256_update(&sha,buf,n)==0;
+            ok=psa_hash_update(&sha,buf,n)==PSA_SUCCESS;
         }
         pos+=n;
     }
-    if (ok) ok=mbedtls_sha256_finish(&sha,digest)==0;
-    mbedtls_sha256_free(&sha);
+    if (ok) ok=fw_hash_finish(&sha,digest);
+    (void)psa_hash_abort(&sha);
     free(buf);
     if (!ok || crc!=h.crc32) return false;
     h.name[sizeof h.name-1]=0;
@@ -652,11 +664,10 @@ static void maybe_download(const usb_printer_info_t *info,uint32_t gen)
     if (!data) goto finish;
     error=printer_fw_download(p,data,download_progress,&job);
     if (!error) {
-        mbedtls_sha256_context sha;
-        mbedtls_sha256_init(&sha);
-        bool ok=mbedtls_sha256_starts(&sha,0)==0 && mbedtls_sha256_update(&sha,data,p->length)==0 &&
-            mbedtls_sha256_finish(&sha,hash)==0;
-        mbedtls_sha256_free(&sha);
+        psa_hash_operation_t sha=PSA_HASH_OPERATION_INIT;
+        bool ok=fw_hash_start(&sha) && psa_hash_update(&sha,data,p->length)==PSA_SUCCESS &&
+            fw_hash_finish(&sha,hash);
+        (void)psa_hash_abort(&sha);
         error=ok?printer_fw_payload_error(0x03f0,p->pid,p->length,hash):"SHA-256 computation failed";
         if (!error) {
             bool usb=online_guard(&job) && usb_printer_maintenance_begin();
@@ -790,9 +801,8 @@ static void handle_post(airprint_http_t *h,const char *path)
     size_t got=0;
     int64_t deadline=esp_timer_get_time()+PFW_UPLOAD_TIMEOUT_US;
     esp_err_t err=ESP_OK;
-    mbedtls_sha256_context sha;
-    mbedtls_sha256_init(&sha);
-    bool hash_ok=mbedtls_sha256_starts(&sha,0)==0;
+    psa_hash_operation_t sha=PSA_HASH_OPERATION_INIT;
+    bool hash_ok=fw_hash_start(&sha);
     uint32_t crc=0;
     while (hash_ok && got<(size_t)total && esp_timer_get_time()<deadline) {
         size_t want=(size_t)total-got;
@@ -801,12 +811,12 @@ static void handle_post(airprint_http_t *h,const char *path)
         if (esp_timer_get_time()>=deadline) break;
         if (n<=0 || (size_t)n>want) { err=ESP_ERR_INVALID_SIZE; break; }
         crc=crc32_update(crc,data+got,(size_t)n);
-        hash_ok=mbedtls_sha256_update(&sha,data+got,(size_t)n)==0;
+        hash_ok=psa_hash_update(&sha,data+got,(size_t)n)==PSA_SUCCESS;
         got+=(size_t)n;
     }
     uint8_t digest[32];
-    if (hash_ok) hash_ok=mbedtls_sha256_finish(&sha,digest)==0;
-    mbedtls_sha256_free(&sha);
+    if (hash_ok) hash_ok=fw_hash_finish(&sha,digest);
+    (void)psa_hash_abort(&sha);
     if (esp_timer_get_time()>=deadline) {
         free(data);
         post_error(h,"408 Request Timeout","{\"error\":\"upload timed out; old firmware preserved\"}"); return;

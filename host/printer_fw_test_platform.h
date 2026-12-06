@@ -64,9 +64,13 @@ static void airprint_http_send_ex(airprint_http_t*,const char*,const char*,const
 static int64_t airprint_http_body_length(airprint_http_t*);
 static int airprint_http_read_some(airprint_http_t*,void*,size_t);
 static void *heap_caps_malloc(size_t,unsigned);
-typedef SHA256_CTX mbedtls_sha256_context;
-static void mbedtls_sha256_init(mbedtls_sha256_context *c) { (void)c; }
-static void mbedtls_sha256_free(mbedtls_sha256_context *c) { (void)c; }
-static int mbedtls_sha256_starts(mbedtls_sha256_context*,int);
-static int mbedtls_sha256_update(mbedtls_sha256_context*,const unsigned char*,size_t);
-static int mbedtls_sha256_finish(mbedtls_sha256_context*,unsigned char*);
+// Synthetic PSA adapter: OpenSSL hashes plus injected failures in the test.
+typedef SHA256_CTX psa_hash_operation_t;
+#define PSA_HASH_OPERATION_INIT {0}
+#define PSA_SUCCESS 0
+#define PSA_ALG_SHA_256 0x02000009u
+static int psa_crypto_init(void) { return PSA_SUCCESS; }
+static int psa_hash_abort(psa_hash_operation_t *c) { (void)c; return PSA_SUCCESS; }
+static int psa_hash_setup(psa_hash_operation_t *, unsigned);
+static int psa_hash_update(psa_hash_operation_t *, const unsigned char *, size_t);
+static int psa_hash_finish(psa_hash_operation_t *, unsigned char *, size_t, size_t *);

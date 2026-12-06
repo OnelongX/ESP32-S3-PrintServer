@@ -102,9 +102,17 @@ static void airprint_http_send_ex(airprint_http_t*h,const char*s,const char*t,co
 static int64_t airprint_http_body_length(airprint_http_t*h) { return h->length; }
 static int airprint_http_read_some(airprint_http_t*h,void*b,size_t n) { if(read_hook){void(*f)(void)=read_hook;read_hook=NULL;f();} if(read_fail)return -1;if(n>(size_t)h->length-h->pos)n=(size_t)h->length-h->pos;memcpy(b,h->body+h->pos,n);h->pos+=n;if(late_final_read && h->pos==(size_t)h->length)now+=PFW_UPLOAD_TIMEOUT_US;return (int)n; }
 static void *heap_caps_malloc(size_t n,unsigned f) { (void)f;return alloc_fail?NULL:malloc(n); }
-static int mbedtls_sha256_starts(mbedtls_sha256_context*c,int b) { (void)b;return digest_mode==2?-1:(SHA256_Init(c)?0:-1); }
-static int mbedtls_sha256_update(mbedtls_sha256_context*c,const unsigned char*b,size_t n) { return digest_mode==3?-1:(SHA256_Update(c,b,n)?0:-1); }
-static int mbedtls_sha256_finish(mbedtls_sha256_context*c,unsigned char*out) { if(late_hash_finish)now+=PFW_UPLOAD_TIMEOUT_US;if(digest_mode==4)return -1;int ok=SHA256_Final(out,c)?0:-1;if(ok==0 && digest_mode==1)memcpy(out,printer_fw_profile(0x03f0,0x4117)->sha256,32);return ok; }
+static int psa_hash_setup(psa_hash_operation_t*c,unsigned alg) { return alg!=PSA_ALG_SHA_256 || digest_mode==2?-1:(SHA256_Init(c)?0:-1); }
+static int psa_hash_update(psa_hash_operation_t*c,const unsigned char*b,size_t n) { return digest_mode==3?-1:(SHA256_Update(c,b,n)?0:-1); }
+static int psa_hash_finish(psa_hash_operation_t *c,unsigned char *out,size_t cap,size_t *n)
+{
+    if(late_hash_finish) now+=PFW_UPLOAD_TIMEOUT_US;
+    *n=0;
+    if(cap<32 || digest_mode==4 || !SHA256_Final(out,c)) return -1;
+    if(digest_mode==1) memcpy(out,printer_fw_profile(0x03f0,0x4117)->sha256,32);
+    *n=32;
+    return PSA_SUCCESS;
+}
 
 static void reset(void) {
  usb_maintenance=net_maintenance=gate_fail=net_gate_fail=partition_missing=canceled_during_probe=ota_pending=preprobe_fails=preprobe_loaded=false;
@@ -166,7 +174,7 @@ static void policy_tests(void) {
 }
 static void digest_tests(void) {
  static const uint8_t expected[32]={0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad};
- mbedtls_sha256_context c;uint8_t out[32];mbedtls_sha256_init(&c);CHECK(!mbedtls_sha256_starts(&c,0));CHECK(!mbedtls_sha256_update(&c,(const uint8_t*)"a",1));CHECK(!mbedtls_sha256_update(&c,(const uint8_t*)"bc",2));CHECK(!mbedtls_sha256_finish(&c,out));CHECK(!memcmp(expected,out,32));mbedtls_sha256_free(&c);
+ psa_hash_operation_t c=PSA_HASH_OPERATION_INIT;uint8_t out[32];CHECK(fw_hash_start(&c));CHECK(!psa_hash_update(&c,(const uint8_t*)"a",1));CHECK(!psa_hash_update(&c,(const uint8_t*)"bc",2));CHECK(fw_hash_finish(&c,out));CHECK(!memcmp(expected,out,32));CHECK(!psa_hash_abort(&c));
  CHECK(crc32_update(0,(const uint8_t*)"123456789",9)==0xcbf43926);
 }
 static void http_tests(void) {

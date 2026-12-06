@@ -11,9 +11,14 @@ User-facing setup is in README.md. This file is the technical record: how the fi
 - **Optimisations must not change output.** Pure speed changes must keep the reference CRCs below unchanged.
 - **Don't edit a script while it runs.** bash reads scripts as it goes; an edit during `qemu_selftest.sh` broke a run with a syntax error.
 
-## 2026-12-06 HP cold-boot optimization (local candidate)
+## 2026-12-06 MFC-7360 persistent USB/IP sharing foundation
 
-- User-provided uploads only; production downloader is unlinked and old online routes return 410. Exact 1018/1020 model, length and SHA-256 pins unchanged. Online/manual and merge records below are historical, not the current workflow.
+- User approved stage A only: exact `04f9:024d`, bounded HBP boundary observer, single-task job/mount arbiter and fake USB. No changes to firmware source registration, boot modes or hardware. The observer validates framing, not all raster semantics or physical printer idle. `clean` requires a verified adapter; test-only evidence must not enable production sharing.
+- Final focused strict ASan/UBSan normal and NDEBUG: 225791/0 each using three real encoder-generated fixtures. Core + Gutenprint host run exits 0; 28 comparisons. Extended AIRPRINT/WEB run exits 1 at existing browser assertion and retains separate IPP/scan diagnostics. See `docs/mfc7360-sharing-foundation.md` for evidence and later gates. Real driver operations, reply isolation and polling/cancel timing remain unverified. No customer release or concurrent port availability is claimed.
+
+## 2026-12-06 HP cold-boot optimization (pre-online baseline)
+
+- This records the offline baseline; the newer opt-in, device-authorized HTTPS path is documented in `server/oneprint-api/README.md`. Exact 1018/1020 model, length and SHA-256 pins are unchanged. The third-party HTTP scheme is historical.
 - Use the existing USB FIFO for the initializer, wait for firmware evidence before claiming ordinary print admission, and do not retry after an attempted OUT write on the same attachment. Strict USB device-ID decoding and a nonempty `FWVER` indicate firmware only, not media/engine state or output. The supervisor runs outside exclusive USB/IP; no Flash hashing in the USB client connection callback.
 - Split the existing 512 KiB `prn_fw` internally; verify inactive bank before publishing a sequenced CRC commit marker. Legacy PFW1 is read at offset zero until the first commit. A tombstone prevents interrupted replacement from undoing deletion. No scatter layout, partition table, OTA identity or licensing changes.
 - Focused strict ASan/UBSan host 1571/0 normal and NDEBUG; genuine offline file cases 1592/0 for each model/mode. Review added pre-write device-ID confirmation, limited print gating to the reviewed pair, guarded the legacy delete marker, and disabled cache mutations during OTA confirmation. Both firmware builds and symbol checks pass, web 28/0 and mocked mobile/desktop pass. Full native and the QEMU subset exit 1; exact observations and scope are in `docs/hp-coldboot-optimization-validation.md`. Physical acceptance, deployment and publication remain open.

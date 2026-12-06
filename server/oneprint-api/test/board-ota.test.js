@@ -11,7 +11,8 @@ function decodeCString(s) {
   }
   return out;
 }
-const c = await readFile(new URL('../../../src/web_ota.c', import.meta.url), 'utf8');
+// The firmware source may be checked out with CRLF on Windows.
+const c = (await readFile(new URL('../../../src/web_ota.c', import.meta.url), 'utf8')).replaceAll('\r\n', '\n');
 const part = /static const char script\[\] =([\s\S]*?)\n\nbool web_ota_http/.exec(c);
 assert.ok(part);
 const js = [...part[1].matchAll(/"((?:\\.|[^"\\])*)"/g)].map(m => decodeCString(m[1])).join('');

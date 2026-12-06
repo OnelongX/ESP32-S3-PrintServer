@@ -52,6 +52,8 @@
   const fwDetectedPid = $derived(fwStatus?.connected_vid === 0x03f0
     ? PRINTER_FW_MODELS.find((m) => m.pid === fwStatus?.connected_pid)?.pid || 0 : 0);
   const fwTargetPid = $derived(fwAttached ? fwDetectedPid : fwPid);
+  // RAW 9100 always targets the USB attachment, not the selected AirPrint target or firmware cache.
+  const hp1020Attached = $derived(fwStatus?.connected_vid === 0x03f0 && fwStatus?.connected_pid === 0x2b17);
   let fwPickedPid = 0;
   let fwReadPending = false;
   let fwRevision = 0;
@@ -493,6 +495,20 @@
       <p class="small {targetHint.tone === 'err' ? 'err' : targetHint.tone === 'ok' ? 'ok-note' : 'muted'}">{targetHint.text}</p>
     {/if}
   </section>
+
+  {#if hp1020Attached}
+    <section class="card card-pad tips" aria-labelledby="windows-raw-setup">
+      <h2 id="windows-raw-setup">Windows 打印设置（RAW 9100）</h2>
+      <p class="small">当前 USB 打印机：<strong>HP LaserJet 1020</strong>。9100 只透传电脑生成的打印数据，不使用网页打印的内置编码器。</p>
+      <ol class="small">
+        <li>在 Windows 添加标准 TCP/IP 端口，地址填写 OnePrint 的 IP{#if device.network?.ipv4 && device.network.ipv4 !== '0.0.0.0'}：<code>{device.network.ipv4}</code>{/if}。</li>
+        <li>选择 RAW、端口 9100，关闭 SNMP 状态查询。若当前固件关闭了 RAW 9100，此方式不可用。</li>
+        <li>在「打印机属性 → 高级 → 驱动程序」选择 HP LaserJet 1020 专用驱动，不选通用 PCL / PS 驱动，再打印一张 Windows 测试页。</li>
+      </ol>
+      <p class="small"><a href="https://support.hp.com/us-en/drivers/hp-laserjet-1020-printer-series/model/439428" target="_blank" rel="noreferrer">HP 官方驱动下载</a> · 请在 HP 页面选择对应的 Windows 版本。</p>
+      <p class="muted small">网页能打但电脑出白纸时，先核对 Windows 队列驱动。冷启动固件不等于 Windows 驱动；若已用专用驱动仍出白纸，请核对端口和设备日志。</p>
+    </section>
+  {/if}
 
   {#if fwStatus}
     <section class="card card-pad target">

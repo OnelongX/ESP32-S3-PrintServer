@@ -66,6 +66,8 @@ Existing discovery names and hostnames survive upgrades; use the device's saved 
 
 **A successful app print through port 9100 does not prove that the built-in AirPrint driver supports the printer.** RAW clients may supply their own model-specific encoding. HTTP/IPP acceptance also does not by itself mean paper was printed.
 
+**HP LaserJet 1020 prints from the workbench but Windows RAW 9100 produces blank pages.** The workbench Printer page shows the recommended Windows driver and port settings when USB `03f0:2b17` is attached. Check **Printer properties → Advanced → Driver** for the model-specific HP LaserJet 1020 driver instead of generic PCL or PostScript. Print a Windows test page on the existing RAW port; if it is still blank with the correct driver, check the port and bridge logs. Reloading the printer's cold-boot `.dl` firmware does not change the data Windows sends.
+
 ## Supported printers
 
 **There is no verified “6,000 supported printers” claim.** The [2026-12-05 catalog audit](docs/printer-compatibility.md) examined **6,023 records**, of which **3,308 matched an existing encoder**. These are identity-matching statistics, not physically tested models, and the catalog is not embedded as 6,023 working drivers.

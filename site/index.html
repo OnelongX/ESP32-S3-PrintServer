@@ -177,6 +177,7 @@
       <div class="faq-head"><p class="eyebrow">05 / 常见问题</p><h2 id="faq-title">开始之前</h2><p>先确认自己的打印方式和机型，省下排错的时间。</p></div>
       <div class="faq-items">
         <details><summary>Windows 会自动装好打印机吗？<svg aria-hidden="true" class="icon"><use href="#i-plus"/></svg></summary><p>不会。使用 RAW 9100 打印时，需按 OnePrint 的 IP 手动添加标准 TCP/IP 端口，选择 RAW、端口 9100，关闭 SNMP 状态查询，并安装对应打印机驱动。建议给 OnePrint 预留固定地址。</p></details>
+        <details><summary>HP LaserJet 1020 网页能打，为什么电脑出白纸？<svg aria-hidden="true" class="icon"><use href="#i-plus"/></svg></summary><p>RAW 9100 不转换打印数据，网页打印则用 OnePrint 的内置编码器。请在 Windows「打印机属性 → 高级 → 驱动程序」先确认已选 <a href="https://support.hp.com/us-en/drivers/hp-laserjet-1020-printer-series/model/439428" rel="noreferrer">HP LaserJet 1020 专用驱动</a>，不要用通用 PCL / PS 驱动。端口使用 OnePrint 的 IP、RAW 9100，并关闭 SNMP 状态查询。若用正确驱动仍出白纸，再查端口和设备日志。打印机的冷启动固件不能代替 Windows 驱动。</p></details>
         <details><summary>为什么 iPhone 找不到打印机？<svg aria-hidden="true" class="icon"><use href="#i-plus"/></svg></summary><p>先确认 iPhone 与 OnePrint 在同一可信局域网，且路由器未启用访客或客户端隔离。再打开工作台，确认打印机在线、已匹配 AirPrint 驱动。浏览器能打开工作台，不代表网络允许 AirPrint 的设备发现。</p></details>
         <details><summary>打印和扫描能同时做吗？<svg aria-hidden="true" class="icon"><use href="#i-plus"/></svg></summary><p>同一台 USB 一体机一次执行一项任务，符合队列条件的请求会等候。等待最长 90 秒，需保留连接；队列满或超时会报错。它不是离线文件队列。Brother 扫描从网页工作台进入，不会作为 AirScan 扫描仪发布。</p></details>
         <details><summary>要注册账号吗？能在外面远程打印吗？<svg aria-hidden="true" class="icon"><use href="#i-plus"/></svg></summary><p>不需要云账号。OnePrint 面向家庭或小办公室的可信局域网，不是公网远程打印服务。请勿将打印端口或工作台直接暴露在互联网上。</p></details>

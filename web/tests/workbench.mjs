@@ -337,6 +337,19 @@ try {
       fwStatus={...fwStatus,supported:false};
       await fwSection.getByText(/冷启动固件分区不可用/).waitFor();
       assert.equal(await fwSection.getByRole('button',{name:/更换固件/}).count(),0);
+      // Windows RAW setup follows the live USB identity, not the cached firmware or display name.
+      const rawSetup = main.getByRole('region', {name:'Windows 打印设置（RAW 9100）'});
+      assert.equal(await rawSetup.count(),0); // HP 1018 has no model-specific guide yet.
+      fwStatus={...fwStatus,connected_vid:0x03f0,connected_pid:0x2b17,connected_model:'HP LaserJet 1020'};
+      await rawSetup.getByText('HP LaserJet 1020', {exact:true}).waitFor({timeout:7000});
+      await rawSetup.getByText('192.168.1.52', {exact:true}).waitFor();
+      await rawSetup.getByText(/关闭 SNMP 状态查询/).waitFor();
+      assert.equal(await rawSetup.getByRole('link',{name:'HP 官方驱动下载'}).getAttribute('href'),
+        'https://support.hp.com/us-en/drivers/hp-laserjet-1020-printer-series/model/439428');
+      assert.ok(await rawSetup.getByText(/不等于 Windows 驱动/).isVisible());
+      assert.ok(await page.evaluate(()=>document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth));
+      fwStatus={...fwStatus,connected_vid:0x04f9};
+      await rawSetup.waitFor({state:'hidden',timeout:7000});
       // Configurable printer target switching: default USB -> Net TCP 9100 -> back to USB.
       await main.getByText('当前：USB 直连').waitFor();
       await main.getByRole('button',{name:'网络打印机（TCP 9100）'}).click();

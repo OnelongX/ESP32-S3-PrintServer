@@ -6,6 +6,8 @@ services:
     environment:
       PORT: 8080
       DATA_DIR: /data
+    # Optional private service; keep the registry and approved files outside ./data.
+    # Set PRIVATE_DIR: /private and mount /srv/oneprint-device-api:/private:ro to enable.
     volumes:
       - ./data:/data:ro
     ports:

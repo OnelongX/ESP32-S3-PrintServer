@@ -32,6 +32,14 @@ test('adapter publication verifies binding, time, domain and artifact pin', () =
   assert.throws(() => checkAdapter(manifest({ artifact: { size: 3, url: 'https://other.invalid/driver', sha256: '0'.repeat(64) } }), '03f0-2b17', publicKey, now));
 });
 
+test('private signed manifests cannot be admitted by the public publisher', () => {
+  const artifact = { size: 126151, sha256: 'c14fdf0af84d1df40545eef7c7d4e2e07dd58fe933e14cc7c29697209e87cd01', url: '' };
+  artifact.url = `https://oneprint.cloud/api/v1/device/firmware/v1/${artifact.sha256}.dl`;
+  const wire = manifest({ artifact });
+  assert.throws(() => checkAdapter(wire, '03f0-2b17', publicKey, now), /pin/);
+  assert.deepEqual(checkAdapter(wire, '03f0-2b17', publicKey, now, { privateArtifact: true }).artifact, artifact);
+});
+
 test('OTA publication verifies signature, exact image, and hardware profile', () => {
   const pkg = image();
   const release = checkOta(pkg, publicKey);

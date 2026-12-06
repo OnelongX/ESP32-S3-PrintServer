@@ -83,6 +83,7 @@ static const char *setting_type;
 static void (*download_hook)(void);
 static bool wifi_connected(void) { return wifi_online; }
 static const char *airprint_http_content_type(airprint_http_t *h) { (void)h;return setting_type; }
+bool printer_fw_auth_id(char out[65],bool rotate) {memset(out,rotate?'2':'1',64);out[64]=0;return true;}
 bool printer_fw_auto_load(void) {return opt_in;}
 bool printer_fw_auto_save(bool enabled) {opt_in=enabled;return true;}
 const char *printer_fw_download(const printer_fw_profile_t *p,uint8_t *out,printer_fw_progress_t cb,void *arg) {
@@ -311,6 +312,25 @@ static void cache_only_tests(void) {
  reset();printer_fw_start();CHECK(worker==fw_supervisor);
  reset();spawn_fail=true;printer_fw_start();CHECK(!strcmp(s_last_upload,"failed"));CHECK(!worker);
 }
+static void enrollment_tests(void) {
+ reset();
+ const char *path="/api/printer-fw/authorization";
+ wifi_online=true;
+ airprint_http_t h={0};
+ CHECK(printer_fw_http(&h,"GET",path)); CHECK(!strcmp(h.status,"405 Method Not Allowed"));
+ auth_token="bad";
+ CHECK(printer_fw_http(&h,"POST",path)); CHECK(!strcmp(h.status,"401 Unauthorized"));
+ auth_token=LAN_TOKEN;
+ setting_type="text/plain";
+ CHECK(printer_fw_http(&h,"POST",path)); CHECK(!strcmp(h.status,"415 Unsupported Media Type"));
+ setting_type="application/x-espprint-settings";
+ CHECK(printer_fw_http(&h,"POST","/api/printer-fw/authorization?rotate=9")); CHECK(!strcmp(h.status,"400 Bad Request"));
+ CHECK(printer_fw_http(&h,"POST",path)); CHECK(!strcmp(h.status,"200 OK") && strstr(h.response,"enrollment_id"));
+ CHECK(printer_fw_http(&h,"POST","/api/printer-fw/authorization?rotate=1")); CHECK(!strcmp(h.status,"200 OK") && strstr(h.response,"22222"));
+ CHECK(!downloads && !erase_calls);
+ h=request("GET"); CHECK(!strstr(h.response,"enrollment_id") && !strstr(h.response,"22222"));
+}
+
 static void replacement_tests(void) {
  static uint8_t old[0x40000];
  for (int fail=0;fail<=34;fail++) {
@@ -383,4 +403,4 @@ static void reviewed_file_test(const char *path,const char *pid_text) {
  h=(airprint_http_t){.body=body,.length=(int64_t)n};CHECK(printer_fw_http(&h,"POST",query));CHECK(!strcmp(h.status,"400 Bad Request"));CHECK(erase_calls==before);CHECK(!memcmp(saved,flash,sizeof flash));
  printf("Optional reviewed-artifact test: model=%s size=%zu; offline only, no USB\n",profile->model,n);
 }
-int main(int argc,char **argv) { reset();policy_tests();digest_tests();http_tests();manual_safety_tests();coldboot_wait_and_readiness_tests();usb_tests();cache_only_tests();replacement_tests();if(argc==3)reviewed_file_test(argv[1],argv[2]);printf("printer firmware: %u checks, %u failures\n",checks,failures);return failures?1:0; }
+int main(int argc,char **argv) { reset();policy_tests();digest_tests();http_tests();manual_safety_tests();coldboot_wait_and_readiness_tests();usb_tests();cache_only_tests();enrollment_tests();replacement_tests();if(argc==3)reviewed_file_test(argv[1],argv[2]);printf("printer firmware: %u checks, %u failures\n",checks,failures);return failures?1:0; }

@@ -42,7 +42,7 @@ export function newer(a, b) {
   return false;
 }
 
-export function checkAdapter(bytes, model, publicKey, now = Math.floor(Date.now() / 1000)) {
+export function checkAdapter(bytes, model, publicKey, now = Math.floor(Date.now() / 1000), { privateArtifact = false } = {}) {
   if (!Object.hasOwn(MODELS, model) || bytes.length > 4096) throw Error('unknown adapter or oversized envelope');
   const envelope = exactJson(bytes, 'key_id', 'payload', 'signature');
   const payload = base64(envelope.payload), signature = base64(envelope.signature);
@@ -53,7 +53,8 @@ export function checkAdapter(bytes, model, publicKey, now = Math.floor(Date.now(
   if (p.artifact !== null) {
     const { size, sha256: hash } = MODELS[model];
     const a = p.artifact;
-    if (!a || Object.keys(a).sort().join(',') !== 'sha256,size,url' || a.size !== size || a.sha256 !== hash || a.url !== `${ORIGIN}/firmware/v1/${hash}.dl`) throw Error('artifact is not the reviewed model pin');
+    const scope = privateArtifact ? '/api/v1/device' : '';
+    if (!a || Object.keys(a).sort().join(',') !== 'sha256,size,url' || a.size !== size || a.sha256 !== hash || a.url !== `${ORIGIN}${scope}/firmware/v1/${hash}.dl`) throw Error('artifact is not the reviewed model pin');
   }
   return p;
 }

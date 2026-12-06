@@ -57,6 +57,11 @@ try {
         return route.fulfill({status:200,json:fwStatus});
     }
     if (u.origin==='http://workbench.test' && req.method()==='POST') {
+      if (path==='/api/printer-fw/authorization') {
+        assert.equal(route.request().method(),'POST');
+        assert.equal(route.request().headers()['content-type'],'application/x-espprint-settings');
+        return route.fulfill({status:200,json:{enrollment_id:'ab'.repeat(32)}});
+      }
       if (path==='/api/printer-fw/auto'||path==='/api/printer-fw/retry') {
         assert.equal(req.headers()['content-type'],'application/x-espprint-settings');
         if(path.endsWith('/auto')) {
@@ -336,7 +341,11 @@ try {
       assert.equal(await fwSection.getByRole('button',{name:/更换固件/}).isEnabled(),true);
       assert.ok(await page.evaluate(()=>document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth));
       assert.equal(await fwSection.getByRole('button',{name:'开启在线匹配'}).count(),0); // Old device response.
-      fwStatus={...fwStatus,download_enabled:false};
+      fwStatus={...fwStatus,download_enabled:false,device_enrollment_supported:true};
+      await fwSection.getByRole('button',{name:'获取设备登记码'}).click();
+      const code = fwSection.getByLabel(/设备登记码（交给/);
+      await code.waitFor();
+      assert.equal(await code.inputValue(), 'ab'.repeat(32));
       await fwSection.getByRole('button',{name:'开启在线匹配'}).click();
       await fwSection.getByRole('button',{name:'关闭在线匹配'}).waitFor();
       fwStatus={...fwStatus,download_state:'failed',download_error:'no approved online firmware',download_retry_after:0};

@@ -34,9 +34,11 @@ def raw_signature(der):
     return raw
 
 
-def issue(key, pid, revision, start, end, file=None, approved=False, openssl='openssl'):
+def issue(key, pid, revision, start, end, file=None, approved=False, openssl='openssl', *, private=False):
     if pid not in MODELS or not (0 < revision <= 4294967295 and 0 < start < end <= 4102444800):
         raise ValueError('invalid model, revision or validity window')
+    if private and file is None:
+        raise ValueError('private manifest requires an approved artifact')
     artifact = None
     if file is not None:
         if not approved:
@@ -46,7 +48,8 @@ def issue(key, pid, revision, start, end, file=None, approved=False, openssl='op
             data = f.read(length+1)
         if len(data) != length or hashlib.sha256(data).hexdigest() != digest:
             raise ValueError('artifact does not match the exact model pin')
-        artifact = {'url': f'{ORIGIN}/firmware/v1/{digest}.dl', 'size': length, 'sha256': digest}
+        scope = '/api/v1/device' if private else ''
+        artifact = {'url': f'{ORIGIN}{scope}/firmware/v1/{digest}.dl', 'size': length, 'sha256': digest}
     dump = lambda obj: json.dumps(obj, separators=(',', ':')).encode('ascii')
     data = dump(dict(schema=1, revision=revision, not_before=start, expires_at=end,
                      vid='03f0', pid=pid, artifact=artifact))
@@ -68,11 +71,12 @@ def main():
     p.add_argument('--expires-at', type=int, required=True)
     p.add_argument('--artifact', type=Path)
     p.add_argument('--distribution-approved', action='store_true')
+    p.add_argument('--private', action='store_true', help='scope the artifact to device-authorized downloads')
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--openssl', default='openssl')
     a = p.parse_args()
     wire = issue(a.key, a.pid, a.revision, a.not_before, a.expires_at, a.artifact,
-                 a.distribution_approved, a.openssl)
+                 a.distribution_approved, a.openssl, private=a.private)
     # Don't overwrite a previously issued version by accident.
     with a.output.open('xb') as f:
         f.write(wire)

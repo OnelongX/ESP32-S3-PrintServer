@@ -46,4 +46,7 @@ static esp_err_t esp_crt_bundle_attach(void *);
 static esp_err_t esp_http_client_set_header(esp_http_client_handle_t,const char *,const char *);
 static esp_err_t nvs_get_blob(nvs_handle_t,const char *,void *,size_t *);
 static esp_err_t nvs_set_blob(nvs_handle_t,const char *,const void *,size_t);
+static void esp_fill_random(void *, size_t);
+
 static bool verify_envelope(const printer_fw_envelope_t *,uint8_t[32]);
+static bool enrollment_hash(const char *,uint8_t[32]);

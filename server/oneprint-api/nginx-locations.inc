@@ -11,3 +11,11 @@ location ^~ /firmware/v1/ {
 location ^~ /ota/v1/ {
     include /etc/nginx/oneprint-api-proxy.inc;
 }
+
+location ^~ /api/v1/device/ {
+    access_log off;
+    error_log /dev/null crit;
+    proxy_cache off;
+    proxy_intercept_errors off;
+    include /etc/nginx/oneprint-api-proxy.inc;
+}

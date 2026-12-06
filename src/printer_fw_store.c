@@ -533,7 +533,7 @@ static void build_status_json(char *buf,size_t n)
     PUT(",\"usb_needs_fw\":%s,\"last_upload\":",needs?"true":"false");STR(last_up);
     PUT(",\"last_error\":");STR(last_err);
     if (atomic_load(&s_online_initialized)) {
-    PUT(",\"download_enabled\":%s,\"download_received\":%u,\"download_retry_after\":%u,\"download_state\":",
+    PUT(",\"device_enrollment_supported\":true,\"download_enabled\":%s,\"download_received\":%u,\"download_retry_after\":%u,\"download_state\":",
         atomic_load(&s_download_enabled)?"true":"false",(unsigned)download_received,wait>0?(unsigned)((wait+999999)/1000000):0);
     STR(download_state);
     PUT(",\"download_error\":");STR(download_error);
@@ -884,12 +884,51 @@ static void handle_delete(airprint_http_t *h)
     if (err!=ESP_OK) { send_json(h,"500 Internal Server Error","{\"error\":\"erase failed\"}"); return; }
     char resp[1536];build_status_json(resp,sizeof resp);send_json(h,"200 OK",resp);
 }
+static void handle_enrollment(airprint_http_t *h,const char *query)
+{
+    bool rotate=!strcmp(query,"?rotate=1");
+    if (*query && !rotate) {
+        send_json(h,"400 Bad Request","{\"error\":\"invalid enrollment request\"}"); return;
+    }
+    // An unconfigured LAN token permits reading only the enrollment hash,
+    // not destroying a working identity from an unauthenticated LAN request.
+    if (rotate && !LAN_TOKEN[0]) {
+        send_json(h,"403 Forbidden","{\"error\":\"LAN management token required for rotation\"}"); return;
+    }
+    if (!wifi_connected() || ota_confirmation_pending()) {
+        send_json(h,"409 Conflict","{\"error\":\"device must be online and fully started\"}"); return;
+    }
+    portENTER_CRITICAL(&s_status_mux);
+    bool admitted=!s_preference_pending && !s_download_committing;
+    if (admitted) s_preference_pending=true;
+    portEXIT_CRITICAL(&s_status_mux);
+    if (!admitted) {
+        send_json(h,"409 Conflict","{\"error\":\"online settings busy\"}"); return;
+    }
+    char id[65];
+    bool saved=printer_fw_auth_id(id,rotate);
+    portENTER_CRITICAL(&s_status_mux);
+    if (saved && rotate) {
+        s_consent_epoch++;
+        s_download_state="idle"; s_download_error=""; s_download_received=0;
+    }
+    s_preference_pending=false;
+    portEXIT_CRITICAL(&s_status_mux);
+    if (!saved) {
+        send_json(h,"503 Service Unavailable","{\"error\":\"could not persist device enrollment\"}"); return;
+    }
+    char result[96];
+    snprintf(result,sizeof result,"{\"enrollment_id\":\"%s\"}",id);
+    send_json(h,"200 OK",result);
+}
 bool printer_fw_http(airprint_http_t *h,const char *method,const char *path)
 {
     size_t plen=strcspn(path,"?#");
     bool config=plen==20 && !strncmp(path,"/api/printer-fw/auto",20);
     bool retry=plen==21 && !strncmp(path,"/api/printer-fw/retry",21);
-    if (config || retry) {
+    static const char enrollment_path[]="/api/printer-fw/authorization";
+    bool enrollment=plen==sizeof enrollment_path-1 && !memcmp(path,enrollment_path,plen);
+    if (config || retry || enrollment) {
         if (!atomic_load(&s_online_initialized)) return false;
         if (strcmp(method,"POST")) { send_json(h,"405 Method Not Allowed","{\"error\":\"POST required\"}"); return true; }
         // Require a non-simple header in addition to the existing LAN credential.
@@ -897,6 +936,7 @@ bool printer_fw_http(airprint_http_t *h,const char *method,const char *path)
         if (strcmp(airprint_http_content_type(h),"application/x-espprint-settings")) {
             send_json(h,"415 Unsupported Media Type","{\"error\":\"settings content type required\"}"); return true;
         }
+        if (enrollment) { handle_enrollment(h,path+plen); return true; }
         if (config) {
             char v[2];
             if (printer_fw_query(path,"enabled",v,sizeof v)!=1 || (strcmp(v,"0") && strcmp(v,"1"))) {

@@ -102,7 +102,7 @@ static bool artifact(cursor_t *c,const printer_fw_profile_t *p,char url[128])
     if(!take(c,'{')) return false;
     char sha[65], exact[128];
     for(size_t i=0;i<32;i++) snprintf(sha+2*i,3,"%02x",p->sha256[i]);
-    snprintf(exact,sizeof exact,PFW_ADAPTER_ROOT "/firmware/v1/%s.dl",sha);
+    snprintf(exact,sizeof exact,PFW_DEVICE_ADAPTER_ROOT "/firmware/v1/%s.dl",sha);
     static const char *const keys[]={"url","size","sha256"};
     unsigned seen=0;
     do {

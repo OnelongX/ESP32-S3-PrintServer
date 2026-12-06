@@ -8,20 +8,20 @@
 
 ## 方案
 
-设备首次初始化时在 NVS `printer_fw_auth/token_v1` 保存 32 字节随机令牌。令牌只在受 LAN 管理认证保护的本地授权接口中显示，云请求只通过 HTTPS `Authorization: Bearer <hex-token>` 发送。设备仍先使用本地缓存；只有明确开启在线匹配、没有有效缓存且连接的是受支持冷启动型号时才访问私有 API。
+首次获取设备登记码时在 NVS `printer_fw_auth/token_v1` 保存 32 字节随机令牌。设备只通过本地接口显示单向哈希登记码，配置了 LAN 管理令牌时须验证该令牌；真正的随机 Bearer 不返回局域网，云请求只通过 HTTPS `Authorization: Bearer <hex-token>` 发送。设备仍先使用本地缓存；只有明确开启在线匹配、没有有效缓存且连接的是受支持冷启动型号时才访问私有 API。
 
-服务端私有目录包含设备登记表、按设备签名的私有适配器 envelope 和非 Web 根目录的固件文件。登记表只存令牌 SHA-256、设备状态、允许的 VID/PID 及固定相对路径。Node API 逐请求读取/校验登记表，检查 Bearer 令牌、型号和内容地址；响应 `Cache-Control: no-store`、`Vary: Authorization`，不允许 CORS。登记使用离线 CLI，令牌不写入仓库、URL 或日志。
+服务端私有目录包含设备登记表、按精确型号签名的私有适配器 envelope 和非 Web 根目录的固件文件。登记表只存令牌 SHA-256、设备状态和允许的 VID/PID；文件路径由服务端按固定型号表构造。Node API 逐请求读取/校验登记表，检查 Bearer 令牌、型号和内容地址；响应 `Cache-Control: no-store`、`Vary: Authorization`，不允许 CORS。登记使用离线 CLI，只传登记码，令牌不写入仓库、URL 或日志。
 
 ## 接口
 
-- 设备本地 `GET /api/printer-fw/authorization`：需要现有 LAN Bearer 口令和 OnePrint 管理请求头，返回设备令牌；不访问公网。
+- 设备本地 `POST /api/printer-fw/authorization`：需要非简单设置媒体类型；若配置了局域网口令也需验证，仅返回登记码；不访问公网。
 - 私有清单 `GET /api/v1/device/adapters/03f0-<pid>.json`。
 - 私有固件 `GET /api/v1/device/firmware/v1/<sha256>.dl`。
 - 私有接口的失败、未知路径和不匹配均为无内容 404；私有成功响应禁止共享缓存。
 
 ## 安全与兼容
 
-令牌不可撤销地写入固件或源代码；撤销通过服务端登记表完成，重新登记生成新设备令牌。设备继续验证签名、有效期、精确 VID/PID、长度、SHA-256、revision 单调性及完整下载。OTA、9100、USB/IP、公开适配器和公开 OTA 路径不改变。
+令牌不会写入固件镜像或源代码；撤销通过服务端登记表完成；配置了 LAN 管理令牌时，可在设备端轮换 Bearer 后重新登记。已缓存的文件不因云端撤销而删除。设备继续验证签名、有效期、精确 VID/PID、长度、SHA-256、revision 单调性及完整下载。OTA、9100、USB/IP、公开适配器和公开 OTA 路径不改变。
 
 ## 验收
 

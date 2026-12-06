@@ -36,6 +36,19 @@ class AdapterIssuer(unittest.TestCase):
             self.assertEqual(json.loads(body), {'schema':1,'revision':7,'not_before':1770000000,
                 'expires_at':1770600000,'vid':'03f0','pid':pid,'artifact':None})
 
+    def test_private_manifest_signs_only_the_private_hash_path(self):
+        import hashlib
+        blob = self.path / 'synthetic.dl'
+        data = b'fixture'
+        blob.write_bytes(data)
+        digest = hashlib.sha256(data).hexdigest()
+        self.module.MODELS['2b17'] = (len(data), digest)
+        with self.assertRaises(ValueError):
+            self.module.issue(self.pem, '2b17', 1, 1, 2, blob, private=True)
+        wire = self.module.issue(self.pem, '2b17', 1, 1, 2, blob, True, private=True)
+        payload = json.loads(base64.b64decode(json.loads(wire)['payload']))
+        self.assertEqual(payload['artifact']['url'], f'https://oneprint.cloud/api/v1/device/firmware/v1/{digest}.dl')
+
     def test_ineligible_and_unapproved_payloads_are_rejected(self):
         bad=self.path/'sihp1020.dl'; bad.write_bytes(b'not the pinned payload')
         for args in [('4817',1,1,2), ('2b17',0,1,2), ('2b17',1,2,1),

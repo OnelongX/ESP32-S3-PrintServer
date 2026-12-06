@@ -185,6 +185,7 @@ export interface PrinterFwStatus {
   last_upload: 'idle' | 'queued' | 'uploading' | 'checking' | 'sent_unconfirmed' | 'ready' | 'ok' | 'failed';
   last_error: string;
   download_enabled?: boolean;
+  device_enrollment_supported?: boolean;
   download_state?: 'idle' | 'downloading' | 'cached' | 'failed';
   download_error?: string;
   download_received?: number;
@@ -217,6 +218,19 @@ export async function setPrinterFwAuto(enabled: boolean): Promise<PrinterFwStatu
   const js = await r.json().catch(() => null);
   if (!r.ok || !js) throw new Error(js?.error ? printerFwMessage(js.error) : `在线固件设置失败（HTTP ${r.status}）`);
   return js as PrinterFwStatus;
+}
+
+export async function requestPrinterFwEnrollment(): Promise<string> {
+  const r = await fetchAuth('/api/printer-fw/authorization', {
+    method: 'POST',
+    cache: 'no-store',
+    headers: { 'Content-Type': 'application/x-espprint-settings' },
+  });
+  const js = await r.json().catch(() => null);
+  if (!r.ok || typeof js?.enrollment_id !== 'string' || !/^[a-f0-9]{64}$/.test(js.enrollment_id)) {
+    throw new Error(js?.error ? printerFwMessage(js.error) : `无法获取登记码（HTTP ${r.status}）`);
+  }
+  return js.enrollment_id;
 }
 
 export async function retryPrinterFwDownload(): Promise<PrinterFwStatus> {
@@ -272,6 +286,9 @@ export function printerFwMessage(reason: string): string {
   if (reason.includes('online settings busy')) return '在线固件设置正在保存或提交，请稍后重试';
   if (reason.includes('online download not enabled')) return '在线固件下载未开启';
   if (reason.includes('cooldown')) return '刚才尝试失败，正在冷却；请稍后重试';
+  if (reason.includes('device must be online')) return '请先让设备连入 Wi-Fi，并等待设备启动完成';
+  if (reason.includes('device not enrolled')) return '请先获取设备登记码，并由管理员为这台设备授权';
+  if (reason.includes('device not authorized')) return '设备未获该型号授权，或服务器尚未提供该型号的固件；也可手动上传';
   if (reason.includes('no approved online firmware')) return '官方目录暂无可下载的固件，可继续手动上传';
   if (reason.includes('adapter signature')) return '官方清单校验失败，请检查设备时间或联系维护人员';
   if (reason.includes('printer busy')) return '设备正忙，请稍后重试';

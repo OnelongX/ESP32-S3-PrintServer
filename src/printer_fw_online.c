@@ -9,6 +9,8 @@
 #include "printer_fw_online_platform.h"
 #else
 #include "esp_http_client.h"
+#include "esp_random.h"
+#include "esp_log.h"
 #include "esp_crt_bundle.h"
 #include "esp_timer.h"
 #include "nvs.h"
@@ -17,6 +19,60 @@
 #define DOWNLOAD_TIMEOUT_US (45 * INT64_C(1000000))
 #define MIN_CLOCK UINT64_C(1735689600) // 2025-01-01; signed validity and TLS also apply.
 #define AUTO_NS "printer_fw_auto"
+#define AUTH_NS "printer_fw_auth"
+#define AUTH_KEY "token_v1"
+
+static void clear_secret(void *p, size_t n)
+{
+    volatile uint8_t *v=p;
+    while(n--) *v++=0;
+}
+
+static void hex_encode(char out[65], const uint8_t raw[32])
+{
+    static const char hex[]= "0123456789abcdef";
+    for(size_t i=0;i<32;i++) { out[i*2]=hex[raw[i]>>4]; out[i*2+1]=hex[raw[i]&15]; }
+    out[64]=0;
+}
+
+static bool load_secret(uint8_t raw[32], bool provision, bool rotate)
+{
+    nvs_handle_t h;
+    if(nvs_open(AUTH_NS,provision?NVS_READWRITE:NVS_READONLY,&h)!=ESP_OK) return false;
+    size_t len=32;
+    esp_err_t rc=nvs_get_blob(h,AUTH_KEY,raw,&len);
+    bool ok=rc==ESP_OK && len==32;
+    if(provision && (rotate || rc==ESP_ERR_NVS_NOT_FOUND)) {
+        esp_fill_random(raw,32);
+        ok=nvs_set_blob(h,AUTH_KEY,raw,32)==ESP_OK && nvs_commit(h)==ESP_OK;
+    }
+    nvs_close(h);
+    return ok;
+}
+
+#ifndef PRINTER_FW_ONLINE_HOST_TEST
+static bool enrollment_hash(const char *token,uint8_t hash[32])
+{
+    size_t n=0;
+    return psa_crypto_init()==PSA_SUCCESS &&
+        psa_hash_compute(PSA_ALG_SHA_256,(const uint8_t *)token,64,hash,32,&n)==PSA_SUCCESS && n==32;
+}
+#endif
+
+bool printer_fw_auth_id(char out[65], bool rotate)
+{
+    uint8_t raw[32], hash[32];
+    char token[65];
+    bool ok=load_secret(raw,true,rotate);
+    if(ok) {
+        hex_encode(token,raw);
+        ok=enrollment_hash(token,hash);
+        clear_secret(token,sizeof token);
+        if(ok) hex_encode(out,hash);
+    }
+    clear_secret(raw,sizeof raw);
+    return ok;
+}
 
 typedef struct { char etag[96]; bool duplicate; } headers_t;
 static esp_err_t on_header(esp_http_client_event_t *e)
@@ -36,7 +92,7 @@ static esp_err_t on_header(esp_http_client_event_t *e)
     return ESP_OK;
 }
 // This helper is private. Its URLs come only from the fixed adapter host / exact hash path.
-static const char *receive(const char *url,const char *etag,headers_t *headers,
+static const char *receive(const char *url,const char *etag,const char *authorization,headers_t *headers,
                            uint8_t *data,size_t cap,size_t exact,size_t *got,bool *unchanged,
                            int64_t deadline,printer_fw_progress_t progress,void *arg)
 {
@@ -46,15 +102,21 @@ static const char *receive(const char *url,const char *etag,headers_t *headers,
         .url=url,.timeout_ms=4000,.buffer_size=1024,.buffer_size_tx=512,.disable_auto_redirect=true,
         .keep_alive_enable=false,.crt_bundle_attach=esp_crt_bundle_attach,.event_handler=on_header,.user_data=headers,
     };
+#ifndef PRINTER_FW_ONLINE_HOST_TEST
+    // ESP-IDF debug output otherwise dumps outgoing headers verbatim.
+    esp_log_level_set("HTTP_CLIENT",ESP_LOG_WARN);
+#endif
     esp_http_client_handle_t client=esp_http_client_init(&config);
     if(!client) return "download client allocation failed";
     const char *error="HTTPS connection failed";
+    if(authorization && esp_http_client_set_header(client,"Authorization",authorization)!=ESP_OK) goto done;
     if(etag && esp_http_client_set_header(client,"If-None-Match",etag)!=ESP_OK) goto done;
     if(esp_http_client_open(client,0)!=ESP_OK) goto done;
     int64_t n=esp_http_client_fetch_headers(client);
     if(n<0) {error="download headers failed"; goto done;}
     int code=esp_http_client_get_status_code(client);
     if(code==304 && etag) { *unchanged=true; error=NULL; goto finish; }
+    if(code==404 && authorization) { error="device not authorized for this model or download unavailable"; goto done; }
     if(code!=200) {error="download HTTP status rejected (redirects disabled)"; goto done;}
     bool chunked=esp_http_client_is_chunked_response(client);
     if(!chunked && (!n || (uint64_t)n>cap || (exact && (uint64_t)n!=exact))) {
@@ -155,6 +217,12 @@ const char *printer_fw_download(const printer_fw_profile_t *p,uint8_t *data,
     if(!p || p!=printer_fw_profile(0x03f0,p->pid) || !data || !progress) return "firmware model not reviewed";
     time_t now=time(NULL);
     if(now<0 || (uint64_t)now<MIN_CLOCK) return "network time not synchronized";
+    uint8_t raw[32];
+    bool provisioned=load_secret(raw,false,false);
+    char authorization[72]="Bearer ";
+    if(provisioned) hex_encode(authorization+7,raw);
+    clear_secret(raw,sizeof raw);
+    if(!provisioned) return "device not enrolled for online firmware";
     char *wire=malloc(PFW_WIRE_LIMIT);
     printer_fw_envelope_t *env=malloc(sizeof *env);
     const char *error="out of memory; old firmware preserved";
@@ -164,10 +232,10 @@ const char *printer_fw_download(const printer_fw_profile_t *p,uint8_t *data,
     bool cached=s_cache.pid==p->pid && s_cache.etag[0] &&
         verified(s_cache.wire,s_cache.len,p,env,&manifest,hash);
     headers_t headers={0};
-    char url[116]; snprintf(url,sizeof url,PFW_ADAPTER_ROOT "/api/v1/adapters/03f0-%04x.json",p->pid);
+    char url[116]; snprintf(url,sizeof url,PFW_DEVICE_ADAPTER_ROOT "/adapters/03f0-%04x.json",p->pid);
     int64_t deadline=esp_timer_get_time()+DOWNLOAD_TIMEOUT_US;
     size_t got; bool unchanged;
-    error=receive(url,cached?s_cache.etag:NULL,&headers,(uint8_t *)wire,PFW_WIRE_LIMIT,0,&got,&unchanged,deadline,progress,arg);
+    error=receive(url,cached?s_cache.etag:NULL,authorization,&headers,(uint8_t *)wire,PFW_WIRE_LIMIT,0,&got,&unchanged,deadline,progress,arg);
     if(error) goto done;
     if(!verified(unchanged?s_cache.wire:wire,unchanged?s_cache.len:got,p,env,&manifest,hash)) {
         error="adapter signature, model or validity rejected"; goto done;
@@ -182,8 +250,9 @@ const char *printer_fw_download(const printer_fw_profile_t *p,uint8_t *data,
     }
     if(!manifest.url[0]) { error="no approved online firmware for this model"; goto done; }
     headers=(headers_t){0};
-    error=receive(manifest.url,NULL,&headers,data,p->length,p->length,&got,&unchanged,deadline,progress,arg);
+    error=receive(manifest.url,NULL,authorization,&headers,data,p->length,p->length,&got,&unchanged,deadline,progress,arg);
 done:
+    clear_secret(authorization,sizeof authorization);
     free(env);
     free(wire);
     return error;

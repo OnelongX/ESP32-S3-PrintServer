@@ -24,6 +24,7 @@
     saveTargetConfig,
     setPrinterFwAuto,
     retryPrinterFwDownload,
+    requestPrinterFwEnrollment,
     testTargetConnection,
     uploadPrinterFw,
     validateNetTarget,
@@ -49,6 +50,7 @@
   let fwInput = $state<HTMLInputElement>();
   let fwStatus = $state<PrinterFwStatus | null>(null);
   let fwBusy = $state(false);
+  let enrollmentId = $state('');
   let fwPid = $state(0);
   const fwAttached = $derived(!!fwStatus?.connected_vid);
   const fwDetectedPid = $derived(fwStatus?.connected_vid === 0x03f0
@@ -330,6 +332,16 @@
     } finally { fwBusy = false; }
   }
 
+  async function showEnrollment() {
+    if (fwBusy) return;
+    fwBusy = true;
+    try {
+      enrollmentId = await requestPrinterFwEnrollment();
+    } catch (err) {
+      toast(displayError(err, '无法获取设备登记码'), 'error');
+    } finally { fwBusy = false; }
+  }
+
   async function retryFwDownload() {
     if (fwBusy || !fwStatus?.download_enabled) return;
     fwRevision++;
@@ -574,15 +586,24 @@
             <button type="button" class="btn ghost" onclick={() => setFwAuto(!(fwStatus?.download_enabled ?? false))} disabled={fwBusy || !fwStatus?.supported}>
               {fwStatus.download_enabled ? '关闭在线匹配' : '开启在线匹配'}
             </button>
+            {#if fwStatus.device_enrollment_supported}
+              <button type="button" class="btn ghost" onclick={showEnrollment} disabled={fwBusy}>获取设备登记码</button>
+            {/if}
             {#if fwStatus.download_enabled && fwStatus.download_state === 'failed'}
               <button type="button" class="btn ghost" onclick={retryFwDownload} disabled={fwBusy || !!fwStatus.download_retry_after}>
                 {fwStatus.download_retry_after ? `冷却 ${fwStatus.download_retry_after}s` : '重试在线匹配'}
               </button>
             {/if}
           </div>
+          {#if enrollmentId}
+            <label class="field">
+              <span>设备登记码（交给 OnePrint 管理员按型号授权）</span>
+              <input type="text" readonly value={enrollmentId} onclick={(event) => event.currentTarget.select()} />
+            </label>
+          {/if}
           {#if fwStatus.download_enabled}
             <p class="small" role="status">
-              在线匹配：{fwStatus.download_state === 'downloading' ? '正在下载并校验' : fwStatus.download_state === 'cached' ? '已缓存，等待 USB 下发' : fwStatus.download_state === 'failed' ? `失败：${printerFwMessage(fwStatus.download_error || '')}` : '已开启，默认仅在匹配到已核验型号时工作'}。
+              在线匹配：{fwStatus.download_state === 'downloading' ? '正在下载并校验' : fwStatus.download_state === 'cached' ? '已缓存，等待 USB 下发' : fwStatus.download_state === 'failed' ? `失败：${printerFwMessage(fwStatus.download_error || '')}` : '已开启，仅为获授权的型号下载'}。
             </p>
           {:else}
             <p class="muted small">在线匹配默认关闭。开启后只请求 OnePrint 官方签名清单；已有本地缓存不受影响。</p>

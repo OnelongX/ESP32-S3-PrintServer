@@ -368,8 +368,8 @@ static void network_task(void *arg)
     if (wifi_start() == ESP_OK) {
         s_settings_hooks.access_setup_only = s_usbip_mode;
         management_init(&s_settings_hooks);
-        if (!s_usbip_mode)
-            printer_fw_start();
+        if (!s_usbip_mode && strcmp(MODE, "dev") != 0)
+            printer_fw_online_init();
         bool raw_ok = s_usbip_mode || strcmp(MODE, "dev") == 0 || strcmp(RAW9100, "1") != 0 ||
                       raw9100_start(NULL) == ESP_OK;
         bool usbip_ok = !s_usbip_mode || usbip_start() == ESP_OK;
@@ -410,6 +410,8 @@ void app_main(void)
         ESP_ERROR_CHECK(usb_printer_start(on_printer));
     if (strcmp(MODE, "dev") != 0)
         web_ota_init(device_maintenance_begin, device_maintenance_end);
+    if (!s_usbip_mode && strcmp(MODE, "dev") != 0)
+        printer_fw_start();
     esp_ota_img_states_t state;
     const esp_partition_t *run = esp_ota_get_running_partition();
     s_confirming = run && esp_ota_get_state_partition(run, &state) == ESP_OK && state == ESP_OTA_IMG_PENDING_VERIFY;

@@ -17,7 +17,7 @@ try {
   });
   const unexpected=[];
   let diagFail=false;
-  let fwPosts=0;
+  let fwPosts=0, autoPosts=0, retryPosts=0;
   let fwStatus={auto_enabled:false,auto_attempts:0,download_state:'idle',download_received:0,download_total:0,download_error:'',supported:true,stored:true,vid:0x03f0,pid:0,name:'legacy.dl',size:129143,crc32:'12345678',usb_needs_fw:false,last_upload:'idle',last_error:'',busy:false,eligible:false,model:'',blocked_reason:'legacy wildcard firmware blocked; re-upload with an explicit model'};
   let pollReply=null, polls=0, ippState=7, printPosts=0, cancelStatus=503, cancelPosts=0;
   const settingsToken = '1'.repeat(32);
@@ -57,6 +57,14 @@ try {
         return route.fulfill({status:200,json:fwStatus});
     }
     if (u.origin==='http://workbench.test' && req.method()==='POST') {
+      if (path==='/api/printer-fw/auto'||path==='/api/printer-fw/retry') {
+        assert.equal(req.headers()['content-type'],'application/x-espprint-settings');
+        if(path.endsWith('/auto')) {
+          autoPosts++;
+          fwStatus={...fwStatus,download_enabled:u.searchParams.get('enabled')==='1',download_state:'idle'};
+        } else { retryPosts++; fwStatus={...fwStatus,download_state:'downloading'}; }
+        return route.fulfill({status:200,json:fwStatus});
+      }
       if (path==='/api/settings/network' || path==='/api/settings/access') {
         assert.equal(req.headers()['content-type'],'application/x-espprint-settings');
         const fields = new URLSearchParams(req.postData());
@@ -327,7 +335,17 @@ try {
       await fwSection.getByText(/设备正忙，缓存状态暂不可读/).waitFor({state:'hidden'});
       assert.equal(await fwSection.getByRole('button',{name:/更换固件/}).isEnabled(),true);
       assert.ok(await page.evaluate(()=>document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth));
-      assert.equal(await fwSection.getByRole('button',{name:'开启自动获取'}).count(),0);
+      assert.equal(await fwSection.getByRole('button',{name:'开启在线匹配'}).count(),0); // Old device response.
+      fwStatus={...fwStatus,download_enabled:false};
+      await fwSection.getByRole('button',{name:'开启在线匹配'}).click();
+      await fwSection.getByRole('button',{name:'关闭在线匹配'}).waitFor();
+      fwStatus={...fwStatus,download_state:'failed',download_error:'no approved online firmware',download_retry_after:0};
+      await fwSection.getByText(/官方目录暂无可下载/).waitFor();
+      await fwSection.getByRole('button',{name:'重试在线匹配'}).click();
+      await fwSection.getByText(/正在下载并校验/).waitFor();
+      await fwSection.getByRole('button',{name:'关闭在线匹配'}).click();
+      assert.equal(autoPosts,2);
+      assert.equal(retryPosts,1);
       fwStatus={...fwStatus,connected_vid:0x03f0,connected_pid:0x4117,connected_model:'HP LaserJet 1018',usb_needs_fw:true,busy:false,last_upload:'sent_unconfirmed'};
       await fwSection.getByText(/当前 USB：HP LaserJet 1018/).waitFor();
       await fwSection.getByText(/已下发，待确认/).waitFor();

@@ -184,6 +184,11 @@ export interface PrinterFwStatus {
   dual_slot?: boolean;
   last_upload: 'idle' | 'queued' | 'uploading' | 'checking' | 'sent_unconfirmed' | 'ready' | 'ok' | 'failed';
   last_error: string;
+  download_enabled?: boolean;
+  download_state?: 'idle' | 'downloading' | 'cached' | 'failed';
+  download_error?: string;
+  download_received?: number;
+  download_retry_after?: number;
 }
 
 export async function testTargetConnection(host: string, port: number): Promise<TargetProbeResult> {
@@ -201,6 +206,26 @@ export async function fetchPrinterFwStatus(): Promise<PrinterFwStatus> {
   const r = await fetch('/api/printer-fw', { cache: 'no-store' });
   const js = await r.json().catch(() => null);
   if (!r.ok || !js) throw new Error(js?.error || `读取固件槽状态失败（HTTP ${r.status}）`);
+  return js as PrinterFwStatus;
+}
+
+export async function setPrinterFwAuto(enabled: boolean): Promise<PrinterFwStatus> {
+  const r = await fetchAuth(`/api/printer-fw/auto?enabled=${enabled ? '1' : '0'}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-espprint-settings' },
+  });
+  const js = await r.json().catch(() => null);
+  if (!r.ok || !js) throw new Error(js?.error ? printerFwMessage(js.error) : `在线固件设置失败（HTTP ${r.status}）`);
+  return js as PrinterFwStatus;
+}
+
+export async function retryPrinterFwDownload(): Promise<PrinterFwStatus> {
+  const r = await fetchAuth('/api/printer-fw/retry', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-espprint-settings' },
+  });
+  const js = await r.json().catch(() => null);
+  if (!r.ok || !js) throw new Error(js?.error ? printerFwMessage(js.error) : `在线固件重试失败（HTTP ${r.status}）`);
   return js as PrinterFwStatus;
 }
 
@@ -244,6 +269,11 @@ export function printerFwMessage(reason: string): string {
   if (reason.includes('out of memory')) return '设备内存不足，原缓存未更改，请待设备空闲后重试';
   if (reason.includes('legacy firmware may exceed')) return '无法准备备用槽。若旧缓存跨越两个槽，请先确认不再需要旧缓存，再手动清除';
   if (reason.includes('flash write or verification failed')) return 'Flash 写入或回读校验失败，请刷新并检查已提交的缓存';
+  if (reason.includes('online settings busy')) return '在线固件设置正在保存或提交，请稍后重试';
+  if (reason.includes('online download not enabled')) return '在线固件下载未开启';
+  if (reason.includes('cooldown')) return '刚才尝试失败，正在冷却；请稍后重试';
+  if (reason.includes('no approved online firmware')) return '官方目录暂无可下载的固件，可继续手动上传';
+  if (reason.includes('adapter signature')) return '官方清单校验失败，请检查设备时间或联系维护人员';
   if (reason.includes('printer busy')) return '设备正忙，请稍后重试';
   if (reason.includes('invalid firmware name')) return '固件文件名无效或过长，请缩短文件名后重试';
   if (reason.includes('partition unavailable')) return '设备没有可用的打印机固件分区';

@@ -303,11 +303,12 @@ static const char page[] =
     "<meta name=viewport content='width=device-width,initial-scale=1'><title>固件更新 · OnePrint</title>"
     "<style>body{font:1rem system-ui;max-width:34rem;margin:2rem auto;padding:0 1rem}"
     "label{display:block;margin:1rem 0}input,button{display:block;font:inherit;margin-top:.35rem}"
-    "progress{width:100%;margin:1rem 0}</style>"
+    "progress{width:100%;margin:1rem 0}[hidden]{display:none!important}</style>"
     "<h1>OnePrint · 固件更新</h1><p id=current>正在读取版本…</p>"
     "<p>推荐：选择更高版本的 .espota 签名包，无需串口、按键或验证码。请保持供电。备用方式（裸 .bin）：打开本地串口（115200），长按 BOOT 约 3 秒后松开，查看一次性验证码。"
     "不要长按至 6 秒（那会进入 Wi-Fi 配网）。更新时请不要断电。</p>"
     "<p>仅在可信局域网内使用。裸镜像请选择实机版 <code>usb_host_probe.bin</code>，不要选择合并镜像或 QEMU 文件。</p>"
+    "<p><button id=check type=button>检查官方更新</button><button id=install type=button hidden>下载并安装</button></p>"
     "<form id=upload><label>仅裸 .bin 需要 8 位验证码<input id=code type=password inputmode=numeric maxlength=8 pattern='[0-9]{8}' autocomplete=off></label>"
     "<label>固件文件<input id=image type=file accept='.espota,.bin,application/octet-stream' required></label>"
     "<button id=go type=submit disabled>上传并更新</button></form>"
@@ -315,15 +316,30 @@ static const char page[] =
     "<script src=/update.js defer></script></html>";
 
 static const char script[] =
-    "const $=id=>document.getElementById(id);let locked=false, previous='';"
+    "const $=id=>document.getElementById(id);let locked=false, previous='', expected='', offer=null;"
     "async function state(){const r=await fetch('/update/status',{cache:'no-store',signal:AbortSignal.timeout(4500)});"
     "if(!r.ok)throw Error();return (await r.text()).trim().split('\\n')}"
     "function signed(){return /\\.espota$/i.test($('image').files[0]?.name||'')}function show(s){$('current').textContent='固件：'+s[0]+' · 分区 '+s[1]+' · '+({valid:'已确认',pending:'等待确认'}[s[2]]||'未确认')+' · '+({armed:'裸镜像已解锁',uploading:'正在更新',locked:'签名包可更新，裸镜像未解锁'}[s[3]]||'更新状态未知');"
     "if(!locked)$('go').disabled=(!signed()&&s[3]!=='armed')||s[2]==='pending'||s[3]==='uploading'}"
     "setInterval(async()=>{if(!locked)try{show(await state())}catch{}},1200);state().then(show).catch(()=>{});"
+    "/* Online OTA helpers */"
+    "const official='https://oneprint.cloud', target='esp32s3-n16r8';"
+    "function numbers(v){const m=typeof v==='string'&&v.length<32&&/^(\\d+)\\.(\\d+)\\.(\\d+)(?:-[A-Za-z0-9.-]+)?$/.exec(v);if(!m||m.slice(1).some(n=>+n>65535))throw Error();return m.slice(1).map(Number)}"
+    "async function onlineBytes(url,max,exact,ms){"
+    "const r=await fetch(url,{credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(ms)});"
+    "const n=Number(r.headers.get('content-length'));if(!r.ok||!Number.isInteger(n)||n<1||n>max||exact&&n!==exact||!r.body)throw Error();"
+    "const out=new Uint8Array(n), reader=r.body.getReader();let at=0,ok=false;"
+    "try{for(;;){const {done,value}=await reader.read();if(done)break;if(value.length>n-at)throw Error();out.set(value,at);at+=value.length}if(at!==n)throw Error();ok=true;return out}finally{if(!ok)await reader.cancel().catch(()=>{});reader.releaseLock()}}"
+    "async function onlineCheck(current){const meta=JSON.parse(new TextDecoder().decode(await onlineBytes(official+'/api/v1/ota/'+target+'/stable.json',1024,0,8000)));"
+    "if(meta.schema!==1||meta.target!==target||meta.channel!=='stable')throw Error();const r=meta.release;if(r===null)return null;"
+    "if(!r||!Number.isInteger(r.size)||r.size<4236||r.size>4194444||typeof r.sha256!=='string'||!/^[a-f0-9]{64}$/.test(r.sha256)||r.url!==official+'/ota/v1/'+target+'/'+r.sha256+'.espota')throw Error();"
+    "const a=numbers(r.version),b=numbers(current), i=a.findIndex((n,j)=>n!==b[j]);return i>=0&&a[i]>b[i]?r:null}"
+    "async function onlinePackage(r){const data=await onlineBytes(r.url,4194444,r.size,60000),dec=new TextDecoder();"
+    "if(dec.decode(data.subarray(0,8))!=='ESPSIGN1'||dec.decode(data.subarray(8,40)).split('\\0')[0]!==r.version)throw Error();return data}"
+    "/* End online OTA helpers */"
     "const wait=ms=>new Promise(r=>setTimeout(r,ms));"
     "async function reboot(){for(let i=0;i<70;i++){await wait(3000);try{const s=await state();show(s);"
-    "if(s[1]!==previous&&s[2]==='valid'){$('result').textContent='更新完成：'+s[0];locked=false;show(s);return}"
+    "if(s[1]!==previous&&s[2]==='valid'&&(!expected||expected===s[0])){$('result').textContent='更新完成：'+s[0];locked=false;show(s);return}"
     "if(s[1]!==previous)$('result').textContent='新版已启动，等待设备确认…';}catch{}}"
     "$('result').textContent='未确认更新成功。设备可能已回滚；请刷新查看当前版本。';locked=false;}"
     "$('upload').onsubmit=async e=>{e.preventDefault();if(locked)return;const f=$('image').files[0];"
@@ -332,12 +348,19 @@ static const char script[] =
     "if(locked||(!signed()&&s[3]!=='armed')||s[2]==='pending'||s[3]==='uploading')return;previous=s[1];"
     "if(!confirm('确认上传并重启设备？'))return;locked=true;$('go').disabled=true;$('code').value='';"
     "$('bar').hidden=false;$('bar').value=0;$('result').textContent='正在上传…';"
-    "const sendPkg=tok=>{const x=new XMLHttpRequest();x.open('POST',pkg?'/update/signed':'/update');x.timeout=115000;"
+    "expected='';sendPackage(pkg?f:new Blob([code,f]),pkg);};"
+    "function sendPackage(body,pkg){$('bar').hidden=false;$('bar').value=0;const sendPkg=(tok,retry=true)=>{const x=new XMLHttpRequest();x.open('POST',pkg?'/update/signed':'/update');x.timeout=115000;"
     "x.setRequestHeader('Content-Type','application/octet-stream');if(tok)x.setRequestHeader('X-Print-Token',tok);"
     "x.upload.onprogress=e=>{if(e.lengthComputable)$('bar').value=Math.round(e.loaded/e.total*100)};"
-    "x.onload=()=>{if(x.status===401){const t=prompt('此设备已启用局域网访问口令，请输入口令：');if(t&&t.trim()){localStorage.setItem('lanToken',t.trim());sendPkg(t.trim());return}};$('result').textContent=/[一-龥]/.test(x.responseText)?x.responseText:'更新请求失败（HTTP '+x.status+'）';if(x.status===202)reboot();else locked=false};"
+    "x.onload=()=>{if(x.status===401&&retry){const t=prompt('此设备已启用局域网访问口令，请输入口令：');if(t&&t.trim()){localStorage.setItem('lanToken',t.trim());sendPkg(t.trim(),false);return}};$('result').textContent=/[一-龥]/.test(x.responseText)?x.responseText:'更新请求失败（HTTP '+x.status+'）';if(x.status===202)reboot();else locked=false};"
     "x.onerror=x.ontimeout=()=>{$('result').textContent='连接中断，刷新查看设备状态后再试。';locked=false};"
-    "x.send(pkg?f:new Blob([code,f]));};sendPkg(localStorage.getItem('lanToken')||'');};";
+    "x.send(body);};sendPkg(localStorage.getItem('lanToken')||'');}"
+    "$('check').onclick=async()=>{if(locked)return;locked=true;offer=null;$('install').hidden=true;$('go').disabled=true;$('result').textContent='正在检查官方更新…';"
+    "try{const s=await state();offer=await onlineCheck(s[0]);$('install').hidden=!offer;$('result').textContent=offer?'可用版本：'+offer.version:'当前无可用的稳定版更新。'}catch{$('result').textContent='检查失败，请确认浏览器可访问 oneprint.cloud。'}finally{locked=false}};"
+    "$('install').onclick=async()=>{if(locked||!offer)return;locked=true;$('go').disabled=true;const r=offer;"
+    "try{const s=await state();if(s[2]!=='valid'||s[3]==='uploading')throw Error();if(!confirm('确认下载并安装 '+r.version+'？更新会重启设备。')){locked=false;return;}"
+    "previous=s[1];expected=r.version;$('result').textContent='正在下载已签名更新包…';const data=await onlinePackage(r);$('result').textContent='正在发送到设备并验证签名…';sendPackage(data,true);}"
+    "catch{$('result').textContent='无法下载更新，或设备还未就绪。';locked=false}};";
 
 bool web_ota_http(airprint_http_t *h, const char *method, const char *path)
 {
@@ -351,7 +374,7 @@ bool web_ota_http(airprint_http_t *h, const char *method, const char *path)
             bool js = !strcmp(path, "/update.js");
             airprint_http_send_ex(h, "200 OK", js ? "text/javascript; charset=utf-8" : "text/html; charset=utf-8",
                 "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
-                "Content-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'\r\n",
+                "Content-Security-Policy: default-src 'self'; connect-src 'self' https://oneprint.cloud; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'\r\n",
                 js ? script : page, js ? sizeof(script) - 1 : sizeof(page) - 1);
             return true;
         }

@@ -1,0 +1,8 @@
+# OnePrint online HP adapter implementation
+
+The approved low-bandwidth design is the contract. Publish the two signed no-artifact manifests first; keep the private intake outside Nginx and never turn a locally staged candidate into a public artifact implicitly.
+
+1. Test the issuer with an ephemeral P-256 key: verify the raw signature and domain separator, check both exact USB matches, and reject unapproved and altered payloads. Implement `tools/oneprint_adapter.py` with an explicit optional artifact argument and model/hash validation. Configure the production public key separately from OTA.
+2. Test the firmware parser and transport separately: signed and mutated envelopes, out-of-order/duplicate or malformed fields, clock window, fixed HTTPS paths, bounded body and failed transport. Persist revision and digest in one record per model. Revalidate all cached manifests before allowing a conditional request.
+3. Wire cache-first scheduling into `printer_fw_store.c`: per-attachment attempt, per-model cooldown, consent, connectivity and attachment checks at I/O boundaries. During commit reuse both existing maintenance gates and the inactive-bank transaction. Keep cached USB delivery and late read-only status probes independent of Wi-Fi. Keep normal USB/IP isolation.
+4. Add opt-in/retry controls and separate download status to the workbench; exercise conditional display, disabled/failed states and manual upload. Verify web checks, dedicated host tests, isolated firmware builds and general host/QEMU regression. Deploy the narrowly scoped Node/Docker service via the existing pinned SSH host, then validate public response signatures and the unchanged home page. Do not flash hardware.

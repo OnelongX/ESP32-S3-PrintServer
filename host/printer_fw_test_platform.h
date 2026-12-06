@@ -46,6 +46,8 @@ static bool net_printer_job_active(void);
 static bool scan_service_active(void);
 static bool web_ota_busy(void);
 static bool ota_confirmation_pending(void);
+static bool wifi_connected(void);
+static const char *airprint_http_content_type(airprint_http_t*);
 static bool usb_printer_maintenance_begin(void);
 static void usb_printer_maintenance_end(void);
 static bool net_printer_maintenance_begin(void);

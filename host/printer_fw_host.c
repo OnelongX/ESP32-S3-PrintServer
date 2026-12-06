@@ -77,6 +77,20 @@ static bool net_printer_job_active(void) { return false; }
 static bool scan_service_active(void) { return false; }
 static bool web_ota_busy(void) { return false; }
 static bool ota_confirmation_pending(void) { return ota_pending; }
+static bool wifi_online, opt_in;
+static unsigned downloads;
+static const char *setting_type;
+static void (*download_hook)(void);
+static bool wifi_connected(void) { return wifi_online; }
+static const char *airprint_http_content_type(airprint_http_t *h) { (void)h;return setting_type; }
+bool printer_fw_auto_load(void) {return opt_in;}
+bool printer_fw_auto_save(bool enabled) {opt_in=enabled;return true;}
+const char *printer_fw_download(const printer_fw_profile_t *p,uint8_t *out,printer_fw_progress_t cb,void *arg) {
+ downloads++;CHECK(!usb_maintenance&&!net_maintenance);
+ if(download_hook) download_hook();
+ if(!cb(0,p->length,arg)) return "download canceled";
+ memset(out,0x5a,p->length); return cb(p->length,p->length,arg)?NULL:"download canceled";
+}
 static int xTaskCreatePinnedToCore(void(*f)(void*),const char*n,unsigned s,void*a,int p,void*h,int c) { (void)n;(void)s;(void)a;(void)p;(void)h;(void)c;if(spawn_fail)return 0;worker=f;return pdPASS; }
 static void vTaskDelete(void*p) { (void)p; }
 static void events_poke(void) {}
@@ -93,6 +107,8 @@ static int mbedtls_sha256_finish(mbedtls_sha256_context*c,unsigned char*out) { i
 
 static void reset(void) {
  usb_maintenance=net_maintenance=gate_fail=net_gate_fail=partition_missing=canceled_during_probe=ota_pending=preprobe_fails=preprobe_loaded=false;
+ wifi_online=opt_in=false;downloads=0;download_hook=NULL;setting_type="application/x-espprint-settings";
+ memset(s_download_next,0,sizeof s_download_next);printer_fw_online_init();
  probe_calls=probe_ready_after=0;probe_hook=NULL;
  memset(flash,255,sizeof flash);memset(body,0x5a,sizeof body);memset(&device,0,sizeof device);
  connected=busy=alloc_fail=read_fail=spawn_fail=corrupt_after_header=wait_begin_succeeds=false;
@@ -285,11 +301,13 @@ static void usb_tests(void) {
  reset();CHECK(!printer_fw_needs_upload(0x04a9,0x4117,""));CHECK(printer_fw_needs_upload(0x03f0,0x4817,""));
 }
 static void cache_only_tests(void) {
- const char *paths[]={"/api/printer-fw/auto?enabled=1","/api/printer-fw/auto?enabled=0","/api/printer-fw/retry"};
- for(size_t i=0;i<sizeof paths/sizeof paths[0];i++) {
-  reset();attach();airprint_http_t h={0};CHECK(printer_fw_http(&h,"POST",paths[i]));
-  CHECK(!strcmp(h.status,"410 Gone"));CHECK(!worker);CHECK(!erase_calls);
- }
+ reset();attach();strcpy(device.device_id,"MFG:HP;MDL:LaserJet 1018;");wifi_online=true;printer_fw_poll();CHECK(!downloads);
+ airprint_http_t h={0};setting_type="text/plain";CHECK(printer_fw_http(&h,"POST","/api/printer-fw/auto?enabled=1"));CHECK(!strcmp(h.status,"415 Unsupported Media Type"));
+ setting_type="application/x-espprint-settings";CHECK(printer_fw_http(&h,"POST","/api/printer-fw/auto?enabled=1"));CHECK(!strcmp(h.status,"200 OK")&&opt_in);
+ digest_mode=1;printer_fw_poll();CHECK(downloads==1&&erase_calls==2);CHECK(!worker);printer_fw_poll();CHECK(worker);CHECK(downloads==1);
+ reset();attach();strcpy(device.device_id,"MFG:HP;MDL:LaserJet 1018;");wifi_online=opt_in=true;printer_fw_online_init();digest_mode=1;seed(0x4117);printer_fw_poll();CHECK(worker&&!downloads);
+ reset();attach();strcpy(device.device_id,"MFG:HP;MDL:LaserJet 1018;");wifi_online=opt_in=true;printer_fw_online_init();download_hook=detach_reattach;printer_fw_poll();CHECK(downloads==1&&!erase_calls);printer_fw_poll();CHECK(downloads==1);
+ reset();attach();strcpy(device.device_id,"MFG:HP;MDL:LaserJet 1018;");wifi_online=opt_in=ota_pending=true;printer_fw_online_init();printer_fw_poll();CHECK(!downloads);
  reset();printer_fw_start();CHECK(worker==fw_supervisor);
  reset();spawn_fail=true;printer_fw_start();CHECK(!strcmp(s_last_upload,"failed"));CHECK(!worker);
 }

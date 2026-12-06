@@ -1,4 +1,4 @@
-// User-provided HP printer RAM firmware, never an ESP32 OTA payload.
+// Pinned HP printer RAM firmware, never an ESP32 OTA payload.
 // Only reviewed model/length/SHA-256 combinations can reach USB.
 #include <stdatomic.h>
 #include <stdio.h>
@@ -6,6 +6,8 @@
 #include <string.h>
 #include <strings.h>
 #include "printer_fw_policy.h"
+#include "printer_fw_online.h"
+#include <time.h>
 #ifdef PRINTER_FW_HOST_TEST
 #include "printer_fw_test_platform.h"
 #else
@@ -23,6 +25,7 @@
 #include "printer_target.h"
 #include "scan_service.h"
 #include "web_ota.h"
+#include "wifi.h"
 #endif
 #ifndef LAN_TOKEN
 #define LAN_TOKEN ""
@@ -58,6 +61,17 @@ enum { PFW_IDLE, PFW_FLASH, PFW_USB, PFW_STATUS };
 static unsigned s_auto_attempts;
 static int64_t s_next_attempt_us;
 static bool system_busy(void);
+static bool ota_confirmation_pending(void);
+#define PFW_DOWNLOAD_COOLDOWN_US (600 * INT64_C(1000000))
+static bool s_download_attempted;
+static int64_t s_download_next[2], s_probe_next;
+static uint32_t s_consent_epoch;
+static atomic_bool s_download_enabled, s_online_initialized;
+static bool s_preference_pending, s_download_committing;
+static const char *s_download_state="idle", *s_download_error="";
+static size_t s_download_received;
+static void maybe_download(const usb_printer_info_t *,uint32_t);
+static void maybe_probe(const usb_printer_info_t *,uint32_t);
 static atomic_int s_owner;
 static portMUX_TYPE s_status_mux = portMUX_INITIALIZER_UNLOCKED;
 static char s_last_upload[24] = "idle";
@@ -112,6 +126,11 @@ void printer_fw_on_disconnect(void)
     s_auto_attempts=0;
     s_next_attempt_us=0;
     s_write_attempted = false;
+    s_download_attempted=false;
+    s_probe_next=0;
+    s_download_state="idle";
+    s_download_error="";
+    s_download_received=0;
     s_last_upload[0]=s_last_error[0]=0;
     portEXIT_CRITICAL(&s_status_mux);
 }
@@ -413,7 +432,11 @@ static void printer_fw_maybe_upload_async(const usb_printer_info_t *info)
     portENTER_CRITICAL(&s_status_mux);
     bool allowed=!s_write_attempted && s_auto_attempts<3 && now>=s_next_attempt_us;
     portEXIT_CRITICAL(&s_status_mux);
-    if (!allowed) { atomic_store(&s_owner,PFW_IDLE); return; }
+    if (!allowed) {
+        atomic_store(&s_owner,PFW_IDLE);
+        maybe_probe(info,gen);
+        return;
+    }
     pfw_header_t hdr;
     uint8_t digest[32];
     pfw_bank_t bank;
@@ -421,7 +444,9 @@ static void printer_fw_maybe_upload_async(const usb_printer_info_t *info)
     bool cached=valid && !printer_fw_payload_error(hdr.vid,hdr.pid,hdr.length,digest) &&
                 hdr.vid==info->vid && hdr.pid==info->pid;
     if (!cached || !attachment_matches(gen,info->vid,info->pid)) {
-        atomic_store(&s_owner,PFW_IDLE); return;
+        atomic_store(&s_owner,PFW_IDLE);
+        if (!cached) maybe_download(info,gen);
+        return;
     }
     s_scheduled_generation=gen;
     portENTER_CRITICAL(&s_status_mux);
@@ -441,7 +466,7 @@ static void printer_fw_maybe_upload_async(const usb_printer_info_t *info)
 void printer_fw_poll(void)
 {
     usb_printer_info_t info;
-    if (usb_printer_get_info(&info)) printer_fw_maybe_upload_async(&info);
+    if (!ota_confirmation_pending() && usb_printer_get_info(&info)) printer_fw_maybe_upload_async(&info);
 }
 static void fw_supervisor(void *arg)
 {
@@ -450,13 +475,20 @@ static void fw_supervisor(void *arg)
 }
 void printer_fw_start(void)
 {
-    if (xTaskCreatePinnedToCore(fw_supervisor,"fw_supervisor",4096,NULL,2,NULL,1)!=pdPASS)
+    if (xTaskCreatePinnedToCore(fw_supervisor,"fw_supervisor",8192,NULL,2,NULL,1)!=pdPASS)
         set_upload_state("failed","cannot spawn firmware supervisor");
 }
 static void send_json(airprint_http_t *h,const char *status,const char *body)
 {
     airprint_http_send_ex(h,status,"application/json","Cache-Control: no-store\r\n",body,strlen(body));
 }
+// Called only on the supervisor. Wait until Wi-Fi/NVS startup before the first consent read;
+// never delay the local cache/USB path waiting for connectivity.
+static bool online_allowed(void)
+{
+    return atomic_load(&s_download_enabled) && wifi_connected() && !ota_confirmation_pending();
+}
+
 static void build_status_json(char *buf,size_t n)
 {
     const esp_partition_t *part=find_slot();
@@ -477,9 +509,14 @@ static void build_status_json(char *buf,size_t n)
     const printer_fw_profile_t *attached=connected?printer_fw_profile(info.vid,info.pid):NULL;
     bool needs=attached && printer_fw_needs_upload(info.vid,info.pid,info.device_id);
     char last_up[24],last_err[96];
+    const char *download_state,*download_error;
+    size_t download_received;
+    int64_t now=esp_timer_get_time(),wait=0;
     taskENTER_CRITICAL(&s_status_mux);
     snprintf(last_up,sizeof last_up,"%s",s_last_upload[0]?s_last_upload:"idle");
     snprintf(last_err,sizeof last_err,"%s",s_last_error);
+    download_state=s_download_state; download_error=s_download_error; download_received=s_download_received;
+    if (attached) wait=s_download_next[attached->pid==0x4117?0:1]-now;
     taskEXIT_CRITICAL(&s_status_mux);
     size_t p=0;
 #define PUT(...) (p+=(size_t)snprintf(buf+(p<n?p:n),p<n?n-p:0,__VA_ARGS__))
@@ -495,6 +532,12 @@ static void build_status_json(char *buf,size_t n)
     STR(attached?attached->model:"");
     PUT(",\"usb_needs_fw\":%s,\"last_upload\":",needs?"true":"false");STR(last_up);
     PUT(",\"last_error\":");STR(last_err);
+    if (atomic_load(&s_online_initialized)) {
+    PUT(",\"download_enabled\":%s,\"download_received\":%u,\"download_retry_after\":%u,\"download_state\":",
+        atomic_load(&s_download_enabled)?"true":"false",(unsigned)download_received,wait>0?(unsigned)((wait+999999)/1000000):0);
+    STR(download_state);
+    PUT(",\"download_error\":");STR(download_error);
+    }
     PUT("}");
 #undef PUT
 #undef STR
@@ -522,6 +565,160 @@ static bool system_busy(void)
 {
     return web_ota_busy() || usb_printer_job_active() || net_printer_job_active() || scan_service_active();
 }
+// Require a parseable IEEE 1284 identity before contacting the service. VID/PID
+// still select the exact profile; a USB model string is never used as a key.
+static bool cold_online_id(const char *id)
+{
+    bool mfg=false, mdl=false;
+    for (const char *p=id; *p;) {
+        const char *end=strchr(p,';');
+        if (!end) return false;
+        while (p<end && (*p==' ' || *p=='\t')) ++p;
+        const char *colon=memchr(p,':',(size_t)(end-p));
+        if (!colon || colon==p || colon+1==end) return false;
+        for (const char *q=p;q<colon;q++)
+            if (!((*q>='A' && *q<='Z') || (*q>='a' && *q<='z') || (*q>='0' && *q<='9') || *q=='-' || *q=='_')) return false;
+        bool value=false;
+        for (const char *q=colon+1;q<end;q++) {
+            unsigned char c=(unsigned char)*q;
+            if ((c<0x20 && c!='\t') || c>=0x7f) return false;
+            value |= c!=' ' && c!='\t';
+        }
+        size_t key=(size_t)(colon-p);
+        if (key==5 && !strncasecmp(p,"FWVER",5)) return false;
+        if ((key==3 && !strncasecmp(p,"MFG",3)) || (key==12 && !strncasecmp(p,"MANUFACTURER",12))) {
+            if (!value || mfg) return false;
+            mfg=true;
+        }
+        if ((key==3 && !strncasecmp(p,"MDL",3)) || (key==5 && !strncasecmp(p,"MODEL",5))) {
+            if (!value || mdl) return false;
+            mdl=true;
+        }
+        p=end+1;
+    }
+    return mfg && mdl;
+}
+typedef struct { uint32_t gen,consent; uint16_t pid; } online_job_t;
+static bool online_guard(void *arg)
+{
+    const online_job_t *job=arg;
+    usb_printer_info_t info;
+    if (!online_allowed() || system_busy() || !usb_printer_get_info(&info) ||
+        info.vid!=0x03f0 || info.pid!=job->pid || !cold_online_id(info.device_id)) return false;
+    portENTER_CRITICAL(&s_status_mux);
+    bool current=job->consent==s_consent_epoch && job->gen==s_attach_generation && !s_write_attempted;
+    portEXIT_CRITICAL(&s_status_mux);
+    return current;
+}
+static bool download_progress(size_t n,size_t total,void *arg)
+{
+    (void)total;
+    const online_job_t *job=arg;
+    if (!online_guard(arg)) return false;
+    portENTER_CRITICAL(&s_status_mux);
+    if (job->gen==s_attach_generation && job->consent==s_consent_epoch) s_download_received=n;
+    portEXIT_CRITICAL(&s_status_mux);
+    return true;
+}
+static void maybe_download(const usb_printer_info_t *info,uint32_t gen)
+{
+    const printer_fw_profile_t *p=printer_fw_profile(info->vid,info->pid);
+    const esp_partition_t *part=find_slot();
+    // Cache/USB probing is local. No network until Wi-Fi time and explicit consent are ready.
+    if (!p || !cold_online_id(info->device_id) || !slot_available(part) || !online_allowed() || system_busy() ||
+        time(NULL)<1735689600 || !claim(PFW_FLASH)) return;
+    int64_t now=esp_timer_get_time();
+    unsigned model=p->pid==0x4117?0:1;
+    online_job_t job={.gen=gen,.pid=p->pid};
+    portENTER_CRITICAL(&s_status_mux);
+    bool allowed=gen==s_attach_generation && !s_download_attempted && !s_write_attempted && now>=s_download_next[model];
+    job.consent=s_consent_epoch;
+    if (allowed) {
+        s_download_attempted=true;
+        s_download_next[model]=now+PFW_DOWNLOAD_COOLDOWN_US;
+        s_download_received=0; s_download_state="downloading"; s_download_error="";
+    }
+    portEXIT_CRITICAL(&s_status_mux);
+    if (!allowed) { atomic_store(&s_owner,PFW_IDLE); return; }
+    const char *error=NULL;
+    pfw_bank_t bank;
+    pfw_header_t hdr;
+    uint8_t hash[32];
+    // Recheck after taking ownership: a manual upload could have won the race.
+    if (load_valid_header(part,&bank,&hdr,hash) && hdr.vid==info->vid && hdr.pid==p->pid &&
+        !printer_fw_payload_error(hdr.vid,hdr.pid,hdr.length,hash)) goto finish;
+    uint8_t *data=heap_caps_malloc((p->length+3u)&~3u,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    error="out of memory; old firmware preserved";
+    if (!data) goto finish;
+    error=printer_fw_download(p,data,download_progress,&job);
+    if (!error) {
+        mbedtls_sha256_context sha;
+        mbedtls_sha256_init(&sha);
+        bool ok=mbedtls_sha256_starts(&sha,0)==0 && mbedtls_sha256_update(&sha,data,p->length)==0 &&
+            mbedtls_sha256_finish(&sha,hash)==0;
+        mbedtls_sha256_free(&sha);
+        error=ok?printer_fw_payload_error(0x03f0,p->pid,p->length,hash):"SHA-256 computation failed";
+        if (!error) {
+            bool usb=online_guard(&job) && usb_printer_maintenance_begin();
+            bool net=usb && net_printer_maintenance_begin();
+            bool committing=net && online_guard(&job);
+            portENTER_CRITICAL(&s_status_mux);
+            committing=committing && !s_preference_pending && job.consent==s_consent_epoch && gen==s_attach_generation;
+            if (committing) s_download_committing=true;
+            portEXIT_CRITICAL(&s_status_mux);
+            if (!committing) error="printer busy or attachment changed; old firmware preserved";
+            else if (commit_payload(part,p->pid,data,p->length,"oneprint-online.dl",crc32_update(0,data,p->length),
+                                    hash,online_guard,&job)!=ESP_OK)
+                error="firmware cache commit failed; previous record preserved";
+            if (committing) {
+                portENTER_CRITICAL(&s_status_mux);
+                s_download_committing=false;
+                portEXIT_CRITICAL(&s_status_mux);
+            }
+            if (net) net_printer_maintenance_end();
+            if (usb) usb_printer_maintenance_end();
+        }
+    }
+    free(data);
+finish:
+    now=esp_timer_get_time();
+    portENTER_CRITICAL(&s_status_mux);
+    s_download_next[model]=now+PFW_DOWNLOAD_COOLDOWN_US;
+    if (gen==s_attach_generation && job.consent==s_consent_epoch) {
+        // Error strings returned by this module and the downloader are static.
+        s_download_state=error?"failed":"cached";
+        s_download_error=error?error:"";
+    }
+    portEXIT_CRITICAL(&s_status_mux);
+    atomic_store(&s_owner,PFW_IDLE);
+    events_poke();
+}
+static void maybe_probe(const usb_printer_info_t *info,uint32_t gen)
+{
+    int64_t now=esp_timer_get_time();
+    portENTER_CRITICAL(&s_status_mux);
+    bool probe=s_write_attempted && gen==s_attach_generation && now>=s_probe_next;
+    if (probe) s_probe_next=now+10*INT64_C(1000000);
+    portEXIT_CRITICAL(&s_status_mux);
+    if (!probe || system_busy() || !claim(PFW_USB)) return;
+    if (attachment_matches(gen,info->vid,info->pid) && usb_printer_firmware_begin(1000)==ESP_OK) {
+        if (attachment_matches(gen,info->vid,info->pid) && usb_printer_refresh_device_id()==ESP_OK &&
+            attachment_matches(gen,info->vid,info->pid) && printer_fw_ready_for_jobs()) {
+            set_upload_state_for(gen,"ready", "");
+            events_poke();
+        }
+        usb_printer_job_end(false);
+    }
+    atomic_store(&s_owner,PFW_IDLE);
+}
+
+// Network startup restores opt-in from its dedicated NVS key. It does not start the local supervisor.
+void printer_fw_online_init(void)
+{
+    atomic_store(&s_download_enabled,printer_fw_auto_load());
+    atomic_store(&s_online_initialized,true);
+}
+
 // Manual POST cleanup is called only after BOTH maintenance gates are acquired.
 static void manual_upload_end(void)
 {
@@ -690,9 +887,60 @@ static void handle_delete(airprint_http_t *h)
 bool printer_fw_http(airprint_http_t *h,const char *method,const char *path)
 {
     size_t plen=strcspn(path,"?#");
-    if ((plen==20 && !strncmp(path,"/api/printer-fw/auto",20)) ||
-        (plen==21 && !strncmp(path,"/api/printer-fw/retry",21))) {
-        send_json(h,"410 Gone","{\"error\":\"online firmware acquisition disabled; upload a reviewed file\"}");
+    bool config=plen==20 && !strncmp(path,"/api/printer-fw/auto",20);
+    bool retry=plen==21 && !strncmp(path,"/api/printer-fw/retry",21);
+    if (config || retry) {
+        if (!atomic_load(&s_online_initialized)) return false;
+        if (strcmp(method,"POST")) { send_json(h,"405 Method Not Allowed","{\"error\":\"POST required\"}"); return true; }
+        // Require a non-simple header in addition to the existing LAN credential.
+        if (!authorized_write(h)) return true;
+        if (strcmp(airprint_http_content_type(h),"application/x-espprint-settings")) {
+            send_json(h,"415 Unsupported Media Type","{\"error\":\"settings content type required\"}"); return true;
+        }
+        if (config) {
+            char v[2];
+            if (printer_fw_query(path,"enabled",v,sizeof v)!=1 || (strcmp(v,"0") && strcmp(v,"1"))) {
+                send_json(h,"400 Bad Request","{\"error\":\"enabled must be 0 or 1\"}"); return true;
+            }
+            portENTER_CRITICAL(&s_status_mux);
+            bool admitted=!s_preference_pending && !s_download_committing;
+            if (admitted) s_preference_pending=true;
+            portEXIT_CRITICAL(&s_status_mux);
+            if (!admitted) {
+                send_json(h,"409 Conflict","{\"error\":\"online settings busy\"}"); return true;
+            }
+            bool saved=printer_fw_auto_save(v[0]=='1');
+            portENTER_CRITICAL(&s_status_mux);
+            if (saved && atomic_load(&s_download_enabled)!=(v[0]=='1')) {
+                s_consent_epoch++;
+                atomic_store(&s_download_enabled,v[0]=='1');
+                s_download_state="idle"; s_download_error=""; s_download_received=0;
+            }
+            s_preference_pending=false;
+            portEXIT_CRITICAL(&s_status_mux);
+            if (!saved) {
+                send_json(h,"503 Service Unavailable","{\"error\":\"could not persist online preference\"}"); return true;
+            }
+        } else {
+            if (!atomic_load(&s_download_enabled)) {
+                send_json(h,"409 Conflict","{\"error\":\"online download not enabled\"}"); return true;
+            }
+            uint32_t generation=attach_generation();
+            usb_printer_info_t info;
+            if (!usb_printer_get_info(&info) || !printer_fw_profile(info.vid,info.pid) || !cold_online_id(info.device_id)) {
+                send_json(h,"409 Conflict","{\"error\":\"no reviewed USB printer attached\"}"); return true;
+            }
+            unsigned i=info.pid==0x4117?0:1;
+            int64_t now=esp_timer_get_time();
+            portENTER_CRITICAL(&s_status_mux);
+            bool same=generation==s_attach_generation && atomic_load(&s_download_enabled);
+            bool allowed=same && now>=s_download_next[i] && !s_write_attempted;
+            if (allowed) s_download_attempted=false;
+            portEXIT_CRITICAL(&s_status_mux);
+            if (!same) { send_json(h,"409 Conflict","{\"error\":\"USB attachment changed\"}"); return true; }
+            if (!allowed) { send_json(h,"429 Too Many Requests","{\"error\":\"online download cooldown active\"}"); return true; }
+        }
+        char resp[1536]; build_status_json(resp,sizeof resp); send_json(h,"200 OK",resp);
         return true;
     }
     if (plen!=15 || strncmp(path,"/api/printer-fw",15)) return false;

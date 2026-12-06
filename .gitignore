@@ -84,3 +84,6 @@ __pycache__/
 
 /host/printer_fw_online_host
 /host/printer_fw_online_host.dSYM/
+server/oneprint-api/data/
+/host/printer_fw_manifest_host
+/host/printer_fw_manifest_host.dSYM/

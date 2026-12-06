@@ -22,6 +22,8 @@
     fetchPrinterFwStatus,
     fetchTargetConfig,
     saveTargetConfig,
+    setPrinterFwAuto,
+    retryPrinterFwDownload,
     testTargetConnection,
     uploadPrinterFw,
     validateNetTarget,
@@ -316,6 +318,30 @@
     }
   }
 
+  async function setFwAuto(enabled: boolean) {
+    if (fwBusy || !fwStatus) return;
+    fwRevision++;
+    fwBusy = true;
+    try {
+      fwStatus = await setPrinterFwAuto(enabled);
+      toast(enabled ? '已开启在线匹配（默认不自动刷 ESP32 OTA）' : '已关闭在线匹配；已有本地缓存仍可使用', 'ok');
+    } catch (err) {
+      toast(`在线固件设置失败：${displayError(err, '请稍后重试')}`, 'error');
+    } finally { fwBusy = false; }
+  }
+
+  async function retryFwDownload() {
+    if (fwBusy || !fwStatus?.download_enabled) return;
+    fwRevision++;
+    fwBusy = true;
+    try {
+      fwStatus = await retryPrinterFwDownload();
+      toast('已请求重新匹配当前 USB 打印机', 'ok');
+    } catch (err) {
+      toast(`在线匹配失败：${displayError(err, '请稍后重试')}`, 'error');
+    } finally { fwBusy = false; }
+  }
+
   async function clearFw() {
     fwRevision++;
     fwBusy = true;
@@ -541,8 +567,27 @@
         {/if}
         <p class="muted small">
           请选择目标型号，再上传自行准备的 .dl 文件。仅接受已核验的 1018 / 1020 文件版本，按型号、大小和 SHA-256 校验；不按文件名猜测型号，哈希不等于厂商认证。
-          {fwStatus.dual_slot ? '替换时先校验备用槽，再切换；只使用一份已提交缓存。' : '旧版单槽设备更换时请保持供电。'}仅支持本地上传，不从网上自动获取。P1007 / P1008 暂未开放。
+          {fwStatus.dual_slot ? '替换时先校验备用槽，再切换；只使用一份已提交缓存。' : '旧版单槽设备更换时请保持供电。'}
         </p>
+        {#if fwStatus.download_enabled !== undefined}
+          <div class="row wrap">
+            <button type="button" class="btn ghost" onclick={() => setFwAuto(!(fwStatus?.download_enabled ?? false))} disabled={fwBusy || !fwStatus?.supported}>
+              {fwStatus.download_enabled ? '关闭在线匹配' : '开启在线匹配'}
+            </button>
+            {#if fwStatus.download_enabled && fwStatus.download_state === 'failed'}
+              <button type="button" class="btn ghost" onclick={retryFwDownload} disabled={fwBusy || !!fwStatus.download_retry_after}>
+                {fwStatus.download_retry_after ? `冷却 ${fwStatus.download_retry_after}s` : '重试在线匹配'}
+              </button>
+            {/if}
+          </div>
+          {#if fwStatus.download_enabled}
+            <p class="small" role="status">
+              在线匹配：{fwStatus.download_state === 'downloading' ? '正在下载并校验' : fwStatus.download_state === 'cached' ? '已缓存，等待 USB 下发' : fwStatus.download_state === 'failed' ? `失败：${printerFwMessage(fwStatus.download_error || '')}` : '已开启，默认仅在匹配到已核验型号时工作'}。
+            </p>
+          {:else}
+            <p class="muted small">在线匹配默认关闭。开启后只请求 OnePrint 官方签名清单；已有本地缓存不受影响。</p>
+          {/if}
+        {/if}
         {#if fwAttached}
           <p class="small">当前 USB：{fwStatus.connected_model || p?.model || '未核验型号'}（{fwStatus.connected_vid?.toString(16).padStart(4, '0')}:{fwStatus.connected_pid?.toString(16).padStart(4, '0')}）</p>
           {#if !fwDetectedPid}<p class="small err">当前 USB 打印机不在可上传名单；如需为另一台设备准备缓存，请先断开当前打印机。</p>{/if}

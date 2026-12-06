@@ -10,8 +10,19 @@ typedef int esp_err_t;
 #define NVS_READWRITE 1
 typedef unsigned nvs_handle_t;
 typedef void *esp_http_client_handle_t;
+#define ESP_ERR_NVS_NOT_FOUND 0x1102
+#define HTTP_EVENT_ON_HEADER 1
+struct printer_fw_test_event {
+    int event_id;
+    const char *header_key, *header_value;
+    void *user_data;
+};
+typedef struct printer_fw_test_event esp_http_client_event_t;
 typedef struct {
     const char *url;
+    esp_err_t (*event_handler)(esp_http_client_event_t *);
+    esp_err_t (*crt_bundle_attach)(void *);
+    void *user_data;
     int timeout_ms, buffer_size, buffer_size_tx;
     bool disable_auto_redirect, keep_alive_enable;
 } esp_http_client_config_t;
@@ -30,3 +41,9 @@ static esp_err_t nvs_get_u8(nvs_handle_t,const char *,uint8_t *);
 static esp_err_t nvs_set_u8(nvs_handle_t,const char *,uint8_t);
 static esp_err_t nvs_commit(nvs_handle_t);
 static void nvs_close(nvs_handle_t);
+
+static esp_err_t esp_crt_bundle_attach(void *);
+static esp_err_t esp_http_client_set_header(esp_http_client_handle_t,const char *,const char *);
+static esp_err_t nvs_get_blob(nvs_handle_t,const char *,void *,size_t *);
+static esp_err_t nvs_set_blob(nvs_handle_t,const char *,const void *,size_t);
+static bool verify_envelope(const printer_fw_envelope_t *,uint8_t[32]);

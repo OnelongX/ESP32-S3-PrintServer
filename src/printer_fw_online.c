@@ -1,72 +1,200 @@
 #include "printer_fw_online.h"
+#include "printer_fw_manifest.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
 #ifdef PRINTER_FW_ONLINE_HOST_TEST
 #include "printer_fw_online_platform.h"
 #else
 #include "esp_http_client.h"
+#include "esp_crt_bundle.h"
 #include "esp_timer.h"
 #include "nvs.h"
+#include "psa/crypto.h"
 #endif
 #define DOWNLOAD_TIMEOUT_US (45 * INT64_C(1000000))
-const char *printer_fw_source(uint16_t vid, uint16_t pid)
+#define MIN_CLOCK UINT64_C(1735689600) // 2025-01-01; signed validity and TLS also apply.
+#define AUTO_NS "printer_fw_auto"
+
+typedef struct { char etag[96]; bool duplicate; } headers_t;
+static esp_err_t on_header(esp_http_client_event_t *e)
 {
-    if (!printer_fw_profile(vid,pid)) return NULL;
-    switch (pid) {
-    case 0x4117: return "http://oleg.wl500g.info/hplj/sihp1018.dl";
-    case 0x2b17: return "http://oleg.wl500g.info/hplj/sihp1020.dl";
-    default: return NULL;
+    if(e->event_id!=HTTP_EVENT_ON_HEADER || !e->header_key || strcasecmp(e->header_key,"ETag")) return ESP_OK;
+    headers_t *h=e->user_data;
+    if(h->etag[0]) h->duplicate=true;
+    if(!h->duplicate && e->header_value) {
+        size_t n=strlen(e->header_value);
+        const char *v=e->header_value;
+        size_t q=n>=2 && v[0]=='W' && v[1]=='/'?2:0;
+        if(n>q+2 && n<sizeof h->etag && v[q]=='"' && v[n-1]=='"') {
+            for(size_t i=q+1;i<n-1;i++) if((unsigned char)v[i]<33 || (unsigned char)v[i]>=127 || v[i]=='"') return ESP_OK;
+            memcpy(h->etag,v,n+1);
+        }
     }
+    return ESP_OK;
 }
-const char *printer_fw_download(const printer_fw_profile_t *p, uint8_t *data,
-                               printer_fw_progress_t progress, void *arg)
+// This helper is private. Its URLs come only from the fixed adapter host / exact hash path.
+static const char *receive(const char *url,const char *etag,headers_t *headers,
+                           uint8_t *data,size_t cap,size_t exact,size_t *got,bool *unchanged,
+                           int64_t deadline,printer_fw_progress_t progress,void *arg)
 {
-    // Accept only the policy-owned profile, not a caller-defined size/source.
-    if (!p || p!=printer_fw_profile(0x03f0,p->pid) || !data || !progress)
-        return "firmware model not reviewed";
-    const char *url=printer_fw_source(0x03f0,p->pid);
-    if (!url) return "firmware model not reviewed";
-    int64_t deadline=esp_timer_get_time()+DOWNLOAD_TIMEOUT_US;
-    if (!progress(0,p->length,arg)) return "download canceled";
+    *got=0; *unchanged=false;
+    if(esp_timer_get_time()>=deadline || !progress(0,exact,arg)) return "download canceled or timed out";
     esp_http_client_config_t config={
-        .url=url, .timeout_ms=5000, .buffer_size=1024, .buffer_size_tx=512,
-        .disable_auto_redirect=true, .keep_alive_enable=false,
+        .url=url,.timeout_ms=4000,.buffer_size=1024,.buffer_size_tx=512,.disable_auto_redirect=true,
+        .keep_alive_enable=false,.crt_bundle_attach=esp_crt_bundle_attach,.event_handler=on_header,.user_data=headers,
     };
     esp_http_client_handle_t client=esp_http_client_init(&config);
-    if (!client) return "download client allocation failed";
-    const char *error="download connection failed";
-    if (esp_http_client_open(client,0)!=ESP_OK) goto done;
-    int64_t length=esp_http_client_fetch_headers(client);
-    if (length<0) { error="download headers failed"; goto done; }
-    if (esp_http_client_get_status_code(client)!=200) { error="download HTTP status rejected (redirects disabled)"; goto done; }
-    if (!esp_http_client_is_chunked_response(client) && (length<0 || (uint64_t)length!=p->length)) { error="download length does not match selected model"; goto done; }
-    size_t got=0;
-    for (;;) {
-        if (esp_timer_get_time()>=deadline) { error="download timed out"; break; }
-        if (!progress(got,p->length,arg)) { error="download canceled"; break; }
+    if(!client) return "download client allocation failed";
+    const char *error="HTTPS connection failed";
+    if(etag && esp_http_client_set_header(client,"If-None-Match",etag)!=ESP_OK) goto done;
+    if(esp_http_client_open(client,0)!=ESP_OK) goto done;
+    int64_t n=esp_http_client_fetch_headers(client);
+    if(n<0) {error="download headers failed"; goto done;}
+    int code=esp_http_client_get_status_code(client);
+    if(code==304 && etag) { *unchanged=true; error=NULL; goto finish; }
+    if(code!=200) {error="download HTTP status rejected (redirects disabled)"; goto done;}
+    bool chunked=esp_http_client_is_chunked_response(client);
+    if(!chunked && (!n || (uint64_t)n>cap || (exact && (uint64_t)n!=exact))) {
+        error="download length rejected"; goto done;
+    }
+    for(;;) {
+        if(esp_timer_get_time()>=deadline || !progress(exact?*got:0,exact,arg)) {
+            error="download canceled or timed out"; goto done;
+        }
+        // Headers can buffer the complete small body. Drain it before checking
+        // whether the network parser has received the complete response.
+        size_t room=cap-*got;
         char extra;
-        size_t want=p->length-got;
-        if (want>4096) want=4096;
-        int n=esp_http_client_read(client,got<p->length?(char*)data+got:&extra,(int)(want?want:1));
-        if (n<0) { error="download read failed"; break; }
-        if (!n) {
-            error=got==p->length && esp_http_client_is_complete_data_received(client)?NULL:"download incomplete";
+        int count=esp_http_client_read(client,room?(char *)data+*got:&extra,(int)(room>4096?4096:room?room:1));
+        if(count<0) {error="download read failed"; break;}
+        if((size_t)count>room) {error="download oversized"; break;}
+        *got+=(size_t)count;
+        if(!count) {
+            if(!esp_http_client_is_complete_data_received(client)) {error="download incomplete"; break;}
+            error=*got && (!exact || *got==exact) && (chunked || *got==(size_t)n)?NULL:"download incomplete";
             break;
         }
-        if ((size_t)n>p->length-got || (size_t)n>want) { error="download oversized"; break; }
-        got+=(size_t)n;
     }
-    if (!error && esp_timer_get_time()>=deadline) error="download timed out";
-    if (!error && !progress(p->length,p->length,arg)) error="download canceled";
+finish:
+    if(!error && (esp_timer_get_time()>=deadline || !progress(exact?*got:0,exact,arg)))
+        error="download canceled or timed out";
 done:
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
     return error;
 }
+
+#ifndef PRINTER_FW_ONLINE_HOST_TEST
+static const uint8_t adapter_pub[]={
+#include "adapter_public_key.inc"
+};
+_Static_assert(sizeof adapter_pub==65,"adapter P-256 key required");
+static bool verify_envelope(const printer_fw_envelope_t *env,uint8_t payload_hash[32])
+{
+    static const uint8_t domain[]=PFW_ADAPTER_DOMAIN; // Includes the single domain-separating NUL.
+    if(psa_crypto_init()!=PSA_SUCCESS) return false;
+    psa_hash_operation_t op=PSA_HASH_OPERATION_INIT;
+    uint8_t signed_hash[32]; size_t n=0;
+    psa_status_t rc=psa_hash_setup(&op,PSA_ALG_SHA_256);
+    if(rc==PSA_SUCCESS) rc=psa_hash_update(&op,domain,sizeof domain);
+    if(rc==PSA_SUCCESS) rc=psa_hash_update(&op,env->data,env->length);
+    if(rc==PSA_SUCCESS) rc=psa_hash_finish(&op,signed_hash,sizeof signed_hash,&n);
+    psa_hash_abort(&op);
+    if(rc!=PSA_SUCCESS || n!=32) return false;
+    psa_key_attributes_t attr=PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&attr,PSA_KEY_TYPE_ECC_PUBLIC_KEY(PSA_ECC_FAMILY_SECP_R1));
+    psa_set_key_bits(&attr,256);
+    psa_set_key_usage_flags(&attr,PSA_KEY_USAGE_VERIFY_HASH);
+    psa_set_key_algorithm(&attr,PSA_ALG_ECDSA(PSA_ALG_SHA_256));
+    psa_key_id_t key=0;
+    rc=psa_import_key(&attr,adapter_pub,sizeof adapter_pub,&key);
+    psa_reset_key_attributes(&attr);
+    if(rc!=PSA_SUCCESS) return false;
+    rc=psa_verify_hash(key,PSA_ALG_ECDSA(PSA_ALG_SHA_256),signed_hash,32,env->signature,64);
+    psa_destroy_key(key);
+    if(rc!=PSA_SUCCESS) return false;
+    return psa_hash_compute(PSA_ALG_SHA_256,env->data,env->length,payload_hash,32,&n)==PSA_SUCCESS && n==32;
+}
+#endif
+
+typedef struct { uint32_t revision; uint8_t hash[32]; } revision_t;
+static bool revision_accept(uint16_t pid,uint32_t revision,const uint8_t hash[32])
+{
+    char key[12]; snprintf(key,sizeof key,"r%04x",pid);
+    nvs_handle_t h;
+    if(nvs_open(AUTO_NS,NVS_READWRITE,&h)!=ESP_OK) return false;
+    revision_t old, next={.revision=revision};
+    memcpy(next.hash,hash,32);
+    size_t n=sizeof old;
+    esp_err_t err=nvs_get_blob(h,key,&old,&n);
+    bool first=err==ESP_ERR_NVS_NOT_FOUND;
+    bool valid=err==ESP_OK && n==sizeof old && old.revision!=0;
+    bool ok=(first || (valid && revision>old.revision)) ?
+        (nvs_set_blob(h,key,&next,sizeof next)==ESP_OK && nvs_commit(h)==ESP_OK) :
+        (valid && revision==old.revision && !memcmp(old.hash,hash,32));
+    nvs_close(h);
+    return ok;
+}
+
+typedef struct { uint16_t pid; size_t len; char etag[96]; char wire[PFW_WIRE_LIMIT]; } manifest_cache_t;
+// Only the single store supervisor calls the downloader. One small cache is enough for the current model.
+static manifest_cache_t s_cache;
+static bool verified(const char *wire,size_t n,const printer_fw_profile_t *p,printer_fw_envelope_t *env,
+                     printer_fw_manifest_t *m,uint8_t hash[32])
+{
+    time_t now=time(NULL);
+    return now>=0 && (uint64_t)now>=MIN_CLOCK && printer_fw_manifest_envelope(wire,n,env) &&
+           verify_envelope(env,hash) && printer_fw_manifest_payload((const char *)env->data,env->length,p,(uint64_t)now,m);
+}
+const char *printer_fw_download(const printer_fw_profile_t *p,uint8_t *data,
+                               printer_fw_progress_t progress,void *arg)
+{
+    if(!p || p!=printer_fw_profile(0x03f0,p->pid) || !data || !progress) return "firmware model not reviewed";
+    time_t now=time(NULL);
+    if(now<0 || (uint64_t)now<MIN_CLOCK) return "network time not synchronized";
+    char *wire=malloc(PFW_WIRE_LIMIT);
+    printer_fw_envelope_t *env=malloc(sizeof *env);
+    const char *error="out of memory; old firmware preserved";
+    if(!wire || !env) goto done;
+    printer_fw_manifest_t manifest;
+    uint8_t hash[32];
+    bool cached=s_cache.pid==p->pid && s_cache.etag[0] &&
+        verified(s_cache.wire,s_cache.len,p,env,&manifest,hash);
+    headers_t headers={0};
+    char url[116]; snprintf(url,sizeof url,PFW_ADAPTER_ROOT "/api/v1/adapters/03f0-%04x.json",p->pid);
+    int64_t deadline=esp_timer_get_time()+DOWNLOAD_TIMEOUT_US;
+    size_t got; bool unchanged;
+    error=receive(url,cached?s_cache.etag:NULL,&headers,(uint8_t *)wire,PFW_WIRE_LIMIT,0,&got,&unchanged,deadline,progress,arg);
+    if(error) goto done;
+    if(!verified(unchanged?s_cache.wire:wire,unchanged?s_cache.len:got,p,env,&manifest,hash)) {
+        error="adapter signature, model or validity rejected"; goto done;
+    }
+    if(!progress(0,0,arg) || !revision_accept(p->pid,manifest.revision,hash)) {
+        error="adapter canceled, revision rejected or state unavailable"; goto done;
+    }
+    if(!unchanged) {
+        s_cache.pid=p->pid; s_cache.len=got;
+        memcpy(s_cache.wire,wire,got);
+        strcpy(s_cache.etag,headers.duplicate?"":headers.etag);
+    }
+    if(!manifest.url[0]) { error="no approved online firmware for this model"; goto done; }
+    headers=(headers_t){0};
+    error=receive(manifest.url,NULL,&headers,data,p->length,p->length,&got,&unchanged,deadline,progress,arg);
+done:
+    free(env);
+    free(wire);
+    return error;
+}
+
 bool printer_fw_auto_load(void)
 {
     nvs_handle_t h;
     if (nvs_open("printer_fw_auto",NVS_READONLY,&h)!=ESP_OK) return false;
     uint8_t value=0;
-    bool enabled=nvs_get_u8(h,"enabled",&value)==ESP_OK && value==1;
+    bool enabled=nvs_get_u8(h,"opt_in_v1",&value)==ESP_OK && value==1;
     nvs_close(h);
     return enabled;
 }
@@ -74,7 +202,7 @@ bool printer_fw_auto_save(bool enabled)
 {
     nvs_handle_t h;
     if (nvs_open("printer_fw_auto",NVS_READWRITE,&h)!=ESP_OK) return false;
-    bool ok=nvs_set_u8(h,"enabled",enabled?1:0)==ESP_OK && nvs_commit(h)==ESP_OK;
+    bool ok=nvs_set_u8(h,"opt_in_v1",enabled?1:0)==ESP_OK && nvs_commit(h)==ESP_OK;
     nvs_close(h);
     return ok;
 }

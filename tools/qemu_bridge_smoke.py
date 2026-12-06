@@ -172,6 +172,40 @@ def urf_page(depth):
     return doc
 
 
+def test_printer_fw_slot(web):
+    # QEMU's generic profile has no physical USB device; use inert fixture
+    # bytes to test the actual HTTP/flash path, never an HP binary.
+    url = '/api/printer-fw'
+    data = b'ONEPRINT-TEST-ONLY' * 100
+
+    def upload(pid='', name='fixture.dl'):
+        query = urlencode({'name': name, **({'pid': pid} if pid else {})})
+        status, _, body = http(web, 'POST', f'{url}?{query}', data, 'application/octet-stream')
+        return status, json.loads(body)
+
+    status, headers, body = http(web, 'GET', url)
+    state = json.loads(body)
+    assert status == 200 and headers.get('Cache-Control') == 'no-store'
+    assert state['supported'] and not state['stored'] and not state['usb_connected']
+    assert state['usb_pid'] == 0 and len(state['models']) == 10
+    assert {model['pid'] for model in state['models']} >= {0x2b17, 0x4117, 0x3d17}
+    assert http(web, 'POST', url + '?pid=2b17', data, 'text/plain')[0] == 415
+    for invalid in ('', '0000', '02b17', '2b17tail', 'ffff'):
+        assert upload(invalid) == (400, {'error': 'model_required'})
+    # A quote-heavy maximum length name also exercises JSON buffer bounds.
+    fname = '"' * 22 + 'a' * 25
+    status, state = upload('2b17', fname)
+    assert status == 200 and state['stored'] and state['pid'] == 0x2b17, (status, state)
+    assert state['size'] == len(data) and state['crc32'] == f'{zlib.crc32(data):08x}'
+    assert state['name'] == fname and not state['legacy_unbound']
+    assert state['last_upload'] == 'idle'  # flash save is not USB success
+    assert upload('ffff') == (400, {'error': 'model_required'})
+    assert json.loads(http(web, 'GET', url)[2])['pid'] == 0x2b17
+    status, _, body = http(web, 'DELETE', url)
+    assert status == 200 and not json.loads(body)['stored']
+    print('PASS HP slot HTTP/flash: reject wildcard and invalid binding, store model, preserve on invalid upload, clear')
+
+
 def test(raw, air, web, wait_for, check_timeout, expected_prn, model, language):
     # The read-only diagnostics must not start a USB action. The emulator
     # populates a synthetic history larger than the ring before serving HTTP.
@@ -966,6 +1000,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('qemu', help='path to Espressif qemu-system-xtensa')
     parser.add_argument('--build', default=ROOT / 'build-qemu', type=Path)
+    parser.add_argument('--hp-slot', action='store_true', help='test HP firmware slot with inert bytes (no LAN token)')
     parser.add_argument('--check-timeout', action='store_true', help='also exercise the 30-second RAW idle timeout')
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument('--expected-brother-prn', type=Path, help='host brother-blank-300.prn; tests the 7360 profile')
@@ -1040,6 +1075,8 @@ def main():
                     if args.provisioning:
                         test_printer_queues(web, air, wait_for)
                         test_lan_settings(web, air, wait_for)
+                if args.hp_slot:
+                    test_printer_fw_slot(web)
                 if args.ota:
                     test_ota(raw, web, debug, (build / 'usb_host_probe.bin').read_bytes(),
                              args.ota.read_bytes(), log_text, dest, rollback=args.ota_rollback)

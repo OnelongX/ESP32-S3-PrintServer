@@ -48,6 +48,7 @@ jobs:
           ./node_modules/.bin/playwright-core install --with-deps chromium
           BROWSER_EXE=$(node -e "import('playwright-core').then(p=>console.log(p.chromium.executablePath()))")
           set -o pipefail
+          BROWSER_EXE="$BROWSER_EXE" node tests/printer-fw.mjs
           if ! BROWSER_EXE="$BROWSER_EXE" node tests/workbench.mjs 2>&1 | tee /tmp/workbench.log; then
             TAIL=$(tail -n 25 /tmp/workbench.log | tr '\n' ' ' | cut -c1-1800 || true)
             echo "::error title=Workbench E2E Failed::${TAIL}"

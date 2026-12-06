@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { driverLabel, validateNetScanTarget, validateNetTarget } from '../src/lib/target.ts';
+import { driverLabel, printerFwMessage, printerFwSelection, uploadPrinterFw, validateNetScanTarget, validateNetTarget, type PrinterFwStatus } from '../src/lib/target.ts';
 
 test('validateNetTarget accepts LAN IPs/hostnames and rejects unsafe targets', () => {
   assert.equal(validateNetTarget('192.168.1.50', 9100), null);
@@ -48,4 +48,35 @@ test('validateNetScanTarget checks eSCL host, port, and root path', () => {
   assert.ok(validateNetScanTarget('127.0.0.1', 80, '/eSCL'));
   assert.ok(validateNetScanTarget('192.168.1.60', 80, 'eSCL'));
   assert.ok(validateNetScanTarget('192.168.1.60', 80, '/eSCL/../admin'));
+});
+
+
+const fw: PrinterFwStatus = {
+  supported: true, stored: false, vid: 0, pid: 0, name: '', size: 0, crc32: '00000000',
+  usb_needs_fw: true, last_upload: 'idle', last_error: '',
+  models: [{pid: 0x2b17, name: 'LaserJet 1020'}, {pid: 0x4117, name: 'LaserJet 1018'}],
+};
+
+test('cold-start firmware selection locks to the detected model and never defaults to any printer', () => {
+  assert.equal(printerFwSelection(fw, 0), 0);
+  assert.equal(printerFwSelection(fw, 0x4117), 0x4117);
+  assert.equal(printerFwSelection(fw, 1), 0);
+  assert.equal(printerFwSelection({...fw, usb_connected: true, usb_pid: 0x2b17}, 0x4117), 0x2b17);
+  assert.equal(printerFwSelection({...fw, usb_connected: true, usb_pid: 0}, 0x2b17), 0);
+  assert.equal(printerFwSelection({...fw, supported: false, usb_pid: 0x2b17}, 0x2b17), 0);
+  assert.equal(printerFwSelection({...fw, models: undefined}, 0x2b17), 0);
+});
+
+test('cold-start status distinguishes transferred from confirmed ready', () => {
+  assert.match(printerFwMessage({...fw, last_upload: 'verifying'}), /正在确认/);
+  assert.match(printerFwMessage({...fw, last_upload: 'unconfirmed'}), /未确认/);
+  assert.match(printerFwMessage({...fw, last_upload: 'failed', last_error: 'wrong_model'}), /不匹配/);
+  assert.match(printerFwMessage({...fw, last_upload: 'ok'}), /已确认就绪/);
+});
+
+test('cold-start upload refuses missing, zero and malformed model binding before fetching', async () => {
+  const file = new File(['test'], 'test.dl');
+  await assert.rejects(uploadPrinterFw(file, 0), /请选择/);
+  await assert.rejects(uploadPrinterFw(file, 0x10000), /请选择/);
+  await assert.rejects(uploadPrinterFw(file, 3.4), /请选择/);
 });

@@ -14,6 +14,7 @@
 
 typedef struct {
     uint16_t vid, pid;
+    unsigned generation;        // identifies this USB attachment
     char manufacturer[48];
     char product[48];
     char serial[48];
@@ -47,8 +48,11 @@ esp_err_t usb_printer_job_begin(void);
 // Bounded wait, preserving FIFO order against RAW and scan submissions.
 esp_err_t usb_printer_job_begin_wait(usb_job_stop_fn stop, void *ctx);
 // Raw writes are only valid on USB printer-class protocol 1 or 2.
-esp_err_t usb_printer_raw_job_begin(uint32_t stall_ms);
 esp_err_t usb_printer_raw_job_begin_wait(uint32_t stall_ms);
+// Proactively initialize this specific attachment through the same gate as print jobs.
+void usb_printer_prepare_firmware(unsigned generation);
+// Fresh IEEE 1284 ID on the claimed USB printer interface. Caller owns the job.
+esp_err_t usb_printer_job_device_id(char *out, size_t cap);
 bool usb_printer_job_ready(void);
 // Buffered write; blocks while the printer is busy (it NAKs until it has room).
 // Fails if the device disappears or the job is cancelled.

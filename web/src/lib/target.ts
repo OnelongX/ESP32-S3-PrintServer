@@ -165,6 +165,8 @@ export async function saveTargetConfig(payload: {
   return js as PrinterTargetState;
 }
 
+export interface PrinterFwModel { pid: number; name: string }
+
 export interface PrinterFwStatus {
   supported: boolean;
   stored: boolean;
@@ -174,8 +176,35 @@ export interface PrinterFwStatus {
   size: number;
   crc32: string;
   usb_needs_fw: boolean;
-  last_upload: 'idle' | 'uploading' | 'ok' | 'failed';
+  last_upload: 'idle' | 'uploading' | 'verifying' | 'unconfirmed' | 'ok' | 'failed';
   last_error: string;
+  busy?: boolean;
+  legacy_unbound?: boolean;
+  usb_connected?: boolean;
+  usb_pid?: number;
+  models?: PrinterFwModel[];
+}
+
+export function printerFwSelection(status: PrinterFwStatus | null, selected: number): number {
+  if (!status?.supported || (status.usb_connected && !status.usb_pid)) return 0;
+  const pid = status.usb_pid || selected;
+  return status.models?.some(model => model.pid === pid) ? pid : 0;
+}
+
+export function printerFwMessage(status: PrinterFwStatus): string {
+  if (status.last_upload === 'ok') return '打印机已确认就绪';
+  if (status.last_upload === 'uploading') return '正在通过 USB 下发固件…';
+  if (status.last_upload === 'verifying') return '固件已发送，正在确认打印机是否就绪…';
+  if (status.last_upload === 'unconfirmed') return '固件已发送，但未确认打印机就绪。请检查打印机状态。';
+  switch (status.last_error) {
+    case 'no_partition': return '当前分区表没有打印机固件槽。';
+    case 'missing_or_invalid': return '缺少有效固件，请上传对应机型的文件。';
+    case 'wrong_model': return '已保存固件与当前打印机型号不匹配。';
+    case 'transfer_failed': return '下发失败。请检查文件和 USB 连接，再将打印机断电重开。';
+    case 'device_id_unavailable': return '未能读取打印机识别信息，未下发固件。请检查 USB 连接。';
+    case 'no_memory': return '内存暂时不足，请稍后再试。';
+    default: return status.usb_needs_fw ? '检测到需要冷启动固件的打印机。' : '';
+  }
 }
 
 export async function testTargetConnection(host: string, port: number): Promise<TargetProbeResult> {
@@ -189,16 +218,19 @@ export async function testTargetConnection(host: string, port: number): Promise<
   return js as TargetProbeResult;
 }
 
-export async function fetchPrinterFwStatus(): Promise<PrinterFwStatus> {
-  const r = await fetch('/api/printer-fw', { cache: 'no-store' });
+export async function fetchPrinterFwStatus(signal?: AbortSignal): Promise<PrinterFwStatus> {
+  const r = await fetch('/api/printer-fw', { cache: 'no-store', signal });
   const js = await r.json().catch(() => null);
   if (!r.ok || !js) throw new Error(js?.error || `读取固件槽状态失败（HTTP ${r.status}）`);
   return js as PrinterFwStatus;
 }
 
-export async function uploadPrinterFw(file: File, pid = 0): Promise<PrinterFwStatus> {
-  const params = new URLSearchParams({ name: file.name || 'sihp-coldboot.dl' });
-  if (pid > 0) params.set('pid', pid.toString(16).padStart(4, '0'));
+export async function uploadPrinterFw(file: File, pid: number): Promise<PrinterFwStatus> {
+  if (!Number.isInteger(pid) || pid <= 0 || pid > 0xffff) throw new Error('请选择固件对应的打印机型号。');
+  // The embedded HTTP parser bounds request paths to 127 bytes. Keep file
+  // metadata compact; the filename does not participate in model validation.
+  const name = file.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 47) || 'sihp-coldboot.dl';
+  const params = new URLSearchParams({ pid: pid.toString(16).padStart(4, '0'), name });
   const r = await fetchAuth(`/api/printer-fw?${params.toString()}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/octet-stream' },

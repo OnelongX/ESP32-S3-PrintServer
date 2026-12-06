@@ -15,7 +15,7 @@ INC = -I../components/canon_bjl/include -I../components/airprint/include -I../co
       -I../components/scanner/include -I../components/scanner -I../components/webui/include \
       -I../components/oled/include
 
-all: usbip_wire_host usbip_session_host capt_host bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host
+all: printer_fw_policy_host usbip_wire_host usbip_session_host capt_host bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host
 
 bjl_host: bjl_host.c $(BJL) $(PRINTERS) $(JPEG_ENC) ../components/airprint/printer_driver.c ../components/canon_bjl/include/*.h \
           ../components/airprint/include/printer_driver.h
@@ -53,6 +53,9 @@ usbip_wire_host: usbip_wire_host.c ../src/usbip_wire.c ../src/usbip_wire.h
 usbip_session_host: usbip_session_host.c usbip_test_hal.h ../src/usbip_server.c ../src/usbip_wire.c ../src/usbip_wire.h
 	$(CC) $(CFLAGS) -I. -I../src usbip_session_host.c ../src/usbip_wire.c -o $@
 
+printer_fw_policy_host: printer_fw_policy_host.c ../src/printer_fw_policy.c ../src/printer_fw_policy.h
+	$(CC) $(CFLAGS) -I../src printer_fw_policy_host.c ../src/printer_fw_policy.c -o $@
+
 raw9100_host: raw9100_host.c ../src/raw9100_session.c ../src/raw9100_session.h
 	$(CC) $(CFLAGS) -I../src raw9100_host.c ../src/raw9100_session.c -o $@
 
@@ -76,4 +79,4 @@ status_led_host: status_led_host.c ../src/led_state.h
 	$(CC) $(CFLAGS) -I../src status_led_host.c -o $@
 
 clean:
-	rm -rf usbip_wire_host usbip_session_host capt_host capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host out *.prn *.png *.raw
+	rm -rf printer_fw_policy_host usbip_wire_host usbip_session_host capt_host capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host out *.prn *.png *.raw

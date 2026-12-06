@@ -46,6 +46,7 @@
 #include "scan_target.h"
 #include "shared_buf.h"
 #include "webui.h"
+#include "printer_fw_store.h"
 #include "usb_diag.h"
 #include "usb_job_gate.h"
 #include "web_ota.h"
@@ -324,7 +325,7 @@ static bool http_handler(void *ctx, airprint_http_t *h, const char *method, cons
         return true;
     }
     return management_http(h, method, path) || printer_target_http(h, method, path) || scan_target_http(h, method, path) ||
-           usb_diag_http(h, method, path) || web_ota_http(h, method, path) ||
+           printer_fw_http(h, method, path) || usb_diag_http(h, method, path) || web_ota_http(h, method, path) ||
            scan_service_http(h, method, path) || events_http(h, method, path) || webui_http(h, method, path);
 }
 

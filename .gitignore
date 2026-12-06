@@ -33,6 +33,8 @@ host/oled_host
 host/oled_host.dSYM/
 host/status_led_host
 host/status_led_host.dSYM/
+host/printer_fw_policy_host
+host/printer_fw_policy_host.dSYM/
 host/raw9100_host
 host/raw9100_host.dSYM/
 host/usbip_wire_host

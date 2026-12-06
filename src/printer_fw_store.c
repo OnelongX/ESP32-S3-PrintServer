@@ -2,7 +2,7 @@
 // Never bundles proprietary vendor binaries; users upload their own sihp*.dl
 // via the Web Workbench when pairing RAM-firmware HP LaserJet 1020/1018 models.
 #include "printer_fw_store.h"
-#include "events.h"
+#include "printer_fw_policy.h"
 
 #include <ctype.h>
 #include <stdatomic.h>
@@ -32,6 +32,9 @@ static const char *TAG = "printer_fw";
 #define PFW_SECTOR_SIZE 4096u
 #define PFW_MIN_BYTES 1024u
 #define PFW_UPLOAD_TIMEOUT_US (45 * INT64_C(1000000))
+#define PFW_SEND_TIMEOUT_US (25 * INT64_C(1000000))
+#define PFW_READY_TIMEOUT_US (8 * INT64_C(1000000))
+#define PFW_STATUS_SIZE 1024u
 
 typedef struct {
     uint32_t magic;
@@ -44,68 +47,37 @@ typedef struct {
 
 _Static_assert(sizeof(pfw_header_t) == 64, "pfw_header_t must remain 64 bytes");
 
-static atomic_bool s_flash_busy;
-static atomic_bool s_usb_uploading;
+// Serializes flash I/O (including status reads) with initialization. Never hold
+// this from an attach callback or while waiting for the shared USB job gate.
+static atomic_bool s_slot_busy;
+static atomic_bool s_worker_pending;
 static portMUX_TYPE s_status_mux = portMUX_INITIALIZER_UNLOCKED;
-static char s_last_upload[16] = "idle";
-static char s_last_error[96] = "";
-static uint16_t s_uploaded_vid;
-static uint16_t s_uploaded_pid;
+static struct {
+    unsigned generation;
+    bool attempted;
+    bool ready;
+    const char *state;
+    const char *error;
+} s_status = {.state = "idle", .error = ""};
 
-static bool is_hp_coldboot_pid(uint16_t vid, uint16_t pid)
+static void set_status(unsigned generation, const char *state, const char *error, bool attempted, bool ready)
 {
-    if (vid != 0x03f0)
-        return false;
-    switch (pid) {
-    case 0x2b17: // LaserJet 1020
-    case 0x4117: // LaserJet 1018
-    case 0x0517: // LaserJet 1000
-    case 0x1317: // LaserJet 1005
-    case 0x3d17: // LaserJet P1005
-    case 0x3e17: // LaserJet P1006
-    case 0x3f17: // LaserJet P1505
-    case 0x4017: // LaserJet P1505n
-    case 0x4817: // LaserJet P1007
-    case 0x4917: // LaserJet P1008
-        return true;
-    default:
-        return false;
-    }
+    taskENTER_CRITICAL(&s_status_mux);
+    s_status.generation = generation;
+    s_status.state = state;
+    s_status.error = error;
+    s_status.attempted = attempted;
+    s_status.ready = ready;
+    taskEXIT_CRITICAL(&s_status_mux);
+    events_poke();
 }
 
-static bool has_ci_substr(const char *hay, const char *needle)
+static bool known_ready(const usb_printer_info_t *info)
 {
-    if (!hay || !needle || !needle[0])
-        return false;
-    size_t nlen = strlen(needle);
-    for (const char *p = hay; *p; p++) {
-        size_t i = 0;
-        while (i < nlen && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i]))
-            i++;
-        if (i == nlen)
-            return true;
-    }
-    return false;
-}
-
-void printer_fw_on_disconnect(void)
-{
-    portENTER_CRITICAL(&s_status_mux);
-    s_uploaded_vid = 0;
-    s_uploaded_pid = 0;
-    portEXIT_CRITICAL(&s_status_mux);
-}
-
-bool printer_fw_needs_upload(uint16_t vid, uint16_t pid, const char *device_id)
-{
-    if (!is_hp_coldboot_pid(vid, pid))
-        return false;
-    portENTER_CRITICAL(&s_status_mux);
-    bool done_for_attach = (s_uploaded_vid == vid && s_uploaded_pid == pid);
-    portEXIT_CRITICAL(&s_status_mux);
-    if (done_for_attach)
-        return false;
-    return !device_id || !has_ci_substr(device_id, "FWVER:");
+    taskENTER_CRITICAL(&s_status_mux);
+    bool ready = s_status.generation == info->generation && s_status.ready;
+    taskEXIT_CRITICAL(&s_status_mux);
+    return ready || printer_fw_has_version(info->device_id);
 }
 
 static uint32_t crc32_update(uint32_t crc, const uint8_t *buf, size_t len)
@@ -124,17 +96,9 @@ static const esp_partition_t *find_slot(void)
     return esp_partition_find_first(ESP_PARTITION_TYPE_DATA, PFW_SUBTYPE, "prn_fw");
 }
 
-static void set_upload_state(const char *st, const char *err)
+static bool load_header(const esp_partition_t *part, pfw_header_t *hdr, bool verify_crc)
 {
-    taskENTER_CRITICAL(&s_status_mux);
-    snprintf(s_last_upload, sizeof(s_last_upload), "%s", st ? st : "idle");
-    snprintf(s_last_error, sizeof(s_last_error), "%s", err ? err : "");
-    taskEXIT_CRITICAL(&s_status_mux);
-}
-
-static bool load_valid_header(const esp_partition_t *part, pfw_header_t *hdr)
-{
-    if (!part || part->size <= sizeof(*hdr) + PFW_MIN_BYTES)
+    if (!part || part->size < sizeof(*hdr) + PFW_MIN_BYTES)
         return false;
     pfw_header_t h;
     if (esp_partition_read(part, 0, &h, sizeof(h)) != ESP_OK)
@@ -142,6 +106,12 @@ static bool load_valid_header(const esp_partition_t *part, pfw_header_t *hdr)
     if (h.magic != PFW_MAGIC || h.length < PFW_MIN_BYTES || h.length > part->size - sizeof(h))
         return false;
     h.name[sizeof(h.name) - 1] = 0;
+    for (char *c = h.name; *c; ++c)
+        if ((unsigned char)*c < 0x20 || (unsigned char)*c > 0x7e) *c = '_';
+    if (!verify_crc) {
+        *hdr = h;
+        return true;
+    }
 
     uint8_t *buf = malloc(PFW_SECTOR_SIZE);
     if (!buf)
@@ -167,96 +137,128 @@ static bool load_valid_header(const esp_partition_t *part, pfw_header_t *hdr)
     return true;
 }
 
-static void fw_upload_task(void *arg)
+static esp_err_t read_ready_id(bool *ready)
 {
-    (void)arg;
+    char id[1023];
+    esp_err_t err = usb_printer_job_device_id(id, sizeof(id));
+    *ready = err == ESP_OK && printer_fw_has_version(id);
+    return err;
+}
+
+static esp_err_t prepare_owned(const usb_printer_info_t *info)
+{
+    unsigned gen = info->generation;
+    if (!usb_printer_job_ready()) return ESP_ERR_INVALID_STATE;
+    if (known_ready(info)) return ESP_OK;
+
+    taskENTER_CRITICAL(&s_status_mux);
+    bool attempted = s_status.generation == gen && s_status.attempted;
+    taskEXIT_CRITICAL(&s_status_mux);
+
+    // Recheck the live ID even after a failed/timed-out attempt. It could have
+    // finished since the previous job, but never resend blindly on this attach.
+    bool ready;
+    esp_err_t id_result = read_ready_id(&ready);
+    if (ready) {
+        set_status(gen, "ok", "", attempted, true);
+        return ESP_OK;
+    }
+    if (!usb_printer_job_ready() || attempted) return ESP_ERR_INVALID_STATE;
+    if (id_result != ESP_OK) {
+        set_status(gen, "failed", "device_id_unavailable", false, false);
+        return id_result;
+    }
+
     const esp_partition_t *part = find_slot();
     pfw_header_t hdr;
-    if (!load_valid_header(part, &hdr)) {
-        set_upload_state("failed", "invalid firmware slot");
-        atomic_store(&s_usb_uploading, false);
-        vTaskDelete(NULL);
-        return;
+    if (!part || !load_header(part, &hdr, true)) {
+        set_status(gen, "failed", part ? "missing_or_invalid" : "no_partition", false, false);
+        return ESP_ERR_NOT_FOUND;
     }
-
-    usb_printer_info_t info;
-    if (!usb_printer_get_info(&info) || !printer_fw_needs_upload(info.vid, info.pid, info.device_id) ||
-        hdr.vid != info.vid || (hdr.pid != 0 && hdr.pid != info.pid)) {
-        atomic_store(&s_usb_uploading, false);
-        vTaskDelete(NULL);
-        return;
-    }
-
-    set_upload_state("uploading", "");
-    esp_err_t err = usb_printer_raw_job_begin(15000);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "cannot claim USB for cold-boot firmware upload: %s", esp_err_to_name(err));
-        set_upload_state("failed", esp_err_to_name(err));
-        atomic_store(&s_usb_uploading, false);
-        vTaskDelete(NULL);
-        return;
+    if (!printer_fw_binding_matches(hdr.vid, hdr.pid, info->vid, info->pid)) {
+        set_status(gen, "failed", "wrong_model", false, false);
+        return ESP_ERR_NOT_SUPPORTED;
     }
 
     uint8_t *buf = malloc(PFW_SECTOR_SIZE);
     if (!buf) {
-        usb_printer_job_end(false);
-        set_upload_state("failed", "out of memory");
-        atomic_store(&s_usb_uploading, false);
-        vTaskDelete(NULL);
-        return;
+        set_status(gen, "failed", "no_memory", false, false);
+        return ESP_ERR_NO_MEM;
     }
-
-    ESP_LOGI(TAG, "uploading %lu-byte firmware \"%s\" to %04x:%04x", (unsigned long)hdr.length, hdr.name, info.vid,
-             info.pid);
-    size_t off = sizeof(hdr);
-    size_t rem = hdr.length;
-    while (rem && err == ESP_OK) {
+    set_status(gen, "uploading", "", true, false);
+    ESP_LOGI(TAG, "sending %lu-byte cold-start firmware to %04x:%04x", (unsigned long)hdr.length,
+             info->vid, info->pid);
+    int64_t deadline = esp_timer_get_time() + PFW_SEND_TIMEOUT_US;
+    esp_err_t err = ESP_OK;
+    for (size_t off = sizeof(hdr), rem = hdr.length; rem && err == ESP_OK;) {
+        if (esp_timer_get_time() >= deadline) {
+            err = ESP_ERR_TIMEOUT;
+            break;
+        }
         size_t take = rem < PFW_SECTOR_SIZE ? rem : PFW_SECTOR_SIZE;
         err = esp_partition_read(part, off, buf, take);
-        if (err == ESP_OK)
-            err = usb_printer_write(buf, take);
+        if (err == ESP_OK) err = usb_printer_write(buf, take);
         off += take;
         rem -= take;
     }
-    if (err == ESP_OK)
-        err = usb_printer_flush();
     free(buf);
-    usb_printer_job_end(err != ESP_OK);
-
-    if (err == ESP_OK) {
-        ESP_LOGI(TAG, "cold-boot firmware upload complete");
-        portENTER_CRITICAL(&s_status_mux);
-        s_uploaded_vid = info.vid;
-        s_uploaded_pid = info.pid;
-        portEXIT_CRITICAL(&s_status_mux);
-        set_upload_state("ok", "");
-        events_poke();
-    } else {
-        ESP_LOGW(TAG, "cold-boot firmware upload failed: %s", esp_err_to_name(err));
-        set_upload_state("failed", esp_err_to_name(err));
+    if (err == ESP_OK)
+        err = esp_timer_get_time() < deadline ? usb_printer_flush() : ESP_ERR_TIMEOUT;
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "cold-start transfer failed: %s", esp_err_to_name(err));
+        set_status(gen, "failed", "transfer_failed", true, false);
+        return err;
     }
-    atomic_store(&s_usb_uploading, false);
+
+    // A successful bulk transfer is not proof the printer is ready to accept
+    // pages. Keep ownership through the bounded readiness check as well.
+    set_status(gen, "verifying", "", true, false);
+    deadline = esp_timer_get_time() + PFW_READY_TIMEOUT_US;
+    while (usb_printer_job_ready() && esp_timer_get_time() < deadline) {
+        if (read_ready_id(&ready) == ESP_OK && ready) {
+            set_status(gen, "ok", "", true, true);
+            return ESP_OK;
+        }
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+    set_status(gen, "unconfirmed", "ready_not_confirmed", true, false);
+    return ESP_ERR_TIMEOUT;
+}
+
+esp_err_t printer_fw_prepare_owned(const usb_printer_info_t *info)
+{
+    if (known_ready(info)) return ESP_OK;
+    // A status poll may briefly own the slot. Wait for it (or for a file being
+    // saved) with a bound; the USB gate remains owned by this print job.
+    int64_t deadline = esp_timer_get_time() + PFW_UPLOAD_TIMEOUT_US;
+    while (atomic_exchange(&s_slot_busy, true)) {
+        if (!usb_printer_job_ready()) return ESP_ERR_INVALID_STATE;
+        if (esp_timer_get_time() >= deadline) return ESP_ERR_TIMEOUT;
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    esp_err_t err = prepare_owned(info);
+    atomic_store(&s_slot_busy, false);
+    return err;
+}
+
+static unsigned s_worker_generation;
+
+static void fw_upload_task(void *arg)
+{
+    (void)arg;
+    usb_printer_prepare_firmware(s_worker_generation);
+    atomic_store(&s_worker_pending, false);
     vTaskDelete(NULL);
 }
 
 void printer_fw_maybe_upload_async(const usb_printer_info_t *info)
 {
-    if (!info || !printer_fw_needs_upload(info->vid, info->pid, info->device_id))
+    if (!info || !printer_fw_model_supported(info->vid, info->pid) || known_ready(info) ||
+        atomic_exchange(&s_worker_pending, true))
         return;
-    if (atomic_load(&s_flash_busy))
-        return;
-    const esp_partition_t *part = find_slot();
-    pfw_header_t hdr;
-    if (!load_valid_header(part, &hdr))
-        return;
-    if (hdr.vid != info->vid || (hdr.pid != 0 && hdr.pid != info->pid))
-        return;
-    if (atomic_exchange(&s_usb_uploading, true))
-        return;
-    if (xTaskCreatePinnedToCore(fw_upload_task, "fw_upload", 4096, NULL, 4, NULL, 1) != pdPASS) {
-        atomic_store(&s_usb_uploading, false);
-        set_upload_state("failed", "cannot spawn upload task");
-    }
+    s_worker_generation = info->generation;
+    if (xTaskCreatePinnedToCore(fw_upload_task, "fw_upload", 4096, NULL, 4, NULL, 1) != pdPASS)
+        atomic_store(&s_worker_pending, false);
 }
 
 static void send_json(airprint_http_t *h, const char *status, const char *body)
@@ -264,34 +266,59 @@ static void send_json(airprint_http_t *h, const char *status, const char *body)
     airprint_http_send_ex(h, status, "application/json", "Cache-Control: no-store\r\n", body, strlen(body));
 }
 
-static void build_status_json(char *buf, size_t n)
+static void build_status_json(char *buf, size_t n, bool slot_owned)
 {
     const esp_partition_t *part = find_slot();
     pfw_header_t hdr = {0};
-    bool stored = part && !atomic_load(&s_flash_busy) && load_valid_header(part, &hdr);
+    bool slot_busy = !slot_owned && atomic_exchange(&s_slot_busy, true);
+    bool stored = !slot_busy && part && load_header(part, &hdr, false);
+    if (!slot_owned && !slot_busy) atomic_store(&s_slot_busy, false);
 
-    usb_printer_info_t uinfo = {0};
-    bool usb_needs = usb_printer_get_info(&uinfo) && printer_fw_needs_upload(uinfo.vid, uinfo.pid, uinfo.device_id);
-
-    char last_up[16], last_err[96];
-    taskENTER_CRITICAL(&s_status_mux);
-    snprintf(last_up, sizeof(last_up), "%s", s_last_upload);
-    snprintf(last_err, sizeof(last_err), "%s", s_last_error);
-    taskEXIT_CRITICAL(&s_status_mux);
+    usb_printer_info_t uinfo;
+    bool connected = usb_printer_get_info(&uinfo);
+    bool usb_supported = connected && printer_fw_model_supported(uinfo.vid, uinfo.pid);
+    const char *last_up = "idle", *last_err = "";
+    if (usb_supported) {
+        taskENTER_CRITICAL(&s_status_mux);
+        if (s_status.generation == uinfo.generation) {
+            last_up = s_status.state;
+            last_err = s_status.error;
+        }
+        taskEXIT_CRITICAL(&s_status_mux);
+        if (printer_fw_has_version(uinfo.device_id)) last_up = "ok";
+    }
 
     size_t p = 0;
-#define PUT(...) (p += (size_t)snprintf(buf + p, p < n ? n - p : 0, __VA_ARGS__))
+#define PUT(...) do { \
+    int written = snprintf(buf + p, n - p, __VA_ARGS__); \
+    if (written < 0 || (size_t)written >= n - p) { \
+        snprintf(buf, n, "{\"error\":\"status_overflow\"}"); \
+        return; \
+    } \
+    p += (size_t)written; \
+} while (0)
 #define STR(s) (p = events_json_str(buf, p, n, (s)))
     PUT("{\"supported\":%s,\"stored\":%s,\"vid\":%u,\"pid\":%u,\"name\":", part ? "true" : "false",
         stored ? "true" : "false", stored ? (unsigned)hdr.vid : 0u, stored ? (unsigned)hdr.pid : 0u);
     STR(stored ? hdr.name : "");
     PUT(",\"size\":%lu,\"crc32\":\"%08lx\",\"usb_needs_fw\":%s,\"last_upload\":",
         stored ? (unsigned long)hdr.length : 0ul, stored ? (unsigned long)hdr.crc32 : 0ul,
-        usb_needs ? "true" : "false");
+        usb_supported && strcmp(last_up, "ok") ? "true" : "false");
     STR(last_up);
     PUT(",\"last_error\":");
     STR(last_err);
-    PUT("}");
+    PUT(",\"busy\":%s,\"legacy_unbound\":%s,\"usb_connected\":%s,\"usb_pid\":%u,\"models\":[",
+        slot_busy ? "true" : "false",
+        stored && !printer_fw_model_supported(hdr.vid, hdr.pid) ? "true" : "false",
+        connected ? "true" : "false", usb_supported ? (unsigned)uinfo.pid : 0u);
+    size_t count;
+    const printer_fw_model_t *models = printer_fw_models(&count);
+    for (size_t i = 0; i < count; ++i) {
+        PUT("%s{\"pid\":%u,\"name\":", i ? "," : "", (unsigned)models[i].pid);
+        STR(models[i].model);
+        PUT("}");
+    }
+    PUT("]}");
 #undef PUT
 #undef STR
 }
@@ -321,8 +348,8 @@ static bool query_param(const char *path, const char *key, char *out, size_t cap
                 } else if (c == '+') {
                     c = ' ';
                 }
-                if ((unsigned char)c >= 0x20 && (unsigned char)c < 0x7f)
-                    out[o++] = c;
+                if ((unsigned char)c < 0x20 || (unsigned char)c > 0x7e) c = '_';
+                out[o++] = c;
             }
             out[o] = 0;
             return true;
@@ -344,7 +371,7 @@ static bool authorized_write(airprint_http_t *h)
 
 static bool system_busy(void)
 {
-    return web_ota_busy() || atomic_load(&s_usb_uploading) || usb_printer_job_active() || net_printer_job_active() ||
+    return web_ota_busy() || usb_printer_job_active() || net_printer_job_active() ||
            scan_service_active();
 }
 
@@ -352,33 +379,43 @@ static void handle_post(airprint_http_t *h, const char *path)
 {
     if (!authorized_write(h))
         return;
+    const char *type = airprint_http_content_type(h);
+    if (!type || strcmp(type, "application/octet-stream") != 0) {
+        send_json(h, "415 Unsupported Media Type", "{\"error\":\"invalid_media_type\"}");
+        return;
+    }
     const esp_partition_t *part = find_slot();
-    if (!part || part->size <= sizeof(pfw_header_t) + PFW_MIN_BYTES) {
-        send_json(h, "503 Service Unavailable", "{\"error\":\"printer firmware partition unavailable\"}");
+    if (!part || part->size < sizeof(pfw_header_t) + PFW_MIN_BYTES) {
+        send_json(h, "503 Service Unavailable", "{\"error\":\"no_partition\"}");
         return;
     }
-    if (system_busy() || atomic_exchange(&s_flash_busy, true)) {
-        send_json(h, "409 Conflict", "{\"error\":\"printer busy\"}");
-        return;
-    }
-
-    int64_t total = airprint_http_body_length(h);
-    if (total < (int64_t)PFW_MIN_BYTES || total > (int64_t)(part->size - sizeof(pfw_header_t))) {
-        atomic_store(&s_flash_busy, false);
-        send_json(h, "400 Bad Request", "{\"error\":\"invalid firmware size\"}");
-        return;
-    }
-
+    // Reject incompatible requests before touching the existing file.
     char pid_str[16], name[48];
-    uint16_t pid = 0;
-    if (query_param(path, "pid", pid_str, sizeof(pid_str)) && pid_str[0])
-        pid = (uint16_t)strtoul(pid_str, NULL, 16);
+    uint16_t pid;
+    if (!query_param(path, "pid", pid_str, sizeof(pid_str)) || !printer_fw_parse_pid(pid_str, &pid)) {
+        send_json(h, "400 Bad Request", "{\"error\":\"model_required\"}");
+        return;
+    }
     if (!query_param(path, "name", name, sizeof(name)) || !name[0])
         snprintf(name, sizeof(name), "sihp-coldboot.dl");
+    usb_printer_info_t info;
+    if (usb_printer_get_info(&info) && !printer_fw_binding_matches(PFW_HP_VID, pid, info.vid, info.pid)) {
+        send_json(h, "409 Conflict", "{\"error\":\"wrong_model\"}");
+        return;
+    }
+    int64_t total = airprint_http_body_length(h);
+    if (total < (int64_t)PFW_MIN_BYTES || total > (int64_t)(part->size - sizeof(pfw_header_t))) {
+        send_json(h, "400 Bad Request", "{\"error\":\"invalid_size\"}");
+        return;
+    }
+    if (system_busy() || atomic_exchange(&s_slot_busy, true)) {
+        send_json(h, "409 Conflict", "{\"error\":\"busy\"}");
+        return;
+    }
 
     uint8_t *buf = malloc(PFW_SECTOR_SIZE);
     if (!buf) {
-        atomic_store(&s_flash_busy, false);
+        atomic_store(&s_slot_busy, false);
         send_json(h, "503 Service Unavailable", "{\"error\":\"out of memory\"}");
         return;
     }
@@ -422,7 +459,7 @@ static void handle_post(airprint_http_t *h, const char *path)
     if (err == ESP_OK && rem == 0) {
         pfw_header_t hdr = {0};
         hdr.magic = PFW_MAGIC;
-        hdr.vid = 0x03f0;
+        hdr.vid = PFW_HP_VID;
         hdr.pid = pid;
         hdr.length = (uint32_t)total;
         hdr.crc32 = crc;
@@ -434,20 +471,18 @@ static void handle_post(airprint_http_t *h, const char *path)
 
     if (err != ESP_OK) {
         (void)esp_partition_erase_range(part, 0, PFW_SECTOR_SIZE);
-        atomic_store(&s_flash_busy, false);
-        send_json(h, "400 Bad Request", "{\"error\":\"firmware write failed\"}");
+        atomic_store(&s_slot_busy, false);
+        send_json(h, "400 Bad Request", "{\"error\":\"write_failed\"}");
         return;
     }
 
-    set_upload_state("idle", "");
-    atomic_store(&s_flash_busy, false);
-
+    // Return the committed metadata even if initialization grabs the slot
+    // immediately. Do not hold the slot while sending the HTTP reply.
+    char resp[PFW_STATUS_SIZE];
+    build_status_json(resp, sizeof(resp), true);
+    atomic_store(&s_slot_busy, false);
     usb_printer_info_t uinfo;
-    if (usb_printer_get_info(&uinfo))
-        printer_fw_maybe_upload_async(&uinfo);
-
-    char resp[384];
-    build_status_json(resp, sizeof(resp));
+    if (usb_printer_get_info(&uinfo)) printer_fw_maybe_upload_async(&uinfo);
     send_json(h, "200 OK", resp);
 }
 
@@ -457,22 +492,22 @@ static void handle_delete(airprint_http_t *h)
         return;
     const esp_partition_t *part = find_slot();
     if (!part) {
-        send_json(h, "503 Service Unavailable", "{\"error\":\"printer firmware partition unavailable\"}");
+        send_json(h, "503 Service Unavailable", "{\"error\":\"no_partition\"}");
         return;
     }
-    if (system_busy() || atomic_exchange(&s_flash_busy, true)) {
-        send_json(h, "409 Conflict", "{\"error\":\"printer busy\"}");
+    if (system_busy() || atomic_exchange(&s_slot_busy, true)) {
+        send_json(h, "409 Conflict", "{\"error\":\"busy\"}");
         return;
     }
     esp_err_t err = esp_partition_erase_range(part, 0, PFW_SECTOR_SIZE);
-    set_upload_state("idle", "");
-    atomic_store(&s_flash_busy, false);
     if (err != ESP_OK) {
+        atomic_store(&s_slot_busy, false);
         send_json(h, "500 Internal Server Error", "{\"error\":\"erase failed\"}");
         return;
     }
-    char resp[384];
-    build_status_json(resp, sizeof(resp));
+    char resp[PFW_STATUS_SIZE];
+    build_status_json(resp, sizeof(resp), true);
+    atomic_store(&s_slot_busy, false);
     send_json(h, "200 OK", resp);
 }
 
@@ -482,8 +517,8 @@ bool printer_fw_http(airprint_http_t *h, const char *method, const char *path)
     if (plen != 15 || strncmp(path, "/api/printer-fw", 15) != 0)
         return false;
     if (!strcmp(method, "GET") || !strcmp(method, "HEAD")) {
-        char resp[384];
-        build_status_json(resp, sizeof(resp));
+        char resp[PFW_STATUS_SIZE];
+        build_status_json(resp, sizeof(resp), false);
         send_json(h, "200 OK", resp);
     } else if (!strcmp(method, "POST")) {
         handle_post(h, path);

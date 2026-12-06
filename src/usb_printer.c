@@ -12,6 +12,8 @@
 #include "usb_scan_wait.h"
 #include "brother_scan.h"
 #include "printer_driver.h"
+#include "printer_fw_policy.h"
+#include "printer_fw_store.h"
 
 #include <stdatomic.h>
 #include <string.h>
@@ -57,7 +59,7 @@ typedef struct {
     atomic_bool gone;
     atomic_bool connected;
     usb_device_handle_t dev;
-    uint8_t intf, alt, ep_out, ep_in, protocol;
+    uint8_t intf, alt, ep_out, ep_in, protocol, config_value;
     bool claimed;
     usb_printer_info_t info;
 
@@ -626,7 +628,9 @@ static void open_device(uint8_t addr)
     usb_host_get_active_config_descriptor(s_p.dev, &cfg);
     usb_host_device_info(s_p.dev, &di);
 
-    usb_printer_info_t info = {.vid = dd->idVendor, .pid = dd->idProduct};
+    s_p.config_value = cfg->bConfigurationValue;
+    usb_printer_info_t info = {.vid = dd->idVendor, .pid = dd->idProduct,
+                               .generation = atomic_load(&s_p.generation)};
     usb_diag_event(UD_IDS, info.vid, info.pid);
     str_desc_ascii(di.str_desc_manufacturer, info.manufacturer, sizeof(info.manufacturer));
     str_desc_ascii(di.str_desc_product, info.product, sizeof(info.product));
@@ -1008,7 +1012,8 @@ static esp_err_t begin_print(bool raw, uint32_t stall_ms, uint32_t wait_ms, usb_
     if (!claim_device(wait_ms, stop, ctx))
         return ESP_ERR_INVALID_STATE;
     // IEEE 1284.4 and IPP-over-USB do not carry a bare printer byte stream.
-    if (raw && s_p.protocol != 1 && s_p.protocol != 2) {
+    bool hp_cold_start = printer_fw_model_supported(s_p.info.vid, s_p.info.pid);
+    if ((raw || hp_cold_start) && s_p.protocol != 1 && s_p.protocol != 2) {
         release_claim();
         return ESP_ERR_NOT_SUPPORTED;
     }
@@ -1030,6 +1035,17 @@ static esp_err_t begin_print(bool raw, uint32_t stall_ms, uint32_t wait_ms, usb_
     xSemaphoreGive(s_p.lock);
     atomic_store(&s_p.bin_rx_active, false);
     atomic_store(&s_p.ipp_resp_logged, false);
+    // No HP cold-start bytes or normal print data may bypass the shared gate.
+    if (hp_cold_start) {
+        s_p.stall_limit = pdMS_TO_TICKS(3000);
+        esp_err_t err = printer_fw_prepare_owned(&s_p.info);
+        s_p.stall_limit = pdMS_TO_TICKS(stall_ms);
+        if (err != ESP_OK || (stop && stop(ctx))) {
+            usb_printer_cancel();
+            usb_printer_job_end(false);
+            return err != ESP_OK ? err : ESP_ERR_INVALID_STATE;
+        }
+    }
     return ESP_OK;
 }
 
@@ -1043,9 +1059,15 @@ esp_err_t usb_printer_job_begin_wait(usb_job_stop_fn stop, void *ctx)
     return begin_print(false, 0, USB_JOB_WAIT_MS, stop, ctx);
 }
 
-esp_err_t usb_printer_raw_job_begin(uint32_t stall_ms)
+static bool firmware_attachment_gone(void *ctx)
 {
-    return begin_print(true, stall_ms, 0, NULL, NULL);
+    return *(const unsigned *)ctx != atomic_load(&s_p.generation);
+}
+
+void usb_printer_prepare_firmware(unsigned generation)
+{
+    if (begin_print(true, 0, USB_JOB_WAIT_MS, firmware_attachment_gone, &generation) == ESP_OK)
+        usb_printer_job_end(false);
 }
 
 esp_err_t usb_printer_raw_job_begin_wait(uint32_t stall_ms)
@@ -1062,6 +1084,27 @@ static esp_err_t job_check(void)
     if (s_p.out_status != USB_TRANSFER_STATUS_COMPLETED)
         return ESP_FAIL;
     return ESP_OK;
+}
+
+esp_err_t usb_printer_job_device_id(char *out, size_t cap)
+{
+    if (!out || cap < 3 || cap > CTRL_XFER_SIZE - sizeof(usb_setup_packet_t))
+        return ESP_ERR_INVALID_ARG;
+    if (s_p.protocol != 1 && s_p.protocol != 2) return ESP_ERR_NOT_SUPPORTED;
+    esp_err_t err = job_check();
+    if (err != ESP_OK) return err;
+    uint8_t req = USB_BM_REQUEST_TYPE_DIR_IN | USB_BM_REQUEST_TYPE_TYPE_CLASS | USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
+    size_t got = 0;
+    err = ctrl_request(req, PRN_REQ_GET_DEVICE_ID, s_p.config_value - 1, (s_p.intf << 8) | s_p.alt,
+                       cap, (uint8_t *)out, &got);
+    if (err != ESP_OK) return err;
+    if (got <= 2) return ESP_ERR_INVALID_RESPONSE;
+    size_t len = ((size_t)(uint8_t)out[0] << 8 | (uint8_t)out[1]);
+    if (len <= 2 || len > got) return ESP_ERR_INVALID_RESPONSE;
+    len -= 2;
+    memmove(out, out + 2, len);
+    out[len] = 0;
+    return job_check();
 }
 
 bool usb_printer_job_ready(void)

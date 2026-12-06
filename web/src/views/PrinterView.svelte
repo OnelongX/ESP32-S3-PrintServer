@@ -17,6 +17,8 @@
     deletePrinterFw,
     driverLabel,
     fetchPrinterFwStatus,
+    printerFwMessage,
+    printerFwSelection,
     fetchTargetConfig,
     saveTargetConfig,
     testTargetConnection,
@@ -44,6 +46,12 @@
   let fwInput = $state<HTMLInputElement>();
   let fwStatus = $state<PrinterFwStatus | null>(null);
   let fwBusy = $state(false);
+  let fwOfflinePid = $state(0);
+  let fwRevision = 0;
+  let fwPickerPid = 0;
+  const fwPid = $derived(printerFwSelection(fwStatus, fwOfflinePid));
+  const fwModel = $derived(fwStatus?.models?.find(model => model.pid === fwPid));
+  const fwStoredModel = $derived(fwStatus?.models?.find(model => model.pid === fwStatus?.pid));
 
   onMount(() => {
     void fetchTargetConfig()
@@ -65,9 +73,25 @@
         }
       })
       .catch(() => {});
-    void fetchPrinterFwStatus()
-      .then((fw) => (fwStatus = fw))
-      .catch(() => {});
+    const controller = new AbortController();
+    let timer: number;
+    async function refresh() {
+      const rev = fwRevision;
+      try {
+        if (!fwBusy) {
+          const fw = await fetchPrinterFwStatus(controller.signal);
+          if (!controller.signal.aborted && !fwBusy && rev === fwRevision) {
+            // Status may omit flash metadata while the slot is being read/written.
+            fwStatus = fw.busy && fwStatus ? {...fw, stored: fwStatus.stored, pid: fwStatus.pid,
+              name: fwStatus.name, size: fwStatus.size, crc32: fwStatus.crc32,
+              legacy_unbound: fwStatus.legacy_unbound} : fw;
+          }
+        }
+      } catch { /* Also supports legacy devices with no firmware-slot API. */ }
+      if (!controller.signal.aborted) timer = window.setTimeout(refresh, fwStatus?.usb_pid ? 1800 : 5000);
+    }
+    void refresh();
+    return () => { controller.abort(); window.clearTimeout(timer); };
   });
 
   $effect(() => {
@@ -89,6 +113,10 @@
     if (p.reasons.some((r) => r.endsWith('-error'))) return { text: printerMessage(p.message), tone: 'err' };
     if (!isNet && scanIsUsb && device.scan?.reconnect_usb) return { text: '请重连 USB', tone: 'err' };
     if (!isNet && scanIsUsb && device.scan?.state === 'scanning') return { text: '正在扫描', tone: 'busy' };
+    if (!isNet && fwStatus?.usb_pid && fwStatus.usb_needs_fw) {
+      const starting = fwStatus.last_upload === 'uploading' || fwStatus.last_upload === 'verifying';
+      return { text: starting ? '正在初始化打印机' : '打印机尚未就绪', tone: starting ? 'busy' : 'warn' };
+    }
     if (p.state === 'processing') return { text: '正在打印', tone: 'busy' };
     if (p.state === 'stopped') return { text: printerMessage(p.message), tone: 'err' };
     if (isNet && t?.probe === 'failed') return { text: '网络未通（可重试）', tone: 'warn' };
@@ -259,13 +287,25 @@
     }
   }
 
+  function chooseFwFile() {
+    fwPickerPid = fwPid;
+    if (fwPickerPid) fwInput?.click();
+  }
+
   async function onFwFile(e: Event) {
     const file = (e.target as HTMLInputElement).files?.[0];
     (e.target as HTMLInputElement).value = '';
-    if (!file) return;
+    if (!file || !fwPickerPid) return;
+    const pid = fwPickerPid;
+    fwPickerPid = 0;
+    if (pid !== fwPid) {
+      toast('已连接的机型发生变化，请重新选择文件。', 'error');
+      return;
+    }
+    fwRevision++;
     fwBusy = true;
     try {
-      fwStatus = await uploadPrinterFw(file);
+      fwStatus = await uploadPrinterFw(file, pid);
       toast(`已写入打印机固件槽「${fwStatus.name}」（${formatSize(fwStatus.size)}）`, 'ok');
     } catch (err) {
       toast(`固件写入失败：${displayError(err, '请检查文件或设备状态')}`, 'error');
@@ -275,6 +315,7 @@
   }
 
   async function clearFw() {
+    fwRevision++;
     fwBusy = true;
     try {
       fwStatus = await deletePrinterFw();
@@ -453,30 +494,51 @@
     {/if}
   </section>
 
-  {#if fwStatus?.supported}
+  {#if fwStatus && (fwStatus.supported || fwStatus.usb_pid)}
     <section class="card card-pad target">
       <div class="row wrap">
-        <h2 class="grow">冷启动打印机固件槽（HP 1020 / 1018 / 1005）</h2>
-        <span class="pill {fwStatus.stored ? 'ok' : ''}">{fwStatus.stored ? `已缓存 · ${formatSize(fwStatus.size)}` : '未上传'}</span>
+        <h2 class="grow">HP 打印机冷启动固件</h2>
+        <span class="pill {fwStatus.stored && !fwStatus.legacy_unbound ? 'ok' : ''}">
+          {fwStatus.stored ? `已保存 · ${formatSize(fwStatus.size)}` : '未保存'}
+        </span>
       </div>
-      {#if fwStatus.stored}
-        <p class="small">
-          当前已存入 <code>{fwStatus.name}</code>（CRC32 <code>{fwStatus.crc32}</code>{fwStatus.last_upload !== 'idle' ? ` · 最近下发：${fwStatus.last_upload}` : ''}）。当检测到未就绪的 HP 1020/1018 接入 USB 时将自动灌入固件。
-        </p>
+      {#if !fwStatus.supported}
+        <p class="small err">当前分区表没有打印机固件槽。仅做普通 OTA 不会添加分区。</p>
+      {:else if !fwStatus.models}
+        <p class="small muted">当前版本不支持绑定型号，请先升级打印桥。</p>
       {:else}
-        <p class="muted small">
-          开源固件不包含任何厂商专有二进制。若连接断电失忆型机器（如 HP LaserJet 1020 / 1018），可在此上传用户自行准备的 <code>sihp1020.dl</code> 存入 ESP32 Flash 独立冷启动槽。
-        </p>
-      {/if}
-      <div class="row wrap">
-        <button type="button" class="btn" onclick={() => fwInput?.click()} disabled={fwBusy}>
-          <Upload size={17} /> {fwBusy ? '处理中…' : fwStatus.stored ? '更换固件 (.dl)' : '上传固件 (.dl)'}
-        </button>
+        <p class="small muted">只需首次提供对应机型的 .dl 文件。OnePrint 不附带或联网下载打印机固件。</p>
         {#if fwStatus.stored}
-          <button type="button" class="btn ghost" onclick={clearFw} disabled={fwBusy}>清除固件槽</button>
+          <p class="small">已保存：<code>{fwStatus.name}</code> · {fwStoredModel?.name ?? '未绑定型号'}</p>
+          {#if fwStatus.legacy_unbound}
+            <p class="small err">旧文件未绑定型号，不会自动下发。请确认型号后重新上传。</p>
+          {/if}
         {/if}
-      </div>
-      <input bind:this={fwInput} type="file" accept=".dl,.bin,application/octet-stream" hidden onchange={onFwFile} />
+        {#if fwStatus.usb_pid}
+          <p class="small">当前 USB 打印机：<strong>HP {fwModel?.name ?? '未知型号'}</strong></p>
+          <p class="small" role="status">{printerFwMessage(fwStatus)}</p>
+        {:else if fwStatus.usb_connected}
+          <p class="small muted">当前打印机不使用此功能。请断开后再为另一台 HP 机型准备固件。</p>
+        {:else}
+          <label class="small">固件对应机型
+            <select bind:value={fwOfflinePid} disabled={fwBusy}>
+              <option value={0}>请选择机型</option>
+              {#each fwStatus.models as model (model.pid)}
+                <option value={model.pid}>HP {model.name}</option>
+              {/each}
+            </select>
+          </label>
+        {/if}
+        <div class="row wrap">
+          <button type="button" class="btn" onclick={chooseFwFile} disabled={!fwPid || fwBusy || fwStatus.busy}>
+            <Upload size={17} /> {fwBusy ? '处理中…' : fwStatus.stored ? '更换固件 (.dl)' : '上传固件 (.dl)'}
+          </button>
+          {#if fwStatus.stored}
+            <button type="button" class="btn ghost" onclick={clearFw} disabled={fwBusy || fwStatus.busy}>清除固件槽</button>
+          {/if}
+        </div>
+        <input bind:this={fwInput} type="file" accept=".dl,.bin,application/octet-stream" hidden onchange={onFwFile} />
+      {/if}
     </section>
   {/if}
 

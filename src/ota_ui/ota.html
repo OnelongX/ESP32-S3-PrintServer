@@ -4,9 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>固件更新 · OnePrint</title>
-  <link rel="stylesheet" href="/update-base.css">
-  <link rel="stylesheet" href="/update.css">
-  <script src="/update.js" defer></script>
+  <link rel="icon" href="data:,">
+  <style>@OTA_STYLE@</style>
 </head>
 <body>
 <div class="shell">
@@ -58,6 +57,7 @@
         </form>
       </section>
     </div>
+    <noscript><p class="notice">固件更新需要 JavaScript。请在浏览器中开启 JavaScript 后重新打开此页。</p></noscript>
     <section class="card activity" aria-label="更新进度">
       <div class="activity-head"><h2>更新进度</h2><span id="percent" hidden></span></div>
       <progress id="bar" hidden max="100" aria-label="固件上传进度"></progress>
@@ -73,5 +73,6 @@
     </details>
   </main>
 </div>
+<script>@OTA_SCRIPT@</script>
 </body>
 </html>

@@ -1,6 +1,7 @@
 """End-to-end QEMU smoke test for RAW, IPP, and web/eSCL scanning."""
 
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection, HTTPResponse, IncompleteRead
 import hashlib
@@ -718,7 +719,7 @@ def test_setup(portal, web, air, wait_for, access, mac_acl=False):
         raise AssertionError(f'missing setup page marker {marker!r}')
 
     page = wait_setup(b'<div class=nets>')
-    assert b'lang="zh-CN"' in page and b'/update-base.css' in page and b'/update.css' in page
+    assert b'lang="zh-CN"' in page
     values = re.findall(rb'type=radio name=ssid required value="([^"]+)">', page)
     assert values == [b'QEMU &amp; WiFi', b'Cafe &lt;Guest&gt;', b'Studio &quot;2F&quot;'], values
     assert b'Cafe <Guest>' not in page and print_mode in page and b'href=/network' in page
@@ -1192,14 +1193,18 @@ def test_ota(raw, web, debug, image, real_image, log_text, temp_dir, rollback=Fa
             time.sleep(0.3)
         raise AssertionError(f'OTA did not reach {slot}/{verify}')
 
-    code, _, page = http(web, 'GET', '/update')
-    assert code == 200 and b'lang="zh-CN"' in page and b'/update-base.css' in page and b'/update.css' in page and '固件更新' in page.decode('utf-8')
-    status, _, script = http(web, 'GET', '/update.js')
-    assert status == 200
+    code, headers, page = http(web, 'GET', '/update')
+    assert code == 200 and b'lang="zh-CN"' in page and '固件更新' in page.decode('utf-8')
+    assert b'<script src=' not in page and b'rel="stylesheet"' not in page and b'@OTA_' not in page
+    assert b'<noscript>' in page
+    for tag in ('style', 'script'):
+        inline = re.findall(rb'<' + tag.encode() + rb'>(.*?)</' + tag.encode() + rb'>', page, re.S)
+        assert len(inline) == 1, tag
+        digest = base64.b64encode(hashlib.sha256(inline[0]).digest()).decode('ascii')
+        assert f"{tag}-src 'sha256-{digest}'" in headers['Content-Security-Policy'], tag
+    script = inline[0]
     assert '等待确认' in script.decode('utf-8') and '设备已确认新固件' in script.decode('utf-8')
-    for asset in ('/update.css', '/update-base.css'):
-        status, headers, css = http(web, 'GET', asset)
-        assert status == 200 and css and 'text/css' in headers['Content-Type']
+    assert "'unsafe-inline'" not in headers['Content-Security-Policy']
     if node := shutil.which('node'):
         js = temp_dir / 'update.js'
         js.write_bytes(script)

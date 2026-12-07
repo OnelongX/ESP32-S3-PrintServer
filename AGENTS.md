@@ -44,6 +44,11 @@ User-facing setup is in README.md. This file is the technical record: how the fi
 
 - The loopback probe simulates hub `PORT_RESET`; production ESP32 USB/IP still returns `EOPNOTSUPP` without forwarding the request or power-cycling the port. A failed or canceled IMPORT before export now rolls back interface claims without power-cycling when release succeeds. If release fails, keep the claim recorded and fall back to existing teardown. Native wire and session regressions pass under UBSan (session also with NDEBUG); USB/IP-enabled S3 build and 16 LBP3000 Python tests pass. No Win11 Canon runtime, physical USB validation or deployment. See `docs/lbp3000-offline-print.md`.
 
+## 2026-12-07 OTA page parallel-load failure
+
+- On the live MFC-7470D bridge running `0.3.32-ota-test`, Chromium navigation from the workbench reproduced reset/empty responses for OTA CSS and JS, although each resource responded when fetched separately. The exact resource that exhausted connection acceptance was not measured.
+- Package `/update` as a single HTML response with inline CSS and script, authorized only by their build-generated CSP hashes. The page shows before a status poll succeeds and retries status independently; upload authentication, signature checks and confirmation remain unchanged. Browser regression denies unrelated requests and checks desktop, mobile, mobile dark and recovery from an unavailable status endpoint. No board deployment for this fix yet.
+
 ## 2026-12-07 Standalone OTA page refresh
 
 - `/update` remains independently served so it works even if the workbench bundle cannot load. It embeds the workbench base CSS and uses local HTML, CSS and JS under `src/ota_ui/`. The existing status, raw/signed upload, access-token and signature contracts are unchanged.

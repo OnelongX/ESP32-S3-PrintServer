@@ -1,7 +1,10 @@
 // Standalone board UI in a browser. All requests, including OTA, are mocked.
 import assert from 'node:assert/strict';
-import { mkdir, readFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, rmdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 
 const root = 'http://oneprint.test';
@@ -12,22 +15,24 @@ release.url = `${cloud}/ota/v1/${target}/${release.sha256}.espota`;
 const signed = Buffer.alloc(release.size);
 signed.write('ESPSIGN1');
 signed.write(release.version, 8);
-const assets = {
-  '/update': ['../../src/ota_ui/ota.html', 'text/html; charset=utf-8'],
-  '/update.js': ['../../src/ota_ui/ota.js', 'text/javascript; charset=utf-8'],
-  '/update.css': ['../../src/ota_ui/ota.css', 'text/css; charset=utf-8'],
-  '/update-base.css': ['../src/app.css', 'text/css; charset=utf-8'],
-};
-const browser = await chromium.launch(process.env.BROWSER_EXE
-  ? {executablePath: process.env.BROWSER_EXE} : {channel: 'chrome'});
+const generated = await mkdtemp(join(tmpdir(), 'oneprint-ota-page-'));
+let browser;
 try {
+  execFileSync(process.env.PYTHON || 'python3', [
+    fileURLToPath(new URL('../../tools/gen_ota_page.py', import.meta.url)), generated,
+  ], {stdio: 'inherit'});
+  const html = await readFile(join(generated, 'ota_page.html'));
+  const cspHeader = await readFile(join(generated, 'ota_page_csp.h'), 'utf8');
+  const csp = JSON.parse(cspHeader.slice('#define OTA_PAGE_CSP '.length));
+  browser = await chromium.launch(process.env.BROWSER_EXE
+    ? {executablePath: process.env.BROWSER_EXE} : {channel: 'chrome'});
   for (const [name, width, height, colorScheme] of [
-    ['desktop', 1280, 900, 'light'], ['mobile', 390, 844, 'light'], ['dark', 1280, 900, 'dark'],
+    ['desktop', 1280, 900, 'light'], ['mobile', 390, 844, 'light'], ['dark', 390, 844, 'dark'],
   ]) {
     const page = await browser.newPage({viewport: {width, height}, colorScheme});
-    const errors = [], uploads = [];
+    const errors = [], uploads = [], unexpected = [];
     let guard = 'locked', verify = 'valid', slot = 'ota_0', version = '0.3.31-queue';
-    let absent = false, tokenNeeded = false, checked = 0, confirms = true;
+    let absent = name === 'dark', tokenNeeded = false, checked = 0, confirms = true;
     page.on('pageerror', e => errors.push(e.message));
     page.on('console', m => { if (m.type() === 'error' && !/Failed to load resource/.test(m.text())) errors.push(m.text()); });
     page.on('dialog', async d => {
@@ -37,10 +42,9 @@ try {
     });
     await page.route('**/*', async route => {
       const url = new URL(route.request().url());
-      if (url.origin === root && route.request().method() === 'GET' && assets[url.pathname]) {
-        const [file, contentType] = assets[url.pathname];
-        return route.fulfill({contentType, body: await readFile(new URL(file, import.meta.url)), headers: {
-          'Content-Security-Policy': `default-src 'self'; connect-src 'self' ${cloud}; frame-ancestors 'none'; form-action 'none'; base-uri 'none'`,
+      if (url.origin === root && route.request().method() === 'GET' && url.pathname === '/update') {
+        return route.fulfill({contentType: 'text/html; charset=utf-8', body: html, headers: {
+          'Content-Security-Policy': csp, 'X-Content-Type-Options': 'nosniff',
         }});
       }
       if (url.origin === root && url.pathname === '/update/status') {
@@ -68,19 +72,29 @@ try {
         slot = 'ota_1'; verify = 'pending'; version = release.version;
         return route.fulfill({status: 202, body: '正在重启'});
       }
-      await route.abort();
+      unexpected.push(url.pathname);
+      await route.abort('connectionreset');
     });
     await page.goto(root + '/update');
     await page.getByRole('heading', {name: '固件更新', exact: true}).waitFor();
+    if (absent) {
+      await page.getByText('暂未连接', {exact: true}).waitFor();
+      assert.equal(await page.locator('#version').textContent(), '—');
+      assert.ok(await page.locator('#check').isDisabled());
+      absent = false;
+    }
     await page.getByText('设备在线', {exact: true}).waitFor();
     assert.equal(await page.locator('#version').textContent(), version);
     assert.equal(await page.locator('#code-field').isVisible(), false);
     assert.equal(await page.getByRole('link', {name: '返回工作台'}).getAttribute('href'), '/#/');
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    assert.equal(await page.locator('body').evaluate(el => getComputedStyle(el).backgroundColor),
+      colorScheme === 'dark' ? 'rgb(16, 18, 22)' : 'rgb(242, 246, 243)');
     if (process.env.PREVIEW_DIR) {
       await mkdir(process.env.PREVIEW_DIR, {recursive: true});
       await page.screenshot({path: join(process.env.PREVIEW_DIR, `ota-${name}.png`), fullPage: true});
     }
+    assert.deepEqual(unexpected, [], 'OTA needs only the document and device status');
     if (name === 'dark') { assert.deepEqual(errors, []); await page.close(); continue; }
     const go = page.getByRole('button', {name: '上传并更新'});
     const file = page.locator('#image');
@@ -128,4 +142,8 @@ try {
     await page.close();
   }
   console.log('PASS standalone OTA desktop, mobile and dark mode; offline, raw lock, consent, authorization retry and confirmed boot');
-} finally { await browser.close(); }
+} finally {
+  await browser?.close();
+  for (const name of ['ota_page.html', 'ota_page_csp.h']) await rm(join(generated, name), {force: true});
+  await rmdir(generated);
+}

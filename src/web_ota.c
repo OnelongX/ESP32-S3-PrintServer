@@ -1,6 +1,7 @@
 #include "web_ota.h"
 #include "local_config.h"
 #include "ota_signature.h"
+#include "ota_page_csp.h"
 #include "psa/crypto.h"
 
 #ifndef LAN_TOKEN
@@ -298,48 +299,28 @@ done:
     reply(h, "400 Bad Request", message);
 }
 
-// Standalone UI: an update must still be available if the workbench bundle cannot load.
-#define OTA_ASSET(name, file) \
-    extern const uint8_t name##_start[] asm("_binary_" file "_start"); \
-    extern const uint8_t name##_end[] asm("_binary_" file "_end")
-OTA_ASSET(ota_page, "ota_html");
-OTA_ASSET(ota_script, "ota_js");
-OTA_ASSET(ota_style, "ota_css");
-OTA_ASSET(ota_base, "app_css");
-#undef OTA_ASSET
+// Self-contained UI, independent of the workbench and other requests.
+extern const uint8_t ota_page_start[] asm("_binary_ota_page_html_start");
+extern const uint8_t ota_page_end[] asm("_binary_ota_page_html_end");
 
-static bool update_asset(airprint_http_t *h, const char *path)
+static void update_page(airprint_http_t *h)
 {
-    static const struct {
-        const char *path, *mime;
-        const uint8_t *start, *end;
-    } assets[] = {
-        {"/update", "text/html; charset=utf-8", ota_page_start, ota_page_end},
-        {"/update.js", "text/javascript; charset=utf-8", ota_script_start, ota_script_end},
-        {"/update.css", "text/css; charset=utf-8", ota_style_start, ota_style_end},
-        {"/update-base.css", "text/css; charset=utf-8", ota_base_start, ota_base_end},
-    };
-    for (size_t i = 0; i < sizeof(assets) / sizeof(assets[0]); ++i) {
-        if (strcmp(path, assets[i].path)) continue;
-        airprint_http_send_ex(h, "200 OK", assets[i].mime,
-            "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
-            "Content-Security-Policy: default-src 'self'; connect-src 'self' https://oneprint.cloud; "
-            "frame-ancestors 'none'; form-action 'none'; base-uri 'none'\r\n",
-            assets[i].start, (size_t)(assets[i].end - assets[i].start));
-        return true;
-    }
-    return false;
+    airprint_http_send_ex(h, "200 OK", "text/html; charset=utf-8",
+        "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
+        "Content-Security-Policy: " OTA_PAGE_CSP "\r\n",
+        ota_page_start, (size_t)(ota_page_end - ota_page_start));
 }
 
 bool web_ota_http(airprint_http_t *h, const char *method, const char *path)
 {
     if (!s_enter) return false;
-    if (!strcmp(method, "GET")) {
-        if (!strcmp(path, "/update/status")) {
-            status(h);
-            return true;
-        }
-        return update_asset(h, path);
+    if (!strcmp(method, "GET") && !strcmp(path, "/update/status")) {
+        status(h);
+        return true;
+    }
+    if ((!strcmp(method, "GET") || !strcmp(method, "HEAD")) && !strcmp(path, "/update")) {
+        update_page(h);
+        return true;
     }
     if (!strcmp(method, "POST") && (!strcmp(path, "/update") || !strcmp(path, "/update/signed"))) {
         update(h, !strcmp(path, "/update/signed"));

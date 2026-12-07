@@ -196,6 +196,72 @@ static int fail_sink(void *user, const uint8_t *data, size_t len)
     return *budget < 0 ? -5 : 0;
 }
 
+static uint32_t read_be32(const uint8_t *p)
+{
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+// Inject the USB identity at the portable matcher, then capture the selected
+// driver's built-in synthetic test page. No USB enumeration or printer I/O.
+static void hp1020_usb_identity_test(void)
+{
+    const char *product = "HP LaserJet 1020";
+    const printer_driver_t *d = printer_driver_match_usb(0x03f0, 0x2b17, "", product);
+    const char *id = "MFG:Hewlett-Packard;MDL:HP LaserJet 1020;CMD:PCL;FWVER:1;";
+    CHECK(d && !strcmp(d->id, "hp-zjstream"), "HP 1020: select classic ZjStream by USB VID/PID");
+    CHECK(d && printer_driver_match_usb(0x03f0, 0x2b17, id, product) == d,
+          "HP 1020: conflicting CMD field must not select generic PCL");
+    const printer_driver_t *pro = printer_driver_match_usb(0x03f0, 0x002a, "", "HP LaserJet Professional P1102");
+    CHECK(pro && !strcmp(pro->id, "hp-zjstream-pro"), "HP P1102: separate Pro driver");
+    if (!d || !d->test_page) {
+        CHECK(false, "HP 1020: missing test page generator");
+        return;
+    }
+    mem_t mem = {0};
+    printer_io_t io = {.write = mem_sink, .ctx = &mem};
+    CHECK(d->test_page(d, &io, 600, "USB identity test") == 0, "HP 1020: encode test page");
+    size_t pos = 0;
+    while (pos + 4 <= mem.len && memcmp(mem.buf + pos, "JZJZ", 4))
+        pos++;
+    CHECK(pos + 4 <= mem.len, "HP 1020: ZjStream signature");
+    static const uint32_t chunks[] = {0, 2, 4, 5, 6, 3, 1}; // document, page, BIH, BID, end JBIG/page/doc
+    pos += 4;
+    size_t stage = 0, jbig_bytes = 0;
+    while (pos + 16 <= mem.len && stage < sizeof(chunks) / sizeof(chunks[0])) {
+        const uint8_t *p = mem.buf + pos;
+        uint32_t len = read_be32(p), type = read_be32(p + 4), items = read_be32(p + 8);
+        if (len < 16 || len > mem.len - pos || p[14] != 0x5a || p[15] != 0x5a)
+            break;
+        if (type == 5 && (stage == 3 || stage == 4)) {
+            jbig_bytes += len - 16;
+            stage = 4;
+        } else if (type != chunks[stage]) {
+            break;
+        } else {
+            if (type == 0)
+                CHECK(items == 3, "HP 1020: classic (not Pro) start-document header");
+            if (type == 2) {
+                unsigned axes = 0;
+                for (uint32_t i = 0; i < items && i < (len - 16) / 12; i++) {
+                    const uint8_t *item = p + 16 + i * 12;
+                    if (read_be32(item) == 12 && item[4] == 0 && item[6] == 1 && read_be32(item + 8) == 600) {
+                        if (item[5] == 8) axes |= 1;
+                        if (item[5] == 9) axes |= 2;
+                    }
+                }
+                CHECK(axes == 3, "HP 1020: ZjStream page declares 600 x 600 dpi");
+            }
+            if (type == 4)
+                CHECK(len == 36, "HP 1020: JBIG header size");
+            stage++;
+        }
+        pos += len;
+    }
+    CHECK(stage == sizeof(chunks) / sizeof(chunks[0]) && jbig_bytes > 0,
+          "HP 1020: complete ZjStream job with JBIG raster data");
+    free(mem.buf);
+}
+
 static int cmd_selftest(void)
 {
     uint8_t buf[2000];
@@ -519,6 +585,8 @@ static int cmd_selftest(void)
                 CHECK(printer_driver_match(d->usb_vid, d->usb_pid, "") == d, "%s: match by USB id", d->id);
         }
     }
+
+    hp1020_usb_identity_test();
 
     printf("selftest: %s (%d failures)\n", failures ? "FAILED" : "OK", failures);
     return failures != 0;

@@ -7,12 +7,12 @@
   "sources": [
     {
       "path": "components/printers/canon_capt.c",
-      "sha256": "4e63ef166c9c812db60523227501376e720733e789103746b5f4e73a3dff2c5e",
+      "sha256": "8ca8cc2464e7fdf8849cd8e8a7db92bdffa08069d7cfdb949382588dc9fb8c0e",
       "provenance": "Local shared CAPT implementation and four preexisting variant constants; not independent protocol evidence."
     },
     {
       "path": "host/capt_host.c",
-      "sha256": "f52df8b30a32aed09aa4e6eae3d107dd27d0614f5bdcf020ac3f2b38e24c4b11",
+      "sha256": "6eb47480dfa88ebe83e621bd435225286fbe687ac1d6a1930937d7a246a0df73",
       "provenance": "Deterministic public-callback regression fixture with pre-fix healthy FNV baselines; synthetic transport, not a protocol oracle."
     }
   ],
@@ -109,15 +109,15 @@
         },
         "synthetic_transport": {
           "status": "passed",
-          "evidence": "host/capt_host: A4/Letter, fragmentation, multiband/multipage, absent change flags, nonzero/wrapped counters, independent delayed/stalled receive/decode/out/completion, bounded fault/allocator checks"
+          "evidence": "host/capt_host: A4/Letter, fragmentation, multiband/multipage, absent change flags, nonzero/wrapped counters, independent delayed/stalled receive/decode/out/completion, bounded fault/allocator checks; 88-byte XSTATUS in binary and BCD, intact and 6+64+18, reject A2A0 missing the job ID or with the reservation error bit 0x80 set despite a complete ID field"
         },
         "independent_reference": {
-          "status": "not-established",
-          "evidence": "No independent CAPT wire capture/decoder/reference comparison established for these profiles."
+          "status": "partial",
+          "evidence": "Hi-SCoA band comparison to captdriver 175f8ff4464591feb67728c7752ac752c7b48d43: 673 exact, 27 differences limited to reference trailing padding. Independent decoder reproduces the two full synthetic A4 rasters captured from QEMU byte for byte; not a Canon USB capture. The captured cold-start control milestones also match the experimental reference sequence, not its timing or all transport behavior. Loopback probe uses one of two published LBP3000 IDENT replies (studycapt 422fa8423c3595e5f67f600387eece03497a0494); ReserveUnit error-bit handling cross-checked against ValdikSS/captdriver 892f320c019974a5b737e000fcc2c8582264a131. No Windows driver runtime trace."
         },
         "firmware_emulator": {
-          "status": "not-tested",
-          "evidence": "The general QEMU adapter uses PIXMA, not a CAPT device emulator."
+          "status": "synthetic-pass",
+          "evidence": "tools/qemu_bridge_smoke.py --lbp3000: unchanged two-page web/IPP output and controls; missing IDENT, short XSTATUS and both missing and rejected job reservation replies abort; RAW back-channel negative case; injected identity and synthetic peer, no USB OTG."
         },
         "physical": {
           "status": "not-tested",
@@ -126,7 +126,7 @@
       },
       "limitations": [
         "Registry identity is not a physically observed identity or proof of compatibility.",
-        "Synthetic ACK/status replies intentionally avoid the unresolved binary/BCD reply-length ambiguity.",
+        "Selected binary/BCD lengths and splits pass; arbitrary stream fragmentation can still make the reply length ambiguous. No physical LBP3000 length convention observed.",
         "No claim of AirPrint/web/RAW end-to-end acceptance on this physical model.",
         "No runtime external protocol converter; this ledger is an offline development artifact."
       ]

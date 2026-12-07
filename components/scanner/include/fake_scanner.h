@@ -42,9 +42,7 @@ typedef struct {
     uint8_t *resp;
     size_t resp_len, resp_pos;
     bool zlp_pending;
-    uint8_t *raw;               // current raw line
-    int raw_y;
-    size_t raw_pos;
+    bool image_reply;          // payload generated on bulk IN
 } fake_scanner_t;
 
 int fake_scanner_init(fake_scanner_t *f, unsigned bytes_per_s);

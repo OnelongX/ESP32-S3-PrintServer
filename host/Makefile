@@ -15,7 +15,7 @@ INC = -I../components/canon_bjl/include -I../components/airprint/include -I../co
       -I../components/scanner/include -I../components/scanner -I../components/webui/include \
       -I../components/oled/include
 
-all: printer_fw_manifest_host printer_fw_online_host printer_fw_host usbip_wire_host usbip_session_host mfc7360_shared_host capt_host bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host
+all: ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_host usbip_wire_host usbip_session_host mfc7360_shared_host capt_host bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host
 
 bjl_host: bjl_host.c $(BJL) $(PRINTERS) $(JPEG_ENC) ../components/airprint/printer_driver.c ../components/canon_bjl/include/*.h \
           ../components/airprint/include/printer_driver.h
@@ -39,6 +39,9 @@ airprint_host: airprint_host.c $(BJL) $(AIRPRINT) $(PRINTERS) $(SCANNER) $(WEBUI
 	@python3 ../tools/gen_web.py
 FORCE:
 .PHONY: all clean FORCE
+
+ipp_out_host: ipp_out_host.c ../components/airprint/ipp.c ../components/airprint/include/ipp.h
+	$(CC) $(CFLAGS) -I../components/airprint/include $(filter %.c,$^) -o $@
 
 scan_host: scan_host.c $(SCAN_CORE) ../components/scanner/include/*.h ../src/usb_scan_wait.h
 	$(CC) $(CFLAGS) $(INC) scan_host.c $(SCAN_CORE) -lm -o $@
@@ -91,4 +94,4 @@ status_led_host: status_led_host.c ../src/led_state.h
 	$(CC) $(CFLAGS) -I../src status_led_host.c -o $@
 
 clean:
-	rm -rf printer_fw_manifest_host printer_fw_online_host printer_fw_host usbip_wire_host usbip_session_host mfc7360_shared_host capt_host capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host out *.prn *.png *.raw
+	rm -rf ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_host usbip_wire_host usbip_session_host mfc7360_shared_host capt_host capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host out *.prn *.png *.raw

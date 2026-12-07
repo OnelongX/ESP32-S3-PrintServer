@@ -2,7 +2,8 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from http.client import HTTPConnection, HTTPResponse
+from http.client import HTTPConnection, HTTPResponse, IncompleteRead
+import hashlib
 from pathlib import Path
 import json
 import os
@@ -45,7 +46,7 @@ def http(port, method, path, body=None, ctype='application/xml', host=None, extr
         conn.close()
 
 
-def ipp_request(op, doc=None, path="/ipp/print", job_id=None):
+def ipp_request(op, doc=None, path="/ipp/print", job_id=None, doc_format="image/urf"):
     def field(tag, name, data):
         return bytes([tag]) + struct.pack('!H', len(name)) + name + struct.pack('!H', len(data)) + data
     fields = [field(0x47, b'attributes-charset', b'utf-8'),
@@ -54,12 +55,12 @@ def ipp_request(op, doc=None, path="/ipp/print", job_id=None):
     if job_id is not None:
         fields.append(field(0x21, b'job-id', struct.pack('!I', job_id)))
     if doc is not None:
-        fields.append(field(0x49, b'document-format', b'image/urf'))
+        fields.append(field(0x49, b'document-format', doc_format.encode('ascii')))
     return struct.pack('!BBHI', 1, 1, op, 42) + b'\x01' + b''.join(fields) + b'\x03' + (doc or b'')
 
 
-def ipp(port, op, doc=None, path='/ipp/print', uri=None, job_id=None):
-    status, _, reply = http(port, 'POST', path, ipp_request(op, doc, uri or path, job_id), 'application/ipp')
+def ipp(port, op, doc=None, path='/ipp/print', uri=None, job_id=None, doc_format='image/urf'):
+    status, _, reply = http(port, 'POST', path, ipp_request(op, doc, uri or path, job_id, doc_format), 'application/ipp')
     assert status == 200 and len(reply) >= 9, (status, reply[:100])
     assert struct.unpack_from('!I', reply, 4)[0] == 42, reply[:8]
     return struct.unpack_from('!H', reply, 2)[0], reply
@@ -163,6 +164,87 @@ def check_missing_start_reply(web):
     print('PASS missing StartJob reply: timeout and cancel terminate, endpoint retained, no partial JPEG kept')
 
 
+def check_escl_error(web, settings):
+    def new_job():
+        code, headers, body = http(web, 'POST', '/eSCL/ScanJobs', settings)
+        assert code == 201, (code, body)
+        return headers['Location']
+
+    for bad in (b'<Width>2147483648</Width>', b'<Height>256px</Height>', b'<XOffset>-1</XOffset>'):
+        assert http(web, 'POST', '/eSCL/ScanJobs', b'<ScanSettings>' + bad + b'</ScanSettings>')[0] == 409
+    for bad in (settings + b' ' * 2048, settings + b'\0'):
+        assert http(web, 'POST', '/eSCL/ScanJobs', bad)[0] == 400
+    code, headers, body = http(web, 'POST', '/eSCL/ScanJobs', b'<ScanSettings><XOffset>1</XOffset>'
+                              b'<Width>2147483647</Width></ScanSettings>')
+    assert code == 201, (code, body)  # clip without overflowing offset + width
+    assert http(web, 'DELETE', headers['Location'])[0] == 200
+
+    location = new_job()
+    assert http(web, 'POST', '/test/scan-no-start-reply', b'')[0] == 204
+    try:
+        status, _, jpeg = http(web, 'GET', location + '/NextDocument')
+    except IncompleteRead as exc:
+        assert not exc.partial.endswith(b'\xff\xd9')
+    else:
+        raise AssertionError(f'failed eSCL scan returned a complete HTTP response: {status}, {len(jpeg)} bytes')
+    scan = json.loads(http(web, 'GET', '/scan/status')[2])
+    assert (scan['state'], scan['phase'], scan['error'], scan['lines'], scan['last']) == (
+        'failed', 'StartJob', 'timeout', 0, 0), scan
+    assert not scan['last_id'] and http(web, 'GET', '/scan/last.jpg')[0] == 404
+    _, _, status = http(web, 'GET', '/eSCL/ScannerStatus')
+    job = next(j for j in status.split(b'<scan:JobInfo>') if location.encode() in j)
+    assert b'<pwg:JobState>Aborted</pwg:JobState>' in job and b'<pwg:ImagesCompleted>0<' in job, job
+    assert http(web, 'GET', location + '/NextDocument')[0] == 404
+    status, headers, jpeg = http(web, 'GET', new_job() + '/NextDocument')
+    assert status == 200 and headers['Content-Type'] == 'image/jpeg' and jpeg.endswith(b'\xff\xd9')
+    print('PASS eSCL: invalid geometry/body rejected; timeout aborts transfer, next job succeeds')
+
+
+def check_scan_disconnect(web, wait_for):
+    # Reset the actual HTTP connection after it has delivered raster data,
+    # rather than closing during queue admission or before StartJob.
+    before = wait_for('QEMU_SCAN violations=0', 2).count('QEMU_SCAN violations=0')
+    with socket.create_connection(('127.0.0.1', web), timeout=12) as client:
+        client.sendall(b'GET /scan/stream.jpg?paper=a4&dpi=150 HTTP/1.1\r\n'
+                       b'Host: localhost\r\nConnection: close\r\n\r\n')
+        with HTTPResponse(client) as response:
+            response.begin()
+            jpeg = response.read(4096)
+            assert response.status == 200 and len(jpeg) == 4096 and jpeg.startswith(b'\xff\xd8')
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('hh' if os.name == 'nt' else 'ii', 1, 0))
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        st = json.loads(http(web, 'GET', '/scan/status')[2])
+        if st['state'] != 'scanning':
+            break
+        time.sleep(.15)
+    assert st['state'] == 'canceled' and st['phase'] == 'read_image' and not st['last'], st
+    status, _, jpeg = http(web, 'GET', '/scan/stream.jpg?paper=card&dpi=150')
+    assert status == 200 and jpeg.startswith(b'\xff\xd8') and jpeg.endswith(b'\xff\xd9')
+    log = wait_for('QEMU_SCAN violations=0', 2)
+    assert log.count('QEMU_SCAN violations=0') == before + 2 and not re.search(r'QEMU_SCAN violations=[1-9]', log), log[-2500:]
+    print('PASS active web scan disconnect: canceled during image read; next scan complete')
+
+
+def check_full_page_scans(web, wait_for):
+    # Reference hashes from host/scan_host (synthetic test page, quality 85).
+    # Both images exceed the 48 KiB QEMU ring, so these also exercise wrapping.
+    cases = (
+        ('letter', 2550, 3300, 367685, '371fe8996e24c06b7e7e45fa3b2f9f5c63d19302c269bf4e3db5a47a1bad3f9c'),
+        ('a4', 2480, 3508, 376798, 'd328b80c5afaa4783401cae38014f4f3e7eb9edf5b5a511b3458771e063642f4'),
+    )
+    for paper, width, height, size, digest in cases:
+        status, headers, jpeg = http(web, 'GET', f'/scan/stream.jpg?paper={paper}&dpi=300')
+        assert status == 200 and headers['Content-Type'] == 'image/jpeg', (status, headers)
+        st = json.loads(http(web, 'GET', '/scan/status')[2])
+        assert (st['state'], st['phase'], st['width'], st['height'], st['lines'], st['bytes']) == (
+            'done', 'EndJob', width, height, height, size), st
+        assert len(jpeg) == size and hashlib.sha256(jpeg).hexdigest() == digest, (paper, len(jpeg))
+        print(f'PASS Canon 300 dpi {paper}: {len(jpeg)} bytes identical to host JPEG')
+    log = wait_for('QEMU_SCAN violations=0', 5)
+    assert not re.search(r'QEMU_SCAN violations=[1-9]', log), log[-2500:]
+
+
 def urf_page(depth):
     # One synthetic A4 page with a white run repeated up to 256 times per group.
     repeats = [256] * (3508 // 256) + [3508 % 256]
@@ -170,6 +252,244 @@ def urf_page(depth):
     doc += struct.pack('!III', 2480, 3508, 300) + bytes(8)
     doc += b''.join(bytes([n - 1, 128]) for n in repeats)
     return doc
+
+
+def check_raster_600(air, web, wait_for):
+    # Identical synthetic RGB pixels and dimensions, sent as URF and PWG.
+    # This tests both decoders; it does not compare two independent filter outputs.
+    width, height, dpi = 4960, 7016, 600
+
+    def run(count, pixel):
+        whole, tail = divmod(count, 128)
+        return (b'\x7f' + pixel) * whole + (bytes([tail - 1]) + pixel if tail else b'')
+
+    margin = run(256, b'\xff\xff\xff')
+    ink = margin + b''.join(run(1112, color) for color in (
+        b'\x40\x60\x80', b'\xc0\x40\xa0', b'\x80\xa0\x40', b'\xc0\x90\x10')) + margin
+    rows = b'\xff\x80' + (b'\x01' + ink) * 1200 + b'\x00\x80' * 4360
+    urf = b'UNIRAST\0' + struct.pack('!I', 1) + bytes([24, 1]) + bytes(10)
+    urf += struct.pack('!III', width, height, dpi) + bytes(8)
+    pwg = bytearray(1796)
+    for offset, value in ((276, dpi), (280, dpi), (372, width), (376, height),
+                          (384, 8), (388, 24), (392, width * 3), (400, 19), (420, 3)):
+        struct.pack_into('!I', pwg, offset, value)
+    for fmt, header in (('image/urf', urf), ('image/pwg-raster', b'RaS2' + pwg)):
+        before = wait_for('QEMU_JOB bytes=', 2).count('QEMU_JOB bytes=')
+        doc = header + rows
+        status, _ = ipp(air, 2, doc, doc_format=fmt)
+        job = json.loads(http(web, 'GET', '/api/state')[2])['printer']['jobs'][0]
+        assert status == 0 and (job['state'], job['pages'], job['bytes']) == ('completed', 1, len(doc)), job
+        diagnostic = job['diagnostic']
+        assert diagnostic['result'] == 'complete' and diagnostic['bytes_out'] == 718647, diagnostic
+        log = wait_for('QEMU_JOB bytes=718647 crc32=55c86d56 ok=1', 5)
+        results = [line for line in log.splitlines() if 'QEMU_JOB bytes=' in line]
+        assert len(results) == before + 1 and 'bytes=718647 crc32=55c86d56 ok=1' in results[-1], results[-2:]
+        print(f'PASS synthetic {fmt} RGB 600 dpi: input={len(doc)}, output=718647 bytes, CRC 55c86d56')
+
+
+def hp1020_raster(fmt):
+    # The same 600 dpi A4 fixture goes through two distinct raster decoders.
+    # Two pages with the black rectangle at different x offsets catch a lost,
+    # blank or accidentally repeated second page in the independent decoder.
+    w, h, dpi = 4961, 7016, 600
+
+    def repeat_rows(count, data):
+        groups, rest = divmod(count, 256)
+        return (b'\xff' + data) * groups + (bytes([rest - 1]) + data if rest else b'')
+
+    def repeat_pixels(count, pixel):
+        groups, rest = divmod(count, 128)
+        return bytes([127, pixel]) * groups + (bytes([rest - 1, pixel]) if rest else b'')
+
+    if fmt == 'image/urf':
+        magic = b'UNIRAST\0' + struct.pack('!I', 2)
+        header = bytes([8]) + bytes(11) + struct.pack('!III', w, h, dpi) + bytes(8)
+    else:
+        magic, header = b'RaS2', bytearray(1796)
+        for offset, value in ((276, dpi), (280, dpi), (372, w), (376, h), (384, 8),
+                              (388, 8), (392, w), (400, 18), (420, 1)):
+            struct.pack_into('!I', header, offset, value)
+    pages = []
+    for x in (200, 1000):
+        row = repeat_pixels(x, 255) + repeat_pixels(320, 0) + b'\x80'
+        pages.append(header + repeat_rows(246, b'\x80') + repeat_rows(140, row)
+                     + repeat_rows(h - 386, b'\x80'))
+    return magic + b''.join(pages)
+
+
+def check_hp1020(raw, air, web, wait_for, output, decoder):
+    from zjstream_inspect import inspect
+
+    path = '/test/hp1020.prn'
+    diag = json.loads(http(web, 'GET', '/api/usb-diagnostics')[2])
+    assert (diag['vid'], diag['pid'], diag['driver']) == (0x03f0, 0x2b17, 'hp-zjstream'), diag
+    status, attrs = ipp(air, 0x000b)
+    assert status == 0 and b'HP LaserJet 1020 / ZjStream' in attrs
+    assert http(web, 'GET', path)[0] == 404
+    captures = []
+    for fmt in ('image/urf', 'image/pwg-raster'):
+        doc = hp1020_raster(fmt)
+        status, _ = ipp(air, 2, doc, doc_format=fmt)
+        job = json.loads(http(web, 'GET', '/api/state')[2])['printer']['jobs'][0]
+        assert status == 0 and (job['state'], job['pages'], job['bytes']) == ('completed', 2, len(doc)), job
+        status, headers, capture = http(web, 'GET', path)
+        assert status == 200 and headers.get('Content-Type') == 'application/octet-stream', (status, headers)
+        assert job['diagnostic']['bytes_out'] == len(capture)
+        rep = inspect(capture)
+        assert rep['magic'] == 'JZJZ' and rep['doc_items'] == 3 and len(rep['pages']) == 2, rep
+        for page in rep['pages']:
+            f = page['fields']
+            assert (f['dpi_x'], f['dpi_y'], f['video_x'], f['video_y']) == (600, 600, 4961, 7016), f
+            jb, = page['jbig']
+            assert jb['planes'] == 1 and jb['bid_bytes'] > 0, jb
+        wait_for(f'QEMU_JOB bytes={len(capture)} crc32={zlib.crc32(capture):08x} ok=1', 5)
+        captures.append(capture)
+        print(f'PASS HP 1020 {fmt}: two 600 dpi pages, {len(capture)} bytes ZjStream')
+    first, second = captures
+    assert first == second, 'identical URF and PWG pixels must generate identical jobs'
+    if decoder:
+        verify_hp1020_pixels(first, decoder)
+    # Backend success is not IPP job success: the driver may finalize a partial
+    # page so it can eject. Check the terminal job state, not only its print reply.
+    status, _ = ipp(air, 2, hp1020_raster('image/urf')[:-1])
+    job = json.loads(http(web, 'GET', '/api/state')[2])['printer']['jobs'][0]
+    assert (job['state'], job['pages'], job['diagnostic']['result']) == ('aborted', 1, 'read-error'), job
+    print(f'PASS HP 1020 truncated URF: job aborted, read-error (response 0x{status:04x})')
+    with socket.create_connection(('127.0.0.1', raw), timeout=10) as client:
+        client.sendall(first)
+        client.shutdown(socket.SHUT_WR)
+        assert client.recv(1) == b''
+    wait_for(f'QEMU_RAW bytes={len(first)} crc32={zlib.crc32(first):08x} abort=0', 10)
+    assert http(web, 'GET', path)[0] == 404, 'RAW does not publish the IPP capture'
+    print('PASS HP 1020 RAW 9100: byte count and CRC unchanged')
+    if output:
+        output.write_bytes(first)
+
+
+def check_lbp3000(raw, air, web, wait_for, output=None, decoder=None):
+    diag = json.loads(http(web, 'GET', '/api/usb-diagnostics')[2])
+    assert (diag['vid'], diag['pid'], diag['driver']) == (0x04a9, 0x266a, 'canon-capt-lbp3000'), diag
+    path = '/ipp/queues/1'  # the USB queue selected by the workbench
+    code, attrs = ipp(web, 0x000b, path=path)
+    assert code == 0 and b'Canon LBP3000 / CAPT' in attrs
+
+    def submit(port, doc, route=path):
+        code, _ = ipp(port, 2, doc, path=route)
+        job = json.loads(http(web, 'GET', '/api/state')[2])['printer']['jobs'][0]
+        return code, job, job['diagnostic']
+
+    doc = hp1020_raster('image/urf')  # reused synthetic A4, two 600 dpi gray pages
+    assert http(web, 'POST', '/test/capt-capture', b'')[0] == 204
+    code, job, d = submit(web, doc)
+    assert code == 0 and (job['state'], job['pages'], job['bytes']) == ('completed', 2, len(doc)), job
+    assert d['result'] == 'complete' and d['driver_end_ok'] and d['bytes_out'] == 45032, d
+    pattern = r'QEMU_CAPT ipp last=e0a9 setup=1 fired=2 ended=1 reads=[1-9]\d* pending=0 errors=0'
+    log = wait_for('QEMU_JOB bytes=45032 crc32=1132cb3a ok=1', 5)
+    assert re.search(pattern, log), log[-3000:]
+    good = re.findall(r'QEMU_JOB bytes=(\d+) crc32=([0-9a-f]+) ok=1', log)[-1]
+    assert good == (str(d['bytes_out']), '1132cb3a'), (good, d)
+    print(f'PASS LBP3000 web USB queue: two 600 dpi pages, {good[0]} CAPT bytes, CRC {good[1]}')
+
+    def extract_capture(text):
+        lines = re.findall(r'QEMU_CAPT_CAPTURE ([a-z0-9]+)\s*$', text, re.M)
+        start = len(lines) - 1 - lines[::-1].index('begin')
+        assert lines[-1] == 'end' and all(re.fullmatch(r'[0-9a-f]+', x) for x in lines[start + 1:-1])
+        return bytes.fromhex(''.join(lines[start + 1:-1]))
+
+    capture = extract_capture(log)
+    assert (len(capture), f'{zlib.crc32(capture):08x}') == (int(good[0]), good[1])
+    from lbp3000_raster_verify import verify_controls
+    verify_controls(capture)
+    print('PASS LBP3000 control sequence, page numbers and printer job ID')
+    if decoder:
+        from lbp3000_raster_verify import verify
+        for page, digest in enumerate(verify(capture, decoder), 1):
+            print(f'PASS independent LBP3000 raster page {page}: exact pixels, SHA256 {digest}')
+    if output:
+        output.write_bytes(capture)
+
+
+    code, job, d = submit(web, urf_page(8))
+    assert code == 0x0411 and job['state'] == 'aborted' and d['bytes_out'] == 0, (code, job)
+    print('PASS LBP3000 rejects 300 dpi before CAPT output')
+
+    assert http(web, 'POST', '/test/capt-no-ident', b'')[0] == 204
+    code, job, d = submit(web, doc)
+    assert code == 0x0500 and job['state'] == 'aborted' and job['pages'] == 0, (code, job)
+    assert d['result'] == 'driver-error' and d['bytes_out'] == 4 and not d['write_failed'], d
+    wait_for('QEMU_CAPT ipp last=a1a1 setup=0 fired=0 ended=0 reads=1 pending=0 errors=0', 5)
+    print('PASS LBP3000 no IDENT reply: aborted after four CAPT bytes, zero pages')
+
+    assert http(web, 'POST', '/test/capt-short-xstatus', b'')[0] == 204
+    code, job, d = submit(web, doc)
+    assert code == 0x0504 and job['state'] == 'aborted' and job['pages'] == 0, (code, job)
+    assert d['result'] == 'backend-finalize-error' and not d['driver_end_ok'], d
+    log = wait_for('QEMU_CAPT ipp last=a0a8', 5)
+    assert re.search(r'QEMU_CAPT ipp last=a0a8 setup=1 fired=0 ended=0 reads=[1-9]\d* pending=0 errors=0', log)
+    print('PASS LBP3000 short XSTATUS reply: aborted, no FIRE or end-of-job')
+
+    for endpoint, reads, warning in (
+            ('capt-short-job-id', 5, 'A2A0 reply missing job ID (2 payload bytes)'),
+            ('capt-reject-reserve', 6, 'A2A0 reservation rejected (status 0x80)')):
+        assert http(web, 'POST', f'/test/{endpoint}', b'')[0] == 204
+        code, job, d = submit(web, doc)
+        assert code == 0x0500 and job['state'] == 'aborted' and job['pages'] == 0, (code, job)
+        assert d['result'] == 'driver-error' and d['bytes_out'] == 24 and not d['write_failed'], d
+        log = wait_for(f'QEMU_CAPT ipp last=a2a0 setup=0 fired=0 ended=0 reads={reads} pending=0 errors=0', 5)
+        assert warning in log
+        print(f'PASS LBP3000 {warning}: aborted before job setup or raster')
+
+    # A CAPT client starts with Identify and waits for the response. Do not send
+    # a prebuilt USB byte stream: that would skip the missing back channel.
+    ident = bytes.fromhex('a1 a1 04 00')
+    with socket.create_connection(('127.0.0.1', raw), timeout=10) as client:
+        client.sendall(ident)
+        wait_for('QEMU_RAW begin', 5)
+        client.settimeout(1)
+        try:
+            reply = client.recv(16)
+        except TimeoutError:
+            pass
+        else:
+            raise AssertionError(f'expected no RAW response before EOF, got {reply.hex()}')
+        client.shutdown(socket.SHUT_WR)
+        assert client.recv(16) == b''
+    wait_for('QEMU_CAPT raw last=a1a1 setup=0 fired=0 ended=0 reads=0 pending=14 errors=0', 5)
+    wait_for(f'QEMU_RAW bytes=4 crc32={zlib.crc32(ident):08x} abort=0', 5)
+    print('PASS RAW 9100 exposes CAPT limitation: accepted IDENT, no reply despite 14 bytes pending')
+
+    # Verify a subsequent network IPP job recovers, with the same CAPT output.
+    assert http(web, 'POST', '/test/capt-capture', b'')[0] == 204
+    code, job, d = submit(air, doc, '/ipp/print')
+    assert code == 0 and job['state'] == 'completed' and job['pages'] == 2, (code, job)
+    log = wait_for('QEMU_JOB bytes=45032 crc32=1132cb3a ok=1', 5)
+    assert len(re.findall(pattern, log)) == 2 and log.count(f'QEMU_JOB bytes={good[0]} crc32={good[1]} ok=1') == 2
+    assert extract_capture(log) == capture
+    print('PASS LBP3000 IPP after rejected jobs and RAW probe: identical CAPT bytes/CRC')
+
+
+def verify_hp1020_pixels(capture, decoder):
+    from zjstream_inspect import inspect
+
+    images = []
+    inspect(capture, images.append)
+    assert len(images) == 2
+    with tempfile.TemporaryDirectory(prefix='oneprint-jbig-') as tmp:
+        source, dest = Path(tmp) / 'page.jbg', Path(tmp) / 'page.pbm'
+        for n, (image, x) in enumerate(zip(images, (200, 1000)), 1):
+            source.write_bytes(image)
+            subprocess.run([str(decoder), str(source), str(dest)], check=True)
+            pbm = dest.read_bytes()
+            header = re.match(rb'P4\s+4992\s+7016\r?\n', pbm)
+            assert header, pbm[:32]
+            stride = 4992 // 8
+            white = bytes(stride)
+            row = bytearray(stride)
+            for dot in range(x, x + 320):
+                row[dot // 8] |= 0x80 >> (dot % 8)
+            expected = white * 246 + bytes(row) * 140 + white * (7016 - 386)
+            assert pbm[header.end():] == expected, f'HP 1020 page {n} raster differs from input'
+            print(f'PASS HP 1020 page {n}: independent JBIG decode, 44800 black pixels, zero differences')
 
 
 def test(raw, air, web, wait_for, check_timeout, expected_prn, model, language):
@@ -333,6 +653,7 @@ def test(raw, air, web, wait_for, check_timeout, expected_prn, model, language):
         assert http(web, 'GET', path)[0] == 404, 'the eSCL page must be returned only once'
         wait_for('QEMU_SCAN violations=0', 10)
         print(f'PASS AirScan/eSCL: discovered capabilities and received one {len(jpeg)}-byte JPEG')
+        check_escl_error(web, settings)
         check_missing_start_reply(web)
         errors = [e for e in json.loads(http(web, 'GET', url)[2])['events'] if e['kind']=='scan_failed']
         assert errors and errors[0]['label']=='StartJob' and errors[0]['b']==0x88, errors
@@ -345,6 +666,10 @@ def test(raw, air, web, wait_for, check_timeout, expected_prn, model, language):
         assert diag['state'] == 'done' and diag['phase'] == 'EndJob' and diag['lines'] == 425, diag
         assert diag['usb_ep'] == 0 and diag['reconnect_usb'] is False, diag  # emulated transport
         print(f'PASS Canon web scan: streamed {len(jpeg)}-byte JPEG')
+        if model is None:  # normal Canon QEMU profile; provisioning tests have different scope
+            check_scan_disconnect(web, wait_for)
+            check_full_page_scans(web, wait_for)
+            check_raster_600(air, web, wait_for)
     else:
         expected = expected_prn.read_bytes()
         wait_for(f'QEMU_JOB bytes={len(expected)} crc32={zlib.crc32(expected):08x} ok=1', 10)
@@ -393,7 +718,7 @@ def test_setup(portal, web, air, wait_for, access, mac_acl=False):
         raise AssertionError(f'missing setup page marker {marker!r}')
 
     page = wait_setup(b'<div class=nets>')
-    assert b'lang=zh-CN' in page
+    assert b'lang="zh-CN"' in page and b'/update-base.css' in page and b'/update.css' in page
     values = re.findall(rb'type=radio name=ssid required value="([^"]+)">', page)
     assert values == [b'QEMU &amp; WiFi', b'Cafe &lt;Guest&gt;', b'Studio &quot;2F&quot;'], values
     assert b'Cafe <Guest>' not in page and print_mode in page and b'href=/network' in page
@@ -868,10 +1193,13 @@ def test_ota(raw, web, debug, image, real_image, log_text, temp_dir, rollback=Fa
         raise AssertionError(f'OTA did not reach {slot}/{verify}')
 
     code, _, page = http(web, 'GET', '/update')
-    assert code == 200 and b'lang=zh-CN' in page and '固件更新' in page.decode('utf-8')
+    assert code == 200 and b'lang="zh-CN"' in page and b'/update-base.css' in page and b'/update.css' in page and '固件更新' in page.decode('utf-8')
     status, _, script = http(web, 'GET', '/update.js')
     assert status == 200
-    assert '等待确认' in script.decode('utf-8') and '更新状态未知' in script.decode('utf-8')
+    assert '等待确认' in script.decode('utf-8') and '设备已确认新固件' in script.decode('utf-8')
+    for asset in ('/update.css', '/update-base.css'):
+        status, headers, css = http(web, 'GET', asset)
+        assert status == 200 and css and 'text/css' in headers['Content-Type']
     if node := shutil.which('node'):
         js = temp_dir / 'update.js'
         js.write_bytes(script)
@@ -929,7 +1257,6 @@ def test_ota(raw, web, debug, image, real_image, log_text, temp_dir, rollback=Fa
 
     # Change the synthetic app descriptor only, repair its ESP image checksum and hash.
     # The known QEMU signing key is never present in a hardware build.
-    import hashlib
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.asymmetric import ec, utils
     new = bytearray(image)
@@ -971,6 +1298,12 @@ def main():
     profile.add_argument('--expected-brother-prn', type=Path, help='host brother-blank-300.prn; tests the 7360 profile')
     profile.add_argument('--expected-7470d-prn', type=Path, help='host brother-7470d-blank-300.prn; tests the 7470D profile')
     profile.add_argument('--provisioning', action='store_true', help='exercise the setup portal on emulated Ethernet')
+    profile.add_argument('--hp1020', action='store_true', help='exercise the emulated HP LaserJet 1020 profile')
+    profile.add_argument('--lbp3000', action='store_true', help='exercise the emulated Canon LBP3000 CAPT profile')
+    parser.add_argument('--lbp3000-output', type=Path, help='write the captured synthetic CAPT job')
+    parser.add_argument('--lbp3000-decoder', type=Path, help='verify pages with the external Hi-SCoA decoder wrapper')
+    parser.add_argument('--hp1020-output', type=Path, help='optional capture path for the synthetic HP IPP job')
+    parser.add_argument('--hp1020-jbgtopbm', type=Path, help='independently decode HP 1020 captures using JBIG-KIT')
     parser.add_argument('--access', choices=['off', 'print', 'scan', 'deny'], default='off',
                         help='provisioning ACL scenario, default off')
     parser.add_argument('--mac-acl', action='store_true', help='exercise a directly reachable MAC on OpenEth')
@@ -978,6 +1311,12 @@ def main():
                         help='test web OTA using this real-board app only as a wrong-profile fixture')
     parser.add_argument('--ota-rollback', action='store_true', help='test an early reboot instead of confirming an OTA')
     args = parser.parse_args()
+    if (args.hp1020_output or args.hp1020_jbgtopbm) and not args.hp1020:
+        parser.error('--hp1020-output and --hp1020-jbgtopbm require --hp1020')
+    if (args.lbp3000_output or args.lbp3000_decoder) and not args.lbp3000:
+        parser.error('--lbp3000-output and --lbp3000-decoder require --lbp3000')
+    if (args.hp1020 or args.lbp3000) and (args.ota or args.check_timeout):
+        parser.error('specialized printer profiles do not run OTA or the generic RAW timeout suite')
     if args.ota_rollback and not args.ota:
         parser.error('--ota-rollback requires --ota HARDWARE_APP')
     if args.access != 'off' and not args.provisioning:
@@ -1031,7 +1370,11 @@ def main():
                     test_setup(portal, web, air, wait_for, args.access, args.mac_acl)
                 else:
                     wait_for('QEMU_SELFTEST ipp ready', 120)
-                if args.mac_acl:
+                if args.hp1020:
+                    check_hp1020(raw, air, web, wait_for, args.hp1020_output, args.hp1020_jbgtopbm)
+                elif args.lbp3000:
+                    check_lbp3000(raw, air, web, wait_for, args.lbp3000_output, args.lbp3000_decoder)
+                elif args.mac_acl:
                     test_mac_acl(raw, air, web, wait_for)
                 elif args.access != 'off':
                     test_access(raw, air, web, wait_for, args.access)

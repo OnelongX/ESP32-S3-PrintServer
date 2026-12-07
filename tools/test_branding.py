@@ -72,9 +72,10 @@ class BrandingTests(unittest.TestCase):
         self.assertIn("<title>无线设置 · OnePrint</title>", portal)
         self.assertIn("OnePrint<span class=chip>", portal)
         self.assertIn("<footer>OnePrint · 无线设置</footer>", portal)
-        ota = source("src/web_ota.c")
+        ota = source("src/ota_ui/ota.html")
         self.assertIn("<title>固件更新 · OnePrint</title>", ota)
-        self.assertIn("<h1>OnePrint · 固件更新</h1>", ota)
+        self.assertIn("<h1>固件更新</h1>", ota)
+        self.assertIn("<strong>OnePrint<small>", ota)
 
     def test_ota_and_storage_identity_remain_compatible(self):
         self.assertIn("project(usb_host_probe)", source("CMakeLists.txt"))

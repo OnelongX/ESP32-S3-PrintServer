@@ -2,20 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 
-function decodeCString(s) {
-  let out = '';
-  for (let i = 0; i < s.length; i++) {
-    if (s[i] !== '\\') { out += s[i]; continue; }
-    const c = s[++i];
-    out += ({ n: '\n', r: '\r', t: '\t', '0': '\0', '\\': '\\', '"': '"' }[c] ?? c);
-  }
-  return out;
-}
-// The firmware source may be checked out with CRLF on Windows.
-const c = (await readFile(new URL('../../../src/web_ota.c', import.meta.url), 'utf8')).replaceAll('\r\n', '\n');
-const part = /static const char script\[\] =([\s\S]*?)\n\nbool web_ota_http/.exec(c);
-assert.ok(part);
-const js = [...part[1].matchAll(/"((?:\\.|[^"\\])*)"/g)].map(m => decodeCString(m[1])).join('');
+const js = await readFile(new URL('../../../src/ota_ui/ota.js', import.meta.url), 'utf8');
 test('whole served update script parses', () => assert.doesNotThrow(() => new Function(js)));
 const helper = /\/\* Online OTA helpers \*\/([\s\S]*?)\/\* End online OTA helpers \*\//.exec(js)?.[1];
 assert.ok(helper);

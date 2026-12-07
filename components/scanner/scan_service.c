@@ -5,6 +5,9 @@
 // it, whoever started it.
 #include "scan_service.h"
 
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -272,16 +275,15 @@ static void *scan_thread(void *arg)
     if (s_cfg->state)
         s_cfg->state(s_cfg->ctx, false);
 
-    // AirScan clients may receive a padded preview on errors; the web UI must
-    // never import a truncated scan as a successful document.
-    bool ok = err == PIXMA_OK && !S.overflow;
-    if (e && (ok || (S.mode == MODE_STREAM && !S.discard && !strcmp(S.source, "escl"))) && jpeg_enc_finish(e) < 0)
-        ok = false;
+    // Never pad a failed or canceled scan into a complete white JPEG.
+    if (e && err == PIXMA_OK && !S.cancel && !S.overflow && jpeg_enc_finish(e) < 0)
+        err = PIXMA_EIO;
     int lines = jpeg_src ? S.lines : e ? jpeg_enc_lines(e) : 0;
     if (e)
         jpeg_enc_free(e);
 
     pthread_mutex_lock(&s_lock);
+    bool ok = err == PIXMA_OK && !S.cancel && !S.overflow;
     S.producing = false;
     S.t_end = now_us();
     S.state = ok ? ST_DONE : !S.overflow && (S.cancel || err == PIXMA_ECANCELED) ? ST_CANCELED : ST_FAILED;
@@ -292,7 +294,8 @@ static void *scan_thread(void *arg)
         s_cfg->failed(S.phase, S.overflow ? PIXMA_ENOMEM : err == PIXMA_OK ? PIXMA_EIO : err, ep);
     }
     snprintf(S.error, sizeof(S.error), "%s",
-             ok ? "" : S.overflow ? "the image does not fit in memory" : pixma_strerror(err));
+             ok ? "" : S.overflow ? "the image does not fit in memory" :
+             pixma_strerror(S.state == ST_CANCELED ? PIXMA_ECANCELED : err));
     pthread_cond_broadcast(&s_cond);
     while (S.consumer || S.readers)     // clients still read from the buffer
         pthread_cond_wait(&s_cond, &s_lock);
@@ -424,6 +427,7 @@ static int start_scan(scan_mode_t mode, const scan_area_t *a, const char *source
         s_cfg->close(s_cfg->ctx);
         sbuf_release(SBUF_SCAN, 0);
         S.running = S.producing = S.consumer = false;
+        S.released = true;
         S.state = ST_FAILED;
         if (s_cfg->failed) s_cfg->failed("acquire", PIXMA_ENOMEM, 0);
         snprintf(S.error, sizeof(S.error), "cannot start the scan thread");
@@ -496,15 +500,15 @@ static scan_area_t paper_area(int paper, int dpi, bool gray, bool clean)
 
 // Sends the running stream scan to the client (the connection is the ring's
 // consumer). Returns the scan's final state.
-static scan_state_t send_stream(airprint_http_t *h, const char *type, bool escl)
+static scan_state_t send_stream(airprint_http_t *h, const char *type)
 {
     bool client_ok = airprint_http_stream_begin(h, type, "Cache-Control: no-store\r\n") == 0;
     pthread_mutex_lock(&s_lock);
     while (client_ok) {
         while (S.rpos == S.wpos && S.producing)
             wait_ms(1000);
-        if (S.rpos == S.wpos)
-            break;      // all sent
+        if (S.rpos == S.wpos || (!S.producing && S.state != ST_DONE))
+            break;      // all sent, or no document to deliver
         size_t off = (size_t)(S.rpos % S.size), n = (size_t)(S.wpos - S.rpos);
         if (n > S.size - off)
             n = S.size - off;
@@ -524,16 +528,17 @@ static scan_state_t send_stream(airprint_http_t *h, const char *type, bool escl)
         S.cancel = true;
         S.discard = true;
     }
-    S.consumer = false;
     pthread_cond_broadcast(&s_cond);
     while (S.producing)     // the outcome, also after a cancel
         pthread_cond_wait(&s_cond, &s_lock);
     scan_state_t st = client_ok ? S.state : ST_CANCELED;
+    S.consumer = false;     // capture the result before allowing the next scan
+    pthread_cond_broadcast(&s_cond);
     pthread_mutex_unlock(&s_lock);
-    if (client_ok && (st == ST_DONE || escl))
-        airprint_http_stream_end(h);
-    else
-        airprint_http_stream_abort(h); // don't let fetch save an incomplete JPEG
+    if (st != ST_DONE)
+        airprint_http_stream_abort(h); // close without the terminating chunk
+    else if (airprint_http_stream_end(h) < 0)
+        st = ST_CANCELED;
     return st;
 }
 
@@ -555,7 +560,7 @@ static void handle_stream(airprint_http_t *h, const char *query)
         send_text(h, code, why);
         return;
     }
-    send_stream(h, "image/jpeg", false);
+    send_stream(h, "image/jpeg");
 }
 
 static int start_kept(int paper, int dpi, bool gray, bool clean, const char *source, const char **why,
@@ -601,7 +606,8 @@ static void handle_last_jpg(airprint_http_t *h, const char *query)
         from = 0;
     char hdr[96];
     pthread_mutex_lock(&s_lock);
-    if (S.running && !S.released && S.mode == MODE_LAST && (!id[0] || !strcmp(id, S.id))) {
+    if (S.running && !S.released && S.mode == MODE_LAST && (S.producing || S.state == ST_DONE) &&
+        (!id[0] || !strcmp(id, S.id))) {
         // the scan thread keeps the buffer until the last reader is done
         S.readers++;
         uint64_t end = S.wpos;
@@ -620,9 +626,10 @@ static void handle_last_jpg(airprint_http_t *h, const char *query)
     }
     bool match = !id[0] || !strcmp(id, S.last_id);
     snprintf(hdr, sizeof(hdr), "Cache-Control: no-store\r\nX-Scan-Id: %s\r\nX-Scan-State: done\r\n", S.last_id);
-    pthread_mutex_unlock(&s_lock);
     size_t len;
+    // Pin the buffer while still holding the lock used to change last_id.
     const uint8_t *p = match ? sbuf_read_begin(SBUF_SCAN, &len) : NULL;
+    pthread_mutex_unlock(&s_lock);
     if (!p) {
         send_text(h, 404, "No scan is kept on the printer");
         return;
@@ -635,8 +642,8 @@ static void handle_last_jpg(airprint_http_t *h, const char *query)
 int scan_service_status_json(void *ctx, char *js, size_t size)
 {
     bool scanner = !s_cfg || !s_cfg->available || s_cfg->available(s_cfg->ctx);
-    size_t last = sbuf_content(SBUF_SCAN);
     pthread_mutex_lock(&s_lock);
+    size_t last = sbuf_content(SBUF_SCAN);
     int64_t now = now_us(), end = S.t_end ? S.t_end : now;
     unsigned ep = 0;
     bool reconnect = false;
@@ -764,9 +771,11 @@ static const char *xml_get(const char *xml, const char *name, char *out, size_t 
         if (*q == ':') {        // namespace prefix
             while (q > xml && q[-1] != '<' && q[-1] != '/' && q[-1] != '>' && q[-1] != ' ')
                 q--;
+            if (q == xml)
+                continue;
             q--;
         }
-        if (q < xml || *q != '<')
+        if (*q != '<')
             continue;
         const char *v = p + nl + 1, *e = strchr(v, '<');
         size_t vl = e ? (size_t)(e - v) : strlen(v);
@@ -779,11 +788,25 @@ static const char *xml_get(const char *xml, const char *name, char *out, size_t 
     return out;
 }
 
-static int xml_int(const char *xml, const char *name, int def)
+static bool xml_int(const char *xml, const char *name, int def, int *out)
 {
     char v[24];
     xml_get(xml, name, v, sizeof(v));
-    return v[0] ? atoi(v) : def;
+    if (!v[0]) {
+        *out = def;
+        return true;
+    }
+    if (strlen(v) == sizeof(v) - 1)
+        return false;   // xml_get may have truncated the value
+    char *end;
+    errno = 0;
+    long n = strtol(v, &end, 10);
+    if (end == v || errno == ERANGE || n < 0 || n > INT_MAX)
+        return false;
+    while (isspace((unsigned char)*end)) end++;
+    if (*end) return false;
+    *out = (int)n;
+    return true;
 }
 
 // "http://<Host header>"
@@ -920,7 +943,9 @@ static int parse_settings(const char *xml, scan_area_t *a)
     xml_get(xml, "ContentRegionUnits", v, sizeof(v));
     if (v[0] && !strstr(v, "ThreeHundredthsOfInches"))
         return 409;
-    int res = xml_int(xml, "XResolution", 300);
+    int res;
+    if (!xml_int(xml, "XResolution", 300, &res) || !res)
+        return 409;
     a->dpi = PIXMA_MAX_DPI;     // the lowest native resolution that is at least the requested one
     for (int d = 75; d <= PIXMA_MAX_DPI; d *= 2) {
         if (d >= res) {
@@ -928,13 +953,16 @@ static int parse_settings(const char *xml, scan_area_t *a)
             break;
         }
     }
-    int x = xml_int(xml, "XOffset", 0), y = xml_int(xml, "YOffset", 0);
-    int w = xml_int(xml, "Width", ESCL_MAX_W - x), h = xml_int(xml, "Height", ESCL_MAX_H - y);
-    if (x < 0 || y < 0 || x >= ESCL_MAX_W || y >= ESCL_MAX_H || w < 1 || h < 1)
+    int x, y, w, h;
+    if (!xml_int(xml, "XOffset", 0, &x) || !xml_int(xml, "YOffset", 0, &y) ||
+        x >= ESCL_MAX_W || y >= ESCL_MAX_H ||
+        !xml_int(xml, "Width", ESCL_MAX_W - x, &w) || !xml_int(xml, "Height", ESCL_MAX_H - y, &h) ||
+        w < 1 || h < 1)
         return 409;
-    if (x + w > ESCL_MAX_W)
+    // Clip before adding offsets or multiplying by dpi; widths may be INT_MAX.
+    if (w > ESCL_MAX_W - x)
         w = ESCL_MAX_W - x;
-    if (y + h > ESCL_MAX_H)
+    if (h > ESCL_MAX_H - y)
         h = ESCL_MAX_H - y;
     // 1/300 inch -> pixels; the scanner's limits are in whole pixels at the dpi
     int max_w = PIXMA_MAX_WIDTH_75 * a->dpi / 75, max_h = PIXMA_MAX_HEIGHT_75 * a->dpi / 75;
@@ -957,9 +985,10 @@ static int parse_settings(const char *xml, scan_area_t *a)
 static void escl_new_job(airprint_http_t *h)
 {
     char xml[2048];
-    int n = airprint_http_read_body(h, xml, sizeof(xml) - 1);
-    if (n <= 0) {
-        send_text(h, 400, "scan settings missing");
+    int n = airprint_http_read_body(h, xml, sizeof(xml));
+    if (n <= 0 || n >= (int)sizeof(xml) || memchr(xml, 0, (size_t)n)) {
+        airprint_http_close_after_response(h);
+        send_text(h, 400, "invalid scan settings body");
         return;
     }
     xml[n] = 0;
@@ -1022,7 +1051,7 @@ static void escl_next_document(airprint_http_t *h, const char *id)
         send_text(h, 503, why);
         return;
     }
-    scan_state_t st = send_stream(h, "image/jpeg", true);
+    scan_state_t st = send_stream(h, "image/jpeg");
     pthread_mutex_lock(&s_lock);
     if ((j = job_find(id))) {
         j->opening = false;

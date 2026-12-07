@@ -327,7 +327,11 @@ static int prepare_control(urb_t *u)
         u->control = CLEAR_HALT;
 #endif
     } else if (p[0] == 0x23 && p[1] == 3 && value == 4) {
-        return -UIP_EOPNOTSUPP; // Virtual hub port reset is not a device request.
+        // This is a guest hub request, not Printer Class SOFT_RESET.
+        // The public host API can power-cycle the root port, but doing so
+        // disconnects the device and invalidates the imported handle. Do not
+        // forward this to the printer or acknowledge a reset we did not do.
+        return -UIP_EOPNOTSUPP;
     } else if (p[0] == 2 && p[1] == 3 && value == 0) {
         return -UIP_EOPNOTSUPP; // Halt recovery must keep device and host toggles in sync.
     }
@@ -561,6 +565,19 @@ static bool process_request(session_t *s, const usbip_request_t *r)
     return true;
 }
 
+static bool release_claims(void)
+{
+    bool ok = true;
+    for (unsigned i = 0; i < s_meta.interfaces; ++i) {
+        if (!(s_claimed & (1u << i))) continue;
+        if (usb_host_interface_release(s_client, s_dev, s_ifnum[i]) == ESP_OK)
+            s_claimed &= ~(1u << i);
+        else
+            ok = false;
+    }
+    return ok;
+}
+
 static bool claim_all(void)
 {
     memset(s_halted, 0, sizeof(s_halted));
@@ -588,11 +605,7 @@ static bool drain_usb(TickType_t wait)
 
 static bool close_device(void)
 {
-    for (unsigned i = 0; i < s_meta.interfaces; ++i) {
-        if (!(s_claimed & (1u << i))) continue;
-        if (usb_host_interface_release(s_client, s_dev, s_ifnum[i]) != ESP_OK) return false;
-        s_claimed &= ~(1u << i);
-    }
+    if (!release_claims()) return false;
     if (usb_host_device_close(s_client, s_dev) != ESP_OK) return false;
     s_dev = NULL;
     s_gone = false;
@@ -668,7 +681,14 @@ static void serve(session_t *s)
     }
     // Close TCP before waiting for USB cleanup, so the client reacts promptly.
     shutdown(s->fd, SHUT_RDWR);
-    if (owned) end_session();
+    if (owned) {
+        // Before export, no client URBs have reached USB. A failed claim,
+        // changed ACL or cancellation only needs to release our interfaces.
+        // Keep the gate held throughout rollback. If the release itself
+        // fails, quarantine through the existing root-port teardown.
+        if (ready || !release_claims()) end_session();
+        else atomic_store(&s_gate, FREE);
+    }
 }
 
 #ifndef ONEPRINT_USBIP_SESSION_TEST

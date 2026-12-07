@@ -8,6 +8,7 @@
 #include <string.h>
 
 #ifdef ESP_PLATFORM
+#include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #else
@@ -630,8 +631,24 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
                       &jb_rlen))
         goto fail;
 
-    if (j->io.read && jb_rlen >= 4)
+    if (j->io.read) {
+        // A2A0 must return the printer's job ID after its two status bytes.
+        // Do not continue with the dry-run ID after a short device reply.
+        if (jb_rlen < 4) {
+#ifdef ESP_PLATFORM
+            ESP_LOGW("canon_capt", "A2A0 reply missing job ID (%u payload bytes)", (unsigned)jb_rlen);
+#endif
+            goto fail;
+        }
+        // LBP3000 ReserveUnit can reply with an ID field even on rejection.
+        if (j->var == &v_lbp3000 && (jb_reply[0] & 0x80)) {
+#ifdef ESP_PLATFORM
+            ESP_LOGW("canon_capt", "A2A0 reservation rejected (status 0x%02x)", (unsigned)jb_reply[0]);
+#endif
+            goto fail;
+        }
         j->job_id = get_le16(jb_reply + 2);
+    }
 
     if (!j->var->skip_gpio_pre) {
         if (capt_sendrecv(j, CAPT_GPIO, gpio_init, sizeof(gpio_init), NULL, 0, NULL) || capt_wait_ready(j))

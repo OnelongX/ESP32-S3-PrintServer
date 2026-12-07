@@ -28,6 +28,8 @@ host/bjl_host.dSYM/
 host/scan_host
 host/scan_host.dSYM/
 host/airprint_host
+/host/ipp_out_host
+/host/ipp_out_host.dSYM/
 host/airprint_host.dSYM/
 host/oled_host
 host/oled_host.dSYM/

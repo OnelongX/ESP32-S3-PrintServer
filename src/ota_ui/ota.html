@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>固件更新 · OnePrint</title>
+  <link rel="stylesheet" href="/update-base.css">
+  <link rel="stylesheet" href="/update.css">
+  <script src="/update.js" defer></script>
+</head>
+<body>
+<div class="shell">
+  <nav class="sidebar" aria-label="主导航">
+    <a class="brand" href="/#/"><span class="brand-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M6 8V3h12v5M6 17H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2M6 14h12v7H6zm12-3h1"/></svg></span><strong>OnePrint<small>ESP32-S3</small></strong></a>
+    <a class="nav-link" href="/#/">工作台</a>
+    <a class="nav-link" href="/#/settings">设备设置</a>
+    <a class="nav-link" href="/update" aria-current="page">固件更新</a>
+  </nav>
+  <main class="main">
+    <header class="intro">
+      <a class="back" href="/#/"><span aria-hidden="true">←</span> 返回工作台</a>
+      <h1>固件更新</h1>
+      <p>更新 OnePrint 打印桥本身，不会更新所连接的打印机。</p>
+    </header>
+    <section class="hero" aria-label="设备固件状态">
+      <div class="row wrap hero-head"><span>OnePrint 打印桥</span><span id="connection" class="badge"><i class="dot"></i> 正在连接</span></div>
+      <div class="version"><span>当前版本</span><strong id="version">—</strong></div>
+      <div class="metrics">
+        <div><span>运行分区</span><strong id="partition">—</strong></div>
+        <div><span>启动状态</span><strong id="verified">—</strong></div>
+        <div><span>手动更新</span><strong id="guard">—</strong></div>
+      </div>
+    </section>
+    <section class="notice" aria-label="更新提醒">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/></svg>
+      <p><strong>更新完成后，打印桥会自动重启。</strong> 请在打印和扫描结束后操作，保持设备供电，不要关闭此页面。</p>
+    </section>
+    <div class="options">
+      <section class="card method" aria-labelledby="official-title">
+        <div class="method-head"><span class="tile" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M7 18H6a4 4 0 1 1 .7-7.94 5.5 5.5 0 0 1 10.5-1.25A4.6 4.6 0 0 1 18 18h-1m-5-6v9m-3-3 3 3 3-3"/></svg></span><span class="pill ok">推荐</span></div>
+        <h2 id="official-title">官方更新</h2>
+        <p class="muted">检查官方稳定版，找到新版本后再由你确认安装。无需按键或验证码。</p>
+        <div class="offer" id="offer" hidden><span>发现新版本</span><strong id="offered-version"></strong></div>
+        <div class="actions"><button class="btn primary" id="check" type="button" disabled>检查官方更新</button><button class="btn primary" id="install" type="button" hidden disabled>下载并安装</button></div>
+      </section>
+      <section class="card method" aria-labelledby="local-title">
+        <div class="method-head"><span class="tile" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zm0 0v6h6m-8 10v-6m-3 3 3-3 3 3"/></svg></span><span class="pill">本地文件</span></div>
+        <h2 id="local-title">手动上传</h2>
+        <p class="muted">优先选择适用于本设备的 <code>.espota</code> 签名包。开发用 <code>.bin</code> 需要一次性验证码。</p>
+        <form id="upload" class="upload">
+          <div class="file-row">
+            <label for="image" class="btn file-button">选择固件</label>
+            <input id="image" class="sr-only" type="file" accept=".espota,.bin,application/octet-stream" aria-describedby="file-name">
+            <span id="file-name" class="file-name" aria-live="polite">尚未选择文件</span>
+          </div>
+          <label class="field" id="code-field" hidden><span class="label">8 位一次性验证码</span><input id="code" class="input" type="password" inputmode="numeric" maxlength="8" autocomplete="off"></label>
+          <button class="btn" id="go" type="submit" disabled>上传并更新</button>
+        </form>
+      </section>
+    </div>
+    <section class="card activity" aria-label="更新进度">
+      <div class="activity-head"><h2>更新进度</h2><span id="percent" hidden></span></div>
+      <progress id="bar" hidden max="100" aria-label="固件上传进度"></progress>
+      <p id="result" role="status">正在读取设备状态…</p>
+    </section>
+    <details class="card help" id="bin-help">
+      <summary>如何使用 .bin 文件更新？</summary>
+      <ol>
+        <li>打开本地串口（115200），长按 BOOT 约 3 秒后松开，从串口读取一次性验证码。不要长按至 6 秒，以免进入 Wi-Fi 配网。</li>
+        <li>选择与本设备匹配的实机应用镜像 <code>usb_host_probe.bin</code>，不要使用合并镜像或 QEMU 文件。</li>
+        <li>输入验证码后上传。仅在可信局域网内操作。</li>
+      </ol>
+    </details>
+  </main>
+</div>
+</body>
+</html>

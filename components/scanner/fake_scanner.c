@@ -14,7 +14,8 @@
 enum { ST_IDLE, ST_JOB, ST_MODE, ST_SESSION, ST_PARAMS, ST_SCANNING };
 
 #define MAX_BLOCK 20000             // image block sizes 1..MAX_BLOCK
-#define RESP_CAP (MAX_BLOCK + 64)   // also holds the XML replies
+#define RESP_CAP 1024              // control replies and image headers only
+#define IMAGE_HDR 16
 #define CALIBRATION_POLLS 8     // status polls a calibration takes; 1 without
 
 static void violation(fake_scanner_t *f, const char *fmt, ...)
@@ -205,29 +206,33 @@ static void handle_xml(fake_scanner_t *f, const uint8_t *data, size_t len)
     }
 }
 
-static void gen_image(fake_scanner_t *f, uint8_t *out, size_t n)
+// Generate the requested payload range directly into the caller's USB buffer.
+// The emulated device shares the same heap as the driver in QEMU. Avoid a
+// second image block and a full RGB line while preserving the wire framing.
+static void gen_image(const fake_scanner_t *f, uint8_t *out, size_t n, uint64_t offset)
 {
-    size_t line_bytes = (size_t)f->wx * 3;
+    unsigned stride = (unsigned)f->wx * 3;
+    unsigned pos = (unsigned)(offset % stride);
+    int x = f->x + (int)(pos / 3);
+    int y = f->y + (int)(offset / stride);
+    unsigned channel = pos % 3;
+    int end_x = f->x + f->wx;
     int max_w = PIXMA_MAX_WIDTH_75 * f->dpi / 75;
     while (n) {
-        if (f->raw_pos == line_bytes) {
-            f->raw_y++;
-            f->raw_pos = 0;
-            for (int px = 0; px < f->wx; px++) {
-                uint8_t *p = f->raw + 3 * px;
-                if (f->x + px < max_w)
-                    fake_scanner_pixel(f->dpi, f->x + px, f->y + f->raw_y, p);
-                else
-                    p[0] = p[1] = p[2] = 0;     // beyond the glass
-            }
-        }
-        size_t k = line_bytes - f->raw_pos;
+        uint8_t rgb[3] = {0};        // pixels beyond the glass are black
+        if (x < max_w)
+            fake_scanner_pixel(f->dpi, x, y, rgb);
+        size_t k = 3 - channel;
         if (k > n)
             k = n;
-        memcpy(out, f->raw + f->raw_pos, k);
-        f->raw_pos += k;
+        memcpy(out, rgb + channel, k);
         out += k;
         n -= k;
+        channel = 0;
+        if (++x == end_x) {
+            x = f->x;
+            y++;
+        }
     }
 }
 
@@ -255,14 +260,14 @@ static void read_image(fake_scanner_t *f, uint32_t max)
     if (n > left)
         n = (uint32_t)left;
     uint8_t *h = reply(f, 0x0606, 8);
-    gen_image(f, h + 8, n);
     f->image_bytes += n;
     h[0] = f->image_bytes == f->total ? 0x28 : 0x00;
     h[4] = (uint8_t)(n >> 24);
     h[5] = (uint8_t)(n >> 16);
     h[6] = (uint8_t)(n >> 8);
     h[7] = (uint8_t)n;
-    f->resp_len = 16 + n;
+    f->resp_len = IMAGE_HDR + n;
+    f->image_reply = true;
 }
 
 static void scan_param(fake_scanner_t *f, const uint8_t *d)
@@ -279,12 +284,6 @@ static void scan_param(fake_scanner_t *f, const uint8_t *d)
         reply_failed(f);
         return;
     }
-    uint8_t *raw = realloc(f->raw, (size_t)wx * 3);
-    if (!raw) {
-        reply_failed(f);
-        return;
-    }
-    f->raw = raw;
     f->dpi = dpi;
     f->x = x;
     f->y = y;
@@ -293,8 +292,6 @@ static void scan_param(fake_scanner_t *f, const uint8_t *d)
     f->total = (uint64_t)wx * 3 * h;
     f->ready_polls = d[0x05] & 1 ? CALIBRATION_POLLS : 1;
     f->image_bytes = 0;
-    f->raw_y = -1;
-    f->raw_pos = (size_t)wx * 3;
     f->stage = ST_PARAMS;
     reply_ok(f);
 }
@@ -420,6 +417,7 @@ static int fs_write(void *ctx, const uint8_t *data, size_t len, int timeout_ms)
     if (f->resp_pos < f->resp_len)
         violation(f, "command sent with %u reply bytes unread", (unsigned)(f->resp_len - f->resp_pos));
     f->resp_len = f->resp_pos = 0;
+    f->image_reply = false;
     if (len >= 5 && memcmp(data, "<?xml", 5) == 0)
         handle_xml(f, data, len);
     else
@@ -447,7 +445,21 @@ static int fs_read(void *ctx, uint8_t *buf, size_t len, int timeout_ms)
     if (len < left && len % 64)
         violation(f, "read of %u bytes in the middle of a reply (not a multiple of 64)", (unsigned)len);
     size_t n = len < left ? len : left;
-    memcpy(buf, f->resp + f->resp_pos, n);
+    if (!f->image_reply) {
+        memcpy(buf, f->resp + f->resp_pos, n);
+    } else {
+        size_t pos = f->resp_pos;
+        size_t hdr = pos < IMAGE_HDR ? IMAGE_HDR - pos : 0;
+        if (hdr > n)
+            hdr = n;
+        if (hdr)
+            memcpy(buf, f->resp + pos, hdr);
+        if (hdr < n) {
+            // image_bytes already includes this reply; use the unread suffix
+            // length to locate the first pixel byte being requested.
+            gen_image(f, buf + hdr, n - hdr, f->image_bytes - (left - hdr));
+        }
+    }
     f->resp_pos += n;
     if (f->zero_image_tail && f->stage == ST_SCANNING && f->block_no == 1 && n == PIXMA_READ_CHUNK)
         f->resp_pos = f->resp_len;  // discard the tail this faulty device never sends
@@ -478,8 +490,7 @@ int fake_scanner_init(fake_scanner_t *f, unsigned bytes_per_s)
 void fake_scanner_free(fake_scanner_t *f)
 {
     free(f->resp);
-    free(f->raw);
-    f->resp = f->raw = NULL;
+    f->resp = NULL;
 }
 
 static int fs_interrupt(void *ctx, uint8_t *buf, size_t len, int timeout_ms)

@@ -56,24 +56,48 @@ if grep -q "QEMU_SELFTEST ipp ready" "$OUT/serial.log"; then
     done
     # print the same documents on the ESP32 and on the host build, compare
     PPD=tools/testdata/raster_test.ppd
-    cupsfilter -p $PPD -m image/urf -o Resolution=300dpi /usr/share/cups/ipptool/onepage-a4.pdf > "$OUT/a4-300.urf" 2>/dev/null
-    cupsfilter -p $PPD -m image/urf /usr/share/cups/ipptool/onepage-a4.pdf > "$OUT/a4-600.urf" 2>/dev/null
+    for dpi in 300 600; do
+        cupsfilter -p "$PPD" -m image/urf -o "Resolution=${dpi}dpi" \
+            /usr/share/cups/ipptool/onepage-a4.pdf > "$OUT/a4-$dpi.urf"
+        # Verify the filter honored the requested fixture before using it as evidence.
+        python3 - "$OUT/a4-$dpi.urf" "$dpi" <<'PY'
+import struct, sys
+with open(sys.argv[1], 'rb') as raster:
+    h = raster.read(44)
+if len(h) != 44 or h[:8] != b'UNIRAST\0' or struct.unpack_from('!I', h, 32)[0] != int(sys.argv[2]):
+    raise SystemExit(f'{sys.argv[1]} is not a {sys.argv[2]} dpi URF fixture')
+PY
+    done
     mkdir -p "$OUT/host/out"
     (cd "$OUT/host" && exec "$OLDPWD/host/airprint_host" 18632 > hostsrv.log 2>&1) &
     HOSTSRV=$!
     sleep 1
     n=0
     for doc in a4-300.urf a4-600.urf; do
-        ipptool -T 120 -t -f "$OUT/$doc" -d filetype=image/urf $URI print-job.test > "$OUT/esp.log" 2>&1 || true
-        ipptool -t -f "$OUT/$doc" -d filetype=image/urf ipp://localhost:18632/ipp/print print-job.test >/dev/null 2>&1 || true
+        start=$(wc -l < "$OUT/serial.log")
         n=$((n + 1))
-        # the job just printed is the last one the ESP32 logged
-        dev=$(grep "QEMU_JOB" "$OUT/serial.log" | tail -1 | sed -E 's/.*crc32=([0-9a-f]+).*/\1/')
-        host=$(python3 -c "import zlib,sys; print('%08x' % zlib.crc32(open(sys.argv[1],'rb').read()))" "$OUT/host/out/job-$n.prn")
-        if [ -n "$dev" ] && [ "$dev" = "$host" ]; then
-            echo "MATCH print $doc: esp32s3 $dev == host $host ($(grep -oE 'PASS|FAIL' "$OUT/esp.log"))"
+        if ! ipptool -T 120 -t -f "$OUT/$doc" -d filetype=image/urf "$URI" print-job.test > "$OUT/esp.log" 2>&1 ||
+           ! ipptool -T 120 -t -f "$OUT/$doc" -d filetype=image/urf ipp://localhost:18632/ipp/print print-job.test > "$OUT/host.log" 2>&1; then
+            echo "MISMATCH print $doc: IPP submission failed"
+            cat "$OUT/esp.log"
+            [ ! -f "$OUT/host.log" ] || cat "$OUT/host.log"
+            status=1
+            break
+        fi
+        # Only consider output written for this job, and require completion
+        # as well as matching bytes. The backend log's ok flag alone is not an IPP result.
+        dev=$(tail -n "+$((start + 1))" "$OUT/serial.log" |
+            sed -nE 's/.*QEMU_JOB bytes=([1-9][0-9]*) crc32=([0-9a-f]+) ok=1 .*/\1 \2/p')
+        completed=$(tail -n "+$((start + 1))" "$OUT/serial.log" | grep -c 'airprint: job [0-9]*: completed, [1-9][0-9]* page(s)' || true)
+        if [ -s "$OUT/host/out/job-$n.prn" ]; then
+            host=$(python3 -c "import zlib,sys; p=open(sys.argv[1],'rb').read(); print(len(p), '%08x' % zlib.crc32(p))" "$OUT/host/out/job-$n.prn")
         else
-            echo "MISMATCH print $doc: esp32s3 '$dev' vs host $host"; status=1
+            host=missing
+        fi
+        if [ "$completed" = 1 ] && [ -n "$dev" ] && [ "$dev" = "$host" ]; then
+            echo "MATCH print $doc: esp32s3 $dev == host $host"
+        else
+            echo "MISMATCH print $doc: esp32s3 '$dev' vs host '$host', completed=$completed"; status=1
         fi
     done
     kill $HOSTSRV 2>/dev/null || true

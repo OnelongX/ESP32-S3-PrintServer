@@ -1600,6 +1600,16 @@ int usb_scanner_brother_session(uint8_t request, uint8_t reply[5])
     return r == ESP_OK ? (int)got : r == ESP_ERR_TIMEOUT ? USB_SCAN_TIMEOUT : USB_SCAN_ERROR;
 }
 
+void usb_scanner_mark_unsynced(void)
+{
+    if (!s_p.scan_active || s_p.gone)
+        return;
+    s_p.scan_stuck = true;
+    // With a pending transfer, usb_scanner_end reports its endpoint.
+    if (!s_p.scan_wait.ep)
+        usb_diag_event(UD_RECONNECT, s_p.scan_last_ep, 0);
+}
+
 void usb_scanner_end(void)
 {
     if (!s_p.scan_active)

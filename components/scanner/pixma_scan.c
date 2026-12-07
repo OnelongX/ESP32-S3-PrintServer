@@ -91,7 +91,9 @@ typedef struct {
     int xs, wx, h;
     int lines;                  // lines delivered
     bool stop;                  // the line callback asked to stop
-    bool image_reply_pending;   // bulk bytes may need draining before abort
+    size_t image_left;          // unread payload of a framed image reply
+    bool image_header_pending;  // first bulk IN has not completed
+    bool image_unframed;        // malformed full transfer; no safe boundary known
 } scan_t;
 
 static void put_be16(uint8_t *p, unsigned v)
@@ -415,6 +417,80 @@ static void feed(scan_t *s, const uint8_t *data, size_t n)
     }
 }
 
+// A short USB transfer ends the response even if more data was advertised.
+// Do not assume a boundary when a full transfer has invalid framing.
+static int image_header(scan_t *s, int got)
+{
+    s->image_header_pending = false;
+    if (got > PIXMA_READ_CHUNK) {
+        s->image_unframed = true;
+        return PIXMA_EPROTO;
+    }
+    if (got < RES_HDR)
+        return PIXMA_EPROTO;
+    int err = map_status(get_be16(s->chunk));
+    if (err < 0) {
+        s->image_unframed = got >= PIXMA_READ_CHUNK;
+        return s->image_unframed ? PIXMA_EPROTO : err;
+    }
+    if (got < 16)
+        return PIXMA_EPROTO;
+    uint32_t len = get_be32(s->chunk + 12);
+    uint32_t have = (uint32_t)got - 16;
+    if (have > len || len > IMAGE_BLOCK_SIZE) {
+        s->image_unframed = got >= PIXMA_READ_CHUNK;
+        return PIXMA_EPROTO;
+    }
+    if (have < len && got < PIXMA_READ_CHUNK) {
+        LOGW("image block ended early: %u of %u bytes", (unsigned)have, (unsigned)len);
+        return PIXMA_EPROTO;
+    }
+    s->image_left = len - have;
+    return PIXMA_OK;
+}
+
+// A timed-out IN may still be outstanding on the ESP32. Poll with the exact
+// same length, and stop at the end of the reply: an extra IN could block OUT.
+static bool finish_image_reply(scan_t *s)
+{
+    enum { CLEANUP_MS = 2000, MAX_TIMEOUTS = 2 };
+    if (s->image_unframed)
+        return false;
+    uint64_t start = now_ms(s);
+    unsigned timeouts = 0, zlp = 0;
+    while (s->image_header_pending || s->image_left) {
+        uint64_t elapsed = now_ms(s) - start;
+        if (elapsed >= CLEANUP_MS)
+            return false;
+        size_t n = s->image_header_pending || s->image_left > PIXMA_READ_CHUNK
+                   ? PIXMA_READ_CHUNK : s->image_left;
+        int ms = CLEANUP_MS - (int)elapsed;
+        int r = s->io->read(s->io->ctx, s->chunk, n, ms < IO_TIMEOUT_MS ? ms : IO_TIMEOUT_MS);
+        if (r == PIXMA_ETIMEDOUT) {
+            if (++timeouts >= MAX_TIMEOUTS) return false;
+            continue;
+        }
+        if (r < 0 || (size_t)r > n)
+            return false;
+        if (!r) {
+            if (++zlp <= MAX_ZLP) continue;
+            // A ZLP with no header may belong to the preceding command.
+            if (s->image_header_pending) return false;
+            s->image_left = 0;  // completed short transfer, no live URB
+            break;
+        }
+        zlp = 0;
+        if (s->image_header_pending) {
+            image_header(s, r);
+        } else if ((size_t)r < n) {
+            s->image_left = 0;   // a short transfer closed a truncated reply
+        } else {
+            s->image_left -= (size_t)r;
+        }
+    }
+    return !s->image_unframed;
+}
+
 // Reads one image block (read_image_block). Returns its flags or < 0.
 static int read_block(scan_t *s, uint8_t last_flags)
 {
@@ -422,61 +498,60 @@ static int read_block(scan_t *s, uint8_t last_flags)
     put_be16(cmd, CMD_READ_IMAGE);
     put_be32(cmd + 12, (last_flags & 0x20) ? 32 + 8 : IMAGE_BLOCK_SIZE + 8);
     int r = write_all(s, cmd, sizeof(cmd));
-    if (r < 0)
+    if (r < 0) {
+        s->image_unframed = true;   // the device may have accepted the command
         return r;
-    s->image_reply_pending = true;
-    int got = read_reply(s, s->chunk, PIXMA_READ_CHUNK);
-    if (got < 0)
-        return got;
-    if (got < RES_HDR)
-        return PIXMA_EPROTO;
-    int err = map_status(get_be16(s->chunk));
-    if (err < 0) {
-        s->image_reply_pending = false;
-        return err;
     }
-    if (got < 16)
-        return PIXMA_EPROTO;
+    s->image_header_pending = true;
+    int got = read_reply(s, s->chunk, PIXMA_READ_CHUNK);
+    if (got <= 0) {
+        if (got != PIXMA_ETIMEDOUT && got != PIXMA_ECANCELED)
+            s->image_unframed = true;
+        return got ? got : PIXMA_EPROTO;
+    }
+    int err = image_header(s, got);
+    if (err < 0)
+        return err;
     uint8_t flags = s->chunk[8];
     uint32_t len = get_be32(s->chunk + 12);
     if (flags & ~0x38)
         LOGW("unexpected image block flags %02x", flags);
-    uint32_t have = (uint32_t)got - 16;
-    if (have > len || len > IMAGE_BLOCK_SIZE)
-        return PIXMA_EPROTO;
-    feed(s, s->chunk + 16, have);
-    uint32_t left = len - have;
-    if (left && got < PIXMA_READ_CHUNK) {
-        LOGW("image block ended early: %u of %u bytes", (unsigned)have, (unsigned)len);
-        return PIXMA_EPROTO;
-    }
+    feed(s, s->chunk + 16, (size_t)got - 16);
     int tries = RESPONSE_TRIES, zlp = 0;
-    while (left) {
+    while (s->image_left) {
         if (canceled(s) || s->stop)
             return PIXMA_ECANCELED;
-        size_t n = left < PIXMA_READ_CHUNK ? left : PIXMA_READ_CHUNK;
+        size_t n = s->image_left < PIXMA_READ_CHUNK ? s->image_left : PIXMA_READ_CHUNK;
         r = s->io->read(s->io->ctx, s->chunk, n, IO_TIMEOUT_MS);
         if (r == PIXMA_ETIMEDOUT && --tries > 0)
             continue;
-        if (r < 0)
+        if (r < 0) {
+            if (r != PIXMA_ETIMEDOUT)
+                s->image_unframed = true;
             return r;
+        }
         if (r == 0) {
             if (++zlp <= MAX_ZLP)
                 continue;
-            LOGW("missing image payload: %d zero-length packets (%lu bytes left)", zlp, (unsigned long)left);
+            LOGW("missing image payload: %d zero-length packets (%lu bytes left)", zlp, (unsigned long)s->image_left);
+            s->image_left = 0;   // completed short transfer, no live URB
             return PIXMA_EPROTO;
         }
         zlp = 0;
-        if ((size_t)r > n)
-            return PIXMA_EPROTO;
-        feed(s, s->chunk, (size_t)r);
-        left -= (uint32_t)r;
-        if ((size_t)r < n && left) {
-            LOGW("image block ended early: %u bytes missing", (unsigned)left);
+        if ((size_t)r > n) {
+            s->image_unframed = true;
             return PIXMA_EPROTO;
         }
+        s->image_left -= (size_t)r;
+        if ((size_t)r < n) {
+            LOGW("image block ended early: %u bytes missing", (unsigned)s->image_left);
+            s->image_left = 0;
+            return PIXMA_EPROTO;
+        }
+        feed(s, s->chunk, (size_t)r);
     }
-    s->image_reply_pending = false;
+    if (canceled(s) || s->stop)
+        return PIXMA_ECANCELED;
     if (len == 0)
         sleep_ms(s, EMPTY_BLOCK_MS);    // no data yet
     return flags & 0x38;
@@ -494,8 +569,9 @@ static int read_image(scan_t *s)
         int previous_lines = s->lines;
         int r = read_block(s, flags);
         if (r < 0) {
-            if (r == PIXMA_ECANCELED) {
-                // seen in traffic logs after a failed block (meaning unknown)
+            if (r == PIXMA_ECANCELED && !canceled(s) && !s->stop &&
+                !s->image_header_pending && !s->image_left && !s->image_unframed) {
+                // Query only after a complete device failure reply, not a local cancel.
                 new_cmd(s, CMD_ERROR_INFO, 0, 16);
                 exec(s);
             }
@@ -590,8 +666,13 @@ int pixma_scan(const pixma_io_t *io, const pixma_params_t *p, pixma_line_fn line
         phase(&s, "read_image");
         err = read_image(&s);
         if (err < 0) phase(&s, NULL);
-        if (err < 0 && s.image_reply_pending)
-            drain(&s);          // a transfer may have been cut off, including during cancellation
+        if (err < 0 && !finish_image_reply(&s)) {
+            // The USB owner handles outstanding URBs on close. Do not send
+            // another command into a stream with an unresolved reply.
+            LOGW("image reply not drained; scanner USB may need reconnecting");
+            if (s.io->unsynced) s.io->unsynced(s.io->ctx);
+            goto out;
+        }
     }
     if (err >= 0 && s.lines < s.h) {
         LOGW("short image: %d of %d lines", s.lines, s.h);

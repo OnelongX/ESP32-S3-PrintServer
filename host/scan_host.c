@@ -69,6 +69,7 @@ static int run(fake_scanner_t *f, pixma_params_t p, sink_t *s, volatile bool *ca
 
 static void expect_closed(fake_scanner_t *f, const char *what)
 {
+    CHECK(f->resp_pos == f->resp_len, "%s: final reply left unread", what);
     CHECK(!f->job_open && !f->session_open, "%s: scanner left with job %d session %d", what, f->job_open,
           f->session_open);
     CHECK(f->errors == 0, "%s: %d protocol violations, first: %s", what, f->errors, f->error);
@@ -155,6 +156,116 @@ static void test_missing_callback(void)
     }
 }
 
+// Wrap the protocol emulator with the same wait-by-length rule as the
+// ESP32. Cancel while either the first read or the short final read is live.
+typedef struct {
+    fake_scanner_t dev;
+    pixma_io_t io;
+    scan_wait_t pending;
+    volatile bool cancel;
+    bool in_image, block, quarantined, inject, injected, invalid_header;
+    unsigned image_reads, forbidden_io, matched_polls;
+    unsigned fault_at;
+    uint64_t wait_ms;
+} scan_cleanup_t;
+
+static int cleanup_write(void *ctx, const uint8_t *data, size_t n, int ms)
+{
+    scan_cleanup_t *c = ctx;
+    if (c->pending.ep || c->quarantined) {
+        c->forbidden_io++;
+        return PIXMA_EIO;
+    }
+    c->in_image = n == 16 && data[0] == 0xd4 && data[1] == 0x20;
+    return c->io.write(c->io.ctx, data, n, ms);
+}
+
+static int cleanup_read(void *ctx, uint8_t *data, size_t n, int ms)
+{
+    scan_cleanup_t *c = ctx;
+    scan_wait_action_t act = scan_wait_next(&c->pending, 0x88, n);
+    if (act == SCAN_WAIT_CONFLICT || c->quarantined ||
+        (c->in_image && c->dev.resp_pos == c->dev.resp_len)) {
+        c->forbidden_io++;
+        return PIXMA_EIO;
+    }
+    if (c->in_image && act == SCAN_WAIT_SUBMIT && ++c->image_reads == c->fault_at && c->inject) {
+        scan_wait_submitted(&c->pending, 0x88, n);
+        c->cancel = c->injected = true;
+        c->inject = false;
+        return PIXMA_ETIMEDOUT;
+    }
+    if (act == SCAN_WAIT_SAME_IN) {
+        c->matched_polls++;
+        if (c->block) {
+            c->wait_ms += (uint64_t)ms;
+            return PIXMA_ETIMEDOUT;
+        }
+        scan_wait_complete(&c->pending);
+    }
+    int r = c->io.read(c->io.ctx, data, n, ms);
+    if (c->in_image && c->invalid_header && c->image_reads == 1 && r == PIXMA_READ_CHUNK)
+        memset(data + 12, 0xff, 4); // invalid image length with a full IN and an unread tail
+    return r;
+}
+
+static uint64_t cleanup_now(void *ctx)
+{
+    scan_cleanup_t *c = ctx;
+    return c->dev.simulated_ms + c->wait_ms;
+}
+
+static void cleanup_sleep(void *ctx, int ms)
+{
+    scan_cleanup_t *c = ctx;
+    c->io.sleep_ms(c->io.ctx, ms);
+}
+
+static void cleanup_unsynced(void *ctx)
+{
+    ((scan_cleanup_t *)ctx)->quarantined = true;
+}
+
+static void test_image_cleanup(void)
+{
+    pixma_params_t p = {.dpi=150, .w=500, .h=50};
+    for (unsigned mode = 0; mode < 5; mode++) {
+        scan_cleanup_t c = {.fault_at=mode == 0 ? 1 : 2, .inject=mode < 3, .block=mode == 2,
+                            .invalid_header=mode == 4};
+        int init = fake_scanner_init(&c.dev, 0);
+        CHECK(init == 0, "scan cleanup fixture allocation failed");
+        if (init != 0) continue;
+        c.io = fake_scanner_io(&c.dev);
+        pixma_io_t io = {.ctx=&c, .write=cleanup_write, .read=cleanup_read,
+                         .sleep_ms=cleanup_sleep, .now_ms=cleanup_now, .unsynced=cleanup_unsynced};
+        sink_t sink = {.dpi=p.dpi, .w=p.w, .stop_after=mode == 3 ? 6 : 0};
+        int r = pixma_scan(&io, &p, check_line, &sink, &c.cancel);
+        CHECK(r == (mode == 4 ? PIXMA_EPROTO : PIXMA_ECANCELED) && !c.forbidden_io && !c.dev.errors,
+              "cleanup mode %u: rc %d, %u invalid I/O, %d protocol errors", mode, r, c.forbidden_io, c.dev.errors);
+        CHECK(c.injected == (mode < 3), "cleanup mode %u did not inject expected fault", mode);
+        if (mode == 2) {
+            CHECK(c.pending.ep && c.quarantined && c.wait_ms == 2000 && c.matched_polls == 2,
+                  "unresolved read was not bounded and quarantined");
+        } else if (mode == 4) {
+            CHECK(!c.pending.ep && c.quarantined && c.image_reads == 1 && c.dev.resp_pos < c.dev.resp_len,
+                  "invalid full header did not quarantine the undelimited reply");
+        } else {
+            CHECK(!c.pending.ep && !c.quarantined && c.matched_polls == (mode < 2 ? 1u : 0u),
+                  "cleanup mode %u: did not poll the exact outstanding read", mode);
+            expect_closed(&c.dev, "image cleanup");
+            c.cancel = false;
+            sink.stop_after = 0;
+            sink.lines = 0;
+            r = pixma_scan(&io, &p, check_line, &sink, &c.cancel);
+            CHECK(r == PIXMA_OK && sink.lines == p.h && !sink.mismatches && !c.forbidden_io,
+                  "next scan after cleanup mode %u: %s, %d lines", mode, pixma_strerror(r), sink.lines);
+            expect_closed(&c.dev, "next scan after image cleanup");
+        }
+        fake_scanner_free(&c.dev);
+    }
+    printf("image cleanup: cancellation, exact late completion, stalled and malformed replies, next scan\n");
+}
+
 static void test_protocol(void)
 {
     fake_scanner_t f;
@@ -191,6 +302,16 @@ static void test_protocol(void)
     CHECK(r == PIXMA_OK && s.lines == small.h, "busy retry: %s, %d lines", pixma_strerror(r), s.lines);
     expect_closed(&f, "busy retry");
     printf("busy scanner, retried: ok\n");
+
+    // Seed 1 puts 10,655 image bytes in the first reply, so stopping
+    // during its first transfer leaves a tail on the bulk endpoint.
+    f.rng = 1;
+    s.stop_after = 1;
+    r = run(&f, small, &s, NULL);
+    s.stop_after = 0;
+    CHECK(r == PIXMA_ECANCELED && s.lines == 1, "stop in multi-transfer reply: %s after %d lines",
+          pixma_strerror(r), s.lines);
+    expect_closed(&f, "stop with unread image data");
 
     s.stop_after = 50;      // the consumer stops the scan
     r = run(&f, small, &s, NULL);
@@ -348,6 +469,7 @@ int main(int argc, char **argv)
 {
     if (argc >= 2 && !strcmp(argv[1], "selftest")) {
         test_missing_callback();
+        test_image_cleanup();
         test_protocol();
         test_jpeg();
         printf(s_fail ? "%d FAILED\n" : "scanner selftest: all passed\n", s_fail);

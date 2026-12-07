@@ -516,6 +516,11 @@ static int scan_read(void *ctx, uint8_t *buf, size_t len, int timeout_ms)
     return scan_io_result(usb_scanner_read(buf, len, (uint32_t)timeout_ms));
 }
 
+static void scan_unsynced(void *ctx)
+{
+    usb_scanner_mark_unsynced();
+}
+
 static int scan_read_interrupt(void *ctx, uint8_t *buf, size_t len, int timeout_ms)
 {
     return scan_io_result(usb_scanner_read_interrupt(buf, len, (uint32_t)timeout_ms));
@@ -564,6 +569,7 @@ static int scan_acquire_rgb(const pixma_io_t *io, const pixma_params_t *params, 
     if (usb_scanner_has_interrupt())
         pixma.read_interrupt = scan_read_interrupt;
     pixma.now_ms = scan_now_ms;
+    pixma.unsynced = scan_unsynced;
     return pixma_scan(&pixma, params, line, user, cancel);
 }
 

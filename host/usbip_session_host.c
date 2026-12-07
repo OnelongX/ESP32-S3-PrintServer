@@ -19,6 +19,8 @@ static const struct {
     9,4,1,0,1,0xff,0,0,0, 7,5,0x82,3,8,0,10,
 }};
 static unsigned claimed, allocs, frees, live_payloads, resets, flushes, clears, toggles;
+static int claim_fail_num = -1, release_fail_num = -1;
+static bool cancel_on_claim;
 static bool link_up = true, allowed = true, open;
 static TickType_t ticks;
 static int dev_token;
@@ -101,9 +103,21 @@ static esp_err_t usb_host_get_active_config_descriptor(usb_device_handle_t d, co
 static esp_err_t usb_host_device_info(usb_device_handle_t d, usb_device_info_t *out)
 { CHECK(d == &dev_token); *out = (usb_device_info_t){.speed=USB_SPEED_FULL, .bMaxPacketSize0=64}; return ESP_OK; }
 static esp_err_t usb_host_interface_claim(usb_host_client_handle_t c, usb_device_handle_t d, uint8_t num, uint8_t alt)
-{ CHECK(c && d == &dev_token && num < 2 && !alt && !(claimed & (1u << num))); claimed |= 1u << num; return ESP_OK; }
+{
+    CHECK(c && d == &dev_token && num < 2 && !alt && !(claimed & (1u << num)));
+    if (num == claim_fail_num) return ESP_FAIL;
+    claimed |= 1u << num;
+    if (num == 1 && cancel_on_claim) usbip_cancel();
+    return ESP_OK;
+}
 static esp_err_t usb_host_interface_release(usb_host_client_handle_t c, usb_device_handle_t d, uint8_t num)
-{ CHECK(c && d == &dev_token && num < 2 && (claimed & (1u << num))); claimed &= ~(1u << num); return ESP_OK; }
+{
+    CHECK(c && d == &dev_token && num < 2 && (claimed & (1u << num)));
+    CHECK(usbip_active()); // The gate must not open during rollback.
+    if (num == release_fail_num && !s_gone) return ESP_FAIL;
+    claimed &= ~(1u << num);
+    return ESP_OK;
+}
 static esp_err_t usb_host_endpoint_halt(usb_device_handle_t d, uint8_t ep)
 { CHECK(d == &dev_token && ep && !halted[ep_key(ep)]); halted[ep_key(ep)] = true; return ESP_OK; }
 static esp_err_t usb_host_endpoint_flush(usb_device_handle_t d, uint8_t ep)
@@ -214,6 +228,23 @@ int main(void)
     CHECK(wr == 12 && word(8) == 0);
     usbip_maintenance_end();
 
+    // Fail the second claim in a framed IMPORT. Keep the device enumerated
+    // so the next client can retry without waiting for a power cycle.
+    wire_input(8 + USBIP_BUSID_SIZE, USBIP_REQ_IMPORT);
+    memcpy(input + 8, "1-1", 4);
+    claim_fail_num = 1;
+    serve(&s);
+    CHECK(wr == 8 && word(4) == 1);
+    CHECK(usbip_attached() && !usbip_active() && open && !claimed && !s_claimed && !resets);
+    claim_fail_num = -1;
+
+    // Cancellation while the gate is reserved must also roll back claims.
+    rd = wr = 0;
+    cancel_on_claim = true;
+    serve(&s);
+    CHECK(!wr && usbip_attached() && !usbip_active() && open && !claimed && !s_claimed && !resets);
+    cancel_on_claim = false;
+
     // Complete an actual framed IMPORT -> GET_DESCRIPTOR -> disconnect.
     wire_input(8 + USBIP_BUSID_SIZE + USBIP_HEADER, USBIP_REQ_IMPORT);
     memcpy(input + 8, "1-1", 4);
@@ -279,8 +310,17 @@ int main(void)
     CHECK(progress(&s) && claimed == 3 && s_eps[17].mps == 64);
     expect_reply(0, USBIP_RET_SUBMIT, 12, 0, 0);
 
+    // The guest hub reset must not disturb a physical USB transfer.
     request(&s, 13, 1, true, 64, 0);
     CHECK(progress(&s) && inflight[17]);
+    usb_transfer_t *pending = inflight[17];
+    usbip_request_t port_reset = {.command = USBIP_CMD_SUBMIT, .seq = 16,
+                                  .setup = {0x23, 3, 4, 0, 1, 0}};
+    wr = 0;
+    CHECK(process_request(&s, &port_reset) && progress(&s));
+    expect_reply(0, USBIP_RET_SUBMIT, 16, -UIP_EOPNOTSUPP, 0);
+    CHECK(wr == USBIP_HEADER && !inflight[0] && inflight[17] == pending &&
+          usbip_active() && claimed == 3 && resets == 1 && flushes == 1);
     halted[17] = true; // hardware stalls the pipe before delivering callback
     complete(17, USB_TRANSFER_STATUS_STALL, 0);
     CHECK(progress(&s) && s_halted[17]);
@@ -296,6 +336,15 @@ int main(void)
     CHECK(progress(&s));
     expect_reply(3 * USBIP_HEADER, USBIP_RET_SUBMIT, 15, 0, 0);
 
+    // Unlike PORT_RESET, Printer Class SOFT_RESET reaches the device.
+    usbip_request_t soft_reset = {.command = USBIP_CMD_SUBMIT, .seq = 17, .setup = {0x23, 2}};
+    wr = 0;
+    CHECK(process_request(&s, &soft_reset) && progress(&s) && !wr && inflight[0]);
+    CHECK(!memcmp(inflight[0]->data_buffer, soft_reset.setup, sizeof(soft_reset.setup)));
+    complete(0, USB_TRANSFER_STATUS_COMPLETED, 8);
+    CHECK(progress(&s) && resets == 1);
+    expect_reply(0, USBIP_RET_SUBMIT, 17, 0, 0);
+
     // An EP0 URB cannot be individually flushed. Cleanup must retain the
     // DMA until the root-port power cycle delivers the completion.
     usbip_request_t setup = {.command=USBIP_CMD_SUBMIT, .seq=10, .setup={0x21,0}};
@@ -306,7 +355,19 @@ int main(void)
     CHECK(!progress(&s));
     end_session();
     CHECK(!s_dev && !open && !usbip_active() && !claimed && resets == 2);
+
+    // If rollback itself fails, the existing detach cleanup must still
+    // know which interface was claimed. Retry release only after detach.
+    CHECK(open_device(6));
+    claim_fail_num = 1;
+    release_fail_num = 0;
+    wire_input(8 + USBIP_BUSID_SIZE, USBIP_REQ_IMPORT);
+    memcpy(input + 8, "1-1", 4);
+    serve(&s);
+    CHECK(wr == 8 && word(4) == 1);
+    CHECK(!s_dev && !open && !usbip_attached() && !usbip_active() && !claimed && !s_claimed && resets == 3);
+
     CHECK(!live_payloads && frees == allocs);
-    puts("USB/IP session: framed import/control, ordered chunks, parallel IN, toggle recovery and cancellation passed (fake USB)");
+    puts("USB/IP session: framed import/control, ordered chunks, parallel IN, toggle recovery, safe PORT_RESET rejection, cancellation and claim rollback passed (fake USB)");
     return 0;
 }

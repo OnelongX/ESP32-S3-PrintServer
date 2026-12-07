@@ -102,4 +102,6 @@ int usb_scanner_read_interrupt(uint8_t *buf, size_t len, uint32_t timeout_ms);
 // Only the supported Brother interface can issue scanner session controls.
 bool usb_scanner_is_brother(void);
 int usb_scanner_brother_session(uint8_t request, uint8_t reply[5]);
+// Quarantine an open scanner session whose bulk response boundary is unknown.
+void usb_scanner_mark_unsynced(void);
 void usb_scanner_end(void);

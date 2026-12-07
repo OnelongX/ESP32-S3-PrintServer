@@ -31,7 +31,7 @@
         {#if it.id === 'process'}<small>{work.loaded ? `${work.items.length} 页` : '…'}</small>{/if}<ChevronRight size={16}/></a>
     {/each}
     <a href="/usb-diagnostics.html" target="_blank" rel="noopener noreferrer" title="在新标签页打开 USB 诊断"><Usb size={21}/><span class="grow"><strong>USB 诊断</strong><span class="hint">查看接入记录、驱动和扫描错误</span></span><ChevronRight size={16}/></a>
-    {#if hasUpdate}<a href="/update"><Upload size={21}/><span class="grow"><strong>固件更新</strong></span><ChevronRight size={16}/></a>{/if}
+    {#if hasUpdate}<a href="/update"><Upload size={21}/><span class="grow"><strong>固件更新</strong><span class="hint">查看当前版本、检查官方更新或上传固件</span></span><ChevronRight size={16}/></a>{/if}
   </div></section>
 </div>
 <style>

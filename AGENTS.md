@@ -11,6 +11,65 @@ User-facing setup is in README.md. This file is the technical record: how the fi
 - **Optimisations must not change output.** Pure speed changes must keep the reference CRCs below unchanged.
 - **Don't edit a script while it runs.** bash reads scripts as it goes; an edit during `qemu_selftest.sh` broke a run with a syntax error.
 
+## 2026-12-07 Canon LBP3000 print diagnosis
+
+- Separate CAPT web/IPP and RAW 9100 paths. QEMU `PRINTSERVER_QEMU_LBP3000` injects the matched identity and uses a bounded synthetic peer, not USB OTG or Windows. Web USB queue at 600 dpi completes two pages (45032 bytes, CRC `1132cb3a`); missing IDENT/short XSTATUS correctly abort; 300 dpi emits zero bytes. RAW delivers IDENT but does not return the pending CAPT response, which is not the same as reproducing a Windows port-monitor failure. IPP then recovers.
+- Native CAPT 1924/0 with UBSan; RAW seven cases; evidence ledger six tests. Optional captdriver band comparison: 673/700 exact, 27 reference-only trailing padding words. Normal S3 build and regular QEMU smoke pass. See `docs/lbp3000-offline-print.md`; no physical acceptance, production protocol changes, OTA, or USB writes.
+
+## 2026-12-07 LBP3000 Windows offline probe
+
+- Unpacked only Canon's signed x64 CAPT 3.30 package, verified the EXE, Setup and catalog signatures, and confirmed the LBP3000 USBPRINT ID and CNAB3 language monitor in the INF. Canon's support page for this package lists Win10 x64, not Win11. Did not install either the Canon driver or a USB/IP controller on the current non-elevated host.
+- Loopback-only `tools/lbp3000_usbip_probe.py` models USB/IP enumeration, Printer Class ID/status and the first two CAPT probes; unsupported bulk commands stop the session. Four TCP tests pass. Its guessed IEEE 1284 string is not a confirmed INF match and it does not render jobs. No physical printer is available or needed for the next isolated Win11 test. See `docs/lbp3000-offline-print.md`. No production/firmware or deployment change.
+
+## 2026-12-07 LBP3000 independent full-page raster check
+
+- QEMU-only one-shot bounded serial capture uses 128 bytes of staging (a full-job buffer starved the emulator allocation). The web and IPP retry captures are identical, 45032 bytes and CRC `1132cb3a`. Independent pinned captdriver Hi-SCoA decoder under UBSan reconstructs both 600 dpi A4 synthetic pages byte for byte, each with exactly 44800 expected black pixels. Three host parser tests pass. This tests raster content, not real CAPT replies, Windows runtime or paper output; no production driver or board changes. See `docs/lbp3000-offline-print.md`.
+
+## 2026-12-07 LBP3000 CAPT control and job-ID regression
+
+- Verify the captured cold-start job/control milestones against the experimental captdriver sequence, including two zero bytes for E0A6, job-setup flags and per-page FIRE indices. This is not a physical timing or USB transaction check. Synthetic 88-byte XSTATUS succeeds in binary and packed BCD, whole and split 6+64+18; arbitrary read boundaries can still be ambiguous and the length heuristic is unchanged.
+- Shared CAPT now refuses an A2A0 reply missing the device-issued job ID rather than falling back to dry-run ID 1. The new host regression first failed two checks on old code; QEMU with the fix aborts at 24 OUT bytes without job setup/raster/FIRE. Valid 45,032-byte two-page output is byte-identical to the original capture; no RAW changes or board deployment. See `docs/lbp3000-offline-print.md`.
+
+## 2026-12-07 LBP3000 reservation rejection and virtual startup
+
+- Loopback probe `A1A1` now uses ValdikSS's published 56-byte LBP3000 reply (pinned CC0 studycapt entry), with synthetic idle `E0A0`, `A0A8` and `A0A1` replies. Stops on non-query CAPT without acknowledging a job; five TCP tests pass. Candidate IEEE 1284 ID and actual Win11 driver binding are still unverified.
+- LBP3000 firmware now rejects a full `A2A0` reply with error bit `0x80` before using its ID; no device reset, clear or retry is sent. Native UBSan normal/NDEBUG each pass 1,940 checks. QEMU rejection stops at 24 OUT bytes (zero pages, no setup/FIRE/end); successful two-page CAPT output and independent pixel comparison remain unchanged. RAW remains forward-only. See `docs/lbp3000-offline-print.md`; no driver installed or board deployment.
+
+## 2026-12-07 LBP3000 Windows RAW observation harness
+
+- The AXIS 1650 manual distinguishes vendor CAPT-over-TCP from Raw TCP; its Windows Standard TCP/IP example uses LPR. This does not establish LBP3000 over Win11 RAW, nor exclude a usable RAW mode.
+- `tools/lbp3000_raw_probe.py` measures loopback connection, byte counts, termination and up to eight CAPT-looking prefix headers. `observe` is silent; `ident` is a diagnostic comparison sending at most one reference `A1A1` reply, never a job ACK. It does not store payloads. Six synthetic tests pass. Guest procedure and result interpretation are in `docs/lbp3000-offline-print.md`; no Win11 guest/Canon runtime, no changes to installed drivers, print queues or firmware.
+
+## 2026-12-07 LBP3000 virtual USB/IP port reset
+
+- The loopback probe simulates hub `PORT_RESET`; production ESP32 USB/IP still returns `EOPNOTSUPP` without forwarding the request or power-cycling the port. A failed or canceled IMPORT before export now rolls back interface claims without power-cycling when release succeeds. If release fails, keep the claim recorded and fall back to existing teardown. Native wire and session regressions pass under UBSan (session also with NDEBUG); USB/IP-enabled S3 build and 16 LBP3000 Python tests pass. No Win11 Canon runtime, physical USB validation or deployment. See `docs/lbp3000-offline-print.md`.
+
+## 2026-12-07 Standalone OTA page refresh
+
+- `/update` remains independently served so it works even if the workbench bundle cannot load. It embeds the workbench base CSS and uses local HTML, CSS and JS under `src/ota_ui/`. The existing status, raw/signed upload, access-token and signature contracts are unchanged.
+- Svelte check, 28 web tests, the three browser OTA helper tests and the mocked desktop/mobile/dark OTA browser flow passed. Normal S3 and QEMU builds pass; `qemu_bridge_smoke.py --ota` verifies the embedded page assets and exercises raw guards and signed update/confirmation in QEMU. Full shell suites still require GNU make and PlatformIO on this Windows host. No real board update, reboot or deployment.
+
+## 2026-12-07 Scan delivery and broader local regression
+
+- eSCL no longer turns a failed scan into a padded JPEG or terminates the response as a successful chunked transfer. Preserve the terminal scan state before releasing the ring, stop sending buffered data on failure, and do not expose a failed kept scan from `/scan/last.jpg`. Pin a kept scan's buffer while checking its ID so concurrent requests cannot retrieve a different document under the previous ID.
+- QEMU injected `StartJob` timeout: `/NextDocument` is interrupted (headers may already say 200), eSCL job is `Aborted` with zero images, no retained JPEG, and a new job succeeds. Also tested invalid/oversize settings, safe geometry clipping, and an actual HTTP reset during `read_image` followed by a clean retry. These tests do not fix or validate the physical MG2580S `StartJob` exchange.
+- Normal ESP32-S3 and Canon/MFC-7360/MFC-7470D QEMU builds succeed. Canon smoke passes RAW/IPP/eSCL, 300 dpi A4/Letter exact JPEG comparisons, and signed OTA in the emulator. Both Brother profiles match host print fixtures (7360 HBP, 7470D PostScript) and pass web scan, including malformed/truncated scan cases. Brother eSCL remains unadvertised. Native strict UBSan focused scanner and IPP output tests pass; 28 web tests, Svelte check/build, and mocked mobile/desktop workbench pass.
+- Synthetic 600 dpi RGB URF and PWG inputs with identical pixels both pass QEMU IPP and produce 718647 bytes, CRC `55c86d56`. This is not independent CUPS filter output or IPP Everywhere conformance. The CUPS QEMU harness now requires the intended DPI, a fresh completed job and matching nonempty host output. The host browser harness accepts plain and gzip CUPS sample files and preserves full diagnostics. Both shell scripts pass syntax checks, but the full runs still stop at missing GNU `make` / `pio` on Windows; previous live-browser assertion and CUPS/JPEG results are not cleared by the focused checks.
+- Still open: original CUPS 600 dpi and independent URF/PWG fixtures, live browser integration suite, physical MG2580S scan, physical Windows/Brother USB/IP sharing, and full administrator authentication. Keep USB/IP exclusivity and current LAN access defaults. No physical programming, OTA, restart, commit or push.
+
+## 2026-12-07 QEMU full-page Canon scans
+
+- Before the fix, 300 dpi A4 and Letter streams both stopped at 607 JPEG bytes / zero lines in the constrained QEMU profile. The simulated scanner shared the ESP32 heap with the driver and still allocated a complete image block plus a raw RGB row; the row allocation at ScanParam reported failure as a scanner cancellation. Generate the requested image byte range directly into the emulated bulk-IN destination. Control replies, image headers, seeded block boundaries and transfer fault behavior stay the same. This does not change production USB, scan resolution or JPEG settings.
+- About 26 KiB less emulated working storage at 300 dpi Letter (20064 -> 1024 response bytes, no 7680-byte raw row). With the existing 48 KiB ring, QEMU streams A4 (376798 bytes) and Letter (367685 bytes) to completion with zero emulator protocol violations and exact host JPEG hashes. Both are assertions in `tools/qemu_bridge_smoke.py`. Strict host scanner UBSan tests and four JPEG/PPM before/after comparisons pass; normal S3 and QEMU builds pass. An additional active HTTP disconnect during 150 dpi A4 image read now passes in the new QEMU build, and the next scan completes.
+- A separate synthetic 600 dpi RGB IPP job completes in QEMU (201966 bytes received, 718647 emitted, CRC `55c86d56`), as do tiny grayscale and RGB fixtures. The older failing CUPS input was not re-run; no general 600 dpi interoperability claim. Full shell suites require tools not installed in the Windows environment. No physical print/scan, flashing, commit, push or OTA to a board.
+
+## 2026-12-07 IPP output and PIXMA image cancellation hardening
+
+- IPP zero-length fields and fragments bypass the buffer copy; the regression checks exact collection bytes and sticky allocation failure. The previous code trips UBSan when given an empty fragment.
+- Do not treat a local PIXMA cancel as a device failure. The old code queried `ERROR_INFO` with 2543 image bytes still unread in a seeded regression. Finish only the current reply, matching a pending IN's requested length. Limit cleanup to two seconds/two timeouts; if the reply boundary remains unresolved, do not send more scanner commands and use existing reconnect diagnostics to quarantine the attachment. Brother cleanup is unchanged.
+- Strict host UBSan checks for IPP and Canon scanning pass; synthetic 150 dpi A4 and 300 dpi Letter JPEGs are byte-identical to baseline. ESP32-S3 and QEMU builds pass. QEMU bridge smoke (RAW/scan/IPP order, eSCL, web scan and signed OTA) passes. A separate QEMU web-stream test disconnected while reading the image: canceled, zero emulator protocol violations, next scan returned a complete JPEG.
+- The full host suite cannot run in the current Windows workspace (GNU make is missing). A separate concurrent HTTP cancel probe on QEMU 150 dpi A4 observed a task creation failure; it is not evidence of a successful active cancel via HTTP. Previously reported IPP 600 dpi, QEMU 300 dpi scan memory, IPP Everywhere JPEG and URF/PWG differences are not addressed. No physical flash, scan, OTA or USB/IP driver acceptance.
+
 ## 2026-12-06 MFC-7360 persistent USB/IP sharing foundation
 
 - User approved stage A only: exact `04f9:024d`, bounded HBP boundary observer, single-task job/mount arbiter and fake USB. No changes to firmware source registration, boot modes or hardware. The observer validates framing, not all raster semantics or physical printer idle. `clean` requires a verified adapter; test-only evidence must not enable production sharing.

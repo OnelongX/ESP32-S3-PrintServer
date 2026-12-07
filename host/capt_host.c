@@ -47,7 +47,7 @@ enum { IDENT=0xa1a1, BEGIN=0xa2a0, START0=0xa3a2, DATA=0xc0a0,
        START1=0xe0a3, START2=0xe0a2, START3=0xe0a4, UPLOAD=0xe0a5,
        SETUP3000=0xe0a6, FIRE=0xe0a7, END=0xe0a9, SETUP6000=0xe0ba,
        SETUP=0xe1a1, GPIO=0xe1a2 };
-enum { GOOD, TIMEOUT, DISCONNECT, BAD_OPCODE, BAD_LENGTH, SHORT_STATUS };
+enum { GOOD, TIMEOUT, DISCONNECT, BAD_OPCODE, BAD_LENGTH, SHORT_STATUS, REJECT_RESERVE };
 typedef struct {
     uint8_t tx[16384], rx[256];
     size_t txlen, rxlen, rxpos, fragment, bytes;
@@ -57,6 +57,7 @@ typedef struct {
     unsigned pending, stale_page, early_fire;
     bool no_change, stuck_receive, stuck_decode, stuck_out, stuck_complete, stale_counters, pending_valid, fired;
     bool old_out_pair, old_complete_pair;
+    bool long_xstatus, bcd_xstatus, split_xstatus;
     unsigned data_sizes[512], ndata, syncs;
     size_t fail_read_after;
     bool uninit, paper_out, no_complete, sync_fail, payload_fail, dry;
@@ -78,10 +79,14 @@ static void reset_transport(size_t fragment) {
 static void response(unsigned cmd) {
     // Ordinary status has only status0; extended status includes every consumed
     // counter. Total 42 (0x2a) deliberately avoids the unresolved BCD ambiguity.
-    size_t n=cmd==XSTATUS ? 42 : cmd==BEGIN ? 8 : 6;
+    size_t n=cmd==XSTATUS ? (t.long_xstatus ? 88 : 42) : cmd==BEGIN ? 8 : 6;
     if (t.fault_cmd==cmd && t.fault==SHORT_STATUS) n=4+(t.short_payload?t.short_payload:2);
     memset(t.rx,0,sizeof(t.rx)); put16(t.rx,cmd); put16(t.rx+2,(unsigned)n);
-    if (cmd==BEGIN) put16(t.rx+6,0x1234);
+    if (cmd==BEGIN && n>=8) {
+        put16(t.rx+6,0x1234);
+        if (t.fault_cmd==cmd && t.fault==REJECT_RESERVE) t.rx[4]=0x80;
+    }
+    if (cmd==XSTATUS && n==88 && t.bcd_xstatus) put16(t.rx+2,0x88);
     if (cmd==STATUS || cmd==XSTATUS) {
         unsigned flags=cmd==STATUS && !t.no_change ? 0x100 : 0;
         if (cmd==XSTATUS && t.pending_valid) {
@@ -132,7 +137,7 @@ static void packet(void) {
     if (cmd==SETUP) {
         REQUIRE(t.txlen==76 && t.nflags<8);
         t.setup_flags[t.nflags++]=t.tx[20];
-        REQUIRE(le16(t.tx+22)==(t.dry?1:0x1234));
+        REQUIRE(le16(t.tx+22)==(t.dry || (t.fault_cmd==BEGIN && t.fault==SHORT_STATUS)?1:0x1234));
     }
     if (cmd==START3) t.uninit=false;
     if (cmd==DATA) {
@@ -180,7 +185,11 @@ static int read_cb(void *ctx, uint8_t *p, size_t cap, uint32_t timeout) {
     }
     size_t n=t.rxlen-t.rxpos;
     if (n>cap) n=cap;
-    if (t.fragment && n>t.fragment) n=t.fragment;
+    if (cmd==XSTATUS && t.split_xstatus && n) {
+        // Synthetic transfer cuts: 6-byte prefix, 64 bytes, then the tail.
+        size_t limit=t.rxpos<6 ? 6-t.rxpos : 64-((t.rxpos-6)%64);
+        if (n>limit) n=limit;
+    } else if (t.fragment && n>t.fragment) n=t.fragment;
     if (!n) return 0;
     memcpy(p,t.rx+t.rxpos,n); t.rxpos+=n; return (int)n;
 }
@@ -289,6 +298,38 @@ static void regressions(void) {
     CHECK(d->page_line(job,1,NULL)<0);
     size_t before=t.bytes;
     CHECK(d->job_end(job)<0); CHECK(t.bytes==before); CHECK(t.counts[FIRE]==0); CHECK(!live_count);
+}
+
+static void reply_shape_tests(void) {
+    const printer_driver_t *d=driver(1);
+    for (unsigned bcd=0;bcd<2;bcd++) for (unsigned split=0;split<2;split++) {
+        reset_transport(0);
+        t.long_xstatus=true;
+        t.bcd_xstatus=bcd;
+        t.split_xstatus=split;
+        void *job=begin(1,0); REQUIRE(job);
+        REQUIRE(d->page_begin(job,640,265,1)==0);
+        CHECK(d->page_end(job)==0);
+        CHECK(d->job_end(job)==0);
+        CHECK(t.counts[FIRE]==1 && t.counts[END]==1 && t.rxpos==t.rxlen && !live_count);
+    }
+    // A valid frame with only a two-byte ACK is not a valid job ID reply.
+    reset_transport(6);
+    t.fault_cmd=BEGIN; t.fault=SHORT_STATUS;
+    void *short_job=begin(1,0);
+    CHECK(short_job==NULL);
+    if (short_job) d->job_end(short_job);
+    CHECK(t.counts[SETUP]==0 && t.counts[SETUP3000]==0 && !live_count);
+
+    // A complete ReserveUnit reply can still reject the job: the payload's
+    // 0x80 error flag takes precedence over the ID value in bytes 3-4.
+    reset_transport(6);
+    t.fault_cmd=BEGIN; t.fault=REJECT_RESERVE;
+    void *rejected=begin(1,0);
+    CHECK(rejected==NULL);
+    if (rejected) d->job_end(rejected);
+    CHECK(t.counts[BEGIN]==1 && !t.counts[SETUP] && !t.counts[SETUP3000] &&
+          !t.counts[FIRE] && !t.counts[END] && !live_count);
 }
 
 static void progress_tests(void) {
@@ -475,13 +516,14 @@ static void fault_tests(void) {
     link.write=NULL; CHECK(d->job_begin(d,&link,600,0)==NULL); CHECK(!live_count);
 }
 int main(int argc, char **argv) {
-    if (argc>2 || (argc==2 && strcmp(argv[1],"baseline") && strcmp(argv[1],"regressions") && strcmp(argv[1],"faults") && strcmp(argv[1],"progress"))) {
-        fprintf(stderr,"usage: capt_host [baseline|regressions|faults|progress]\n"); return 2;
+    if (argc>2 || (argc==2 && strcmp(argv[1],"baseline") && strcmp(argv[1],"regressions") && strcmp(argv[1],"faults") && strcmp(argv[1],"progress") && strcmp(argv[1],"replies"))) {
+        fprintf(stderr,"usage: capt_host [baseline|regressions|faults|progress|replies]\n"); return 2;
     }
     if (argc==1 || !strcmp(argv[1],"baseline")) baselines();
     if (argc==1 || !strcmp(argv[1],"regressions")) regressions();
     if (argc==1 || !strcmp(argv[1],"faults")) fault_tests();
     if (argc==1 || !strcmp(argv[1],"progress")) progress_tests();
+    if (argc==1 || !strcmp(argv[1],"replies")) reply_shape_tests();
     printf("CAPT: %u checks, %u failures\n",checks,failures);
     return failures?1:0;
 }

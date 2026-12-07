@@ -25,14 +25,19 @@ host/printer_fw_manifest_host
 python3 tools/test_capt_evidence.py
 python3 tools/test_branding.py
 python3 tools/test_bjl_decode.py
+python3 tools/test_zjstream_inspect.py
 python3 tools/test_printer_catalog.py
 host/scan_host selftest 2>/dev/null | tail -1
+host/ipp_out_host
 host/airprint_host selftest
 python3 tools/test_print_diagnostics.py
 host/oled_host selftest
 host/raw9100_host
 host/usbip_wire_host
 host/usbip_session_host
+python3 tools/test_lbp3000_usbip_probe.py
+python3 tools/test_lbp3000_raw_probe.py
+python3 tools/test_lbp3000_raster_verify.py
 host/net_printer_host
 host/wifi_setup_host
 host/status_led_host
@@ -256,15 +261,26 @@ if [ -n "${WEB:-}" ]; then
     echo "== web UI in headless Chrome (screenshots in $OUT/ui-*.png)"
     PORT=8641
     mkdir -p $OUT/e2e
-    gunzip -c /usr/share/cups/ipptool/document-a4.pdf > $OUT/e2e/document-a4.pdf
-    gunzip -c /usr/share/cups/ipptool/color.jpg > $OUT/e2e/color.jpg
+    python3 - "$OUT/e2e" <<'PY'
+import gzip, pathlib, sys
+source = pathlib.Path('/usr/share/cups/ipptool')
+for name in ('document-a4.pdf', 'color.jpg'):
+    path = source / name
+    if not path.is_file():
+        path = source / (name + '.gz')
+    data = path.read_bytes()
+    if data.startswith(b'\x1f\x8b'):
+        data = gzip.decompress(data)
+    (pathlib.Path(sys.argv[1]) / name).write_bytes(data)
+PY
     pkill -f "airprint_host $PORT" 2>/dev/null || true
     rm -f host/out/job-*.prn
     (cd host && FAKE_SCANNER_KBPS=4000 exec ./airprint_host $PORT > out/airprint-web.log 2>&1) &
     SERVER=$!
     trap 'kill $SERVER 2>/dev/null' EXIT
     sleep 1
-    (cd web && BASE=http://localhost:$PORT SERVER_PID=$SERVER node tests/e2e.mjs 2>&1 | grep -E "^- |^e2e|Error|rror:" | head -20)
+    # Keep full browser diagnostics and don't turn a closed log pipe into a test failure.
+    (cd web && BASE=http://localhost:$PORT SERVER_PID=$SERVER node tests/e2e.mjs)
     for j in host/out/job-*.prn; do
         python3 tools/bjl_decode.py $j --png ${j%.prn}.png --scale 4 --quiet | grep -E "^page|DECODE ERROR" | sed "s|^|  $(basename $j): |"
     done

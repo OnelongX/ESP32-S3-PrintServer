@@ -48,6 +48,9 @@ typedef struct {
     uint64_t (*now_ms)(void *ctx);  // optional monotonic clock for deadlines
     // Static stage name, or NULL to preserve the first failure before cleanup.
     void (*phase)(void *ctx, const char *stage);
+    // Optional: no further commands are safe on this attachment. Called
+    // before releasing the scanner when image reply cleanup cannot finish.
+    void (*unsynced)(void *ctx);
 } pixma_io_t;
 
 // ESP32-S3 can request at most 127 max-size bulk packets in one URB.
@@ -62,8 +65,9 @@ typedef struct {
 // One scanned line: w pixels of 8-bit RGB. Return non-zero to stop the scan.
 typedef int (*pixma_line_fn)(void *user, int y, const uint8_t *rgb);
 
-// Runs a complete scan. Always closes the session and the job, also after
-// errors and cancels (the scanner otherwise stays in "PCScanning" state).
+// Runs a complete scan. Attempts to close the session and the job on error
+// or cancel when the command stream is synchronized. An unresolved USB reply
+// can require reconnecting the scanner before the next job.
 // Returns PIXMA_OK when the whole image was read; fewer than h lines may
 // have been delivered on errors.
 int pixma_scan(const pixma_io_t *io, const pixma_params_t *p, pixma_line_fn line, void *user,

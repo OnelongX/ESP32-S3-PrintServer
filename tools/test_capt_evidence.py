@@ -86,8 +86,11 @@ class CaptEvidenceTests(unittest.TestCase):
             for key in ("matching", "encoder_regression", "synthetic_transport"):
                 self.assertEqual(validation[key]["status"], "passed")
                 self.assertTrue(validation[key]["evidence"])
-            self.assertEqual(validation["independent_reference"]["status"], "not-established")
-            self.assertEqual(validation["firmware_emulator"]["status"], "not-tested")
+            lbp3000 = p["driver_id"] == "canon-capt-lbp3000"
+            self.assertEqual(validation["independent_reference"]["status"],
+                             "partial" if lbp3000 else "not-established")
+            self.assertEqual(validation["firmware_emulator"]["status"],
+                             "synthetic-pass" if lbp3000 else "not-tested")
             self.assertEqual(validation["physical"]["status"], "not-tested")
 
     def test_conditions_do_not_overclaim_input_or_capabilities(self):

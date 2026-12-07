@@ -20,6 +20,7 @@ static void (*worker)(void*);
 static void (*begin_hook)(void), (*read_hook)(void);
 static int write_fail_after = -1, erase_fail_after = -1;
 static unsigned digest_mode;
+static uint16_t fixture_digest_pid;
 static unsigned cancel_calls;
 static bool late_final_read, late_hash_finish;
 static bool usb_maintenance, net_maintenance, gate_fail, net_gate_fail;
@@ -60,7 +61,8 @@ static bool usb_printer_job_ready(void) { return connected && !canceled_during_p
 static int usb_printer_refresh_device_id(void) {
  if (!usb_bytes) {
   if (preprobe_fails) return ESP_FAIL;
-  strcpy(device.device_id,preprobe_loaded?"MFG:HP;MDL:LaserJet 1018;FWVER:1;":"MFG:HP;MDL:LaserJet 1018;");
+  snprintf(device.device_id,sizeof device.device_id,"MFG:HP;MDL:LaserJet %s;%s",
+           device.pid==0x2b17?"1020":"1018",preprobe_loaded?"FWVER:1;":"");
   return ESP_OK;
  }
  probe_calls++;
@@ -109,7 +111,7 @@ static int psa_hash_finish(psa_hash_operation_t *c,unsigned char *out,size_t cap
     if(late_hash_finish) now+=PFW_UPLOAD_TIMEOUT_US;
     *n=0;
     if(cap<32 || digest_mode==4 || !SHA256_Final(out,c)) return -1;
-    if(digest_mode==1) memcpy(out,printer_fw_profile(0x03f0,0x4117)->sha256,32);
+    if(digest_mode==1) memcpy(out,printer_fw_profile(0x03f0,fixture_digest_pid)->sha256,32);
     *n=32;
     return PSA_SUCCESS;
 }
@@ -122,14 +124,15 @@ static void reset(void) {
  memset(flash,255,sizeof flash);memset(body,0x5a,sizeof body);memset(&device,0,sizeof device);
  connected=busy=alloc_fail=read_fail=spawn_fail=corrupt_after_header=wait_begin_succeeds=false;
  erase_calls=usb_bytes=write_calls=wait_begin_calls=end_calls=header_writes=0;last_write_offset=999;
- write_fail_after=erase_fail_after=-1;partial_write=0;worker=NULL;begin_hook=read_hook=write_hook=flush_hook=NULL;digest_mode=0;
+ write_fail_after=erase_fail_after=-1;partial_write=0;worker=NULL;begin_hook=read_hook=write_hook=flush_hook=NULL;digest_mode=0;fixture_digest_pid=0x4117;
  late_final_read=late_hash_finish=false;cancel_calls=0;partition_hook=flash_hook=NULL;hook_header_only=false;auth_token=LAN_TOKEN;usb_write_result=usb_flush_result=0;now=0;timer_step=1;atomic_store(&s_owner,PFW_IDLE);printer_fw_on_disconnect();set_upload_state("idle","");
 }
 static airprint_http_t post(const char*path) { airprint_http_t h={.body=body,.length=sizeof body};CHECK(printer_fw_http(&h,"POST",path));return h; }
 static airprint_http_t request(const char*method) { airprint_http_t h={0};CHECK(printer_fw_http(&h,method,"/api/printer-fw"));return h; }
 static void seed(uint16_t pid) {
- pfw_header_t hdr={.magic=PFW_MAGIC,.vid=0x03f0,.pid=pid,.length=sizeof body};
- hdr.crc32=crc32_update(0,body,sizeof body);memcpy(flash,&hdr,sizeof hdr);memcpy(flash+sizeof hdr,body,sizeof body);
+ const printer_fw_profile_t *p=printer_fw_profile(0x03f0,pid);
+ pfw_header_t hdr={.magic=PFW_MAGIC,.vid=0x03f0,.pid=pid,.length=p?p->length:sizeof body};
+ hdr.crc32=crc32_update(0,body,hdr.length);memcpy(flash,&hdr,sizeof hdr);memcpy(flash+sizeof hdr,body,hdr.length);
 }
 static void attach(void) { connected=true;device.vid=0x03f0;device.pid=0x4117; }
 static void detach_reattach(void) { printer_fw_on_disconnect();connected=true; }
@@ -286,6 +289,33 @@ static void coldboot_wait_and_readiness_tests(void) {
  reset();attach();device.pid=0x4017;CHECK(printer_fw_ready_for_jobs());
 }
 
+// Synthetic 1020 at the USB device-info/write hooks of the firmware store.
+static void hp1020_coldboot_test(void) {
+ const char *cold="MFG:HP;MDL:LaserJet 1020;CMD:ACL;";
+ reset();digest_mode=1;seed(0x4117);attach();device.pid=0x2b17;strcpy(device.device_id,cold);
+ CHECK(!printer_fw_ready_for_jobs());
+ printer_fw_poll();CHECK(!worker && !usb_bytes); // A 1018 cache cannot serve the 1020.
+
+ reset();digest_mode=1;fixture_digest_pid=0x2b17;seed(0x2b17);attach();device.pid=0x2b17;
+ strcpy(device.device_id,"MFG:HP;MDL:LaserJet 1020;FWVER: ;");
+ CHECK(!printer_fw_ready_for_jobs());
+ strcpy(device.device_id,cold);
+ probe_ready_after=2;
+ printer_fw_poll();CHECK(!printer_fw_ready_for_jobs());run_worker();
+ CHECK(usb_bytes==126151 && probe_calls==2 && end_calls==1);
+ CHECK(!strcmp(s_last_upload,"ready") && printer_fw_ready_for_jobs());
+ printer_fw_on_disconnect();connected=false;
+ CHECK(!printer_fw_ready_for_jobs());
+ connected=true;strcpy(device.device_id,cold);
+ CHECK(!printer_fw_ready_for_jobs()); // Readiness cannot carry across a cold reconnect.
+
+ reset();digest_mode=1;fixture_digest_pid=0x2b17;seed(0x2b17);attach();device.pid=0x2b17;
+ strcpy(device.device_id,cold);
+ printer_fw_poll();run_worker();
+ CHECK(usb_bytes==126151 && probe_calls==8);
+ CHECK(!strcmp(s_last_upload,"sent_unconfirmed") && !printer_fw_ready_for_jobs());
+}
+
 static void usb_tests(void) {
  reset();seed(0);attach();printer_fw_maybe_upload_async(&device);CHECK(!worker);CHECK(!usb_bytes);
  reset();seed(0x4117);attach();printer_fw_maybe_upload_async(&device);CHECK(!worker);CHECK(!usb_bytes);
@@ -411,4 +441,4 @@ static void reviewed_file_test(const char *path,const char *pid_text) {
  h=(airprint_http_t){.body=body,.length=(int64_t)n};CHECK(printer_fw_http(&h,"POST",query));CHECK(!strcmp(h.status,"400 Bad Request"));CHECK(erase_calls==before);CHECK(!memcmp(saved,flash,sizeof flash));
  printf("Optional reviewed-artifact test: model=%s size=%zu; offline only, no USB\n",profile->model,n);
 }
-int main(int argc,char **argv) { reset();policy_tests();digest_tests();http_tests();manual_safety_tests();coldboot_wait_and_readiness_tests();usb_tests();cache_only_tests();enrollment_tests();replacement_tests();if(argc==3)reviewed_file_test(argv[1],argv[2]);printf("printer firmware: %u checks, %u failures\n",checks,failures);return failures?1:0; }
+int main(int argc,char **argv) { reset();policy_tests();digest_tests();http_tests();manual_safety_tests();coldboot_wait_and_readiness_tests();hp1020_coldboot_test();usb_tests();cache_only_tests();enrollment_tests();replacement_tests();if(argc==3)reviewed_file_test(argv[1],argv[2]);printf("printer firmware: %u checks, %u failures\n",checks,failures);return failures?1:0; }

@@ -18,7 +18,7 @@
 </div>
 
 > [!WARNING]
-> **Development candidate, not a customer-qualified release.** The source version is `0.3.31-queue` (see [CMakeLists.txt](CMakeLists.txt)); this is not a release announcement or a statement about the firmware on your board. Full native/QEMU integration still has [known failures](#current-status-and-known-issues). Host tests, catalog matches and emulation do not establish physical printer compatibility. Use only on a trusted LAN.
+> **Development candidate, not a customer-qualified release.** The source version is `0.3.34` (see [CMakeLists.txt](CMakeLists.txt)); this is not a release announcement or a statement about the firmware on your board. Full native/QEMU integration still has [known failures](#current-status-and-known-issues). Host tests, catalog matches and emulation do not establish physical printer compatibility. Use only on a trusted LAN.
 
 OnePrint runs print conversion on the **ESP32-S3 itself**, without a runtime PC, NAS, CUPS server or cloud converter. The workbench renders uploaded documents in your browser. Selected printers can also be reached over LAN TCP 9100; scanning is available only through supported scanner backends.
 

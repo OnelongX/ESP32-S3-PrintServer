@@ -18,9 +18,9 @@
 </div>
 
 > [!WARNING]
-> **Development candidate, not a customer-qualified release.** The source version is `0.3.34` (see [CMakeLists.txt](CMakeLists.txt)); this is not a release announcement or a statement about the firmware on your board. Full native/QEMU integration still has [known failures](#current-status-and-known-issues). Host tests, catalog matches and emulation do not establish physical printer compatibility. Use only on a trusted LAN.
+> **Development candidate, not a customer-qualified release.** See [CMakeLists.txt](CMakeLists.txt) for the source version; this is not a release announcement or a statement about the firmware on your board. Full native/QEMU integration still has [known failures](#current-status-and-known-issues). Host tests, catalog matches and emulation do not establish physical printer compatibility. Use only on a trusted LAN.
 
-OnePrint runs print conversion on the **ESP32-S3 itself**, without a runtime PC, NAS, CUPS server or cloud converter. The workbench renders uploaded documents in your browser. Selected printers can also be reached over LAN TCP 9100; scanning is available only through supported scanner backends.
+OnePrint prefers print conversion on the **ESP32-S3 itself**; built-in drivers do not need a PC, NAS, CUPS server or internet access. The workbench renders uploaded documents in your browser. Selected printers can also be reached over LAN TCP 9100; scanning is available only through supported scanner backends.
 
 Based on [ngxson/esp32-usb-to-airprint](https://github.com/ngxson/esp32-usb-to-airprint); the upstream baseline is recorded in [UPSTREAM_REVISION](UPSTREAM_REVISION).
 
@@ -57,12 +57,16 @@ Existing discovery names and hostnames survive upgrades; use the device's saved 
 
 ### 3. Print or scan
 
+For a USB printer, power it on and plug it into the bridge?s USB Host port. The bridge automatically selects a built-in driver when the model and protocol match. The workbench?s **USB ????** card updates on plug/unplug and shows the detected model, print driver and independent scan support. No cloud account, authorization, serial cable or driver selection is needed for built-in USB support. A recognized device without a compatible encoder is shown as connected but unmatched, not ready.
+
 | Client | Start here |
 | :--- | :--- |
 | **iPhone / iPad / Mac** | System **Print** → select OnePrint (or the saved discovery name). It uses the configured **default AirPrint destination** |
 | **Browser** | Open **File Printing** (`/#/printer`), upload a PDF/image, choose a destination and submit; check the job's final state |
 | **Windows with vendor driver** | Add a Standard TCP/IP port using the bridge IP, **RAW / 9100**, SNMP status disabled; select the printer's actual driver |
 | **Scanner** | Open **Web Scan** (`/#/scanner`); start with flatbed, A4, 150 dpi. Supported Canon scanners also offer AirScan/eSCL; Brother USB scanners do not |
+
+**Optional CUPS fallback:** When the USB printer has no built-in match, an enrolled bridge automatically offers online conversion in the workbench if a reviewed CUPS driver matches. You approve sending the selected pages for that job. An operator can promote a paper-verified match to an existing local encoder via a signed rule. See the [CUPS deployment and validation notes](server/oneprint-control/README.md#optional-cups-job-conversion-and-promotion-to-local-configuration). AirPrint, RAW 9100 and scanning do not use this fallback.
 
 **A successful app print through port 9100 does not prove that the built-in AirPrint driver supports the printer.** RAW clients may supply their own model-specific encoding. HTTP/IPP acceptance also does not by itself mean paper was printed.
 
@@ -210,7 +214,7 @@ The [HP cold-boot optimization validation](docs/hp-coldboot-optimization-validat
 ## Security and privacy
 
 - **Trusted LAN only.** Do not port-forward IPP, 9100, HTTP, scanning, diagnostics or OTA. HTTP/RAW traffic is not encrypted.
-- No comprehensive administrator login exists. Reachable LAN clients can change device settings/allowlists. Optional build-time `LAN_TOKEN` protects selected OTA, scan and printer-firmware write routes, **not all services**; MAC/IP allowlisting is not identity authentication.
+- Optional LAN administrator protection is initially off for compatibility. Once enabled it guards network, allowlist, cloud support, target/queue mutations, printer firmware writes and USB diagnostics. First setup or recovery requires explicit physical setup mode with a previously changed hotspot password; use `/admin` to verify that password and choose an independent 16–63 printable ASCII password (prefer a randomly generated password). Automatic Wi-Fi failure recovery cannot reset the administrator credential. Normal workbench login and password changes require no button press. Print, scan, public queue selection and signed/physical OTA retain their independent authorization rules. LAN HTTP is not encrypted: use only on a trusted network. Never expose it directly to the Internet. IP/MAC allowlisting is not identity authentication.
 - OTA signatures authenticate a package's publisher, not the uploading client. Change the default setup-hotspot password while the hotspot is active.
 - Wi-Fi settings are stored in NVS; Flash encryption is not enabled by default. Do not share full-flash backups, `.env` or generated `src/local_config.h`.
 - Setup mode does not expose normal printing, scanning or OTA services. Browser libraries are local to that browser; avoid sharing document/scan content in bug reports.

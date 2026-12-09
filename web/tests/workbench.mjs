@@ -21,9 +21,17 @@ try {
   let fwStatus={auto_enabled:false,auto_attempts:0,download_state:'idle',download_received:0,download_total:0,download_error:'',supported:true,stored:true,vid:0x03f0,pid:0,name:'legacy.dl',size:129143,crc32:'12345678',usb_needs_fw:false,last_upload:'idle',last_error:'',busy:false,eligible:false,model:'',blocked_reason:'legacy wildcard firmware blocked; re-upload with an explicit model'};
   let pollReply=null, polls=0, ippState=7, printPosts=0, cancelStatus=503, cancelPosts=0;
   const settingsToken = '1'.repeat(32);
+  let adminAuthenticated=false;
+  const adminCsrf='2'.repeat(32);
+  let adminPassword='synthetic-admin-password';
   const networkSettings = { token:settingsToken, mode:'dhcp', name:'', hostname:'', defaultHostname:'demo-bridge', ip:'', mask:'', gateway:'', dns:'' };
   const accessSettings = { token:settingsToken, enabled:false, currentMac: name === 'mobile' ? '' : '02:12:34:56:78:9A', devices:[] };
   let networkWrites = 0, allowlistWrites = 0;
+  let cloudFlags = 0, cloudWrites = 0, cloudEnabled = true;
+  let autoState = '', autoManaged = false;
+  const deviceRef = 'op-'+'ab'.repeat(12);
+  const cloudPath = '/api/settings/cloud';
+  const nonce = '23'.repeat(32), grant = '45'.repeat(64), enrollment = '67'.repeat(32), replacement = '89'.repeat(32);
   const queuePath='/api/settings/printer-queues';
   const queues={token:settingsToken,maxNetwork:4,drivers:['generic-pcl5e','generic-ps'],queues:[
     {id:1,mode:'usb',name:'Brother MFC-7360',host:'',port:0,driver:'brother-mfc7360',color:false,papers:3,dpi300:true,dpi600:true},
@@ -55,6 +63,34 @@ try {
           return route.fulfill({status:200,json:{...fwStatus,busy:true}});
         }
         return route.fulfill({status:200,json:fwStatus});
+    }
+    if (u.origin==='http://workbench.test' && path==='/api/settings/admin') {
+      if(req.method()==='GET') return route.fulfill({json:{enabled:true,authenticated:adminAuthenticated,available:true,csrf:adminCsrf}});
+      const f=new URLSearchParams(req.postData()); assert.equal(f.get('token'),adminCsrf);
+      if(f.get('action')==='login') {
+        if(f.get('password')!==adminPassword)return route.fulfill({status:401,json:{error:'admin_password_invalid'}});
+        adminAuthenticated=true;
+      } else if(f.get('action')==='logout') adminAuthenticated=false;
+      else if(f.get('action')==='change') {assert.ok(adminAuthenticated);adminPassword=f.get('password');adminAuthenticated=false;}
+      return route.fulfill({json:{ok:true}});
+    }
+    if (u.origin==='http://workbench.test' && path===cloudPath) {
+      if (req.method()==='GET') return route.fulfill({json:{enabled:cloudEnabled,flags:cloudFlags,online:autoState==='approved',...(autoState?{autoRegistration:true,autoManaged,registration:autoState,deviceRef}:{})}});
+      assert.equal(req.headers()['content-type'],'application/x-espprint-settings');
+      const [csrf, command, proof, signature] = req.postData().split('\n');
+      assert.equal(csrf,settingsToken);
+      if (command==='challenge') return route.fulfill({json:{challenge:nonce,expiresIn:600}});
+      cloudWrites++;
+      if (command==='off' || command==='on') {
+        cloudEnabled=command==='on';cloudFlags=0;
+        return route.fulfill({json:{enabled:cloudEnabled}});
+      }
+      if (command==='permissions') { assert.ok(autoManaged); assert.equal(proof,'3'); cloudFlags=3; return route.fulfill({json:{}}); }
+      const rotate=command==='rotate';
+      assert.equal(rotate?proof:command,'3');
+      assert.equal(rotate?signature:proof,`grant:${grant}`);
+      cloudFlags=3;
+      return route.fulfill({json:{enabled:true,flags:cloudFlags,enrollment:rotate?replacement:enrollment}});
     }
     if (u.origin==='http://workbench.test' && req.method()==='POST') {
       if (path==='/api/printer-fw/authorization') {
@@ -148,6 +184,8 @@ try {
       }
     }
     if (u.origin==='http://workbench.test' && req.method()==='GET') {
+      if(path==='/api/usb-printer') return route.fulfill({json:{connected:true,model:'Brother MFC-7360',vid:0x04f9,pid:0x0270,driver:'brother-mfc7360',scan:true}});
+      if(path==='/api/cups-print') return route.fulfill({json:{ready:false}});
       if(path==='/api/settings/network') return route.fulfill({json:networkSettings});
       if(path===queuePath) return route.fulfill({json:queues});
       if(path==='/api/settings/access') return route.fulfill({json:accessSettings});
@@ -177,6 +215,20 @@ try {
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth && document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth));
   if(process.env.PREVIEW_DIR){await mkdir(process.env.PREVIEW_DIR,{recursive:true});await page.screenshot({path:join(process.env.PREVIEW_DIR,`workbench-${name}.png`)});}
   await main.getByRole('link',{name:/设备设置/}).click();
+  await main.getByRole('heading',{name:'管理员保护'}).waitFor();
+  assert.equal(await main.getByRole('heading',{name:'名称与网络'}).count(),0);
+  await main.getByLabel('管理员密码',{exact:true}).fill('not-correct');
+  await main.getByRole('button',{name:'登录管理员'}).click();
+  await main.getByText('管理员密码不正确。').waitFor();
+  await main.getByLabel('管理员密码',{exact:true}).fill(adminPassword);
+  await main.getByRole('button',{name:'登录管理员'}).click();
+  await main.getByRole('heading',{name:'名称与网络'}).waitFor();
+  await main.getByLabel('新管理员密码',{exact:true}).fill('synthetic-replacement-123');
+  await main.getByLabel('确认管理员密码',{exact:true}).fill('synthetic-replacement-123');
+  await main.getByRole('button',{name:'修改密码',exact:true}).click();
+  await main.getByText('密码已修改，请使用新密码登录。').waitFor();
+  await main.getByLabel('管理员密码',{exact:true}).fill(adminPassword);
+  await main.getByRole('button',{name:'登录管理员'}).click();
   await main.getByRole('heading',{name:'名称与网络'}).waitFor();
   assert.equal(await main.getByLabel('启用白名单').isChecked(),false);
   await main.getByLabel('启用白名单').check();
@@ -231,7 +283,58 @@ try {
   await main.getByRole('button',{name:'保存名称与网络'}).click();
   await main.getByRole('link',{name:/重新打开工作台/}).waitFor();
   assert.equal(networkWrites,1);
+  const cloud = page.locator('section').filter({has:page.getByRole('heading',{name:'云适配与远程支持'})});
+  await cloud.getByRole('button',{name:'生成授权申请'}).waitFor();
+  await cloud.getByText('状态：已开启，待授权与绑定').waitFor();
+  assert.equal(await cloud.getByLabel('一次性授权码',{exact:true}).count(),0);
+  await cloud.getByRole('checkbox',{name:/安装经过签名/}).check();
+  await cloud.getByRole('button',{name:'生成授权申请'}).click();
+  const requestCode = cloud.getByLabel(/授权申请码/);
+  await requestCode.waitFor();
+  assert.equal(await requestCode.inputValue(),`OPCLD001:3:${nonce}`);
+  const authorize = cloud.getByRole('button',{name:'授权并获取登记码'});
+  assert.equal(await authorize.isEnabled(),false);
+  await cloud.getByLabel('管理员签名').fill(grant);
+  await cloud.getByRole('checkbox',{name:/下发经过签名/}).check();
+  assert.equal(await authorize.isEnabled(),false,'changing scope requires a matching request');
+  await cloud.getByRole('checkbox',{name:/下发经过签名/}).uncheck();
+  await authorize.click();
+  const enrollmentField=cloud.getByLabel(/设备登记码（/);
+  await enrollmentField.waitFor();
+  assert.equal(await enrollmentField.inputValue(),enrollment);
+  await cloud.getByLabel('换发设备登记码',{exact:true}).check();
+  await cloud.getByRole('button',{name:'生成授权申请'}).click();
+  assert.equal(await requestCode.inputValue(),`OPCLD001:11:${nonce}`);
+  await cloud.getByLabel('管理员签名').fill(grant);
+  page.once('dialog', dialog => dialog.accept());
+  await cloud.getByRole('button',{name:'授权并换发登记码'}).click();
+  await cloud.getByText(/登记码已换发/).waitFor();
+  assert.equal(await enrollmentField.inputValue(),replacement);
+  await cloud.getByRole('button',{name:'关闭云支持'}).click();
+  await cloud.getByText('云支持已关闭。',{exact:true}).waitFor();
+  assert.equal(cloudWrites,3);
+  assert.equal(await cloud.getByRole('button',{name:'生成授权申请'}).count(),0);
+  await cloud.getByRole('button',{name:'开启云支持'}).click();
+  await cloud.getByText('状态：已开启，待授权与绑定').waitFor();
+  assert.equal(cloudWrites,4);
+  await cloud.getByLabel('授权方式').selectOption('physical');
+  await cloud.getByLabel('一次性授权码',{exact:true}).waitFor();
   assert.equal(await main.getByRole('link',{name:/重新打开工作台/}).getAttribute('href'),'http://192.168.1.80/#/settings');
+  autoState='pending';
+  await page.reload();
+  await push(initial);
+  await cloud.getByText('状态：已自动申请登记，等待管理员确认').waitFor();
+  assert.equal(await cloud.locator('code').textContent(),deviceRef);
+  assert.equal(await cloud.getByRole('button',{name:'生成授权申请'}).count(),0);
+  assert.equal(cloudWrites,4,'registration needs no local user interaction');
+  autoState='approved';autoManaged=true;cloudFlags=1;
+  await page.reload();
+  await push(initial);
+  await cloud.getByText('状态：最近一次上报成功').waitFor();
+  await cloud.getByLabel('允许安装经过签名的固件',{exact:true}).check();
+  await cloud.getByRole('button',{name:'保存远程权限'}).click();
+  await cloud.getByText('远程权限已保存。').waitFor();
+  assert.equal(cloudWrites,5);
   assert.ok(await page.evaluate(()=>document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth));
   await page.goto('http://workbench.test/#/');
   for(const [route,label] of [['printer','文件打印'],['scanner','网页扫描'],['files','本地文件'],['process','文档处理']]){

@@ -8,7 +8,7 @@
 
 #include "printer_driver.h"
 
-extern const printer_driver_t canon_mg2500_driver, canon_mg2400_driver, canon_p200_driver, canon_mg2900_driver,
+extern const printer_driver_t canon_g3010_driver, canon_mg2500_driver, canon_mg2400_driver, canon_p200_driver, canon_mg2900_driver,
     canon_mg3000_driver, canon_e470_driver, canon_e460_driver, canon_ip2800_driver, canon_e3100_driver,
     canon_ts3100_driver, canon_mp230_driver, canon_ip2700_driver, canon_mp250_driver, canon_mp270_driver,
     canon_mp280_driver, canon_mp490_driver, canon_mp493_driver, canon_mp495_driver, canon_mx340_driver,
@@ -17,11 +17,11 @@ extern const printer_driver_t canon_mg2500_driver, canon_mg2400_driver, canon_p2
 extern const printer_driver_t brother_7360_driver, generic_brlaser_driver, brother_7470d_driver,
     canon_capt_driver, canon_capt_lbp3000_driver, canon_capt_v3_driver, canon_capt_lbp6000_driver,
     generic_pcl5e_driver, generic_pclxl_driver, generic_pclxl_color_driver, generic_ps_driver, generic_pclm_driver,
-    generic_ipp_pwg_driver, epson_escpr_driver, generic_spl2_driver, hp_zjstream_driver, hp_zjstream_pro_driver,
-    hp_xqx_driver, thermal_escpos_80_driver, thermal_escpos_58_driver, thermal_tspl_driver, thermal_zpl_driver;
+    hp_m153_m154_driver, hp_m125_m126_driver, generic_ipp_pwg_driver, epson_escpr_driver, generic_spl2_driver, hp_zjstream_driver, hp_zjstream_pro_driver,
+    samsung_ml1915_driver, samsung_ml191x_252x_driver, hp_xqx_driver, thermal_escpos_80_driver, thermal_escpos_58_driver, thermal_tspl_driver, thermal_zpl_driver;
 
 const printer_driver_t *const printer_drivers[] = {
-    &canon_mg2500_driver, &canon_g1010_driver, &canon_mg2400_driver, &canon_p200_driver, &canon_mg2900_driver, &canon_mg3000_driver,
+    &canon_mg2500_driver, &canon_g1010_driver, &canon_g3010_driver, &canon_mg2400_driver, &canon_p200_driver, &canon_mg2900_driver, &canon_mg3000_driver,
     &canon_e470_driver, &canon_e460_driver, &canon_ip2800_driver, &canon_e3100_driver, &canon_ts3100_driver,
     &canon_mp230_driver, &canon_ip2700_driver, &canon_mp250_driver, &canon_mp270_driver, &canon_mp280_driver,
     &canon_mp490_driver, &canon_mp493_driver, &canon_mp495_driver, &canon_mx340_driver, &canon_mx350_driver,
@@ -29,8 +29,8 @@ const printer_driver_t *const printer_drivers[] = {
     &canon_capt_v3_driver, &canon_capt_lbp6000_driver,
     &brother_7360_driver, &generic_brlaser_driver, &brother_7470d_driver,
     &generic_pcl5e_driver, &generic_pclxl_driver, &generic_pclxl_color_driver, &generic_ps_driver,
-    &generic_pclm_driver, &generic_ipp_pwg_driver, &epson_escpr_driver, &generic_spl2_driver,
-    &hp_zjstream_driver, &hp_zjstream_pro_driver, &hp_xqx_driver, &thermal_escpos_80_driver,
+    &generic_pclm_driver, &hp_m153_m154_driver, &hp_m125_m126_driver, &generic_ipp_pwg_driver, &epson_escpr_driver, &generic_spl2_driver,
+    &samsung_ml1915_driver, &samsung_ml191x_252x_driver, &hp_zjstream_driver, &hp_zjstream_pro_driver, &hp_xqx_driver, &thermal_escpos_80_driver,
     &thermal_escpos_58_driver, &thermal_tspl_driver, &thermal_zpl_driver,
     NULL,
 };
@@ -119,6 +119,33 @@ static bool canon_mg2580s_model(const char *name)
     return same_model(name, "MG2580S") || same_model(name, "MG2500");
 }
 
+const char *printer_usb_scan_model(const printer_driver_t *print_driver, uint16_t vid, uint16_t pid,
+                                  const char *device_id, const char *usb_product)
+{
+    // SANE pixma mp150: 04a9:183b is a generation-5 flatbed. Canon's
+    // G3010 series manual lists these retail models. Keep scan matching
+    // independent of the print protocol advertised by the USB interface.
+    if (vid == 0x04a9 && pid == 0x183b) {
+        static const char *const models[] = {
+            "G3010", "G3012", "G3110", "G3111", "G3410", "G3510", "G3610", "G3810", "G3910", "G3915",
+        };
+        char mfg[32], mdl[64];
+        if (!device_id_field(device_id, "MFG", "MANUFACTURER", mfg, sizeof(mfg)) ||
+            !device_id_field(device_id, "MDL", "MODEL", mdl, sizeof(mdl)) ||
+            (mfg[0] && strcasecmp(mfg, "Canon") && strcasecmp(mfg, "Canon Inc.")))
+            return NULL;
+        const char *name = mdl[0] ? mdl : usb_product ? usb_product : "";
+        name = without_prefix(without_prefix(name, "Canon "), "PIXMA ");
+        if (!*name)
+            return "Canon G3010 series";
+        for (size_t i = 0; i < sizeof(models) / sizeof(models[0]); ++i)
+            if (same_model(name, models[i]))
+                return "Canon G3010 series";
+        return NULL;
+    }
+    return print_driver && print_driver->scanner ? print_driver->make_model : NULL;
+}
+
 static bool tok_eq(const char *t, size_t len, const char *want)
 {
     return strlen(want) == len && !strncasecmp(t, want, len);
@@ -176,6 +203,11 @@ static bool is_ps_tok(const char *t, size_t len)
 static bool is_pclm_tok(const char *t, size_t len)
 {
     return tok_eq(t, len, "PCLM") || tok_eq(t, len, "PCL-M") || tok_eq(t, len, "PCLMS");
+}
+
+static bool is_hp_pclms_tok(const char *t, size_t len)
+{
+    return is_pclm_tok(t, len) || tok_eq(t, len, "HBPL1");
 }
 
 static bool is_pcl5_tok(const char *t, size_t len)
@@ -272,6 +304,22 @@ static const printer_driver_t *match_by_cmd(uint16_t vid, const char *mfg, const
     return NULL;
 }
 
+static bool hp_m125_m126_model(const char *name)
+{
+    name = without_prefix(without_prefix(name, "HP "), "Hewlett-Packard ");
+    name = without_prefix(without_prefix(name, "LaserJet Professional "), "LaserJet Pro ");
+    name = without_prefix(name, "LaserJet ");
+    name = without_prefix(name, "MFP ");
+    static const char *const models[] = {
+        "M125", "M126", "M125-M126", "M125/M126", "M125a", "M125r", "M125s", "M125nw",
+        "M125rnw", "M125nr", "M126a", "M126nw",
+    };
+    for (size_t i = 0; i < sizeof(models) / sizeof(models[0]); ++i)
+        if (same_model(name, models[i]))
+            return true;
+    return false;
+}
+
 const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, const char *device_id,
                                                 const char *usb_product)
 {
@@ -280,6 +328,24 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
     const printer_driver_t *canon = &canon_mg2500_driver;
     if (vid == brother->usb_vid && pid == 0x0270)  // MFC-7360N uses the same print profile
         return brother;
+    if (vid == 0x04a9 && pid == 0x183b) {
+        char cmd[128];
+        if (!printer_usb_scan_model(NULL, vid, pid, device_id, usb_product) ||
+            !device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof(cmd)))
+            return NULL;
+        bool ivec = false;
+        for (const char *p = cmd; *p;) {
+            const char *q = strchr(p, ',');
+            const char *end = q ? q : p + strlen(p);
+            while (p < end && isspace((unsigned char)*p)) ++p;
+            while (end > p && isspace((unsigned char)end[-1])) --end;
+            if (tok_eq(p, (size_t)(end - p), "IVEC")) ivec = true;
+            if (!q) break;
+            p = q + 1;
+        }
+        // Never select MG-series BJL or a generic encoder for this identity.
+        return ivec ? &canon_g3010_driver : NULL;
+    }
     if (vid == 0x04a9) {
         if (pid == 0x2676)
             return &canon_capt_driver;
@@ -300,7 +366,9 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
             return &hp_xqx_driver;
     }
     for (int i = 0; printer_drivers[i]; i++)
-        if (printer_drivers[i]->usb_vid && printer_drivers[i]->usb_vid == vid && printer_drivers[i]->usb_pid == pid)
+        if (printer_drivers[i] != &hp_m153_m154_driver && printer_drivers[i] != &hp_m125_m126_driver &&
+            printer_drivers[i]->usb_vid &&
+            printer_drivers[i]->usb_vid == vid && printer_drivers[i]->usb_pid == pid)
             return printer_drivers[i];
     char mfg[32], mdl[64];
     if (!device_id_field(device_id, "MFG", "MANUFACTURER", mfg, sizeof(mfg)) ||
@@ -334,6 +402,60 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
         if (same_model(lbp, "LBP6000") || same_model(lbp, "LBP6018"))
             return &canon_capt_lbp6000_driver;
     }
+    // 04e8:3297 identifies the ML-191x / ML-252x family, not a specific model.
+    // Both families use QPDL v3 (SpliX ML-1910/1915/2525 PPDs).
+    bool samsung_mfg = mfg[0] && !strcasecmp(mfg, samsung_ml1915_driver.usb_mfg);
+    if ((vid == 0x04e8 && (!mfg[0] || samsung_mfg)) || (!vid && samsung_mfg)) {
+        const char *name = mdl[0] ? mdl : vid == 0x04e8 && usb_product ? usb_product : "";
+        name = without_prefix(name, "Samsung ");
+        char cmd[128];
+        if (!device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof(cmd)))
+            return NULL;
+        bool spl = !cmd[0] || cmd_has_token(cmd, is_spl_tok) || cmd_has_token(cmd, is_gdi_tok);
+        if (spl && same_model(name, "ML-1915"))
+            return &samsung_ml1915_driver;
+        if (spl && (same_model(name, "ML-1910") || same_model(name, "ML-2525") ||
+                    same_model(name, "ML-191x") || same_model(name, "ML-252x") ||
+                    same_model(name, "ML-191x 252x") || same_model(name, "ML-191x ML-252x") ||
+                    same_model(name, "ML-191x/ML-252x") || same_model(name, "ML-191x / ML-252x") ||
+                    same_model(name, "ML-191x/252x") || same_model(name, "ML-191x/ML-252x Laser Printer") ||
+                    (vid == 0x04e8 && pid == 0x3297 && !mdl[0] && !*name)))
+            return &samsung_ml191x_252x_driver;
+    }
+    // HP HPLIP maps 03f0:222a to eight M125/M126 variants. No retail
+    // suffix inferred from PID; an explicit conflicting identity wins.
+    const printer_driver_t *hp_mono = &hp_m125_m126_driver;
+    bool hp_mono_usb = vid == hp_mono->usb_vid && pid == hp_mono->usb_pid;
+    bool hp_mono_mfg = !strcasecmp(mfg, "HP") || !strcasecmp(mfg, "Hewlett-Packard");
+    if ((hp_mono_usb && (!mfg[0] || hp_mono_mfg)) || (!vid && !pid && hp_mono_mfg)) {
+        const char *name = mdl[0] ? mdl : hp_mono_usb && usb_product ? usb_product : "";
+        if ((hp_mono_usb && !*name) || hp_m125_m126_model(name)) {
+            char protocol[128];
+            if (!device_id_field(device_id, "CMD", "COMMAND SET", protocol, sizeof(protocol)))
+                return NULL;
+            if (!protocol[0] || cmd_has_token(protocol, is_hp_pclms_tok))
+                return hp_mono;
+        }
+    }
+    // HP HPLIP maps 03f0:ae2a to the print-only ColorLaserJet M153-M154
+    // family. Do not infer the exact retail suffix from this shared PID.
+    const printer_driver_t *hp_color = &hp_m153_m154_driver;
+    bool hp_color_mfg = !strcasecmp(mfg, "HP") || !strcasecmp(mfg, "Hewlett-Packard");
+    bool hp_color_pid = vid == hp_color->usb_vid && pid == hp_color->usb_pid;
+    if ((vid == hp_color->usb_vid && (!mfg[0] || hp_color_mfg)) || (!vid && hp_color_mfg)) {
+        const char *name = mdl[0] ? mdl : vid == hp_color->usb_vid && usb_product ? usb_product : "";
+        name = without_prefix(without_prefix(name, "HP "), "Hewlett-Packard ");
+        bool model = same_model(name, "ColorLaserJet M153-M154") ||
+                     same_model(name, "Color LaserJet M153-M154") ||
+                     same_model(name, "Color LaserJet Pro M154a");
+        if (model || (hp_color_pid && !*name)) {
+            char cmd[128];
+            if (!device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof(cmd)))
+                return NULL;
+            if (!cmd[0] || cmd_has_token(cmd, is_pclxl_tok))
+                return hp_color;
+        }
+    }
     bool hp_mfg = mfg[0] && (!strncasecmp(mfg, "Hewlett-Packard", 15) || !strncasecmp(mfg, "HP", 2));
     if ((vid == 0x03f0 && (!mfg[0] || hp_mfg)) || (!vid && hp_mfg)) {
         const char *name = mdl[0] ? mdl : vid == 0x03f0 && usb_product ? usb_product : "";
@@ -354,7 +476,7 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
         if (!expected_vid && d->usb_mfg && !strcasecmp(d->usb_mfg, canon->usb_mfg))
             expected_vid = canon->usb_vid;
         if (d != brother && d != brother_ps && d != canon && d != &canon_g1010_driver &&
-            d->usb_mdl && (!vid || !expected_vid || expected_vid == vid) && same_model(d->usb_mdl, mdl) &&
+            d != hp_color && d != hp_mono && d != &samsung_ml1915_driver && d != &samsung_ml191x_252x_driver && d->usb_mdl && (!vid || !expected_vid || expected_vid == vid) && same_model(d->usb_mdl, mdl) &&
             (!mfg[0] || !d->usb_mfg || !strcasecmp(d->usb_mfg, mfg)))
             return d;
     }

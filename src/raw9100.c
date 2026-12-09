@@ -11,6 +11,7 @@
 #include "lwip/sockets.h"
 #include "raw9100_session.h"
 #include "usb_printer.h"
+#include "usb_diag.h"
 #include "status_led.h"
 #include "access_control.h"
 
@@ -85,6 +86,7 @@ static void serve(int fd)
         client_t client = {.fd = fd};
         result = raw9100_session(&io, &client, s_buf, sizeof(s_buf));
     }
+    usb_diag_event(UD_RAW_RESULT, result, 0);
     if (result == RAW9100_OK) {
         ESP_LOGI(TAG, "job sent to USB");
     } else if (result != RAW9100_EMPTY) {

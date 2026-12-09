@@ -346,6 +346,7 @@ bool access_control_http(void *ctx, airprint_http_t *h, const char *method, cons
     (void)method;
     const bool scan = !strncmp(path, "/eSCL/", 6) ||
                       (!strncmp(path, "/scan", 5) && (!path[5] || path[5] == '/' || path[5] == '?'));
+    ipp = ipp || !strcmp(path, "/api/cups-print");
     if (!ipp && !scan) return true;
     struct sockaddr_storage peer, local;
     bool has_peer = airprint_http_peer_sockaddr(h, &peer);

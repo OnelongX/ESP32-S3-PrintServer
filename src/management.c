@@ -1,4 +1,6 @@
 #include "management.h"
+#include "cloud_control.h"
+#include "admin_auth.h"
 
 #include <arpa/inet.h>
 #include <stdatomic.h>
@@ -19,6 +21,7 @@
 
 static const management_hooks_t *s_hooks;
 static char s_csrf[WIFI_SETUP_TOKEN_BYTES + 1];
+static char s_login_csrf[WIFI_SETUP_TOKEN_BYTES + 1];
 static atomic_bool s_restarting;
 
 void management_init(const management_hooks_t *hooks)
@@ -30,6 +33,8 @@ void management_init(const management_hooks_t *hooks)
         s_csrf[i * 2] = hex[random[i] >> 4];
         s_csrf[i * 2 + 1] = hex[random[i] & 15];
     }
+    admin_random(s_login_csrf, WIFI_SETUP_TOKEN_BYTES / 2);
+    admin_init();
     s_hooks = hooks;
 }
 
@@ -211,22 +216,125 @@ static bool local_authority(airprint_http_t *h)
     return !memcmp(&supplied, &actual, sizeof(actual));
 }
 
-bool management_http(airprint_http_t *h, const char *method, const char *path)
+// Signed OTA and physical recovery retain their independent authorization.
+// Public queue selection, printer/scan capabilities, and document submission
+// remain available under the separate print/scan access policy.
+static bool admin_route(const char *method, const char *path)
 {
-    bool network = !strcmp(path, NETWORK_PATH);
-    bool queues = !strcmp(path, "/api/settings/printer-queues");
-    if (!s_hooks || (!network && !queues && strcmp(path, ACCESS_PATH))) return false;
-    // Future administrator authorization belongs here, on both reads and writes.
-    // Without it, these routes are for trusted LANs only. The per-boot token
-    // and non-simple media type prevent browser cross-origin form submissions.
+    bool read = !strcmp(method, "GET") || !strcmp(method, "HEAD");
+    size_t n = strcspn(path, "?#");
+    if (!strcmp(path, NETWORK_PATH) || !strcmp(path, ACCESS_PATH) ||
+        !strcmp(path, "/api/settings/cloud") || !strcmp(path, "/api/usb-diagnostics")) return true;
+    if (read) return false;
+    return !strcmp(path, "/api/settings/printer-queues") ||
+           !strcmp(path, "/api/printer-target") || !strcmp(path, "/api/printer-target/test") ||
+           !strcmp(path, "/api/scan-target") || !strcmp(path, "/api/scan-target/test") ||
+           (n >= 15 && !memcmp(path, "/api/printer-fw", 15) && (n == 15 || path[15] == '/'));
+}
+
+static void admin_reply(airprint_http_t *h, const char *session)
+{
+    char headers[256];
+    snprintf(headers, sizeof(headers), JSON_HEADERS "Set-Cookie: oneprint_admin=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d\r\n",
+             session ? session : "", session ? 28800 : 0);
+    const char body[] = "{\"ok\":true}";
+    airprint_http_send_ex(h, "200 OK", "application/json", headers, body, sizeof(body)-1);
+}
+
+static bool admin_http(airprint_http_t *h, const char *method, const char *path)
+{
+    if (strcmp(path, "/api/settings/admin")) return false;
     if (!local_authority(h)) {
         airprint_http_close_after_response(h);
         json(h, "403 Forbidden", "{\"error\":\"invalid_host\"}");
         return true;
     }
+    admin_state_t state = admin_state();
+    const char *session = airprint_http_admin_session(h);
+    bool logged_in = admin_session_valid(session);
+    if (!strcmp(method, "GET")) {
+        char response[160];
+        snprintf(response, sizeof(response), "{\"enabled\":%s,\"authenticated\":%s,\"available\":%s,\"csrf\":\"%s\"}",
+                 state != ADMIN_OPEN ? "true" : "false", logged_in ? "true" : "false",
+                 state != ADMIN_ERROR ? "true" : "false", s_login_csrf);
+        json(h, "200 OK", response);
+        return true;
+    }
+    if (strcmp(method, "POST")) {
+        json(h, "405 Method Not Allowed", "{\"error\":\"invalid_request\"}");
+        return true;
+    }
+    int64_t len = airprint_http_body_length(h);
+    char body[512], action[12] = {0}, password[64] = {0};
+    const wifi_setup_field_t fields[] = {{"action", action, sizeof(action)}, {"password", password, sizeof(password)}};
+    bool valid = len > 0 && len <= sizeof(body) && !strcmp(airprint_http_content_type(h), SETTINGS_TYPE) &&
+                 airprint_http_read_body(h, body, len) == len &&
+                 wifi_setup_parse_fields(body, len, sizeof(body), s_login_csrf, fields, 2);
+    wifi_setup_clear(body, sizeof(body));
+    if (!valid) {
+        airprint_http_close_after_response(h);
+        json(h, "400 Bad Request", "{\"error\":\"invalid_request\"}");
+    } else if (!strcmp(action, "logout")) {
+        admin_logout(session);
+        admin_reply(h, NULL);
+    } else if (state != ADMIN_LOCKED) {
+        json(h, "403 Forbidden", "{\"error\":\"admin_setup_required\"}");
+    } else if (!strcmp(action, "login")) {
+        char new_session[65] = {0};
+        esp_err_t err = admin_login(password, new_session);
+        if (err == ESP_OK) admin_reply(h, new_session);
+        else if (err == ESP_ERR_TIMEOUT) json(h, "429 Too Many Requests", "{\"error\":\"admin_throttled\"}");
+        else json(h, "401 Unauthorized", "{\"error\":\"admin_password_invalid\"}");
+        wifi_setup_clear(new_session, sizeof(new_session));
+    } else if (!strcmp(action, "change")) {
+        if (!logged_in) json(h, "401 Unauthorized", "{\"error\":\"admin_required\"}");
+        else if (!admin_password_valid(password)) json(h, "400 Bad Request", "{\"error\":\"admin_password_format\"}");
+        else if (admin_set_password(password, session) != ESP_OK) json(h, "503 Service Unavailable", "{\"error\":\"save_failed\"}");
+        else admin_reply(h, NULL);
+    } else json(h, "400 Bad Request", "{\"error\":\"invalid_request\"}");
+    wifi_setup_clear(password, sizeof(password));
+    return true;
+}
+
+bool management_http(airprint_http_t *h, const char *method, const char *path)
+{
+    if (s_hooks && admin_http(h, method, path)) return true;
+    if (s_hooks && admin_state() != ADMIN_OPEN && admin_route(method, path)) {
+        const char *type = airprint_http_content_type(h);
+        if (!local_authority(h)) {
+            airprint_http_close_after_response(h);
+            json(h, "403 Forbidden", "{\"error\":\"invalid_host\"}");
+            return true;
+        }
+        if (!admin_session_valid(airprint_http_admin_session(h))) {
+            airprint_http_close_after_response(h);
+            json(h, "401 Unauthorized", "{\"error\":\"admin_required\"}");
+            return true;
+        }
+        // Cookie-authenticated writes must not accept browser-simple POSTs.
+        if (!strcmp(method, "POST") && strcmp(type, SETTINGS_TYPE) &&
+            strcmp(type, "application/json") && strcmp(type, "application/octet-stream")) {
+            airprint_http_close_after_response(h);
+            json(h, "415 Unsupported Media Type", "{\"error\":\"invalid_request\"}");
+            return true;
+        }
+    }
+    bool cups = !strcmp(path, "/api/cups-print");
+    bool cloud = !strcmp(path, "/api/settings/cloud");
+    bool network = !strcmp(path, NETWORK_PATH);
+    bool queues = !strcmp(path, "/api/settings/printer-queues");
+    if (!s_hooks || (!cups && !cloud && !network && !queues && strcmp(path, ACCESS_PATH))) return false;
+    // Keep Host/CSRF and USB/IP setup restrictions even with administrator login.
+    if (!local_authority(h)) {
+        airprint_http_close_after_response(h);
+        json(h, "403 Forbidden", "{\"error\":\"invalid_host\"}");
+        return true;
+    }
+    if (cups) return cloud_cups_http(h, method);
+    if (cloud) return cloud_http(h, method, path, s_csrf);
     if (!strcmp(method, "GET")) {
         if (network) get_network(h);
-        else if (queues) printer_queues_list(h, s_csrf);
+        else if (queues) printer_queues_list(h, admin_state() == ADMIN_OPEN || admin_session_valid(airprint_http_admin_session(h)) ? s_csrf : "");
         else get_access(h);
     } else if (!strcmp(method, "POST")) {
         if (!network && !queues && s_hooks->access_setup_only) {

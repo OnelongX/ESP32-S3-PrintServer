@@ -9,7 +9,7 @@
 static const char *const kinds[UD_COUNT] = {
     "host", "attach", "ids", "open_failed", "no_print", "setup_failed", "print_if",
     "scan_if", "no_scan", "scan_claim_failed", "driver", "detach", "transfer", "timeout",
-    "reconnect", "scan_failed", "ignored", "brother_reject", "brother_wait"
+    "reconnect", "scan_failed", "ignored", "brother_reject", "brother_wait", "raw_result", "scan_driver"
 };
 typedef struct { unsigned sec; usb_diag_kind_t kind; int a, b; const char *label; int row, header, declared;
     struct { uint16_t missing, planes, zlp, polls, bed_max, bed_mm; } tail;
@@ -88,13 +88,8 @@ void usb_diag_scan_failed(const char *phase, int error, unsigned ep)
     record(UD_SCAN_FAILED, error, ep, safe);
 }
 
-bool usb_diag_http(airprint_http_t *h, const char *method, const char *path)
+char *usb_diag_json(void)
 {
-    if (strcmp(path, "/api/usb-diagnostics")) return false;
-    if (strcmp(method, "GET")) {
-        airprint_http_send_ex(h,"405 Method Not Allowed","text/plain","Allow: GET\r\n", "",0);
-        return true;
-    }
     // Snapshot under lock. Format and send with no lock held; one bounded
     // response per reader, never call USB from an HTTP request.
     entry_t entries[CAP]; unsigned n, overwritten, vid, pid; bool claimed; const char *driver;
@@ -121,8 +116,22 @@ bool usb_diag_http(airprint_http_t *h, const char *method, const char *path)
     }
     ADD("]}");
 #undef ADD
-    airprint_http_send_ex(h,"200 OK","application/json","Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n",buf,used);
-    free(buf); return true;
+    return buf;
 unavailable:
-    free(buf); airprint_http_send(h,"503 Service Unavailable","text/plain","",0); return true;
+    free(buf); return NULL;
+}
+
+bool usb_diag_http(airprint_http_t *h, const char *method, const char *path)
+{
+    if (strcmp(path, "/api/usb-diagnostics")) return false;
+    if (strcmp(method, "GET")) {
+        airprint_http_send_ex(h,"405 Method Not Allowed","text/plain","Allow: GET\r\n", "",0);
+        return true;
+    }
+    char *buf = usb_diag_json();
+    if (buf) {
+        airprint_http_send_ex(h,"200 OK","application/json","Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n",buf,strlen(buf));
+        free(buf);
+    } else airprint_http_send(h,"503 Service Unavailable","text/plain","",0);
+    return true;
 }

@@ -39,6 +39,7 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "print_job.h"
+#include "psa/crypto.h"
 #include "printer_target.h"
 #include "printer_queues.h"
 #ifdef PRINTSERVER_QEMU_LBP3000
@@ -50,9 +51,13 @@
 #include "shared_buf.h"
 #include "webui.h"
 #include "usb_diag.h"
+#include "cloud_control.h"
 #include "usb_job_gate.h"
-#ifdef PRINTSERVER_QEMU_HP1020
+#if defined(PRINTSERVER_QEMU_HP1020) || defined(PRINTSERVER_QEMU_ML1915) || defined(PRINTSERVER_QEMU_HP154) || defined(PRINTSERVER_QEMU_G3810) || defined(PRINTSERVER_QEMU_HP126)
 #include "usb_printer.h"
+#endif
+#ifdef PRINTSERVER_QEMU_ML1915
+#include "printer_fw_policy.h"
 #endif
 #include "web_ota.h"
 #include "wifi_ipv4.h"
@@ -65,7 +70,30 @@
 #define SCAN_BUF_SIZE (48 * 1024)
 
 static const char *TAG = "selftest";
+#if defined(PRINTSERVER_QEMU_G3810) || defined(PRINTSERVER_QEMU_HP126)
+typedef struct { psa_hash_operation_t op; unsigned bytes; } probe_t;
+static int selftest_probe_write(void *ctx, const uint8_t *data, size_t n)
+{
+    probe_t *p = ctx;
+    p->bytes += n;
+    return psa_hash_update(&p->op, data, n) == PSA_SUCCESS ? 0 : -1;
+}
+static void selftest_probe(const printer_driver_t *d)
+{
+    probe_t p = {.op = PSA_HASH_OPERATION_INIT};
+    printer_io_t io = {.write=selftest_probe_write,.ctx=&p};
+    uint8_t digest[32];size_t n=0;char hex[65];
+    ESP_ERROR_CHECK(psa_crypto_init() == PSA_SUCCESS &&
+        psa_hash_setup(&p.op,PSA_ALG_SHA_256) == PSA_SUCCESS && d->probe && !d->probe(d,&io) &&
+        psa_hash_finish(&p.op,digest,sizeof digest,&n) == PSA_SUCCESS && n==sizeof digest ? ESP_OK : ESP_FAIL);
+    for (int i=0;i<32;i++) snprintf(hex+2*i,3,"%02x",digest[i]);
+    ESP_LOGI(TAG,"QEMU_DRIVER_PROBE %s %u %s",d->id,p.bytes,hex);
+}
+#endif
 
+#ifdef PRINTSERVER_QEMU_G3810
+static const char *s_usb_scan_model;
+#endif
 static SemaphoreHandle_t s_got_ip;
 static volatile bool s_net_up;
 static uint32_t s_crc, s_bytes;
@@ -73,47 +101,51 @@ static usb_job_gate_t s_device = USB_JOB_GATE_INIT;
 #ifdef PRINTSERVER_QEMU_LBP3000
 static qemu_capt_peer_t s_capt;
 static atomic_int s_capt_fault;
-static atomic_bool s_capt_capture_next;
-static bool s_capt_capture;
-static uint8_t s_capt_chunk[128];
-static size_t s_capt_chunk_len;
+#define CAPTURE_TAG "QEMU_CAPT_CAPTURE"
+#define CAPTURE_LIMIT (48 * 1024)
+#endif
+#ifdef CAPTURE_TAG
+static atomic_bool s_capture_next;
+static bool s_capture_enabled;
+static uint8_t s_capture_chunk[128];
+static size_t s_capture_chunk_len;
 
 // Use the emulator's serial file to capture synthetic bytes without reserving
-// a full job buffer on the same constrained heap as the CAPT encoder.
-static void capt_capture_flush(void)
+// a full job buffer on the same constrained heap as the print encoder.
+static void capture_flush(void)
 {
-    if (!s_capt_chunk_len)
+    if (!s_capture_chunk_len)
         return;
     static const char hex[] = "0123456789abcdef";
-    char line[sizeof(s_capt_chunk) * 2 + 1];
-    for (size_t i = 0; i < s_capt_chunk_len; ++i) {
-        line[2 * i] = hex[s_capt_chunk[i] >> 4];
-        line[2 * i + 1] = hex[s_capt_chunk[i] & 15];
+    char line[sizeof(s_capture_chunk) * 2 + 1];
+    for (size_t i = 0; i < s_capture_chunk_len; ++i) {
+        line[2 * i] = hex[s_capture_chunk[i] >> 4];
+        line[2 * i + 1] = hex[s_capture_chunk[i] & 15];
     }
-    line[2 * s_capt_chunk_len] = '\0';
-    ESP_LOGI(TAG, "QEMU_CAPT_CAPTURE %s", line);
-    s_capt_chunk_len = 0;
+    line[2 * s_capture_chunk_len] = '\0';
+    ESP_LOGI(TAG, CAPTURE_TAG " %s", line);
+    s_capture_chunk_len = 0;
 }
 
-static void capt_capture_write(const uint8_t *data, size_t len)
+static void capture_write(const uint8_t *data, size_t len)
 {
-    if (!s_capt_capture)
+    if (!s_capture_enabled)
         return;
-    if (s_bytes > 48 * 1024 || len > 48 * 1024 - s_bytes) {
-        s_capt_capture = false;
-        ESP_LOGW(TAG, "QEMU_CAPT_CAPTURE overflow");
+    if (s_bytes > CAPTURE_LIMIT || len > CAPTURE_LIMIT - s_bytes) {
+        s_capture_enabled = false;
+        ESP_LOGW(TAG, CAPTURE_TAG " overflow");
         return;
     }
     while (len) {
-        size_t n = sizeof(s_capt_chunk) - s_capt_chunk_len;
+        size_t n = sizeof(s_capture_chunk) - s_capture_chunk_len;
         if (n > len)
             n = len;
-        memcpy(s_capt_chunk + s_capt_chunk_len, data, n);
-        s_capt_chunk_len += n;
+        memcpy(s_capture_chunk + s_capture_chunk_len, data, n);
+        s_capture_chunk_len += n;
         data += n;
         len -= n;
-        if (s_capt_chunk_len == sizeof(s_capt_chunk))
-            capt_capture_flush();
+        if (s_capture_chunk_len == sizeof(s_capture_chunk))
+            capture_flush();
     }
 }
 #endif
@@ -163,7 +195,11 @@ static esp_netif_t *start_openeth(void)
 // fake printer: checksum of the generated stream
 static void get_status(void *ctx, airprint_status_t *st)
 {
+#ifdef PRINTSERVER_QEMU_G3810
+    st->connected = print_job_usb_driver() != NULL;
+#else
     st->connected = true;
+#endif
 }
 
 static int open_job(uint32_t wait, usb_job_stop_fn stop, void *ctx)
@@ -174,10 +210,12 @@ static int open_job(uint32_t wait, usb_job_stop_fn stop, void *ctx)
     s_bytes = 0;
 #ifdef PRINTSERVER_QEMU_LBP3000
     qemu_capt_begin(&s_capt, atomic_exchange(&s_capt_fault, CAPT_PEER_OK));
-    s_capt_capture = atomic_exchange(&s_capt_capture_next, false);
-    s_capt_chunk_len = 0;
-    if (s_capt_capture)
-        ESP_LOGI(TAG, "QEMU_CAPT_CAPTURE begin");
+#endif
+#ifdef CAPTURE_TAG
+    s_capture_enabled = atomic_exchange(&s_capture_next, false);
+    s_capture_chunk_len = 0;
+    if (s_capture_enabled)
+        ESP_LOGI(TAG, CAPTURE_TAG " begin");
 #endif
 #ifdef PRINTSERVER_QEMU_HP1020
     s_capture_ok = false;
@@ -201,7 +239,9 @@ static int job_write(void *ctx, const uint8_t *data, size_t len)
 #ifdef PRINTSERVER_QEMU_LBP3000
     if (qemu_capt_write(&s_capt, data, len) != 0)
         return -1;
-    capt_capture_write(data, len);
+#endif
+#ifdef CAPTURE_TAG
+    capture_write(data, len);
 #endif
     s_crc = bjl_crc32(s_crc, data, len);
     s_bytes += len;
@@ -225,12 +265,14 @@ static void log_capt(const char *route)
 
 static void job_close(void *ctx, bool ok)
 {
-#ifdef PRINTSERVER_QEMU_LBP3000
-    if (s_capt_capture) {
-        capt_capture_flush();
-        ESP_LOGI(TAG, "QEMU_CAPT_CAPTURE end");
-        s_capt_capture = false;
+#ifdef CAPTURE_TAG
+    if (s_capture_enabled) {
+        capture_flush();
+        ESP_LOGI(TAG, CAPTURE_TAG " end");
+        s_capture_enabled = false;
     }
+#endif
+#ifdef PRINTSERVER_QEMU_LBP3000
     log_capt("ipp");
 #endif
 #ifdef PRINTSERVER_QEMU_HP1020
@@ -245,16 +287,22 @@ static void job_close(void *ctx, bool ok)
     usb_job_gate_give(&s_device);
 }
 
+#ifndef PRINTSERVER_QEMU_G3810
 static const printer_driver_t *s_queue_usb;
+#endif
 
 static const printer_driver_t *queue_usb(void)
 {
+#if defined(PRINTSERVER_QEMU_CLOUD_TEST) || defined(PRINTSERVER_QEMU_G3810)
+    return print_job_usb_driver();
+#else
     return s_queue_usb;
+#endif
 }
 
 static int queue_open(void *ctx, uint32_t id, const printer_driver_t *driver)
 {
-    if (id == PRINTER_QUEUE_USB) return driver == s_queue_usb ? job_open(ctx) : -1;
+    if (id == PRINTER_QUEUE_USB) return driver == queue_usb() ? job_open(ctx) : -1;
     return printer_queues_open(id, driver);
 }
 
@@ -301,13 +349,25 @@ static esp_err_t raw_flush(void)
 
 static void raw_end(bool abort_job)
 {
+#ifdef CAPTURE_TAG
+    s_capture_enabled = false;
+#endif
 #ifdef PRINTSERVER_QEMU_LBP3000
-    s_capt_capture = false;
     log_capt("raw");
 #endif
     ESP_LOGI(TAG, "QEMU_RAW bytes=%lu crc32=%08lx abort=%d", (unsigned long)s_bytes, (unsigned long)s_crc, abort_job);
     usb_job_gate_give(&s_device);
 }
+
+#ifdef PRINTSERVER_QEMU_CLOUD_TEST
+esp_err_t cups_sink_begin(usb_job_stop_fn stop,void *ctx)
+{
+    return open_job(USB_JOB_WAIT_MS,stop,ctx)==0?ESP_OK:ESP_ERR_INVALID_STATE;
+}
+esp_err_t cups_sink_write(const uint8_t *data,size_t len) { return raw_write(data,len); }
+esp_err_t cups_sink_flush(void) { return raw_flush(); }
+void cups_sink_end(bool abort_job) { raw_end(abort_job); }
+#endif
 
 // emulated scanner, as fast as it goes
 static bool s_can_scan;
@@ -373,7 +433,11 @@ static int qemu_canon_scan(const pixma_io_t *io, const pixma_params_t *params,
 
 static bool scan_available(void *ctx)
 {
+#ifdef PRINTSERVER_QEMU_G3810
+    return s_can_scan && print_job_usb_scan_model() != NULL;
+#else
     return s_can_scan;
+#endif
 }
 
 static int scan_open(void *ctx)
@@ -412,6 +476,29 @@ static void ota_leave(void)
     usb_job_gate_give(&s_device);
 }
 
+#ifdef PRINTSERVER_QEMU_G3810
+static bool g3810_usb_event(const char *path)
+{
+    qemu_g3810_usb_t state;
+    if (!strcmp(path, "/test/g3810-unplug")) state = QEMU_G3810_UNPLUGGED;
+    else if (!strcmp(path, "/test/g3810-plug")) state = QEMU_G3810_IVEC;
+    else if (!strcmp(path, "/test/g3810-plug-conflict")) state = QEMU_G3810_CONFLICT;
+    else return false;
+
+    usb_printer_qemu_g3810_set(state);
+    usb_printer_info_t info;
+    if (usb_printer_get_info(&info)) {
+        usb_diag_event(UD_ATTACH, 2, 0);
+        usb_diag_event(UD_IDS, info.vid, info.pid);
+        print_job_set_printer(&info);
+        scan_service_recalibrate();
+    } else {
+        usb_diag_event(UD_DETACH, 0, 0);
+    }
+    return true;
+}
+#endif
+
 static bool http_handler(void *ctx, airprint_http_t *h, const char *method, const char *path)
 {
 #ifdef PRINTSERVER_QEMU_HP1020
@@ -449,7 +536,7 @@ static bool http_handler(void *ctx, airprint_http_t *h, const char *method, cons
 #endif
 #ifdef PRINTSERVER_QEMU_LBP3000
     if (!strcmp(method, "POST") && !strcmp(path, "/test/capt-capture")) {
-        atomic_store(&s_capt_capture_next, true);
+        atomic_store(&s_capture_next, true);
         airprint_http_send(h, "204 No Content", "text/plain", "", 0);
         return true;
     }
@@ -463,12 +550,29 @@ static bool http_handler(void *ctx, airprint_http_t *h, const char *method, cons
         return true;
     }
 #endif
+#ifdef PRINTSERVER_QEMU_G3810
+    if (!strcmp(method, "POST") && g3810_usb_event(path)) {
+        airprint_http_send(h, "204 No Content", "text/plain", "", 0);
+        return true;
+    }
+#endif
+#ifdef PRINTSERVER_QEMU_CLOUD_TEST
+    if (!strcmp(method,"POST") && (!strcmp(path,"/test/cups-canon")||!strcmp(path,"/test/cups-samsung"))) {
+        usb_diag_event(UD_DETACH,0,0);
+        usb_printer_qemu_cups_fixture(!strcmp(path,"/test/cups-canon"));
+        usb_printer_info_t info;
+        if(usb_printer_get_info(&info))print_job_set_printer(&info);
+        airprint_http_send(h,"204 No Content","text/plain","",0);
+        return true;
+    }
+#endif
     if (!strcmp(method, "POST") && !strcmp(path, "/test/ota-arm")) {
         airprint_http_send(h, web_ota_arm() ? "204 No Content" : "409 Conflict", "text/plain", "", 0);
         return true;
     }
     return management_http(h, method, path) || printer_target_http(h, method, path) || scan_target_http(h, method, path) ||
            usb_diag_http(h, method, path) || web_ota_http(h, method, path) ||
+           print_job_usb_status_http(h, method, path) ||
            scan_service_http(h, method, path) || events_http(h, method, path) || webui_http(h, method, path);
 }
 
@@ -618,6 +722,19 @@ static void provision_over_ethernet(esp_netif_t *netif)
 {
     ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(access_control_init());
+#ifdef PRINTSERVER_QEMU_CLOUD_TEST
+    // After OTA or rollback, resume the provisioned Ethernet fixture from NVS.
+    static wifi_setup_config_t provisioned;
+    if (wifi_setup_load(&provisioned)) {
+        ESP_ERROR_CHECK(provisioned.network.static_ip ? ESP_OK : ESP_ERR_INVALID_STATE);
+        ESP_ERROR_CHECK(wifi_ipv4_apply(netif, &provisioned.network, "qemu"));
+        verify_static(netif, &provisioned.network);
+        snprintf(s_setup_name, sizeof(s_setup_name), "%s", provisioned.network.name);
+        wifi_setup_clear(&provisioned, sizeof(provisioned));
+        ESP_LOGI(TAG, "QEMU_CLOUD restored provisioning after boot");
+        return;
+    }
+#endif
     static access_config_t acl_snapshot; // QEMU app_main has a small stack
     access_control_get(&acl_snapshot);
     ESP_ERROR_CHECK(!acl_snapshot.enabled && acl_snapshot.count == 0 &&
@@ -659,7 +776,11 @@ static void provision_over_ethernet(esp_netif_t *netif)
     ESP_ERROR_CHECK(wifi_setup_load(&saved) && !memcmp(&legacy, &saved.credentials, sizeof(legacy)) &&
                     !memcmp(&saved.network, &automatic, sizeof(automatic)) ? ESP_OK : ESP_FAIL);
     ESP_LOGI(TAG, "QEMU_SETUP loaded legacy credentials with DHCP and default names");
-    ESP_ERROR_CHECK(wifi_portal_start(netif, NULL, &saved.network, true, "qemu", "QEMU & Printer"));
+#ifdef PRINTSERVER_QEMU_ADMIN_TEST
+    // A private, explicitly entered AP for administrator setup regression only.
+    ESP_ERROR_CHECK(wifi_setup_ap_save("qemu-private-fixture"));
+#endif
+    ESP_ERROR_CHECK(wifi_portal_start(netif, NULL, &saved.network, true, "qemu", "QEMU & Printer", true));
     ESP_LOGI(TAG, "QEMU_SETUP ready");
     while (1) {
         wifi_setup_config_t cfg;
@@ -738,6 +859,12 @@ void app_main(void)
 #elif defined(PRINTSERVER_QEMU_BROTHER)
     const printer_driver_t *drv = printer_driver_match(0x04f9, 0, "MFG:Brother;CMD:PJL,HBP;MDL:MFC-7360;");
     ESP_ERROR_CHECK(drv ? ESP_OK : ESP_ERR_NOT_FOUND);
+#elif defined(PRINTSERVER_QEMU_CLOUD_TEST)
+    static usb_printer_info_t printer;
+    ESP_ERROR_CHECK(usb_printer_get_info(&printer) ? ESP_OK : ESP_FAIL);
+    print_job_set_printer(&printer);
+    const printer_driver_t *drv = print_job_driver();
+    ESP_ERROR_CHECK(drv && !strcmp(drv->id, "generic-spl2") ? ESP_OK : ESP_FAIL);
 #elif defined(PRINTSERVER_QEMU_PROVISIONING)
     const printer_driver_t *drv = printer_driver_match_usb(0x04a9, 0, NULL, "Canon PIXMA MG2580S");
     ESP_ERROR_CHECK(drv && !strcmp(drv->id, "canon-mg2500") && drv->scanner ? ESP_OK : ESP_ERR_NOT_FOUND);
@@ -761,6 +888,52 @@ void app_main(void)
     print_job_set_printer(&lbp);
     const printer_driver_t *drv = print_job_driver();
     ESP_ERROR_CHECK(drv && !strcmp(drv->id, "canon-capt-lbp3000") ? ESP_OK : ESP_ERR_NOT_FOUND);
+#elif defined(PRINTSERVER_QEMU_G3810)
+    const printer_driver_t *drv = printer_driver_find("canon-g3010-ivec");
+    ESP_ERROR_CHECK(drv ? ESP_OK : ESP_ERR_NOT_FOUND);
+#elif defined(PRINTSERVER_QEMU_HP126)
+    // Observed USB PID; the IEEE 1284 string is a synthetic fixture.
+    const usb_printer_info_t hp126 = {
+        .vid = 0x03f0, .pid = 0x222a, .product = "HP LaserJet Pro MFP M126a",
+        .device_id = "MFG:HP;MDL:HP LaserJet Pro MFP M126a;CMD:PJL,PCLMS;",
+        .bidirectional = true,
+    };
+    print_job_set_printer(&hp126);
+    const printer_driver_t *drv = print_job_driver();
+    ESP_ERROR_CHECK(drv && !drv->color && !drv->scanner && !strcmp(drv->id, "hp-laserjet-m125-m126")
+                    ? ESP_OK : ESP_ERR_NOT_FOUND);
+#elif defined(PRINTSERVER_QEMU_HP154)
+    // VID/PID observed on the customer board; the Device ID is synthetic.
+    const usb_printer_info_t hp154 = {
+        .vid = 0x03f0, .pid = 0xae2a, .product = "HP Color LaserJet Pro M154a",
+        .device_id = "MFG:HP;MDL:HP ColorLaserJet M153-M154;CMD:PJL,PCLXL,PCL,PCLMS;",
+        .bidirectional = true,
+    };
+    print_job_set_printer(&hp154);
+    const printer_driver_t *drv = print_job_driver();
+    ESP_ERROR_CHECK(drv && drv->color && !drv->scanner && !strcmp(drv->id, "hp-color-laserjet-m153-m154")
+                    ? ESP_OK : ESP_ERR_NOT_FOUND);
+    ESP_LOGI(TAG, "QEMU_HP154 selected %s", drv->id);
+#elif defined(PRINTSERVER_QEMU_ML1915)
+    // 04e8:3297 is a family ID. Strings and GET_DEVICE_ID payload are
+    // synthetic candidates, not a capture from a physical ML-1915.
+    usb_printer_info_t samsung = {
+        .vid = 0x04e8, .pid = 0x3297, .product = "Samsung ML-191x 252x Series", .bidirectional = true,
+    };
+    static const char text[] = "MFG:Samsung;MDL:ML-191x 252x Series;CMD:SPL;CLS:PRINTER;";
+    uint8_t reply[sizeof(text) + 1] = {0, sizeof(text) + 1};
+    memcpy(reply + 2, text, sizeof(text) - 1);
+    ESP_ERROR_CHECK(printer_fw_decode_device_id(reply, sizeof(reply), samsung.device_id, sizeof(samsung.device_id))
+                    ? ESP_OK : ESP_FAIL);
+    const printer_driver_t *family = printer_driver_find("samsung-ml191x-252x");
+    ESP_ERROR_CHECK(family && printer_driver_match_usb(samsung.vid, samsung.pid, NULL, NULL) == family &&
+                    printer_driver_match_usb(samsung.vid, samsung.pid, NULL, samsung.product) == family ? ESP_OK : ESP_FAIL);
+    ESP_ERROR_CHECK(printer_driver_match_usb(samsung.vid, samsung.pid, "MFG:Samsung;MDL:ML-1915;CMD:SPL;", NULL)
+                    == printer_driver_find("samsung-ml1915") ? ESP_OK : ESP_FAIL);
+    print_job_set_printer(&samsung);
+    const printer_driver_t *drv = print_job_driver();
+    ESP_ERROR_CHECK(drv == family && !drv->scanner ? ESP_OK : ESP_ERR_NOT_FOUND);
+    ESP_LOGI(TAG, "QEMU_ML1915 family class ID selected %s; shared VID/PID fallback", drv->id);
 #else
     const printer_driver_t *drv = print_job_driver();
 #endif
@@ -771,10 +944,32 @@ void app_main(void)
     usb_diag_driver(1,2,NULL);
     usb_diag_event(UD_DETACH,0,0);
     usb_diag_event(UD_ATTACH,2,0);
+#ifdef PRINTSERVER_QEMU_G3810
+    usb_printer_info_t canon;
+    ESP_ERROR_CHECK(usb_printer_get_info(&canon) ? ESP_OK : ESP_FAIL);
+    usb_diag_event(UD_IDS, canon.vid, canon.pid);
+    usb_diag_event(UD_PRINT_IF, 1, 0x0182);
+    usb_diag_event(UD_SCAN_IF, 0, 0x0788);
+    print_job_set_printer(&canon);
+    s_usb_scan_model = print_job_usb_scan_model();
+    ESP_ERROR_CHECK(print_job_usb_driver() == drv && s_usb_scan_model && !strcmp(s_usb_scan_model, "Canon G3010 series")
+                    ? ESP_OK : ESP_FAIL);
+#elif defined(PRINTSERVER_QEMU_ML1915)
+    usb_diag_event(UD_IDS,samsung.vid,samsung.pid);
+    usb_diag_driver(samsung.vid,samsung.pid,drv);
+#else
     usb_diag_event(UD_IDS,drv->usb_vid,drv->usb_pid);
     usb_diag_driver(drv->usb_vid,drv->usb_pid,drv);
+#endif
+#ifdef PRINTSERVER_QEMU_G3810
+    s_can_scan = s_usb_scan_model != NULL;
+#else
     s_can_scan = drv->scanner;
-#if !defined(PRINTSERVER_QEMU_BROTHER) && !defined(PRINTSERVER_QEMU_BROTHER_7470D) && !defined(PRINTSERVER_QEMU_LBP3000)
+#endif
+#if !defined(PRINTSERVER_QEMU_BROTHER) && !defined(PRINTSERVER_QEMU_BROTHER_7470D) && \
+    !defined(PRINTSERVER_QEMU_LBP3000) && !defined(PRINTSERVER_QEMU_ML1915) && \
+    !defined(PRINTSERVER_QEMU_CLOUD_TEST) && !defined(PRINTSERVER_QEMU_HP154) && !defined(PRINTSERVER_QEMU_G3810) && \
+    !defined(PRINTSERVER_QEMU_HP126)
     for (int i = 0; i < drv->nresolutions; i++) {
         print_stats_t st;
         int dpi = drv->resolutions[i];
@@ -784,7 +979,7 @@ void app_main(void)
                  (unsigned long)esp_get_minimum_free_heap_size());
     }
 
-#endif  // the Brother test prints a fixture via IPP instead
+#endif  // these profiles print fixtures via IPP instead
 
     esp_netif_t *netif = start_openeth();
     (void)netif;
@@ -808,13 +1003,22 @@ void app_main(void)
         s_scanner.ready_on_interrupt = true;
     }
 #endif
-    sbuf_init(s_can_scan ? heap_caps_malloc(SCAN_BUF_SIZE, MALLOC_CAP_8BIT) : NULL, s_can_scan ? SCAN_BUF_SIZE : 0);
+#ifdef PRINTSERVER_QEMU_CLOUD_TEST
+    const bool needs_spool=true;
+#else
+    const bool needs_spool=s_can_scan;
+#endif
+    sbuf_init(needs_spool ? heap_caps_malloc(SCAN_BUF_SIZE, MALLOC_CAP_8BIT) : NULL, needs_spool ? SCAN_BUF_SIZE : 0);
     ESP_LOGI(TAG, "shared buffer %s, free heap %lu (largest block %u)", sbuf_size() ? "allocated" : "MISSING",
              (unsigned long)esp_get_free_heap_size(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
     static scan_config_t scfg = {.available = scan_available, .open = scan_open, .close = scan_close,
                                  .wait_open = scan_wait_open,
                                  .uuid = "a4d1e9b2-0b6f-4c3e-9d2a-000000000000"};
+#ifdef PRINTSERVER_QEMU_G3810
+    scfg.make_model = s_usb_scan_model;
+#else
     scfg.make_model = drv->make_model;
+#endif
     scfg.failed = usb_diag_scan_failed;
 #ifdef QEMU_BROTHER_SCAN
     scfg.acquire_rgb = qemu_brother_scan;
@@ -850,6 +1054,9 @@ void app_main(void)
     cfg.authorize = access_control_http;
     events_add_source("access", access_control_status_json, NULL);
 #endif
+#if defined(PRINTSERVER_QEMU_G3810) || defined(PRINTSERVER_QEMU_HP126)
+    selftest_probe(drv);
+#endif
     static char ieee_id[128];
     snprintf(ieee_id, sizeof(ieee_id), "MFG:%s;MDL:%s;CMD:URF,PWG;CLS:PRINTER;", drv->usb_mfg, drv->usb_mdl);
     cfg.driver = drv;
@@ -859,12 +1066,22 @@ void app_main(void)
     printer_target_defaults(&tcfg);
     static const printer_target_hooks_t thooks = {.allow_loopback = true};
     printer_target_init(&tcfg, &thooks);
+#ifndef PRINTSERVER_QEMU_G3810
     s_queue_usb = drv;
+#endif
     printer_queues_init(cfg.uuid, queue_usb, NULL, true);
     events_add_source("printer", airprint_status_json, NULL);
     events_add_source("scan", scan_service_status_json, NULL);
     events_add_source("target", printer_target_status_json, NULL);
     web_ota_init(ota_enter, ota_leave);
+#ifdef PRINTSERVER_QEMU_PROVISIONING
+#ifdef PRINTSERVER_QEMU_CLOUD_TEST
+    cloud_start(web_ota_busy, ota_enter, ota_leave);
+    ESP_LOGI(TAG, "QEMU_CLOUD loopback fixture enabled");
+#else
+    cloud_start(NULL, ota_enter, ota_leave);
+#endif
+#endif
     airprint_start(&cfg);
     events_start();
     debug_server_start(NULL);

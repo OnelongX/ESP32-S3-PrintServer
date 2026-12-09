@@ -1,5 +1,6 @@
 #include "print_job.h"
 #include "usb_diag.h"
+#include "cloud_control.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -7,6 +8,7 @@
 
 #include "canon_bjl.h"
 #include "esp_log.h"
+#include "events.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -57,13 +59,61 @@ static const printer_driver_t *match_usb_info(const usb_printer_info_t *info)
 {
     if (info->ipp_usb)
         return printer_driver_find("generic-ipp-pwg");
-    return printer_driver_match_usb(info->vid, info->pid, info->device_id, info->product);
+    return cloud_profile_driver(info, printer_driver_match_usb(info->vid, info->pid, info->device_id, info->product));
 }
 
 const printer_driver_t *print_job_usb_driver(void)
 {
     usb_printer_info_t info;
     return usb_printer_get_info(&info) ? match_usb_info(&info) : NULL;
+}
+
+static const char *scan_model_for(const usb_printer_info_t *info, const printer_driver_t *driver)
+{
+    return !info->ipp_usb && usb_scanner_present()
+        ? printer_usb_scan_model(driver, info->vid, info->pid, info->device_id, info->product) : NULL;
+}
+
+const char *print_job_usb_scan_model(void)
+{
+    usb_printer_info_t info;
+    return usb_printer_get_info(&info) ? scan_model_for(&info, match_usb_info(&info)) : NULL;
+}
+
+bool print_job_usb_status_http(airprint_http_t *h, const char *method, const char *path)
+{
+    if (strcmp(path, "/api/usb-printer"))
+        return false;
+    if (strcmp(method, "GET")) {
+        airprint_http_close_after_response(h);
+        airprint_http_send_ex(h, "405 Method Not Allowed", "text/plain", "Allow: GET\r\n", "", 0);
+        return true;
+    }
+    static const char headers[] = "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n";
+    const char *body = "{\"connected\":false}";
+    // Product strings may need six bytes of JSON escaping per character. Never
+    // emit serial numbers or the unfiltered IEEE 1284 Device ID here.
+    usb_printer_info_t info;
+    char json[768];
+    const uint32_t generation = usb_printer_generation();
+    if (usb_printer_get_info(&info)) {
+        const printer_driver_t *driver = match_usb_info(&info);
+        const char *scan = scan_model_for(&info, driver);
+        if (generation == usb_printer_generation()) {
+            const char *model = info.product[0] ? info.product : driver ? driver->make_model : scan;
+            size_t n = (size_t)snprintf(json, sizeof(json),
+                "{\"connected\":true,\"vid\":%u,\"pid\":%u,\"scan\":%s,\"model\":",
+                (unsigned)info.vid, (unsigned)info.pid, scan ? "true" : "false");
+            n = events_json_str(json, n, sizeof(json), model);
+            n += (size_t)snprintf(json + n, sizeof(json) - n, ",\"driver\":");
+            n = events_json_str(json, n, sizeof(json), driver ? driver->id : NULL);
+            json[n++] = '}';
+            json[n] = 0;
+            body = json;
+        }
+    }
+    airprint_http_send_ex(h, "200 OK", "application/json", headers, body, strlen(body));
+    return true;
 }
 
 const printer_driver_t *print_job_active_driver(void)
@@ -86,11 +136,16 @@ void print_job_set_printer(const usb_printer_info_t *info)
     s_attached = d;
     print_job_reset_sync();
     usb_diag_driver(info->vid, info->pid, d);
+    const char *scan_model = scan_model_for(info, d);
     if (d)
         ESP_LOGI(TAG, "printer %04x:%04x: driver %s (%s)", info->vid, info->pid, d->id, d->make_model);
     else
-        ESP_LOGW(TAG, "printer %04x:%04x \"%s\" has no AirPrint or scanner driver; attempting RAW only",
+        ESP_LOGW(TAG, "printer %04x:%04x \"%s\" has no built-in print driver; attempting RAW only",
                  info->vid, info->pid, info->product);
+    if (scan_model && !d) {
+        usb_diag_event(UD_SCAN_DRIVER, info->vid, info->pid);
+        ESP_LOGI(TAG, "independent USB scan driver: %s", scan_model);
+    }
 }
 
 int print_job_default_dpi(void)

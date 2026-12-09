@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { cupsAvailable } from '../lib/cups';
   import PrinterQueues from '../components/PrinterQueues.svelte';
   import { displayError, jobName, jobUser, printerMessage, printerReason, supplyName, targetError } from '../lib/zh';
   import Printer from '@lucide/svelte/icons/printer';
@@ -33,6 +34,11 @@
   } from '../lib/target';
   import { openPrint, pickFiles, toast } from '../lib/ui.svelte';
 
+  type UsbStatus = { connected: false } | {
+    connected: true; model: string; vid: number; pid: number; driver: string; scan: boolean;
+  };
+  let usb = $state<UsbStatus | null>(null);
+  let cupsReady = $state(false);
   const p = $derived(device.printer);
   const t = $derived(device.target);
   const active = $derived(p?.jobs.find((j) => j.id === p.active && (j.state === 'processing' || j.state === 'pending')));
@@ -93,8 +99,25 @@
       } catch { /* Manual refresh reports errors; background polling stays quiet. */ }
       finally { fwReadPending = false; }
     };
+    let usbPending = false;
+    const pollUsb = async () => {
+      if (usbPending) return;
+      usbPending = true;
+      try {
+        const res = await fetch('/api/usb-printer', { cache: 'no-store', signal: AbortSignal.timeout(2500) });
+        if (!res.ok) throw new Error();
+        const value: UsbStatus = await res.json();
+        if (!stopped) usb = value;
+        const ready = value.connected && !value.driver && await cupsAvailable(AbortSignal.timeout(2500)).catch(() => false);
+        if (!stopped) cupsReady = ready;
+      } catch {
+        // Never keep displaying a match after losing the device connection.
+        if (!stopped) { usb = null; cupsReady = false; }
+      } finally { usbPending = false; }
+    };
     void pollFw();
-    const timer = setInterval(() => { void pollFw(); }, 2000);
+    void pollUsb();
+    const timer = setInterval(() => { void pollFw(); void pollUsb(); }, 2000);
     return () => { stopped = true; clearInterval(timer); };
   });
 
@@ -134,7 +157,7 @@
     pending: ['等待中', 'busy'],
     held: ['已暂停', 'warn'],
     processing: ['正在打印', 'busy'],
-    completed: ['已完成', 'ok'],
+    completed: ['已发送 · 未确认出纸', 'ok'],
     canceled: ['已取消', ''],
     aborted: ['失败', 'err'],
   };
@@ -382,11 +405,34 @@
           <Upload size={17} /> 上传并打印
         </button>
         <button class="btn" onclick={chooseFile} disabled={!device.online}><FolderOpen size={17} /> 从本地文件打印</button>
-        <button class="btn ghost" onclick={identify} disabled={!device.online}><Lightbulb size={17} /> 识别设备</button>
+        <button class="btn ghost" onclick={identify} disabled={!device.online}><Lightbulb size={17} /> 闪灯定位</button>
       </div>
       <input bind:this={input} type="file" accept="application/pdf,image/*" hidden onchange={upload} />
     </div>
   </section>
+
+  {#if usb && device.online && t?.mode !== 'net'}
+    <section class="card card-pad">
+      <div class="row wrap">
+        <h2 class="grow">USB 自动识别</h2>
+        <span class="pill {usb.connected ? usb.driver || cupsReady ? 'ok' : 'warn' : ''}">
+          {usb.connected ? usb.driver ? '已匹配本地驱动' : cupsReady ? '可在线转换' : '已连接 · 未匹配驱动' : '等待连接'}
+        </span>
+      </div>
+      {#if usb.connected}
+        <p>{usb.model || 'USB 打印机'} · {usb.vid.toString(16).padStart(4, '0')}:{usb.pid.toString(16).padStart(4, '0')}</p>
+        {#if usb.driver}
+          <p class="muted small">打印：{driverLabel(usb.driver)} · 扫描：{usb.scan ? '可用' : '未匹配扫描驱动'}</p>
+        {:else if cupsReady}
+          <p class="muted small">直接上传并打印，确认后由服务器临时转换。扫描：{usb.scan ? '可用' : '未匹配扫描驱动'}。</p>
+        {:else}
+          <p class="muted small">当前无可用的本地或在线转换驱动。配置好的电脑驱动仍可尝试 RAW 9100。扫描：{usb.scan ? '可用' : '未匹配扫描驱动'}。</p>
+        {/if}
+      {:else}
+        <p class="muted small">接入打印桥的 USB Host 接口并打开打印机电源即可自动识别，无需授权或手选。</p>
+      {/if}
+    </section>
+  {/if}
 
   {#if p && p.reasons.length}
     <section class="card card-pad alerts">

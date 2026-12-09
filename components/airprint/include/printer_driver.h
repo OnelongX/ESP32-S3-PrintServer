@@ -32,6 +32,8 @@ typedef struct {
     // `timeout_ms`. Returns >0 bytes read, 0 on timeout, <0 on error/unsupported.
     // NULL when unidirectional or dry-run.
     int (*read)(void *ctx, uint8_t *buf, size_t cap, uint32_t timeout_ms);
+    // optional: cancellation or input failure before a deferred write.
+    bool (*stopped)(void *ctx);
     // optional: called every 64 lines of a test page (yield, log progress)
     void (*progress)(void *ctx, int line, int lines);
     void *ctx;
@@ -77,6 +79,9 @@ typedef struct printer_driver {
     // --- optional: the button's test page (label: a line printed on it)
     int (*test_page)(const struct printer_driver *d, const printer_io_t *io, int dpi, const char *label);
 
+    // --- optional: deterministic synthetic document, no actual printer I/O.
+    int (*probe)(const struct printer_driver *d, const printer_io_t *sink);
+
     // --- optional: the printer's own status from its back channel (the
     // fields of the last status reply the USB layer reassembled) into IPP
     // terms: reasons, message, ink levels.
@@ -92,6 +97,10 @@ const printer_driver_t *printer_driver_match(uint16_t vid, uint16_t pid, const c
 // Same matching, with an optional USB product string for a VID-qualified fallback.
 const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, const char *device_id,
                                                 const char *usb_product);
+// A scanner may have a backend even when the USB print stream is unsupported.
+// Returns a static model label, or NULL; callers must still check the scan interface.
+const char *printer_usb_scan_model(const printer_driver_t *print_driver, uint16_t vid, uint16_t pid,
+                                  const char *device_id, const char *usb_product);
 // Every driver, NULL-terminated.
 extern const printer_driver_t *const printer_drivers[];
 

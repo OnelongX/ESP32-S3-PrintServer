@@ -1,0 +1,13 @@
+FROM node:24-bookworm
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    cups-daemon cups-filters cups-client cups-ppdc printer-driver-hpcups libcupsimage2 ghostscript \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /usr/local/share/oneprint/ppds \
+    && ppdc -d /tmp/hp-ppds /usr/share/cups/drv/hpcups.drv \
+    && cp /tmp/hp-ppds/hp-laserjet_pro_mfp_m126a.ppd /usr/local/share/oneprint/ppds/ \
+    && rm -rf /tmp/hp-ppds \
+    && test -s /usr/local/share/oneprint/ppds/hp-laserjet_pro_mfp_m126a.ppd
+COPY server/oneprint-control/cups-job.js server/oneprint-control/cups-worker.js server/oneprint-control/cups-reference.js server/oneprint-control/driver-check.js /app/
+WORKDIR /app
+USER node
+ENTRYPOINT ["node","/app/cups-reference.js","/usr/local/share/oneprint/ppds"]

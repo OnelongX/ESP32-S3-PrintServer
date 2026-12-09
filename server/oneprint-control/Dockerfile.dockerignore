@@ -1,0 +1,17 @@
+**
+!server/
+!server/oneprint-control/
+!server/oneprint-control/driver-check.js
+!server/oneprint-control/cups-job.js
+!server/oneprint-control/server.js
+!server/oneprint-control/admin-auth.js
+!server/oneprint-control/package.json
+!server/oneprint-control/index.html
+!server/oneprint-control/app.js
+!server/oneprint-control/style.css
+!server/oneprint-api/
+!server/oneprint-api/server.js
+!server/oneprint-api/publish.js
+!src/
+!src/ota_public_key.inc
+!src/adapter_public_key.inc

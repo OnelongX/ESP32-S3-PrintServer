@@ -37,6 +37,8 @@ export const DEFAULT_TARGET_DRIVERS: TargetDriver[] = [
   { id: 'generic-ipp-pwg', model: 'Generic IPP / PWG Raster Printer', color: true },
   { id: 'generic-brlaser', model: 'Brother Laser (Generic HBP)', color: false },
   { id: 'epson-escpr', model: 'Epson ESC/P-R Inkjet', color: true },
+  { id: 'samsung-ml1915', model: 'Samsung ML-1915', color: false },
+  { id: 'samsung-ml191x-252x', model: 'Samsung ML-191x / ML-252x (QPDL v3)', color: false },
   { id: 'generic-spl2', model: 'Generic SPL2 / QPDL Laser', color: false },
   { id: 'hp-zjstream', model: 'HP LaserJet 1020 / ZjStream', color: false },
   { id: 'hp-zjstream-pro', model: 'HP LaserJet Pro P1102 / M1132 / ZjStream', color: false },
@@ -55,14 +57,19 @@ export const DEFAULT_TARGET_DRIVERS: TargetDriver[] = [
 ];
 
 const DRIVER_LABELS: Record<string, string> = {
+  'canon-g3010-ivec': '佳能 G3010 系列 / G3810（IVEC 彩色，待实机验证）',
   'generic-pcl5e': '通用黑白激光（PCL5e · 推荐多数网口机）',
   'generic-pclxl': '通用黑白激光（PCL 6 / PCL-XL · 新款激光机）',
+  'hp-laserjet-m125-m126': 'HP LaserJet Pro M125/M126（黑白 PCLmS）',
+  'hp-color-laserjet-m153-m154': 'HP Color LaserJet M153-M154（彩色 PCL 6）',
   'generic-pclxl-color': '通用彩色激光（PCL 6 Color / PCL-XL）',
   'generic-ps': '通用 PostScript（彩色/黑白 · Level 2）',
   'generic-pclm': '通用 PCLm（PDF JPEG 条带 · 现代 Mopria 机型）',
   'generic-ipp-pwg': '通用 IPP / PWG Raster（端口 631 或 USB 7/1/4 免驱）',
   'generic-brlaser': 'Brother 黑白激光通用（HBP · HL/DCP/MFC）',
   'epson-escpr': '爱普生墨仓/喷墨（ESC/P-R · L/M/WF 系列）',
+  'samsung-ml1915': 'Samsung ML-1915 (QPDL v3)',
+  'samsung-ml191x-252x': 'Samsung ML-191x / ML-252x (QPDL v3)',
   'generic-spl2': '三星/施乐/戴尔黑白激光（SPL2 / QPDL）',
   'hp-zjstream': 'HP LaserJet 1020 / 1018 / 1005 / 1022 / M1319f（ZjStream · 需固件槽）',
   'hp-zjstream-pro': 'HP LaserJet Pro P1102 / P1106 / P1108 / P1566 / M1132（ZjStream Pro · 需先关闭 Smart Install）',
@@ -126,6 +133,9 @@ function authHeaders(): Record<string, string> {
 async function fetchAuth(url: string, init: RequestInit): Promise<Response> {
   let headers = { ...authHeaders(), ...(init.headers as Record<string, string> | undefined) };
   let r = await fetch(url, { ...init, headers });
+  if (r.status === 401 && (await r.clone().json().catch(() => null))?.error === 'admin_required') {
+    throw new Error('请先在设备设置中登录管理员账户。');
+  }
   if (r.status === 401 && typeof window !== 'undefined' && typeof window.prompt === 'function') {
     const entered = window.prompt('此打印桥已启用局域网访问口令，请输入口令：');
     if (entered && entered.trim()) {

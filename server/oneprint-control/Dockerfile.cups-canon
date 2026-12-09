@@ -1,0 +1,13 @@
+# Operator-supplied, unmodified Canon CN IJ Printer Driver 5.60 amd64 package.
+# Build using the recipe in README. Do not publish a vendor binary image.
+FROM oneprint-cups:hp
+USER root
+COPY cnijfilter2_5.60-1_amd64.deb /tmp/canon.deb
+RUN echo 'fd9b9de3be170ba26e81c09d29226c788f5ff470da92edaaed1da37571ed6ce0  /tmp/canon.deb' | sha256sum -c - \
+    && dpkg-deb -x /tmp/canon.deb /tmp/canon \
+    && cp -a /tmp/canon/usr/bin/tocanonij /tmp/canon/usr/bin/tocnpwg /usr/bin/ \
+    && cp -a /tmp/canon/usr/lib/libcnbpcnclapicom2.so* /usr/lib/ \
+    && cp -a /tmp/canon/usr/lib/cups/filter/rastertocanonij /usr/lib/cups/filter/ \
+    && cp -a /tmp/canon/usr/share/ppd/canong3010.ppd /usr/local/share/oneprint/ppds/ \
+    && ldconfig && rm -rf /tmp/canon /tmp/canon.deb
+USER node

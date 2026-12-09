@@ -1,0 +1,150 @@
+﻿import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { control, validReport } from './server.js';
+const hash = x => createHash('sha256').update(x).digest('hex');
+const admin='a'.repeat(64), device='b'.repeat(64), other='c'.repeat(64);
+const pair=generateKeyPairSync('ec',{namedCurve:'prime256v1'});
+const sig=b=>sign('sha256',b,{key:pair.privateKey,dsaEncoding:'ieee-p1363'});
+const report=()=>({version:'0.3.36',uptime:12,heap:70000,rssi:-54,otaValid:true,allowOta:true,allowProfile:true,printer:{vid:0x04e8,pid:0x3297,mfg:'Samsung',mdl:'ML-191x Series',cmd:'SPL',driver:'generic-spl2',identity:hash('04e8:3297\nSamsung\nML-191x Series\nSPL')},print:'aborted',scan:'idle',diagnostics:{capacity:32,overwritten:0,claimed:true,vid:0x04e8,pid:0x3297,driver:'generic-spl2',events:[{s:12,kind:'raw_result',a:4,b:0,label:''}]},result:null});
+function image(){const img=Buffer.alloc(4096);img[0]=0xe9;img[23]=1;img.writeUInt16LE(9,12);img.writeUInt32LE(0xabcd5432,32);img.write('0.3.37',48);img.write('usb_host_probe',80);img.write('ESPPRINT/N16R8/1\0',288);Buffer.from(hash(img.subarray(0,-32)),'hex').copy(img,img.length-32);const head=Buffer.alloc(76);head.write('ESPSIGN1');img.copy(head,8,48,80);head.writeUInt32LE(img.length,40);img.copy(head,44,img.length-32);return Buffer.concat([head,sig(head),img]);}
+function profile(){const b=Buffer.alloc(44);b.write('OPP1');b.writeUInt32LE(1,4);b.writeUInt32LE(1,8);Buffer.from(report().printer.identity,'hex').copy(b,12);return Buffer.concat([b,sig(b)]).toString('hex');}
+test('schema prohibits unapproved metadata fields and oversize rings',()=>{const r=report();assert.ok(validReport(r));assert.equal(validReport({...r,documents:'secret'}),false);assert.equal(validReport({...r,printer:{...r.printer,serial:'123'}}),false);assert.equal(validReport({...r,diagnostics:{...r.diagnostics,events:Array(33).fill(r.diagnostics.events[0])}}),false);assert.equal(validReport({...r,version:['0.3.36']}),false);});
+test('enrollment, separation, approvals, per-device OTA, confirmation, signed profile, revocation',async()=>{const dir=await mkdtemp(join(tmpdir(),'oneprint-control-'));let time=1800000000000;const app=control({allowLegacyAdmin:true,dbPath:join(dir,'db'),adminHash:hash(admin),dataDir:dir,otaKey:async()=>pair.publicKey,profileKey:async()=>pair.publicKey,now:()=>time});await new Promise(r=>app.listen(0,'127.0.0.1',r));const url=`http://127.0.0.1:${app.address().port}/api/v1/control/`;const call=(p,t,b)=>fetch(url+p,{headers:{Authorization:`Bearer ${t}`,...(b?{'Content-Type':'application/json'}:{})},method:b?'POST':'GET',body:b?JSON.stringify(b):undefined});const action=b=>call('admin/action',admin,b);const poll=(t=device,r=report())=>{time+=30000;return call('poll',t,r)};try{assert.equal((await poll()).status,404);assert.equal((await action({action:'enroll',id:'desk',enrollment:hash(device)})).status,200);assert.equal((await action({action:'enroll',id:'other',enrollment:hash(other)})).status,200);assert.equal((await call('admin/devices',device)).status,403);assert.equal(await (await poll()).text(),'none');assert.equal(await (await poll(other)).text(),'none');const pkg=image(),digest=hash(pkg);await mkdir(join(dir,'ota','esp32s3-n16r8'),{recursive:true});await writeFile(join(dir,'ota','esp32s3-n16r8',digest+'.espota'),pkg);assert.equal((await action({action:'ota',id:'desk',sha256:digest})).status,200);assert.equal(await (await poll(other)).text(),'none');assert.equal(await (await poll(device,{...report(),allowOta:false})).text(),'none');const command=await(await poll()).text();assert.match(command,/^ota /);const id=command.split(' ')[1];assert.equal(await(await poll(device,{...report(),otaValid:true,version:'0.3.37',result:{id,state:'installed'}})).text(),'none');let view=await(await call('admin/devices',admin)).json();assert.equal(view.tasks[0].state,'installed');assert.equal((await action({action:'profile',id:'desk',wire:'0'.repeat(216)})).status,400);assert.equal((await action({action:'profile',id:'desk',wire:profile()})).status,200);assert.equal(await(await poll(other)).text(),'none');const cmd=await(await poll()).text();assert.match(cmd,/^profile /);assert.equal(await(await poll(device,{...report(),result:{id:cmd.split(' ')[1],state:'applied'}})).text(),'none');assert.equal((await action({action:'revoke',id:'desk'})).status,200);assert.equal((await poll()).status,404);view=await(await call('admin/devices',admin)).json();assert.equal(view.devices.find(d=>d.id==='desk').report,null);assert.equal(view.devices.find(d=>d.id==='desk').online,false);assert.ok(!JSON.stringify(view).includes(hash(device)));}finally{await new Promise(r=>app.close(r));await rm(dir,{recursive:true,force:true});}});
+
+test('task receipts survive restart and reconcile late results only for dispatched tasks',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'oneprint-control-'));
+  let time=1800000000000,app,url;
+  const start=async()=>{app=control({allowLegacyAdmin:true,dbPath:join(dir,'db'),adminHash:hash(admin),dataDir:dir,otaKey:async()=>pair.publicKey,profileKey:async()=>pair.publicKey,now:()=>time});await new Promise(r=>app.listen(0,'127.0.0.1',r));url=`http://127.0.0.1:${app.address().port}/api/v1/control/`;};
+  const stop=async()=>{if(app){await new Promise(r=>app.close(r));app=null;}};
+  const call=(p,t,b)=>fetch(url+p,{headers:{Authorization:`Bearer ${t}`,...(b?{'Content-Type':'application/json'}:{})},method:b?'POST':'GET',body:b?JSON.stringify(b):undefined});
+  const action=b=>call('admin/action',admin,b);
+  const poll=async(t=device,r=report())=>{time+=30000;const res=await call('poll',t,r);assert.equal(res.status,200);return res.text();};
+  const view=async()=>{const res=await call('admin/devices',admin);assert.equal(res.status,200);return res.json();};
+  const task=async id=>(await view()).tasks.find(t=>t.id===id);
+  const pkg=image(),sha256=hash(pkg);
+  try{
+    await mkdir(join(dir,'ota','esp32s3-n16r8'),{recursive:true});await writeFile(join(dir,'ota','esp32s3-n16r8',sha256+'.espota'),pkg);
+    await start();
+    for(const [id,t] of [['desk',device],['other',other]]){assert.equal((await action({action:'enroll',id,enrollment:hash(t)})).status,200);await poll(t);}
+    const create=async()=>{assert.equal((await action({action:'ota',id:'desk',sha256})).status,200);return (await view()).tasks[0].id;};
+    const id=await create();
+    const installed={...report(),version:'0.3.37',result:{id,state:'installed'}};
+    assert.equal(await poll(other,installed),'none');assert.equal((await task(id)).state,'queued');
+    assert.equal(await poll(device,{...installed,allowOta:false}),'none');assert.equal((await task(id)).state,'queued');
+    const command=await poll();assert.equal(command,`ota ${id} ${sha256} ${pkg.length} 0.3.37`);
+    assert.equal(await poll(),command);assert.equal((await task(id)).state,'dispatched');
+    assert.equal((await action({action:'cancel',id:'desk',task:id})).status,409);
+    await stop();await start();assert.equal(await poll(),command);
+    assert.equal(await poll(device,{...installed,otaValid:false}),'none');assert.equal((await task(id)).state,'dispatched');
+    assert.equal(await poll(device,{...report(),result:{id,state:'rebooting'}}),'none');assert.equal((await task(id)).state,'rebooting');
+    assert.equal(await poll(),'none');
+    time+=3600001;assert.equal((await task(id)).state,'unconfirmed');
+    assert.equal(await poll(device,installed),'none');assert.equal((await task(id)).state,'installed');
+    await poll(device,installed);await poll(device,{...installed,result:{id,state:'failed'}});
+    assert.equal((await task(id)).state,'installed');assert.equal((await view()).audit.filter(a=>a.task===id&&a.action==='installed').length,1);
+    await poll();const expired=await create();time+=3600001;
+    assert.equal(await poll(device,{...report(),result:{id:expired,state:'failed'}}),'none');assert.equal((await task(expired)).state,'expired');
+    const canceled=await create();assert.equal((await action({action:'cancel',id:'desk',task:expired})).status,409);assert.equal((await action({action:'cancel',id:'desk',task:canceled})).status,200);
+    assert.equal(await poll(device,{...report(),result:{id:canceled,state:'failed'}}),'none');assert.equal((await task(canceled)).state,'canceled');
+    const rollback=await create();assert.match(await poll(),/^ota /);time+=3600001;
+    assert.equal(await poll(device,{...report(),result:{id:rollback,state:'rolled_back'}}),'none');assert.equal((await task(rollback)).state,'rolled_back');
+  }finally{await stop();await rm(dir,{recursive:true,force:true});}
+});
+
+test('replacing a device enrollment invalidates only that device credentials and old tasks',async()=>{
+  const app=control({allowLegacyAdmin:true,dbPath:':memory:',adminHash:hash(admin),profileKey:async()=>pair.publicKey});
+  await new Promise(r=>app.listen(0,'127.0.0.1',r));
+  const url=`http://127.0.0.1:${app.address().port}/api/v1/control/`;
+  const call=(p,t,b)=>fetch(url+p,{headers:{Authorization:`Bearer ${t}`,...(b?{'Content-Type':'application/json'}:{})},method:b?'POST':'GET',body:b?JSON.stringify(b):undefined});
+  const action=b=>call('admin/action',admin,b);
+  const replacement='e'.repeat(64);
+  const replace={action:'replace_enrollment',id:'desk',enrollment:hash(replacement)};
+  try{
+    assert.equal((await action(replace)).status,409);
+    for(const [id,secret] of [['desk',device],['other',other]]){
+      assert.equal((await action({action:'enroll',id,enrollment:hash(secret)})).status,200);
+      assert.equal((await call('poll',secret,report())).status,200);
+      assert.equal((await action({action:'profile',id,wire:profile()})).status,200);
+    }
+    assert.equal((await call('admin/action',device,replace)).status,403);
+    assert.equal((await action({...replace,enrollment:hash(other)})).status,409);
+    assert.equal((await action({...replace,action:'enroll'})).status,409);
+    assert.equal((await action(replace)).status,200);
+    assert.equal((await call('poll',device,report())).status,404);
+    const before=await (await call('admin/devices',admin)).json();
+    assert.equal(before.devices.find(d=>d.id==='desk').report,null);
+    assert.equal(before.devices.find(d=>d.id==='desk').online,false);
+    assert.equal(before.tasks.find(t=>t.device==='desk').state,'canceled');
+    assert.equal(before.tasks.find(t=>t.device==='other').state,'queued');
+    assert.equal(await (await call('poll',replacement,report())).text(),'none');
+    assert.equal(before.audit.filter(a=>a.action==='replace_enrollment').length,1);
+    assert.ok(!JSON.stringify(before).includes(hash(replacement)));
+  } finally {await new Promise(r=>app.close(r));}
+});
+
+
+test('automatic registration is private, approval-gated, idempotent and revocable',async()=>{
+  let time=1800000000000;
+  const app=control({allowLegacyAdmin:true,dbPath:':memory:',adminHash:hash(admin),now:()=>time});
+  await new Promise(r=>app.listen(0,'127.0.0.1',r));
+  const base=`http://127.0.0.1:${app.address().port}/api/v1/control/`;
+  const call=(p,t,b)=>fetch(base+p,{method:b===undefined?'GET':'POST',headers:{...(t?{Authorization:`Bearer ${t}`}:{ }),...(b===undefined?{}:{'Content-Type':'application/json'})},body:b===undefined?undefined:JSON.stringify(b)});
+  const register=(t=device,b={})=>call('register',t,b);
+  const view=async()=>await (await call('admin/devices',admin)).json();
+  const action=(payload,t=admin)=>call('admin/action',t,payload);
+  try{
+    assert.equal((await call('register',null,{})).status,401);
+    assert.equal((await register(admin)).status,403);
+    assert.equal((await register(device,{serial:'test'})).status,400);
+    assert.equal((await register()).status,202);
+    assert.equal((await register()).status,202);
+    assert.equal((await call('poll',device,report())).status,404);
+    assert.equal((await call('cups',device)).status,404);
+    assert.equal((await call('admin/devices',device)).status,403);
+    const pending=await view();
+    assert.deepEqual(pending.devices,[]);
+    assert.equal(pending.pending.length,1);
+    const {id}=pending.pending[0];
+    assert.equal(id,'op-'+hash('OnePrint registration v1:'+hash(device)).slice(0,24));
+    assert.deepEqual(pending.pending[0],{id,seen:time,fresh:true});
+    assert.ok(!JSON.stringify(pending).includes(hash(device)));
+    const approval={action:'approve_registration',id};
+    assert.equal((await action(approval,device)).status,403);
+    time+=89999;
+    assert.equal((await view()).pending[0].fresh,true);
+    time++;
+    assert.deepEqual((await view()).pending,[{id,seen:time-90000,fresh:false}]);
+    const stale=await action(approval);
+    assert.equal(stale.status,409);
+    assert.equal((await stale.json()).error,'registration_stale');
+    assert.equal((await register()).status,202);
+    assert.deepEqual((await view()).pending,[{id,seen:time,fresh:true}]);
+    assert.equal((await action(approval)).status,200);
+    assert.equal((await action(approval)).status,409);
+    assert.equal((await register()).status,200);
+    assert.equal((await view()).devices[0].report,null);
+    assert.equal((await view()).pending.length,0);
+    assert.equal(await (await call('poll',device,{...report(),allowOta:false,allowProfile:false})).text(),'none');
+    assert.equal((await view()).devices[0].online,true);
+    assert.equal((await action({action:'revoke',id})).status,200);
+    assert.equal((await register()).status,410);
+    assert.equal((await view()).pending.length,0);
+    assert.equal((await call('poll',device,report())).status,404);
+    assert.equal((await register(other)).status,202);
+    const otherId=(await view()).pending[0].id;
+    time+=15*60*1000-1;
+    assert.equal((await register(other)).status,202);
+    assert.equal((await view()).pending[0].fresh,true);
+    time++;
+    assert.equal((await view()).pending.length,0);
+    const expired=await action({action:'approve_registration',id:otherId});
+    assert.equal(expired.status,409);
+    assert.equal((await expired.json()).error,'registration_missing');
+    assert.equal((await register(other)).status,202);
+    assert.deepEqual((await view()).pending,[{id:otherId,seen:time,fresh:true}]);
+  }finally{await new Promise(r=>app.close(r));}
+});

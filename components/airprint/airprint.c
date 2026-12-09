@@ -109,6 +109,7 @@ struct airprint_http {
     char host[96];
     char if_none_match[48];
     char auth_token[64];
+    char admin_session[65];
     struct sockaddr_storage peer;
     socklen_t peer_len;
     char content_type[48];
@@ -143,17 +144,21 @@ static int conn_fill(conn_t *c)
 static int read_line(conn_t *c, char *out, size_t out_len)
 {
     size_t n = 0;
+    bool overflow = false;
     for (;;) {
         if (conn_fill(c))
             return -1;
         char ch = (char)c->buf[c->pos++];
         if (ch == '\n')
             break;
-        if (ch != '\r' && n < out_len - 1)
-            out[n++] = ch;
+        if (ch != '\r') {
+            if (n < out_len - 1) out[n++] = ch;
+            else overflow = true;
+            if (!ch) overflow = true;
+        }
     }
     out[n] = 0;
-    return (int)n;
+    return overflow ? -2 : (int)n;
 }
 
 // Sends in pieces through a stack buffer: the source may be in PSRAM, and
@@ -381,6 +386,11 @@ const char *airprint_http_if_none_match(airprint_http_t *c)
 const char *airprint_http_auth_token(airprint_http_t *c)
 {
     return c->auth_token;
+}
+
+const char *airprint_http_admin_session(airprint_http_t *c)
+{
+    return c->admin_session;
 }
 
 bool airprint_token_matches(const char *expected, const char *actual)
@@ -1072,7 +1082,7 @@ typedef struct {
     int64_t out_us;             // time spent in the printer output hook
     int64_t render_us;          // time spent converting lines (render + dither + compress)
     uint32_t bytes_out;         // printer data handed to backend
-    bool write_failed;
+    bool write_failed, aborting;
     printer_io_t io;
     void *drv_job;              // the driver's job, once the first page started
     int dpi;
@@ -1088,6 +1098,12 @@ static int pipe_write(void *ctx, const uint8_t *data, size_t len)
     if (r) p->write_failed = true;
     else p->bytes_out += (uint32_t)len;
     return r;
+}
+
+static bool pipe_stopped(void *ctx)
+{
+    const pipe_t *p = ctx;
+    return p->aborting || atomic_load(&p->job->cancel);
 }
 
 static int pipe_sync(void *ctx, const char *what)
@@ -1122,6 +1138,7 @@ static int pipe_page_begin(void *user, const raster_page_t *pg)
         p->io = (printer_io_t){
             .write = pipe_write,
             .sync = pipe_sync,
+            .stopped = pipe_stopped,
             .read = p->cfg->job_read ? pipe_read : NULL,
             .ctx = p,
         };
@@ -1319,6 +1336,7 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
     // driver callback is not a decoded page count, even if cleanup succeeds.
     bool ok = r > 0 && !canceled && !p->err;
     bool link_ok = true;
+    p->aborting = !ok;
     if (p->drv_job) {
         // the driver finishes the job whatever happened (cancel, bad data,
         // client gone): a partly printed sheet is ejected
@@ -1366,7 +1384,7 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
         } else if (r < 0) {
             bool bad_data = r == RASTER_ERR_UNSUPPORTED || r == RASTER_ERR_FORMAT;
             j->reason = bad_data ? "document-unprintable-error" : "aborted-by-system";
-            if (r == RASTER_ERR_IO)
+            if (r == RASTER_ERR_IO && rd.input_failed)
                 status = IPP_OK;    // client went away; nobody reads the status
             else if (bad_data && !p->drv_job)
                 status = IPP_DOCUMENT_FORMAT_NOT_SUPPORTED;  // not URF/PWG at all (autodetect failed)
@@ -1954,6 +1972,8 @@ static void *conn_thread(void *arg)
         c->host[0] = 0;
         c->if_none_match[0] = 0;
         c->auth_token[0] = 0;
+        c->admin_session[0] = 0;
+        bool cookie_seen = false, host_seen = false;
         c->content_type[0] = 0;
         c->length_valid = false;
         c->transfer_encoding = false;
@@ -1991,7 +2011,27 @@ static void *conn_thread(void *arg)
                 else if (strcasestr(v, "keep-alive"))
                     c->keep_alive = true;
             } else if (!strcasecmp(line, "Host")) {
+                if (host_seen || strlen(v) >= sizeof(c->host)) { hl = -2; break; }
+                host_seen = true;
                 snprintf(c->host, sizeof(c->host), "%s", v);
+            } else if (!strcasecmp(line, "Cookie")) {
+                // Only this cookie belongs to OnePrint; duplicates are rejected.
+                for (const char *p = v; *p;) {
+                    while (*p == ' ' || *p == '\t' || *p == ';') ++p;
+                    size_t n = strcspn(p, ";");
+                    const char key[] = "oneprint_admin=";
+                    size_t k = sizeof(key) - 1;
+                    if (n >= k && !memcmp(p, key, k)) {
+                        if (cookie_seen || n != k + 64 || strspn(p+k, "0123456789abcdef") < 64) {
+                            hl = -2; break;
+                        }
+                        cookie_seen = true;
+                        memcpy(c->admin_session, p+k, 64);
+                        c->admin_session[64] = 0;
+                    }
+                    p += n;
+                }
+                if (hl == -2) break;
             } else if (!strcasecmp(line, "If-None-Match")) {
                 snprintf(c->if_none_match, sizeof(c->if_none_match), "%s", v);
             } else if (!strcasecmp(line, "X-Print-Token")) {

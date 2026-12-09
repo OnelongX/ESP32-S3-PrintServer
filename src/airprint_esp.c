@@ -402,6 +402,7 @@ static bool web_http(airprint_http_t *h, const char *method, const char *path)
     }
     return management_http(h, method, path) || printer_target_http(h, method, path) || scan_target_http(h, method, path) ||
            printer_fw_http(h, method, path) || usb_diag_http(h, method, path) ||
+           print_job_usb_status_http(h, method, path) ||
            web_ota_http(h, method, path) || scan_service_http(h, method, path) ||
            events_http(h, method, path) || webui_http(h, method, path);
 }
@@ -447,8 +448,7 @@ static bool scan_available(void *ctx)
 {
     if (scan_target_is_net())
         return net_scan_configured();
-    const printer_driver_t *drv = print_job_usb_driver();
-    return drv && drv->scanner && usb_scanner_present();
+    return print_job_usb_scan_model() != NULL;
 }
 
 static void scan_usb_diag(unsigned *ep, bool *reconnect)
@@ -652,10 +652,9 @@ static esp_err_t announce(const char *hostname)
             ESP_LOGI(TAG, "announced \"%s\" as %s.local:%d", s_cfg.name, hostname, IPP_PORT);
         return ESP_OK;
     }
-    const printer_driver_t *usb_drv = print_job_usb_driver();
-    const char *scan_model = (strcmp(MODE, "dev") != 0 && usb_drv && usb_drv->scanner)
-                                 ? usb_drv->make_model
-                                 : s_cfg.make_model;
+    const char *scan_model = strcmp(MODE, "dev") != 0 ? print_job_usb_scan_model() : NULL;
+    if (!scan_model)
+        scan_model = s_cfg.make_model;
     // eSCL scanner (AirScan): macOS Image Capture / Preview, sane-airscan, Windows
     char icon[96];
     snprintf(icon, sizeof(icon), "http://%s.local/icon.png", hostname);
@@ -700,8 +699,15 @@ static void set_identity(const printer_driver_t *drv)
     s_device_id_cur = i;
     s_cfg.device_id = s_device_id[i];
     s_cfg.make_model = drv->make_model;
-    s_scan_cfg.make_model = drv->make_model;
     s_cfg.driver = drv;
+}
+
+static void set_scan_identity(void)
+{
+    // Refresh even if the default print driver didn't change, e.g. plugging
+    // in a G3010 family MFP whose print path remains RAW-only.
+    const char *model = !scan_target_is_net() && strcmp(MODE, "dev") != 0 ? print_job_usb_scan_model() : NULL;
+    s_scan_cfg.make_model = model ? model : s_cfg.make_model;
 }
 
 void airprint_esp_driver_changed(void)
@@ -714,6 +720,7 @@ void airprint_esp_driver_changed(void)
         ESP_LOGI(TAG, "printer model changed: %s -> %s", s_cfg.driver->make_model, drv->make_model);
         set_identity(drv);
     }
+    set_scan_identity();
     if (strcmp(MODE, "dev") != 0) {
         mdns_service_remove_all();
         if (print_job_active_driver() || scan_available(NULL))
@@ -880,6 +887,7 @@ esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_j
     };
     xSemaphoreTake(s_identity_lock, portMAX_DELAY);
     set_identity(print_job_driver());
+    set_scan_identity();
     xSemaphoreGive(s_identity_lock);
     s_cfg.http_handler = http_handler;
     s_cfg.home_html = SCAN_HOME_HTML;
@@ -923,6 +931,7 @@ esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_j
     xSemaphoreTake(s_identity_lock, portMAX_DELAY);
     if (s_cfg.driver != print_job_driver())
         set_identity(print_job_driver());
+    set_scan_identity();
     s_identity_ready = true;
     if (strcmp(MODE, "dev") == 0 || print_job_active_driver() || scan_available(NULL))
         err = announce(hostname);

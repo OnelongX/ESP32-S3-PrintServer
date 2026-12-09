@@ -1,6 +1,7 @@
 #include "wifi_portal.h"
 #include "wifi_setup_store.h"
 #include "access_control.h"
+#include "admin_auth.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -22,7 +23,7 @@ static char s_token[WIFI_SETUP_TOKEN_BYTES + 1];
 static char s_ip[16];
 static wifi_setup_config_t s_next;
 static wifi_setup_network_t s_current;
-static bool s_has_wifi, s_reuse_wifi;
+static bool s_has_wifi, s_reuse_wifi, s_physical, s_private_ap;
 static char s_default_host[WIFI_SETUP_HOST_MAX + 1], s_default_name[WIFI_SETUP_NAME_MAX + 1];
 static atomic_int s_state;
 enum { FORM, STAGING, QUEUED, TESTING, FAILED, SAVED };
@@ -270,6 +271,7 @@ static esp_err_t home(httpd_req_t *r)
         SEND("</div><hr>");
         if (s_has_wifi) SEND("<p><a href=/network>修改已保存网络的 IP 与设备名称</a></p><p><a href=/access>设备访问控制</a></p>");
         SEND("<a href=/manage>热点管理 · 修改热点密码</a>");
+        if (s_physical) SEND("<p><a href=/admin>工作台管理员设置</a></p>");
     }
     return end(r);
 }
@@ -416,6 +418,50 @@ static esp_err_t manage_save(httpd_req_t *r)
     return manage_page(r, "200 OK", "<p role=status>已保存，下次开启热点时使用新密码。</p>");
 }
 
+static esp_err_t admin_page(httpd_req_t *r, const char *status, const char *message)
+{
+    if (!local_host(r) || !s_physical || !manage_available())
+        return text(r, "403 Forbidden", "仅限现场主动进入的配网模式。");
+    if (begin(r, status, false) != ESP_OK) return ESP_FAIL;
+    SEND("<h1>工作台管理员</h1>");
+    if (*message) SEND(message);
+    SEND("<p>启用或重设管理员密码。不影响日常打印扫描。请先修改默认热点密码，重新进入配网并连接私有热点后操作。</p>"
+         "<form action=/admin method=post autocomplete=off>");
+    if (token(r) != ESP_OK) return ESP_FAIL;
+    SEND("<label>当前热点密码<input name=current type=password required maxlength=63></label>"
+         "<label>管理员新密码（16–63 个可打印 ASCII 字符）<input name=replacement type=password required minlength=16 maxlength=63 autocomplete=new-password></label>"
+         "<label>确认新密码<input name=confirm type=password required minlength=16 maxlength=63 autocomplete=new-password></label>"
+         "<button>启用 / 重设管理保护</button></form><a href=/>返回配网</a>");
+    return end(r);
+}
+
+static esp_err_t admin_get(httpd_req_t *r) { return admin_page(r, "200 OK", ""); }
+
+static esp_err_t admin_save(httpd_req_t *r)
+{
+    if (!s_physical || !manage_available()) return text(r, "403 Forbidden", "仅限现场主动进入的配网模式。");
+    char body[WIFI_SETUP_AP_FORM_MAX];
+    esp_err_t err;
+    if (!read_form(r, body, sizeof(body), &err)) return err;
+    wifi_setup_ap_change_t change = {0};
+    bool valid = wifi_setup_ap_parse(body, r->content_len, s_token, &change);
+    wifi_setup_clear(body, sizeof(body));
+    char saved[WIFI_SETUP_AP_PASSWORD_SIZE];
+    err = wifi_setup_ap_load(saved);
+    unsigned diff = 0;
+    for (size_t i = 0; i < sizeof(saved); ++i) diff |= (unsigned char)saved[i] ^ (unsigned char)change.current[i];
+    bool verified = err == ESP_OK && strcmp(saved, WIFI_SETUP_AP_DEFAULT_PASSWORD) && !diff;
+    wifi_setup_clear(saved, sizeof(saved));
+    if (!valid || !admin_password_valid(change.replacement)) err = ESP_ERR_INVALID_ARG;
+    else if (!verified || !s_private_ap) err = ESP_ERR_INVALID_STATE;
+    else err = admin_set_password(change.replacement, NULL);
+    wifi_setup_clear(&change, sizeof(change));
+    if (err == ESP_ERR_INVALID_ARG) return admin_page(r, "400 Bad Request", "<p role=alert>请检查密码格式及确认密码。</p>");
+    if (err == ESP_ERR_INVALID_STATE) return admin_page(r, "403 Forbidden", "<p role=alert>请修改默认热点密码并重新进入配网。</p>");
+    if (err != ESP_OK) return admin_page(r, "503 Service Unavailable", "<p role=alert>保存失败，请重试。</p>");
+    return admin_page(r, "200 OK", "<p role=status>管理保护已启用。返回 Wi-Fi 后使用新密码登录工作台。</p>");
+}
+
 static esp_err_t network_page(httpd_req_t *r)
 {
     if (!local_host(r)) return text(r, "403 Forbidden", "请直接打开 http://" WIFI_SETUP_IP "/ 进入配网。");
@@ -517,8 +563,12 @@ static esp_err_t resume_saved(httpd_req_t *r)
 }
 
 esp_err_t wifi_portal_start(esp_netif_t *ap, esp_netif_t *sta, const wifi_setup_network_t *current,
-                            bool has_wifi, const char *hostname_default, const char *name_default)
+                            bool has_wifi, const char *hostname_default, const char *name_default, bool physical)
 {
+    s_physical = physical;
+    char ap_password[WIFI_SETUP_AP_PASSWORD_SIZE];
+    s_private_ap = wifi_setup_ap_load(ap_password) == ESP_OK && strcmp(ap_password, WIFI_SETUP_AP_DEFAULT_PASSWORD);
+    wifi_setup_clear(ap_password, sizeof(ap_password));
     esp_netif_ip_info_t info;
     esp_err_t err = esp_netif_get_ip_info(ap, &info);
     if (err != ESP_OK || info.ip.addr != inet_addr(WIFI_SETUP_IP))
@@ -544,7 +594,7 @@ esp_err_t wifi_portal_start(esp_netif_t *ap, esp_netif_t *sta, const wifi_setup_
     config.open_fn = open_ap_client;
     config.stack_size = 6144;
     config.max_open_sockets = 3;
-    config.max_uri_handlers = 11;
+    config.max_uri_handlers = 13;
     config.lru_purge_enable = true;
     config.recv_wait_timeout = 3;
     config.send_wait_timeout = 3;
@@ -570,6 +620,8 @@ esp_err_t wifi_portal_start(esp_netif_t *ap, esp_netif_t *sta, const wifi_setup_
     const httpd_uri_t access = {.uri = "/access", .method = HTTP_GET, .handler = access_get};
     const httpd_uri_t access_post = {.uri = "/access", .method = HTTP_POST, .handler = access_save};
     const httpd_uri_t resume = {.uri = "/resume", .method = HTTP_POST, .handler = resume_saved};
+    const httpd_uri_t admin = {.uri = "/admin", .method = HTTP_GET, .handler = admin_get};
+    const httpd_uri_t admin_post = {.uri = "/admin", .method = HTTP_POST, .handler = admin_save};
     err = httpd_register_uri_handler(s_http, &index);
     if (err == ESP_OK) err = httpd_register_uri_handler(s_http, &manual);
     if (err == ESP_OK) err = httpd_register_uri_handler(s_http, &refresh);
@@ -584,6 +636,8 @@ esp_err_t wifi_portal_start(esp_netif_t *ap, esp_netif_t *sta, const wifi_setup_
     if (err == ESP_OK) err = httpd_register_uri_handler(s_http, &access);
     if (err == ESP_OK) err = httpd_register_uri_handler(s_http, &access_post);
     if (err == ESP_OK) err = httpd_register_uri_handler(s_http, &resume);
+    if (err == ESP_OK) err = httpd_register_uri_handler(s_http, &admin);
+    if (err == ESP_OK) err = httpd_register_uri_handler(s_http, &admin_post);
     if (err != ESP_OK)
         wifi_portal_stop();
     return err;

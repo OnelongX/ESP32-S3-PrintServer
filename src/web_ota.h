@@ -8,3 +8,8 @@ bool web_ota_http(airprint_http_t *h, const char *method, const char *path);
 bool web_ota_arm(void);            // physical action only; code printed to local UART
 bool web_ota_armed(void);
 bool web_ota_busy(void);
+
+// Internal outbound cloud client only: same signature, slot and job gate as LAN OTA.
+const char *web_ota_signed_stream(size_t total, bool (*reader)(void *, void *, size_t, int64_t),
+                                  bool (*finish)(void *), void *ctx);
+bool web_ota_consume_code(const uint8_t digits[8]);

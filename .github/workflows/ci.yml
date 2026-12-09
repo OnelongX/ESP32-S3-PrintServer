@@ -12,7 +12,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
           cache: npm
           cache-dependency-path: web/package-lock.json
 
@@ -28,6 +28,9 @@ jobs:
           npm run check
           npm test
           npm run build
+
+      - name: Run cloud control and release API tests
+        run: node --test server/oneprint-control/*.test.js server/oneprint-api/test/*.test.js
 
       - name: Run portable C host test suite (ASan + UBSan)
         env:
@@ -53,6 +56,13 @@ jobs:
             echo "::error title=Workbench E2E Failed::${TAIL}"
             exit 1
           fi
+
+      - name: Run cloud console browser regression
+        working-directory: web
+        shell: bash
+        run: |
+          BROWSER_EXE=$(node -e "import('playwright-core').then(p=>console.log(p.chromium.executablePath()))")
+          BROWSER_EXE="$BROWSER_EXE" node tests/control.mjs
 
       - uses: actions/upload-artifact@v4
         with:

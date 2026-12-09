@@ -4,7 +4,7 @@
 :root{color-scheme:light dark;--bg:#f2f6f3;--card:#fff;--ink:#152e27;--muted:#536a61;--line:#d8e4dd;--accent:#086652;font:16px/1.55 system-ui,sans-serif;background:var(--bg);color:var(--ink)}@media(prefers-color-scheme:dark){:root{--bg:#121a17;--card:#1a2923;--ink:#ecf6ef;--muted:#abc3b8;--line:#344a40;--accent:#8bdfc3}}
 *{box-sizing:border-box}body{max-width:740px;margin:auto;padding:18px 16px 40px}a,button{color:var(--accent);font:inherit}a{display:inline-flex;align-items:center;min-height:44px}h1{margin:12px 0;font-size:1.9rem}h2,p{margin:0}h2{font-size:1.1rem}.hero{background:#124d42;color:white;padding:18px 20px;border-radius:16px}.hero small{color:#d5eadf}.hero strong{display:block;font-size:1.2rem;overflow-wrap:anywhere}section{margin:18px 0}.row{display:flex;align-items:center;justify-content:space-between;gap:10px}button{padding:8px 14px;min-height:44px;border:1px solid var(--line);border-radius:10px;background:var(--card);cursor:pointer}button:disabled{opacity:.65}.note,time{color:var(--muted);font-size:.85rem}.note{margin:6px 0}ol{list-style:none;margin:10px 0;padding:0;background:var(--card);border:1px solid var(--line);border-radius:14px}li{padding:11px 15px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}li:last-child{border:0}time{display:block;font-variant-numeric:tabular-nums}li.bad{border-inline-start:3px solid #c07924}
 </style>
-<a href="/#/">← 返回工作台</a><h1>USB 诊断</h1><div class="hero"><small>打印接口 / 驱动</small><strong id="current">正在读取…</strong><span id="live" role="status"></span></div>
+<a href="/#/">← 返回工作台</a><h1>USB 诊断</h1><div class="hero"><small>打印接口 / 驱动</small><strong id="current">正在读取…</strong><span id="live" role="status"></span><p id="verification"></p></div>
 <section><div class="row"><h2>最近事件</h2><button id="refresh" type="button">立即刷新</button></div><p id="meta" class="note">时间从打印桥本次开机算起，最新在前。</p><ol id="events"></ol></section>
 <p class="note">换机时保持打印桥通电，只更换打印机 USB 线。页面打开时每 3 秒读取一次；即使没开页面，设备也会在内存中记录。仅保留最近 32 条，重启后清空。</p>
 <script>
@@ -42,7 +42,8 @@ function describe({kind,a,b,label,row,header,declared,missing,planes,zlp,polls,b
  case 'open_failed':return '打开设备失败 · 地址 '+a+' · 错误 '+b;case 'no_print':return '未找到支持的打印接口，已忽略该设备';
  case 'setup_failed':return '打印接口初始化失败 · 接口 '+a+' · 错误 '+b;case 'print_if':return '已接管打印接口 '+a+' · '+endpoints(b);
  case 'scan_if':return '已接管扫描接口 '+a+' · '+endpoints(b);case 'no_scan':return '未匹配到支持的扫描接口';
- case 'scan_claim_failed':return '接管扫描接口 '+a+' 失败 · 错误 '+b;case 'driver':return ids(a,b)+' · '+(label?'已匹配 '+label:'无内置驱动，仅可尝试 RAW 9100');
+ case 'scan_claim_failed':return '接管扫描接口 '+a+' 失败 · 错误 '+b;case 'driver':return ids(a,b)+' · '+(label?'已匹配 '+label:'无内置打印驱动；打印仅可尝试 RAW 9100');
+ case 'scan_driver':return ids(a,b)+' · 已匹配内置扫描驱动（待实机验证）';
  case 'detach':return '打印机已断开';case 'transfer':return '扫描 USB 传输失败 · 端点 0x'+hex(a)+' · 状态 '+b;
  case 'timeout':return '扫描 USB 等待超时 · 端点 0x'+hex(a);case 'reconnect':return 'USB 传输未结束，请拔插打印机 USB 线 · 端点 0x'+hex(a);
  case 'brother_wait':return `Brother 读图超时 · 设备行 ${a}/${b} · ${ ({header:'下一条记录头',length:'长度',wrapper:'附加信息',inner_length:'像素长度',payload:'像素数据',trailer_length:'页尾长度',trailer_status:'页尾状态',trailer_marker:'页尾结束标记'})[label]||'未知字段'}还差 ${missing} 字节 · 分量掩码 0x${hex(planes)} · 空包 ${zlp} 次，USB 等待超时 ${polls} 次 · 设备上限 ${bed_max} 行 / ${bed_mm} 毫米`;
@@ -51,7 +52,8 @@ function describe({kind,a,b,label,row,header,declared,missing,planes,zlp,polls,b
  }}
 let timer, ctrl=null;
 function render(d){
- el('current').textContent=d.claimed?ids(d.vid,d.pid)+' · '+(d.driver||'未匹配内置驱动'):'当前没有已接管的打印接口';
+ el('current').textContent=d.claimed?ids(d.vid,d.pid)+' · '+(d.driver||'未匹配内置打印驱动'):'当前没有已接管的打印接口';
+ el('verification').textContent=d.driver==='canon-g3010-ivec'?'G3010 系列 · IVEC / PWG · 600 dpi 彩色；尚待实机出纸验收':d.driver?'驱动已选中，不等于已经验证出纸。':'';
  el('meta').textContent='开机后的时间，最新在前'+(d.overwritten?' · 已覆盖 '+d.overwritten+' 条旧记录':'');
  const list=document.createDocumentFragment();
  for(const e of d.events){const li=document.createElement('li'), t=document.createElement('time'); t.textContent='开机 +'+Math.floor(e.s/60)+'分 '+e.s%60+'秒';
@@ -61,8 +63,8 @@ function render(d){
 async function refresh(){
  clearTimeout(timer);if(ctrl||document.hidden)return;
  const c=ctrl=new AbortController(), limit=setTimeout(()=>c.abort(),5000);el('refresh').disabled=true;
- try{const r=await fetch('/api/usb-diagnostics',{cache:'no-store',signal:c.signal});if(!r.ok)throw Error();const data=await r.json();if(!document.hidden){render(data);el('live').textContent='已连接 · 自动刷新';}}
- catch{el('live').textContent='读取失败 · 保留上次事件，稍后重试';el('current').textContent='当前状态待确认';}
+ try{const r=await fetch('/api/usb-diagnostics',{cache:'no-store',signal:c.signal});if(r.status===401){el('events').replaceChildren();el('current').textContent='请先在设备设置中登录管理员';el('verification').textContent='';el('live').textContent='需要管理员登录';return;}if(!r.ok)throw Error();const data=await r.json();if(!document.hidden){render(data);el('live').textContent='已连接 · 自动刷新';}}
+ catch{el('live').textContent='读取失败 · 保留上次事件，稍后重试';el('current').textContent='当前状态待确认';el('verification').textContent='';}
  finally{clearTimeout(limit);ctrl=null;el('refresh').disabled=false;if(!document.hidden)timer=setTimeout(refresh,3000);}
 }
 el('refresh').onclick=refresh;document.addEventListener('visibilitychange',()=>{if(document.hidden){clearTimeout(timer);ctrl?.abort();}else refresh();});refresh();

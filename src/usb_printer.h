@@ -36,6 +36,17 @@ typedef void (*usb_printer_conn_cb_t)(bool connected, const usb_printer_info_t *
 esp_err_t usb_printer_start(usb_printer_conn_cb_t cb);
 bool usb_printer_connected(void);
 bool usb_printer_get_info(usb_printer_info_t *out);
+uint32_t usb_printer_generation(void);
+#ifdef PRINTSERVER_QEMU_CLOUD_TEST
+void usb_printer_qemu_cups_fixture(bool canon);
+#endif
+#ifdef PRINTSERVER_QEMU_G3810
+// Synthetic enumeration state; QEMU lacks an OTG host controller.
+typedef enum {
+    QEMU_G3810_UNPLUGGED, QEMU_G3810_IVEC, QEMU_G3810_CONFLICT,
+} qemu_g3810_usb_t;
+void usb_printer_qemu_g3810_set(qemu_g3810_usb_t state);
+#endif
 bool usb_printer_get_status(usb_printer_status_t *out);
 bool usb_printer_job_active(void); // A print job (including RAW) or scan owns the device.
 // Prevent new print/scan jobs and succeed only while USB is idle (or disconnected).
@@ -52,6 +63,7 @@ esp_err_t usb_printer_firmware_begin(uint32_t stall_ms);
 // Call while holding the USB job. Refreshes the IEEE 1284 ID on a complete reply.
 esp_err_t usb_printer_refresh_device_id(void);
 esp_err_t usb_printer_raw_job_begin_wait(uint32_t stall_ms);
+esp_err_t usb_printer_raw_job_begin_interruptible(uint32_t stall_ms, usb_job_stop_fn stop, void *ctx);
 bool usb_printer_job_ready(void);
 // Buffered write; blocks while the printer is busy (it NAKs until it has room).
 // Fails if the device disappears or the job is cancelled.

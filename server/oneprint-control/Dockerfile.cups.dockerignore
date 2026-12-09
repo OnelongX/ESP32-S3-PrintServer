@@ -1,0 +1,7 @@
+**
+!server/
+!server/oneprint-control/
+!server/oneprint-control/cups-reference.js
+!server/oneprint-control/driver-check.js
+!server/oneprint-control/cups-job.js
+!server/oneprint-control/cups-worker.js

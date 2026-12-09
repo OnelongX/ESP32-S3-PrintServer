@@ -60,9 +60,14 @@ export function checkAdapter(bytes, model, publicKey, now = Math.floor(Date.now(
 }
 
 export function checkOta(data, publicKey) {
+  return checkOtaForProfile(data, publicKey, 'ESPPRINT/N16R8/1\0');
+}
+
+// The publisher and deployed control service always use checkOta above.
+export function checkOtaForProfile(data, publicKey, profile) {
   if (data.length < 140 + 4096 || data.length > OTA_MAX || !data.subarray(0, 8).equals(Buffer.from('ESPSIGN1')) || data.readUInt32LE(40) !== data.length - 140) throw Error('invalid OTA package size or magic');
   const image = data.subarray(140), version = data.subarray(8, 40);
-  if (image[0] !== 0xe9 || image.readUInt16LE(12) !== 9 || image[23] !== 1 || image.readUInt32LE(32) !== 0xabcd5432 || !image.subarray(80, 112).equals(Buffer.from('usb_host_probe'.padEnd(32, '\0'))) || !image.subarray(288, 305).equals(Buffer.from('ESPPRINT/N16R8/1\0')) || !image.subarray(48, 80).equals(version)) throw Error('OTA build identity mismatch');
+  if (image[0] !== 0xe9 || image.readUInt16LE(12) !== 9 || image[23] !== 1 || image.readUInt32LE(32) !== 0xabcd5432 || !image.subarray(80, 112).equals(Buffer.from('usb_host_probe'.padEnd(32, '\0'))) || !image.subarray(288, 288 + profile.length).equals(Buffer.from(profile)) || !image.subarray(48, 80).equals(version)) throw Error('OTA build identity mismatch');
   const nul = version.indexOf(0);
   if (nul < 1 || version.subarray(nul).some(n => n !== 0)) throw Error('invalid OTA version field');
   const candidate = version.subarray(0, nul).toString('latin1');
@@ -88,7 +93,7 @@ async function atomicWrite(path, bytes) {
 
 export async function publish(args, getKey = trustAnchor) {
   const [type, dir, ...rest] = args;
-  if (!dir || !['adapter', 'ota'].includes(type)) throw Error('usage: publish.js adapter DATA MODEL MANIFEST [PAYLOAD --approve] | ota DATA PACKAGE BASELINE --approve');
+  if (!dir || !['adapter', 'ota', 'ota-test'].includes(type)) throw Error('usage: publish.js adapter DATA MODEL MANIFEST [PAYLOAD --approve] | ota DATA PACKAGE BASELINE --approve | ota-test DATA PACKAGE BASELINE --approve');
   const root = resolve(dir);
   await mkdir(root, { recursive: true });
   const lockPath = join(root, '.publish.lock');
@@ -121,7 +126,7 @@ export async function publish(args, getKey = trustAnchor) {
       const previous = raw && JSON.parse(raw).release;
       if (!newer(release.version, baseline) || (previous && !newer(release.version, previous.version))) throw Error('OTA version must increase');
       await atomicWrite(join(root, 'ota', TARGET, `${release.sha256}.espota`), bytes);
-      await atomicWrite(dest, JSON.stringify({ schema: 1, target: TARGET, channel: 'stable', release }) + '\n');
+      if (type === 'ota') await atomicWrite(dest, JSON.stringify({ schema: 1, target: TARGET, channel: 'stable', release }) + '\n');
     }
   } finally { await lock.close(); await unlink(lockPath); }
 }

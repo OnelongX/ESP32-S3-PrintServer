@@ -41,6 +41,7 @@
 #include "usbip_server.h"
 #include "wifi.h"
 #include "web_ota.h"
+#include "cloud_control.h"
 
 static const char *TAG = "main";
 
@@ -362,6 +363,11 @@ static management_hooks_t s_settings_hooks = {
     .restart = settings_restart,
 };
 
+static bool cloud_busy(void)
+{
+    return !services_healthy() || s_confirming || device_busy();
+}
+
 static void network_task(void *arg)
 {
     bool debug = (bool)(intptr_t)arg;
@@ -370,6 +376,8 @@ static void network_task(void *arg)
         management_init(&s_settings_hooks);
         if (!s_usbip_mode && strcmp(MODE, "dev") != 0)
             printer_fw_online_init();
+        if (!s_usbip_mode && !strcmp(MODE, "normal"))
+            cloud_start(cloud_busy, device_maintenance_begin, device_maintenance_end);
         bool raw_ok = s_usbip_mode || strcmp(MODE, "dev") == 0 || strcmp(RAW9100, "1") != 0 ||
                       raw9100_start(NULL) == ESP_OK;
         bool usbip_ok = !s_usbip_mode || usbip_start() == ESP_OK;

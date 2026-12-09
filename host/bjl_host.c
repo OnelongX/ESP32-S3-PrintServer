@@ -22,6 +22,17 @@ static int file_sink(void *user, const uint8_t *data, size_t len)
     return fwrite(data, 1, len, (FILE *)user) == len ? 0 : -1;
 }
 
+static int cmd_probe(const char *id, const char *path)
+{
+    const printer_driver_t *d = printer_driver_find(id);
+    if (!d || !d->probe) return 1;
+    FILE *f = fopen(path, "wb");
+    if (!f) return 1;
+    printer_io_t io = {.write = file_sink, .ctx = f};
+    int rc = d->probe(d, &io);
+    return fclose(f) || rc ? 1 : 0;
+}
+
 static bjl_mode_id_t parse_mode(const char *s)
 {
     return atoi(s) == 600 ? BJL_MODE_600DPI : BJL_MODE_300DPI;
@@ -81,6 +92,63 @@ static int cmd_testpage(bjl_mode_id_t mode, const char *out_path)
     bjl_job_free(&job);
     fclose(o.f);
     return err != 0;
+}
+
+static int cmd_hp154_testpage(const char *out_path)
+{
+    const printer_driver_t *drv = printer_driver_match(0x03f0, 0xae2a, "MFG:HP;CMD:PCLXL;");
+    if (!drv || !drv->color || strcmp(drv->id, "hp-color-laserjet-m153-m154"))
+        return 1;
+    out_t out = {fopen(out_path, "wb"), 0};
+    if (!out.f)
+        return 1;
+    const printer_io_t io = {.ctx = &out, .write = file_crc_sink};
+    int rc = drv->test_page(drv, &io, 600, NULL);
+    if (fclose(out.f))
+        rc = -1;
+    if (!rc)
+        printf("HP M154 600 dpi color test page CRC %08x\n", (unsigned)out.crc);
+    return rc != 0;
+}
+
+// Exact raster bars used by the emulated IPP job, plus a native-only
+// Letter RGB fixture (literal-heavy to exercise strip buffer growth).
+static int cmd_hp126_sample(const char *path, bool letter)
+{
+    const printer_driver_t *d = printer_driver_match(0x03f0, 0x222a, "CMD:PCLMS;");
+    if (!d || strcmp(d->id, "hp-laserjet-m125-m126"))
+        return 1;
+    FILE *fp = fopen(path, "wb");
+    if (!fp)
+        return 1;
+    const printer_io_t io = {.write = file_sink, .ctx = fp};
+    const int w = letter ? 5100 : 4961, h = letter ? 6600 : 7016;
+    uint8_t *line = malloc((size_t)w * 3);
+    void *j = line ? d->job_begin(d, &io, 600, letter) : NULL;
+    int rc = j ? 0 : -1;
+    for (int page = 0; page < (letter ? 1 : 2) && !rc; page++) {
+        rc = d->page_begin(j, w, h, letter ? 3 : 1);
+        if (letter) {
+            for (int x = 0; x < w; x++) {
+                line[3 * x] = (uint8_t)x;
+                line[3 * x + 1] = (uint8_t)(x / 2 + 85);
+                line[3 * x + 2] = (uint8_t)(x * 7 + 31);
+            }
+        } else {
+            memset(line, 255, (size_t)w);
+            memset(line + (page ? 1000 : 200), 0, 320);
+        }
+        for (int y = 0; y < h && !rc; y++)
+            rc = d->page_line(j, y, y >= 246 && y < 386 ? line : NULL);
+        if (!rc)
+            rc = d->page_end(j);
+    }
+    if (j && d->job_end(j))
+        rc = -1;
+    free(line);
+    if (fclose(fp))
+        rc = -1;
+    return rc != 0;
 }
 
 static int cmd_encode(bjl_model_id_t model, bjl_mode_id_t mode, bjl_paper_id_t paper, const char *out_path,
@@ -196,9 +264,138 @@ static int fail_sink(void *user, const uint8_t *data, size_t len)
     return *budget < 0 ? -5 : 0;
 }
 
+static void hp126_failure_test(void)
+{
+    const printer_driver_t *d = printer_driver_find("hp-laserjet-m125-m126");
+    CHECK(d && d->test_page, "HP M125/M126 test page support");
+    if (!d || !d->test_page)
+        return;
+    int budget = 16384;
+    const printer_io_t fail = {.write = fail_sink, .ctx = &budget};
+    CHECK(d->job_begin(d, &fail, 300, 0) == NULL && budget == 16384,
+          "HP M125/M126: no bytes on unsupported resolution");
+    CHECK(d->test_page(d, &fail, 600, NULL) < 0 && budget < 0,
+          "HP M125/M126: mid-page write error aborts the job");
+    mem_t out = {0};
+    const printer_io_t good = {.write = mem_sink, .ctx = &out};
+    CHECK(d->test_page(d, &good, 600, NULL) == 0 && out.len > 100 &&
+          !memcmp(out.buf, "%PDF-1.7\n%PCLm 1.0\n", 19) && !memcmp(out.buf + out.len - 6, "%%EOF\n", 6),
+          "HP M125/M126: next test page finishes after a write error");
+    free(out.buf);
+}
+
 static uint32_t read_be32(const uint8_t *p)
 {
     return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+// Verify the IVEC framing against the write boundaries of the driver. In
+// particular, EndJob must never be written inside an incomplete SendData.
+typedef struct {
+    unsigned starts, pages, sent, ends, syncs, packets;
+    size_t remaining;
+    bool stop, stop_inside, fail_inside, bad;
+    bool more[2];
+} ivec_sink_t;
+
+static int ivec_write(void *ctx, const uint8_t *p, size_t n)
+{
+    ivec_sink_t *t = ctx;
+    if (t->remaining) {
+        t->packets++;
+        if (t->fail_inside) return -1;
+        if (n > t->remaining || (n >= 5 && !memcmp(p, "<?xml", 5))) { t->bad = true; return -1; }
+        if (t->packets == 1) {
+            const bool head = n >= 1800 && !memcmp(p, "RaS2", 4) &&
+                read_be32(p + 4 + 372) == 4800 && read_be32(p + 4 + 376) == 6826;
+            if (!head) t->bad = true;
+        }
+        t->remaining -= n;
+        if (!t->remaining) t->sent++;
+        if (t->stop_inside) t->stop = true;
+        return 0;
+    }
+    char xml[1024];
+    if (n < 5 || n >= sizeof xml || memcmp(p, "<?xml", 5)) { t->bad = true; return -1; }
+    memcpy(xml,p,n); xml[n]=0;
+    if (strstr(xml,"<ivec:operation>StartJob<")) t->starts++;
+    if (strstr(xml,"<ivec:operation>EndJob<")) t->ends++;
+    if (strstr(xml,"<ivec:operation>VendorCmd<")) {
+        if (t->pages >= 2) { t->bad = true; return -1; }
+        t->more[t->pages++] = strstr(xml,"<vcn:nextpage>ON<") != NULL;
+    }
+    static const char size_tag[]="<ivec:datasize>";
+    const char *size = strstr(xml,size_tag);
+    if (size) {
+        char *end;
+        t->remaining = strtoul(size + sizeof size_tag - 1,&end,10);
+        t->packets = 0;
+        if (t->remaining < 1800 || strncmp(end,"</ivec:datasize>",16)) { t->bad = true; return -1; }
+    }
+    return 0;
+}
+
+static bool ivec_stopped(void *ctx) { return ((ivec_sink_t *)ctx)->stop; }
+static int ivec_sync(void *ctx, const char *what)
+{
+    ivec_sink_t *t = ctx;
+    t->syncs++;
+    return what || t->remaining || t->bad ? -1 : 0;
+}
+
+static int ivec_fill(const printer_driver_t *d, void *job, bool noisy)
+{
+    uint8_t rgb[4880 * 3];
+    for (int y = 0; y < (noisy ? 800 : 1); y++) {
+        if (noisy) for (int x = 0; x < (int)sizeof rgb; x++) rgb[x] = (uint8_t)(x + y);
+        if (d->page_line(job,y,noisy ? rgb : NULL)) return -1;
+    }
+    return d->page_end(job);
+}
+
+static void g3810_failure_test(void)
+{
+    const printer_driver_t *d = printer_driver_find("canon-g3010-ivec");
+    CHECK(d != NULL, "G3810: driver present");
+    if (!d) return;
+    ivec_sink_t t;
+    const printer_io_t io = {.write=ivec_write, .sync=ivec_sync, .stopped=ivec_stopped, .ctx=&t};
+    for (int variant = 0; variant < 6; variant++) {
+        t = (ivec_sink_t){0};
+        void *j = d->job_begin(d,&io,600,0);
+        CHECK(j,"G3810: allocate job %d",variant);
+        if (!j) return;
+        // No alternating pixels can use repeats, and every row differs:
+        // this exceeds the native 7 MiB page cap, without a huge fixture.
+        const bool noisy = variant == 0;
+        int rc = d->page_begin(j,4880,noisy ? 800 : 1,3);
+        if (!rc) rc = ivec_fill(d,j,noisy);
+        CHECK((rc < 0) == noisy,"G3810: expected first-page result (%d)",variant);
+        CHECK(t.starts == 0,"G3810: page not sent before its boundary");
+        if (variant == 1) t.stop = true;
+        if (variant == 2) t.stop_inside = true;
+        if (variant == 3) t.fail_inside = true;
+        if (variant >= 4 && !rc) {
+            const bool next_noisy = variant == 4;
+            rc = d->page_begin(j,4880,next_noisy ? 800 : 1,3);
+            if (!rc) rc = ivec_fill(d,j,next_noisy);
+            CHECK((rc < 0) == next_noisy,"G3810: expected next-page result (%d)",variant);
+        }
+        const int end = d->job_end(j);
+        CHECK(!t.bad,"G3810: IVEC/PWG framing valid (%d)",variant);
+        if (variant <= 1) {
+            CHECK(!end && !t.starts && !t.pages && !t.ends && !t.syncs,
+                  "G3810: overflow or cancel before first SendData emits nothing");
+        } else if (variant <= 3) {
+            CHECK(end < 0 && t.starts == 1 && t.pages == 1 && !t.more[0] && t.remaining && !t.ends && !t.syncs,
+                  "G3810: interrupted binary payload requires transport recovery, not trailing XML");
+        } else {
+            unsigned completed = variant == 4 ? 1 : 2;
+            CHECK(!end && !t.remaining && t.starts == 1 && t.pages == completed && t.sent == completed &&
+                  t.more[0] && (completed == 1 || !t.more[1]) && t.ends == 1 && t.syncs == 1,
+                  "G3810: finish prior page on overflow; next clean two-page job completes");
+        }
+    }
 }
 
 // Inject the USB identity at the portable matcher, then capture the selected
@@ -396,7 +593,7 @@ static int cmd_selftest(void)
     CHECK(printer_drivers[0] == printer_driver_find("canon-mg2500"), "legacy default driver is unchanged");
     for (int k = 0; printer_drivers[k]; k++) {
         const printer_driver_t *d = printer_drivers[k];
-        if (strncmp(d->id, "canon-", 6) || !strncmp(d->id, "canon-capt", 10))
+        if (strncmp(d->id, "canon-", 6) || !strncmp(d->id, "canon-capt", 10) || !strcmp(d->id, "canon-g3010-ivec"))
             continue;    // other printer languages (incl. Canon CAPT laser) have their own encoder tests
         CHECK(d->test_page && d->model, "%s: test page", d->id);
         for (int i = 0; d->test_page && d->model && i < d->nresolutions; i++) {
@@ -467,6 +664,25 @@ static int cmd_selftest(void)
             {0x04f9, 0x0273, "MFG:Brother;CMD:PJL,HBP,HL;MDL:DCP-7055;", "generic-brlaser"},
             {0x03f0, 0x1111, "MFG:HP;CMD:PJL,MLC,BIDI-ECP,PCLXL,PCL,PDF,POSTSCRIPT;MDL:LaserJet Pro M402;",
              "generic-pclxl"},
+            {0x03f0, 0x222a, "", "hp-laserjet-m125-m126"},
+            {0x03f0, 0x222a, "MFG:Hewlett-Packard;MDL:HP LaserJet Pro MFP M126a;CMD:PJL,PCLMS;", "hp-laserjet-m125-m126"},
+            {0x03f0, 0x222a, "MFG:HP;MDL:LaserJet Pro MFP M125nw;CMD:HBPL1;", "hp-laserjet-m125-m126"},
+            {0x03f0, 0x222a, "MFG:HP;MDL:LaserJet Pro MFP M126ax;CMD:PCLMS;", "generic-pclm"},
+            {0x03f0, 0x222a, "MFG:Other;MDL:LaserJet Pro MFP M126a;CMD:PCLMS;", "generic-pclm"},
+            {0x03f0, 0x222a, "MDL:LaserJet Pro MFP M126a;CMD:PCLXL;", "generic-pclxl"},
+            {0x03f0, 0x232a, "MDL:LaserJet Pro MFP M126a;CMD:PCLMS;", "generic-pclm"},
+            {0x04a9, 0x222a, "MFG:HP;MDL:LaserJet Pro MFP M126a;CMD:PCLMS;", "generic-pclm"},
+            // Customer USB PID and HPLIP's shared M153/M154 identity.
+            {0x03f0, 0xae2a, "", "hp-color-laserjet-m153-m154"},
+            {0x03f0, 0xae2a, "MFG:HP;MDL:HP ColorLaserJet M153-M154;CMD:PJL,PCLXL,PCL,PCLMS;", "hp-color-laserjet-m153-m154"},
+            {0x03f0, 0xae2a, "MFG:Hewlett-Packard;MDL:Color LaserJet Pro M154a;CMD:PCL 6;", "hp-color-laserjet-m153-m154"},
+            {0x03f0, 0, "MFG:HP;MDL:HP Color LaserJet Pro M154a;CMD:PCLXL;", "hp-color-laserjet-m153-m154"},
+            {0x03f0, 0xae2a, "MFG:HP;MDL:LaserJet Pro M402;CMD:PCLXL;", "generic-pclxl"},
+            {0x03f0, 0xae2a, "MFG:Other;CMD:PCLXL;", "generic-pclxl"},
+            {0x03f0, 0xae2a, "MFG:HP;MDL:Color LaserJet Pro M154a;CMD:PJL,PCLMS;", "generic-pclm"},
+            {0x03f0, 0xae2a, "MFG:HP;CMD:Not PCLXL;", NULL},
+            {0x03f0, 0xae2a, "MFG:HP;MDL:Color LaserJet Pro M154ax;CMD:PCLXL;", "generic-pclxl"},
+            {0x1234, 0xae2a, "MFG:HP;MDL:Color LaserJet Pro M154a;CMD:PCLXL;", "generic-pclxl"},
             {0x0482, 0x0600, "MANUFACTURER:Kyocera;COMMAND SET:PCL 6,PostScript 3;MODEL:ECOSYS P2040dn;",
              "generic-pclxl"},
             {0x23ab, 0x0001, "MFG:Pantum;CMD:PJL,PCLXL,PCL5E;MDL:P2500W;", "generic-pclxl"},
@@ -479,6 +695,21 @@ static int cmd_selftest(void)
             {0x0a5f, 0x3337, "MFG:Zebra;CMD:ZPL;MDL:ZD421-203dpi;", "thermal-zpl"},
             {0x04b8, 0x3336, "MFG:Gprinter;CMD:ESC/POS;MDL:GP-L80250;", "thermal-escpos-80"},
             {0x04b8, 0x1100, "MFG:EPSON;CMD:ESCPL2,BDC,D4,ESCPR1;MDL:L3150 Series;", "epson-escpr"},
+            {0x04e8, 0x3297, "MFG:Samsung;CMD:SPL;MDL:ML-1915;", "samsung-ml1915"},
+            {0x04e8, 0x3297, "MFG:Samsung;CMD:SPL;MDL:ML-1910 series;", "samsung-ml191x-252x"},
+            {0x04e8, 0x3297, "MFG:Samsung;CMD:SPL;MDL:ML-2525;", "samsung-ml191x-252x"},
+            {0x1234, 0x3297, "MFG:Samsung;MDL:ML-1915;", NULL},
+            {0x04e8, 0x3297, "MFG:Other;MDL:ML-1915;", NULL},
+            {0x04e8, 0x3297, "", "samsung-ml191x-252x"},
+            {0x04e8, 0x3297, "MFG:Samsung;CMD:SPL;", "samsung-ml191x-252x"},
+            {0x04e8, 0x3297, "MFG:Samsung;MDL:ML-191x 252x Series;CMD:SPL;", "samsung-ml191x-252x"},
+            {0x04e8, 0x3297, "MFG:Samsung;MDL:ML-191x Series;CMD:GDI;", "samsung-ml191x-252x"},
+            {0x04e8, 0x3297, "MFG:Samsung;MDL:ML-252x Series;CMD:QPDL;", "samsung-ml191x-252x"},
+            {0x04e8, 0x3297, "MFG:Samsung;MDL:ML-191x/ML-252x Series;CMD:SPL;", "samsung-ml191x-252x"},
+            {0x04e8, 0x3297, "MFG:Samsung;MDL:ML-1660;CMD:SPL;", "generic-spl2"},
+            {0x04e8, 0x3297, "MFG:Samsung;CMD:PCL6;", "generic-pclxl"},
+            {0x04e8, 0x3297, "MFG:Other;", NULL},
+            {0x03f0, 0x3297, "MFG:HP;MDL:Laser MFP 130;CMD:SPL;", "generic-spl2"},
             {0x04e8, 0x3292, "MFG:Samsung;CMD:SPL,FWV;MDL:ML-1660;", "generic-spl2"},
             {0x04e8, 0x3301, "MFG:Samsung;CMD:GDI;MDL:ML-2160;", "generic-spl2"},
             {0x0924, 0x4201, "MFG:Xerox;CMD:QPDL;MDL:Phaser 3020;", "generic-spl2"},
@@ -551,6 +782,28 @@ static int cmd_selftest(void)
         char long_id[512];
         snprintf(long_id, sizeof(long_id), "MFG:Xerox;CMD:POSTSCRIPT%0300d;", 0);
         CHECK(!printer_driver_match(0x0924, 0x9990, long_id), "truncated command values are never capabilities");
+        const printer_driver_t *hp154 = printer_driver_find("hp-color-laserjet-m153-m154");
+        CHECK(hp154 && hp154->color && !hp154->scanner && printer_driver_has_dpi(hp154, 600),
+              "M154 uses a color, print-only profile with 600 dpi");
+        const printer_driver_t *hp126 = printer_driver_find("hp-laserjet-m125-m126");
+        CHECK(hp126 && !hp126->color && !hp126->scanner && hp126->nresolutions == 1 &&
+              printer_driver_has_dpi(hp126, 600), "HP M125/M126: known 600 dpi monochrome, no scan backend");
+        CHECK(hp126 && printer_driver_match_usb(0x03f0, 0x222a, "CMD:PCLMS;", "HP LaserJet Pro MFP M126a") == hp126,
+              "HP M125/M126: match from USB product");
+        CHECK(printer_driver_match_usb(0x03f0, 0x222a, "CMD:PCLMS;", "HP LaserJet Pro MFP M127fn") ==
+              printer_driver_find("generic-pclm"), "HP M125/M126: reject contradictory product");
+        CHECK(hp154 && printer_driver_match_usb(0x03f0, 0xae2a, NULL, "HP Color LaserJet Pro M154a") == hp154,
+              "M154 USB product fallback");
+        CHECK(printer_driver_match_usb(0x03f0, 0xae2a, "CMD:PCLXL;", "HP LaserJet Pro M402") == printer_driver_find("generic-pclxl"),
+              "conflicting USB product cannot be forced to M154 color by PID");
+        CHECK(printer_driver_match_usb(0x03f0, 0xae2a, "MFG:HP;MDL:LaserJet Pro M402;CMD:PCLXL;", "HP Color LaserJet Pro M154a") == printer_driver_find("generic-pclxl"),
+              "conflicting IEEE model overrides USB product");
+        const printer_driver_t *family = printer_driver_find("samsung-ml191x-252x");
+        CHECK(family && !family->scanner && printer_driver_match_usb(0x04e8, 0x3297, "", "Samsung ML-191x Series") == family,
+              "Samsung family USB product fallback");
+        CHECK(printer_driver_match_usb(0x04e8, 0x3297, "MDL:ML-1660;CMD:SPL;", "Samsung ML-191x Series") == printer_driver_find("generic-spl2"),
+              "explicit conflicting model takes priority over family USB product");
+        CHECK(!printer_driver_match_usb(0x03f0, 0x3297, "", "Samsung ML-191x Series"), "foreign VID is never Samsung family");
         const printer_driver_t *b = printer_driver_find("brother-mfc7360");
         CHECK(b && printer_driver_match_usb(0x04f9, 0, "", "Brother MFC-7360") == b, "Brother USB product fallback");
         CHECK(!printer_driver_match_usb(0x03f0, 0, "", "Brother MFC-7360"), "foreign VID is never a Brother");
@@ -560,6 +813,23 @@ static int cmd_selftest(void)
               "MG2580S falls back to the Canon MG2500 print + scan profile");
         CHECK(!printer_driver_match_usb(0x04a9, 0, "MDL:MG3600 series;", "Canon PIXMA MG2580S"), "conflicting Canon identity");
         CHECK(!printer_driver_match_usb(0x03f0, 0, "", "Canon PIXMA MG2580S"), "foreign VID is never MG2580S");
+        const char *g3010_id = "MFG:Canon;MDL:G3010 series;CMD:IVEC;";
+        const char *g3010 = printer_usb_scan_model(NULL, 0x04a9, 0x183b, g3010_id, "Canon G3810");
+        CHECK(g3010 && !strcmp(g3010, "Canon G3010 series"), "G3810 matches the G3010 scanner separately");
+        CHECK(g3010 && printer_usb_scan_model(NULL, 0x04a9, 0x183b, NULL, NULL), "G3010 PID fallback");
+        CHECK(printer_usb_scan_model(NULL, 0x04a9, 0x183b, "", "Canon PIXMA G3810"), "G3810 USB product");
+        const printer_driver_t *ivec = printer_driver_find("canon-g3010-ivec");
+        CHECK(ivec && printer_driver_match_usb(0x04a9, 0x183b, g3010_id, "Canon G3810") == ivec, "G3810 IVEC");
+        CHECK(ivec && printer_driver_match_usb(0x04a9, 0x183b, "MFG:Canon;MDL:G3010;CMD:BJL,BJRaster3,IVEC;", NULL) == ivec,
+              "G3010 uses IVEC PWG, not old BJ raster");
+        CHECK(!printer_driver_match_usb(0x04a9, 0x183b, "MDL:G2010;CMD:IVEC;", "Canon G3810"), "G3810 model conflict");
+        CHECK(!printer_driver_match_usb(0x04a9, 0x183b, "CMD:PCL;", "Canon G3810"), "G3810 language conflict");
+        CHECK(!printer_usb_scan_model(NULL, 0x04a9, 0x183b, "MDL:G2010 series;", "Canon G3810"), "conflicting G3010 model");
+        CHECK(!printer_usb_scan_model(NULL, 0x04a9, 0x183b, "MFG:HP;", "Canon G3810"), "conflicting G3010 manufacturer");
+        CHECK(!printer_usb_scan_model(NULL, 0x04a9, 0x183b, "", "Canon G3010X"), "no G3010 prefix guess");
+        CHECK(!printer_usb_scan_model(NULL, 0x04a9, 0x183a, g3010_id, "Canon G3810"), "no G2010 PID alias");
+        CHECK(!printer_usb_scan_model(NULL, 0x03f0, 0x183b, g3010_id, "Canon G3810"), "no foreign VID alias");
+        CHECK(c && printer_usb_scan_model(c, 0x04a9, 0x176d, NULL, NULL) == c->make_model, "existing MG scanner profile");
         const printer_driver_t *tank = printer_driver_find("canon-g1010");
         CHECK(tank && strstr(tank->make_model, "experimental"), "tank candidate is labeled experimental");
         CHECK(tank && tank->color && !tank->scanner, "G1810 is a color, print-only ink-tank printer");
@@ -581,12 +851,14 @@ static int cmd_selftest(void)
             char id[96];
             snprintf(id, sizeof(id), "MFG:%s;MDL:%s;", d->usb_mfg, d->usb_mdl);
             CHECK(printer_driver_match(0, 0, id) == d, "%s: match by \"%s\"", d->id, id);
-            if (d->usb_vid)
+            if (d->usb_vid && d != ivec)
                 CHECK(printer_driver_match(d->usb_vid, d->usb_pid, "") == d, "%s: match by USB id", d->id);
         }
     }
 
     hp1020_usb_identity_test();
+    hp126_failure_test();
+    g3810_failure_test();
 
     printf("selftest: %s (%d failures)\n", failures ? "FAILED" : "OK", failures);
     return failures != 0;
@@ -618,6 +890,8 @@ int main(int argc, char **argv)
         puts(d ? d->id : "none");
         return 0;
     }
+    if (argc == 4 && !strcmp(argv[1], "driver-probe"))
+        return cmd_probe(argv[2], argv[3]);
     if (argc >= 4 && !strcmp(argv[1], "testpage"))
         return cmd_testpage(parse_mode(argv[2]), argv[3]);
     if (argc >= 2 && !strcmp(argv[1], "encode")) {
@@ -635,11 +909,15 @@ int main(int argc, char **argv)
             return cmd_encode(model, parse_mode(argv[2]), !strcmp(argv[3], "letter") ? BJL_PAPER_LETTER : BJL_PAPER_A4,
                               argv[4], argc - 5, argv + 5);
     }
+    if (argc == 4 && !strcmp(argv[1], "hp126-sample") && (!strcmp(argv[2], "a4") || !strcmp(argv[2], "letter")))
+        return cmd_hp126_sample(argv[3], !strcmp(argv[2], "letter"));
+    if (argc == 3 && !strcmp(argv[1], "hp154-testpage"))
+        return cmd_hp154_testpage(argv[2]);
     if (argc >= 2 && !strcmp(argv[1], "selftest"))
         return cmd_selftest();
     fprintf(stderr,
             "usage: %s testpage <300|600> out.prn | encode [--model MG2400] <300|600> <a4|letter> out.prn page.raw... "
-            "| selftest | match <vid-hex> <pid-hex> <device-id> [usb-product]\n",
+            "| driver-probe <id> <out.prn> | hp126-sample <a4|letter> <out.prn> | hp154-testpage <out.prn> | selftest | match <vid-hex> <pid-hex> <device-id> [usb-product]\n",
             argv[0]);
     return 2;
 }

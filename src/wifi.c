@@ -178,7 +178,7 @@ static esp_err_t nearby_networks(setup_networks_t *list)
     return err;
 }
 
-static esp_err_t provision(const wifi_setup_config_t *saved, bool configured)
+static esp_err_t provision(const wifi_setup_config_t *saved, bool configured, bool physical)
 {
     esp_netif_t *ap = esp_netif_create_default_wifi_ap();
     if (!ap)
@@ -186,7 +186,7 @@ static esp_err_t provision(const wifi_setup_config_t *saved, bool configured)
     esp_err_t err = setup_ap();
     if (err == ESP_OK)
         err = wait_for_netif_state(ap, true) ? wifi_portal_start(ap, s_netif, &saved->network, configured,
-                                                            HOSTNAME, PRINTER_NAME) : ESP_ERR_TIMEOUT;
+                                                            HOSTNAME, PRINTER_NAME, physical) : ESP_ERR_TIMEOUT;
     if (err != ESP_OK) {
         esp_wifi_stop();
         esp_netif_destroy_default_wifi(ap);
@@ -295,7 +295,7 @@ esp_err_t wifi_start(void)
     if (online)
         s_network = cfg.network;
     else
-        err = provision(&cfg, configured);
+        err = provision(&cfg, configured, requested);
     wifi_setup_clear(&cfg, sizeof(cfg));
     ESP_RETURN_ON_ERROR(err, TAG, "Wi-Fi setup");
     while (!atomic_load(&s_link))

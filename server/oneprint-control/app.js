@@ -1,0 +1,283 @@
+const taskState={queued:'等待设备',dispatched:'已下发 / 待确认',rebooting:'重启中',installed:'升级成功',rolled_back:'已回滚',failed:'失败',applied:'已应用',expired:'未下发 / 已过期',canceled:'已取消',unconfirmed:'结果未确认（超时或撤销授权）'};
+const kinds={ota:'固件升级',profile:'驱动适配'};
+const activity={idle:'空闲',pending:'等待',held:'暂停',processing:'处理中',completed:'已发送，未确认出纸',canceled:'已取消',aborted:'失败',waiting:'等待',scanning:'扫描中',done:'已完成',failed:'失败'};
+const actions={...taskState,...kinds,enroll:'绑定设备',cancel:'取消任务',revoke:'撤销授权'};
+const checkLabels={
+  not_claimed:'未取得 USB 接口',claimed:'USB 已连接',inconsistent:'USB 上报有冲突',
+  unknown:'无判定',family:'已匹配系列',conflict:'证据冲突',unreviewed:'未收录参考',not_selected:'未选驱动',
+  insufficient:'协议证据不足',mismatch:'驱动不一致',selected:'选型一致，未收到自检',
+  probe_mismatch:'ESP32 测试页输出不符',fixture_pass:'ESP32 测试页指纹通过',software_verified:'软件交叉校验通过',
+  not_available:'没有 CUPS 参考',reference_pass:'CUPS 参考输出通过',available:'扫描独立匹配',unavailable:'无扫描后端',
+  unverified:'待现场出纸确认',passed:'现场确认出纸正常',failed:'现场报告异常',
+};
+const checkReasons={snapshot_conflict:'上报和接口记录不一致',identity_conflict:'厂商或型号与 USB 标识冲突',
+  protocol_evidence:'设备报告的打印语言不满足此驱动要求',driver_selection:'ESP32 未选中预期驱动',fixture_digest:'固定测试页字节数或摘要不同'};
+actions.approve_registration='确认自动登记';
+actions.replace_enrollment='换发设备登记码';
+actions.admin_password_changed='修改管理员密码';
+actions.print_verified='现场确认打印正常'; actions.print_failed='现场报告打印异常';
+const adaptationLabels={revoked:'已撤销',no_report:'等待首次上报',stale:'历史快照（离线）',conflict:'需要检查证据冲突',disconnected:'未取得打印接口',paper_failed:'现场打印异常',paper_verified:'现场确认正常',software_verified:'软件交叉校验通过',fixture_verified:'设备测试页校验通过',selected:'驱动已选定，等待自检',unreviewed:'已选驱动，尚无云端参考',protocol_unknown:'打印协议证据不足',unmatched:'尚未匹配驱动'};
+const nextSteps={register_again:'如需继续管理，请通过受控登记流程恢复授权。',await_report:'等待设备联网且空闲后重新上报。',review_conflict:'核对 USB 标识、型号、打印语言和选中的驱动；不要仅凭型号强制切换。',check_usb:'检查打印机电源、USB 连接及接口状态。',review_paper:'核对纸面异常及诊断信息。',monitor:'保留当前连接的现场验证记录，更换连接或固件后重新验证。',verify_paper:'请现场确认出纸；软件校验不代表已打印成功。',review_reference:'可补充独立 CUPS 参考，并安排现场验证。',await_probe:'等待设备空闲时完成固定测试页自检。',review_driver:'检查现有驱动和参考库，必要时新增适配。',review_protocol:'核对打印机报告的命令集与厂商驱动资料。'};
+const fallbackLabels={not_applicable:'不适用',disabled:'服务器未启用转换',no_reviewed_route:'暂无已审核的转换驱动',consent_required:'需启用设备在线转换；每次作业仍需同意上传',update_required:'需支持连接识别的固件',eligible:'符合转换条件（不代表转换已成功）'};
+function driverCheck(card,d){
+  const c=d.driverCheck;
+  if(!c)return;
+  const show=k=>checkLabels[c[k]]||'无判定';
+  const details=el('section'); details.className='adaptation'; details.append(el('strong','驱动适配诊断'));
+  const info=d.adaptation;
+  if(info){
+    const badge=el('span',adaptationLabels[info.level]||'待判断');badge.className='adaptation-badge';
+    badge.dataset.tone=['paper_failed','conflict'].includes(info.level)?'bad':['paper_verified','software_verified','fixture_verified'].includes(info.level)?'good':'neutral';
+    details.append(badge,el('p',nextSteps[info.next]||'待进一步核对。'));
+    if(['stale','no_report','revoked'].includes(info.level)){card.append(details);return;}
+    if(info.verifiedAt)details.append(el('p','现场确认时间：'+date(info.verifiedAt)));
+    details.append(el('p','在线转换：'+(fallbackLabels[info.fallback]||'无判定')));
+  }
+  details.append(
+    el('p',`${show('connection')} · ${show('model')}${c.family?'：'+c.family:''} · ${show('scan')}`),
+    el('p',`${show('driver')} · ${show('cups')} · ${show('physical')}`));
+  if(d.report)details.append(el('p','当前驱动：'+(d.report.printer.driver||'未匹配')+' · 设备报告语言：'+(d.report.printer.cmd||'未报告')));
+  if(c.expected)details.append(el('p',`预期驱动：${c.expected} · ${c.protocol} · 依据：${c.source}`));
+  if(c.protocolEvidence==='missing')details.append(el('p','设备未报告打印语言；系列识别或软件校验不能替代协议确认。'));
+  if(c.reason && checkReasons[c.reason])details.append(el('p',checkReasons[c.reason]));
+  if(d.proof&&['fixture_pass','software_verified'].includes(c.driver)){
+    details.append(el('p','现场操作：将工作台打印目标切到 USB，双击桥接器测试页按键，查看纸上图案后再记录。'));
+    for(const [verdict,label] of [['passed','确认测试页出纸正常'],['failed','记录现场测试失败']]){
+      const b=el('button',label);
+      b.onclick=()=>{if(confirm(`确认已在 ${d.id} 上测试，且要${label}？`))
+        action({action:'confirm_print',id:d.id,proof:d.proof,verdict});};
+      details.append(b);
+    }
+  }
+  card.append(details);
+}
+const $=id=>document.getElementById(id);
+let session=null,epoch=0;
+const reads=new Map(), approvals=new Set();
+const say=s=>{$('status').textContent=s;};
+const date=t=>t?new Date(t).toLocaleString('zh-CN'):'尚未连接';
+const el=(tag,text)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=text;return e;};
+const views = {'overview':'设备概览','enrollment':'设备登记','maintenance':'维护任务','conversion':'CUPS 转换与适配','history':'操作审计','account':'账户安全'};
+const errors={incorrect_login:'账号或密码不正确。',incorrect_current_password:'当前密码不正确。',try_later:'尝试过于频繁，请至少等待 30 秒。',origin_rejected:'请求来源不受信任。请从 OnePrint 官网打开管理台。',invalid_new_password:'新密码需与旧密码不同，至少 12 个字符且不超过 256 字节。',invalid_credentials_input:'请检查账号和密码长度。',login_required:'登录已失效，请重新登录。',password_change_required:'请先设置新密码。',registration_stale:'设备暂未联系，请等待设备重新连上云端后再确认。',registration_missing:'登记请求已过期或已处理，请查看最新的设备列表。',registration_capacity:'已达到登记设备数量上限。'};
+function ready(){return session && !session.mustChange;}
+function showView(){
+  if(!session)return;
+  const requested=location.hash.slice(1);
+  const view=session.mustChange?'account':Object.hasOwn(views,requested)?requested:'overview';
+  $('view-title').textContent=session.mustChange?'首次登录设置':views[view];
+  for(const panel of document.querySelectorAll('[data-panel]'))panel.hidden=panel.dataset.panel!==view;
+  for(const link of document.querySelectorAll('[data-view]')){
+    link.hidden=session.mustChange&&link.dataset.view!=='account';
+    if(link.dataset.view===view)link.setAttribute('aria-current','page');else link.removeAttribute('aria-current');
+  }
+}
+function useSession(next,message=''){
+  epoch++;session=next;
+  for(const req of reads.values())req.abort();
+  reads.clear();approvals.clear();
+  for(const id of ['devices-sync','cups-sync'])$(id).textContent='';
+  for(const id of ['pending','devices','tasks','audit','target','cups'])$(id).replaceChildren();
+  for(const id of ['count-devices','count-online','count-tasks'])$(id).textContent='—';
+  for(const id of ['login','password-form','enroll','task'])$(id).reset();
+  showNewPassword(false);
+  $('login-panel').hidden=!!next;$('workspace').hidden=!next;$('sidebar').hidden=!next;
+  $('security-title').textContent=next?.mustChange?'设置新密码':'修改密码';
+  $('security-intro').textContent=next?.mustChange?'已为你生成随机新密码。可以查看后保存，也可修改；提交前仍需验证初始密码。':'修改后所有管理会话将退出，请使用新密码重新登录。';
+  if(next?.mustChange)fillRandomPassword(false);
+  showView(); say(message);
+  if(ready())refreshView();
+}
+async function api(path,data,signal){
+  const r=await fetch(`/api/v1/control/admin/${path}`,{headers:data?{'Content-Type':'application/json'}:{},method:data?'POST':'GET',body:data?JSON.stringify(data):undefined,cache:'no-store',credentials:'same-origin',signal:signal?AbortSignal.any([signal,AbortSignal.timeout(12000)]):AbortSignal.timeout(12000)});
+  const response=await r.json().catch(error=>{if(r.ok)throw error;return {};});
+  if(!r.ok){
+    const error=Error((Object.hasOwn(errors,response.error)?errors[response.error]:null)||({400:'请求或签名校验未通过',403:'无权限执行此操作',404:'设备未登记或尚未上报',409:'当前状态不允许此操作，或已有进行中的任务'})[r.status]||`请求未完成（${r.status}）`);
+    error.code=response.error||(r.status===401&&data===undefined?'login_required':undefined);throw error;
+  }
+  return response;
+}
+function reportError(error,e){
+  if(e!==epoch)return;
+  if(error.code==='login_required')useSession(null,error.message);
+  else say(error.message);
+}
+async function refresh(path,force=false){
+  if(!ready())return;
+  const previous=reads.get(path);
+  if(previous&&!force)return;
+  previous?.abort();
+  const request=new AbortController();
+  reads.set(path,request);
+  const requestEpoch=epoch;
+  const current=()=>requestEpoch===epoch&&reads.get(path)===request;
+  const status=$(path+'-sync');
+  try{
+    const data=await api(path,undefined,request.signal);
+    if(!current())return;
+    (path==='devices'?renderDevices:renderCups)(data);
+    status.textContent='最近刷新：'+new Date().toLocaleTimeString('zh-CN');
+  }catch(error){
+    if(!current())return;
+    if(error.code==='login_required')reportError(error,requestEpoch);
+    else {
+      status.textContent=path==='devices'?'设备状态刷新失败，请稍后重试。':'CUPS 状态刷新失败，请稍后重试。';
+      if(path==='devices')for(const b of $('pending').querySelectorAll('button'))b.disabled=true;
+    }
+  }finally{if(current())reads.delete(path);}
+}
+function refreshView(){
+  if(location.hash==='#account'||location.hash==='#enrollment')return;
+  void refresh(location.hash==='#conversion'?'cups':'devices');
+}
+function renderDevices(data){
+  const current=$('target').value;
+  $('devices').replaceChildren();$('target').replaceChildren();
+  $('count-devices').textContent=data.devices.length;
+  $('count-online').textContent=data.devices.filter(d=>d.online).length;
+  $('count-tasks').textContent=data.tasks.filter(t=>['queued','dispatched','rebooting'].includes(t.state)).length;
+  $('pending').replaceChildren();
+  for(const p of data.pending||[]){
+    const row=el('article'), stale=p.fresh===false;
+    row.append(el('strong',p.id),el('p',`${stale?'暂未联系':'等待确认'} · 最近联系：${date(p.seen)}`),
+      el('p',stale?'设备重新连上云端后即可确认。':'请核对设备工作台中的云设备编号。'));
+    const b=el('button','确认登记');
+    b.disabled=stale||approvals.has(p.id);
+    b.onclick=async()=>{
+      if(approvals.has(p.id))return;
+      const e=epoch;
+      approvals.add(p.id);b.disabled=true;
+      try{await action({action:'approve_registration',id:p.id},'devices',false);}
+      finally{if(e===epoch){approvals.delete(p.id);await refresh('devices',true);}}
+    };
+    row.append(b);$('pending').append(row);
+  }
+  if(!data.pending?.length)$('pending').append(el('p','暂无待确认设备。新设备联网后会自动出现。'));
+  if(!data.devices.length)$('devices').append(el('p','暂无已登记设备。'));
+  for(const d of data.devices){
+    const a=el('article');a.append(el('h3',`${d.id} · ${d.revoked?'已撤销':d.online?'在线':'离线 / 暂无上报'}`));
+    a.append(el('p',`最近上报：${date(d.seen)}`));
+    const r=d.report;
+    if(r){
+      a.append(el('p',`固件 ${r.version}（${r.otaValid?'已确认':'未确认'}） | ${r.printer.vid.toString(16).padStart(4,'0')}:${r.printer.pid.toString(16).padStart(4,'0')} ${r.printer.mdl} | ${r.printer.driver||'未匹配'}`));
+      a.append(el('p',`WiFi ${r.rssi} dBm · 可用内存 ${Math.round(r.heap/1024)} KiB · 打印 ${activity[r.print]||'—'} · 扫描 ${activity[r.scan]||'—'}`));
+      a.append(el('p',`远程升级：${r.allowOta?'允许':'未授权'} · 适配配置：${r.allowProfile?'允许':'未授权'}`));
+      driverCheck(a,d);
+      const details=el('details');details.append(el('summary','查看结构化诊断与完整匹配信息'),el('pre',JSON.stringify(r,null,2)));a.append(details);
+    }
+    if(!r)driverCheck(a,d);
+    if(!d.revoked){
+      if(r){const opt=el('option',d.id);opt.value=d.id;$('target').append(opt);}
+      const b=el('button','撤销授权');b.onclick=()=>{if(confirm(`撤销 ${d.id}？已执行的维护操作不会自动恢复。`))action({action:'revoke',id:d.id});};a.append(b);
+    }
+    $('devices').append(a);
+  }
+  if([...$('target').options].some(o=>o.value===current))$('target').value=current;
+  $('tasks').replaceChildren();
+  for(const t of data.tasks){
+    const row=el('article');row.append(el('strong',`${t.device} · ${kinds[t.kind]||t.kind}`),el('p',`${taskState[t.state]||t.state} · 创建 ${date(t.created)}`),el('p',`任务编号：${t.id}`));
+    if(t.state==='queued'){const b=el('button','取消等待中的任务');b.onclick=()=>{if(confirm(`取消 ${t.device} 尚未下发的任务？`))action({action:'cancel',id:t.device,task:t.id});};row.append(b);}
+    $('tasks').append(row);
+  }
+  if(!data.tasks.length)$('tasks').append(el('p','暂无任务'));
+  $('audit').replaceChildren(...data.audit.map(a=>el('p',`${date(a.at)} · ${actions[a.action]||a.action} · ${a.device}`)));
+}
+const cupsFailures={invalid_pdf:'PDF 格式或大小不符合要求，请重新生成打印作业（上限 2 MiB）。',upload_interrupted:'上传中断，请检查网络连接。',connection_changed:'设备连接或转换参考发生变化，请刷新设备状态后再操作。',client_disconnected:'请求连接已断开，转换结果不再交付。',worker_unavailable:'转换服务无法连接，请检查后台 CUPS 服务。',worker_busy:'转换服务正在处理其他作业，请稍后再试。',reference_mismatch:'转换驱动参考与后台 PPD 不一致，请核对版本。',worker_rejected:'后台未提供指定转换驱动，请检查部署配置。',worker_timeout:'后台转换等待超时，请检查服务状态。',worker_failed:'后台转换未完成，请检查转换服务及驱动。',output_invalid:'转换输出未通过格式或长度检查，已阻止发送。',server_interrupted:'服务重启时作业未完成，未确认转换结果。'};
+function renderCups(cups){
+  const section=$('cups');section.replaceChildren();
+  const state={converting:'转换中',converted:'已转换，等待 USB 确认',conversion_failed:'转换失败',usb_sent:'已发送至 USB，未确认出纸',usb_unconfirmed:'USB 发送未确认',paper_verified:'现场确认出纸',paper_failed:'现场确认失败'};
+  for(const j of cups.jobs){
+    const row=el('article');row.append(el('strong',`${j.device} · ${j.driver}`),el('p',`${state[j.state]||'未确认'} · ${date(j.at)}`));
+    row.append(el('p','作业编号：'+j.id));
+    if(j.state==='conversion_failed'){
+      const message=el('p','失败原因：'+(Object.hasOwn(cupsFailures,j.failure)?cupsFailures[j.failure]:'旧记录或未分类原因，请查看设备状态。'));
+      message.className='conversion-error';row.append(message);
+    }
+    if(j.state==='usb_sent')for(const [verdict,label] of [['passed','确认出纸正常'],['failed','记录出纸异常']]){
+      const b=el('button',label);b.onclick=()=>{if(confirm(`确认已在现场核对本次出纸，要${label}？`))action({action:'confirm_cups_print',id:j.device,job:j.id,verdict},'cups');};row.append(b);
+    }
+    section.append(row);
+  }
+  if(!cups.jobs.length)section.append(el('p','暂无在线转换作业。'));
+  section.append(el('h3','未匹配型号与下次本地配置'));
+  for(const c of cups.candidates){
+    const row=el('article'), profile=cups.profiles.find(p=>p.identity===c.identity);
+    row.append(el('strong',`${c.vid.toString(16).padStart(4,'0')}:${c.pid.toString(16).padStart(4,'0')} ${c.mfg} ${c.mdl}`),
+      el('p',`语言：${c.cmd||'未报告'} · 转换成功 ${c.conversions} 次 · ${checkLabels[c.physical]||'待验证'}`),el('code',c.identity));
+    if(profile){
+      row.append(el('p',`已发布签名配置 r${profile.revision}；已授权的兼容设备将在空闲时自动应用。`));
+      const b=el('button','停止下发此配置');b.onclick=()=>{
+        if(confirm('停止继续下发？已缓存的设备需另行恢复。'))action({action:'withdraw_cups_profile',id:c.identity},'cups');
+      };row.append(b);
+    }
+    if(c.physical==='passed'&&c.vid===0x04a9&&c.pid===0x183b&&!c.cmd){
+      const b=el('button','发布已签名的本地配置');b.onclick=()=>{
+        const wire=prompt('粘贴离线签发的 OPP1 配置（216 位十六进制）');
+        if(wire)action({action:'approve_cups_profile',id:c.identity,wire:wire.trim()},'cups');
+      };row.append(b);
+    }
+    section.append(row);
+  }
+}
+async function action(data,path='devices',reload=true){
+  if(!ready())return false;
+  const e=epoch;
+  try{await api('action',data);if(e!==epoch)return false;say('操作成功。');if(reload)await refresh(path,true);return e===epoch;}
+  catch(err){reportError(err,e);return false;}
+}
+function submit(id,fn){
+  const form=$(id), button=form.querySelector('button[type="submit"]');
+  form.onsubmit=async ev=>{
+    ev.preventDefault();if(button.disabled)return;
+    const e=epoch;button.disabled=true;
+    try{await fn(e);}catch(err){reportError(err,e);}finally{button.disabled=false;}
+  };
+}
+submit('login',async e=>{
+  const data={username:$('username').value.trim(),password:$('password').value};
+  $('password').value='';
+  const result=await api('login',data);
+  if(e===epoch)useSession(result,result.mustChange?'请先保存随机密码，或改成自己的密码。':'已登录。');
+});
+function showNewPassword(show){
+  for(const id of ['new-password','confirm-password'])$(id).type=show?'text':'password';
+  $('show-password').setAttribute('aria-pressed',String(show));
+  $('show-password').textContent=show?'隐藏新密码':'显示新密码';
+}
+$('show-password').onclick=()=>showNewPassword($('new-password').type==='password');
+function fillRandomPassword(reveal){
+  const raw=crypto.getRandomValues(new Uint8Array(24));
+  const password=btoa(String.fromCharCode(...raw)).replaceAll('+','-').replaceAll('/','_');
+  $('new-password').value=$('confirm-password').value=password;
+  showNewPassword(reveal);
+}
+$('generate-password').onclick=()=>{
+  if(!session)return;
+  fillRandomPassword(true);
+  say('已随机生成新密码。请先保存到密码管理器，再点击“保存新密码”。也可自行修改。');
+};
+submit('password-form',async e=>{
+  if(!session)return;
+  const newPassword=$('new-password').value;
+  if(newPassword!==$('confirm-password').value){say('两次输入的新密码不一致。');return;}
+  const data={currentPassword:$('current-password').value,newPassword};
+  showNewPassword(false);
+  await api('password',data);
+  if(e===epoch){history.replaceState(null,'',location.pathname);useSession(null,'密码已修改，请用新密码重新登录。');}
+});
+$('logout').onclick=async()=>{
+  const e=epoch;$('logout').disabled=true;
+  try{await api('logout',{});if(e===epoch)useSession(null,'已退出登录。');}
+  catch(err){reportError(err,e);}finally{$('logout').disabled=false;}
+};
+window.addEventListener('hashchange',()=>{showView();refreshView();});
+$('refresh').onclick=()=>refresh('devices',true);
+$('refresh-cups').onclick=()=>refresh('cups',true);
+submit('enroll',async ()=>{
+  const id=$('device').value, replace=$('replace-enrollment').checked;
+  if(replace&&!confirm(`确定使用新登记码绑定 ${id}？旧登记与尚未执行的任务将失效。`))return;
+  if(await action({action:replace?'replace_enrollment':'enroll',id,enrollment:$('enrollment').value.trim()}))$('enroll').reset();
+});
+$('task').onsubmit=async e=>{e.preventDefault();const kind=$('kind').value,id=$('target').value,p=$('payload').value.trim();if(!id||!confirm(`确认向 ${id} 下发维护任务？`))return;if(await action({action:kind,id,[kind==='ota'?'sha256':'wire']:p}))$('payload').value='';};
+try{useSession(await api('session'));}catch(e){useSession(null,e.code==='login_required'?'':e.message);}
+
+setInterval(()=>{if(['', '#overview', '#conversion'].includes(location.hash))refreshView();},10000);

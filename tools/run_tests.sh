@@ -18,6 +18,16 @@ OUT=$(cd $OUT && pwd)
 echo "== host unit tests"
 make -C host -s
 host/bjl_host selftest
+for driver in canon-g3010-ivec hp-laserjet-m125-m126; do
+    host/bjl_host driver-probe "$driver" "$OUT/$driver.prn"
+done
+if command -v node >/dev/null && [ "$(node -p 'Number(process.versions.node.split(".")[0])')" -ge 24 ]; then
+    ONEPRINT_PROBE_DIR="$OUT" node --test server/oneprint-control/*.test.js
+fi
+host/bjl_host hp126-sample a4 "$OUT/hp126-a4.prn"
+python3 tools/hp126_pclms_verify.py a4 "$OUT/hp126-a4.prn"
+host/bjl_host hp126-sample letter "$OUT/hp126-letter.prn"
+python3 tools/hp126_pclms_verify.py letter "$OUT/hp126-letter.prn"
 host/capt_host
 host/printer_fw_host
 host/printer_fw_online_host

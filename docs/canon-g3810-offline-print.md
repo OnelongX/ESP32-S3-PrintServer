@@ -1,0 +1,16 @@
+﻿# Canon PIXMA G3810 (G3010 family): offline IVEC print candidate
+
+## Scope and evidence
+
+- USB `04a9:183b` is shared by G3010-series models. Print matching additionally requires an `IVEC` command token and accepts only consistent Canon family identity. A conflicting vendor/model or missing protocol will not select the MG2500 or IVEC encoder. The independent Canon scanner match is unchanged.
+- Canon CN IJ Printer Driver 5.60 `canong3010.ppd`, `tocnpwg`, `tocanonij` and the Linux USB backend are the reference. The PPD `CNSizeToPrintArea` gives `4800 × 6826` (A4) and `4800 × 6411` (Letter) at 600 dpi. The official CUPS filter in a throwaway Linux container produced `StartJob → SetJobConfiguration → SetConfiguration → [VendorCmd, SendData, RaS2] → EndJob`. The Linux USB backend writes bytes with Bulk OUT. No Canon software or binary is included in the S3 image.
+- `canon-g3010-ivec` supports 600 dpi color, plain A4/Letter, simplex, with 24-bit sRGB PWG. Inputs can be gray or RGB. The driver crops from the physical sheet origin to Canon's imageable area. It preserves the order of pages and delays each page until `datasize` and `nextpage` are known. The PSRAM spool is bounded to the shared buffer (about 7 MiB on N16R8); an incompressible/full-bleed 600 dpi photo can exceed it and returns a print error instead of streaming an invalid page. Use plain office pages for the first acceptance. No photo media or borderless, no claim of printer acknowledgement or paper ejection.
+- The spool shares the normal print/scan reservation. An IVEC job discards the previous retained scan in that buffer; download it first. RAW 9100 passes bytes unchanged and does not transcode PDF/JPEG or verify a Windows driver. Driver probes use a separate small bounded buffer and never talk to USB.
+
+When a page exceeds the spool limit or the input ends mid-page, the incomplete page is never sent. A complete page already transmitted cannot be recalled; the driver ends the job cleanly where possible. If USB write failure or cancellation interrupts the binary `SendData` payload, the driver asks the transport to recover instead of inserting XML in the truncated binary data. An AirPrint URF job ending before its declared page count is reported as truncated, not completed.
+
+## Verification and rollout
+
+Host registry tests plus the deterministic fixture whose dimensions, IVEC operations, declared length, decoded sRGB strips, and marks are checked by `server/oneprint-control/cups-reference.js`. The official Canon reference was generated with the same synthetic page geometry. Compression, font/RIP behavior, antialiasing and date are not used for bytewise comparison. Device probe SHA-256 checks the actual ESP32 encoder, not just the selected driver name.
+
+QEMU G3810 covers two-page 600 dpi printing from the web USB queue (PWG) and IPP/AirPrint (URF), rejection of unsupported 300 dpi without printer bytes, RAW length/CRC, and both web/eSCL JPEG scan paths. QEMU uses a synthetic IEEE 1284 identity and USB sink; it does not emulate USB electrical behavior or a real printer's firmware. Final acceptance uses the G3810 customer printer: test page, a document from the workbench and iPhone, Windows RAW with the Canon driver, and a scan from the glass. No customer deployment, OTA, or paper verification was performed.

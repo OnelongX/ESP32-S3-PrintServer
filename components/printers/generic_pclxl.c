@@ -427,3 +427,30 @@ const printer_driver_t generic_pclxl_color_driver = {
     .job_end = job_end,
     .test_page = test_page,
 };
+
+// Shared HP USB identity (HPLIP). Reuse the streaming RGB/gray encoder;
+// limit the dedicated profile to the printer's documented 600 dpi.
+const printer_driver_t hp_m153_m154_driver = {
+    .id = "hp-color-laserjet-m153-m154",
+    .make_model = "HP Color LaserJet M153-M154",
+    .usb_vid = 0x03f0,
+    .usb_pid = 0xae2a,
+    .usb_mfg = "HP",
+    .usb_mdl = "ColorLaserJet M153-M154",
+    .color = true,
+    .scanner = false,
+    .resolutions = {600},
+    .nresolutions = 1,
+    .papers = papers,
+    .npapers = 2,
+    .margin_left = MARGIN_HMM,
+    .margin_right = MARGIN_HMM,
+    .margin_top = MARGIN_HMM,
+    .margin_bottom = MARGIN_HMM,
+    .job_begin = job_begin,
+    .page_begin = page_begin,
+    .page_line = page_line,
+    .page_end = page_end,
+    .job_end = job_end,
+    .test_page = test_page,
+};

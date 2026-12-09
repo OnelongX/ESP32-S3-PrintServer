@@ -1,0 +1,76 @@
+﻿<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>OnePrint 云管理</title>
+  <link rel="stylesheet" href="/control/style.css">
+  <script type="module" src="/control/app.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar" id="sidebar" hidden>
+      <div class="brand"><span class="brand-mark" aria-hidden="true">O</span><div>OnePrint<small>云管理</small></div></div>
+      <nav aria-label="管理导航">
+        <a href="#overview" data-view="overview">设备概览</a>
+        <a href="#enrollment" data-view="enrollment">设备登记</a>
+        <a href="#maintenance" data-view="maintenance">维护任务</a>
+        <a href="#conversion" data-view="conversion">CUPS 转换与适配</a>
+        <a href="#history" data-view="history">操作审计</a>
+        <a href="#account" data-view="account">账户安全</a>
+      </nav>
+      <button id="logout" class="secondary" type="button">退出登录</button>
+    </aside>
+    <main>
+      <section class="login-card" id="login-panel" aria-labelledby="login-title" hidden>
+        <div class="brand"><span class="brand-mark" aria-hidden="true">O</span><div>OnePrint<small>云管理</small></div></div>
+        <h1 id="login-title">管理员登录</h1>
+        <p class="muted">登录后查看设备状态、管理维护任务和打印适配。</p>
+        <form id="login" class="stack" method="post">
+          <label>账号<input id="username" autocomplete="username" value="admin" maxlength="64" required></label>
+          <label>密码<input id="password" type="password" autocomplete="current-password" maxlength="256" required></label>
+          <button type="submit">登录</button>
+        </form>
+        <p class="muted hint">首次登录使用部署时生成的初始密码，登录后须设置新密码。</p>
+      </section>
+      <div class="workspace" id="workspace" hidden>
+        <header class="topbar"><div><p class="eyebrow">ONEPRINT CONTROL</p><h1 id="view-title">设备概览</h1></div><span class="account-tag">管理员 · admin</span></header>
+        <section class="view" data-panel="overview" hidden>
+          <div class="row"><h2>设备状态</h2><button id="refresh" class="secondary" type="button">刷新状态</button></div>
+          <div class="metrics" aria-label="设备统计">
+            <div class="metric"><span>登记设备</span><strong id="count-devices">—</strong></div>
+            <div class="metric"><span>近期在线</span><strong id="count-online">—</strong></div>
+            <div class="metric"><span>进行中任务</span><strong id="count-tasks">—</strong></div>
+          </div>
+          <p id="devices-sync" class="muted"></p>
+          <h3>待确认登记</h3><div id="pending"></div>
+          <p class="muted">设备空闲时定期上报；离线不代表故障或升级失败。</p><div id="devices"></div>
+        </section>
+        <section class="view" data-panel="enrollment" hidden><h2>手动登记旧版设备</h2><p class="muted">新版设备联网后会自动出现在设备概览的待确认列表。此处仅用于旧版登记或更换登记码。</p>
+          <form id="enroll" method="post"><label>设备名称（英文、数字）<input id="device" required maxlength="64"></label><label>设备登记码<input id="enrollment" required maxlength="64" minlength="64" autocomplete="off"></label><label class="wide check"><input type="checkbox" id="replace-enrollment">使用新码替换同名设备的登记</label><button>登记设备</button></form>
+        </section>
+        <section class="view" data-panel="maintenance" hidden><h2>新建维护任务</h2><p class="muted">仅发送到已授权的指定设备。</p>
+          <form id="task" method="post"><label>设备<select id="target" required></select></label><label>类型<select id="kind"><option value="ota">指定签名 OTA</option><option value="profile">签名适配配置</option></select></label><label class="wide">固件 SHA256 / 签名配置 HEX<textarea id="payload" rows="3" required></textarea></label><button>创建单设备任务</button></form>
+          <h2 class="subheading">任务记录</h2><div id="tasks"></div>
+        </section>
+        <section class="view" data-panel="conversion" hidden><div class="row"><h2>CUPS 转换与适配</h2><button id="refresh-cups" class="secondary" type="button">刷新转换状态</button></div><p id="cups-sync" class="muted"></p><p class="muted">转换、USB 发送和实机出纸分别记录；不保存作业文档。</p><div id="cups"></div></section>
+        <section class="view" data-panel="history" hidden><h2>最近操作</h2><div id="audit" class="audit"></div></section>
+        <section class="view" data-panel="account" hidden><h2 id="security-title">修改密码</h2>
+          <p class="muted" id="security-intro">修改后所有管理会话将退出，请使用新密码重新登录。</p>
+          <form id="password-form" class="stack" method="post">
+            <label>当前密码<input id="current-password" type="password" autocomplete="current-password" maxlength="256" required></label>
+            <label>新密码（至少 12 个字符）<input id="new-password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
+            <label>确认新密码<input id="confirm-password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
+            <div class="row">
+              <button id="generate-password" type="button" class="secondary">随机生成密码</button>
+              <button id="show-password" type="button" class="secondary" aria-pressed="false">显示新密码</button>
+            </div>
+            <button type="submit">保存新密码</button>
+          </form>
+        </section>
+      </div>
+      <p id="status" role="status" aria-live="polite"></p>
+      <noscript><p>请启用 JavaScript 后登录 OnePrint 云管理。</p></noscript>
+    </main>
+  </div>
+</body>
+</html>

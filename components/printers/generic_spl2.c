@@ -19,11 +19,19 @@ static const uint8_t qpdl_paper_code[] = {2, 0};
 static const uint16_t qpdl_w300[] = {2480, 2550};
 static const uint16_t qpdl_h300[] = {3508, 3300};
 
+// SpliX ML-1915 PPD: A4 595x842 pt, Letter 612x792 pt, 12.5 pt borders.
+// Page header uses ceil(pt * 300/72); bands align the full 600 dpi width to bytes.
+static const uint16_t ml1915_h300[] = {3509, 3300};
+static const uint16_t ml1915_w600[] = {4959, 5100}; // before byte alignment
+static const uint16_t ml1915_h600[] = {7017, 6600};
+enum { ML1915_MARGIN_HMM = 441, ML1915_LEFT = 112, ML1915_TOP = 105 };
+extern const printer_driver_t samsung_ml1915_driver, samsung_ml191x_252x_driver;
+
 typedef struct {
     printer_io_t io;
     int dpi, paper, width, height, row_bytes, band_nr, band_y, pages;
     int src_w, src_h, bpp, next_y;
-    bool open, failed;
+    bool open, failed, ml1915, band_has_ink;
     size_t band_bytes, out_cap;
     uint8_t *col_buf;
     uint8_t *out_buf;
@@ -177,6 +185,12 @@ static int flush_band(spl2_job_t *j)
 {
     if (j->band_nr >= 256)
         return -1;
+    // SpliX emits only non-white bands, with their original sequence index.
+    if (j->ml1915 && !j->band_has_ink) {
+        j->band_nr++;
+        j->band_y = 0;
+        return 0;
+    }
     size_t comp_len = encode_algo0x11(j->col_buf, j->band_bytes, j->out_buf);
     uint32_t checksum = 0xEFu + 0xCDu + 0xABu + 0x09u;
     for (size_t i = 0; i < comp_len; i++)
@@ -200,6 +214,7 @@ static int flush_band(spl2_job_t *j)
 
     j->band_nr++;
     j->band_y = 0;
+    j->band_has_ink = false;
     memset(j->col_buf, 0xff, j->band_bytes);
     return 0;
 }
@@ -214,8 +229,9 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     j->io = *io;
     j->dpi = dpi;
     j->paper = paper;
-    j->width = (dots(d->papers[paper].width, dpi) + 31) & ~31;
-    j->height = dots(d->papers[paper].height, dpi);
+    j->ml1915 = d == &samsung_ml1915_driver || d == &samsung_ml191x_252x_driver;
+    j->width = j->ml1915 ? (ml1915_w600[paper] + 7) & ~7 : (dots(d->papers[paper].width, dpi) + 31) & ~31;
+    j->height = j->ml1915 ? ml1915_h600[paper] : dots(d->papers[paper].height, dpi);
     j->row_bytes = j->width / 8;
     j->band_bytes = (size_t)j->row_bytes * BAND_H;
     j->out_cap = 4u + 128u + 1u + j->band_bytes + j->band_bytes / 128u + 32u;
@@ -244,7 +260,18 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
             "@PJL SET DENSITY=3\n"
             "@PJL SET RET=MEDIUM\n"
             "@PJL ENTER LANGUAGE = QPDL\n";
-    if (raw_write(j, pjl, sizeof(pjl) - 1)) {
+    static const char pjl_ml1915[] =
+        UEL "@PJL SET USERNAME=\"OnePrint\"\n"
+            "@PJL SET JOBNAME=\"OnePrint\"\n"
+            "@PJL SET JAMRECOVERY=OFF\n"
+            "@PJL SET DUPLEX=OFF\n"
+            "@PJL SET PAPERTYPE=OFF\n"
+            "@PJL SET ALTITUDE=LOW\n"
+            "@PJL SET DENSITY=3\n"
+            "@PJL SET RET=NORMAL\n"
+            "@PJL ENTER LANGUAGE = QPDL\n";
+    // Avoid printer-wide @PJL DEFAULT changes in the model-specific path.
+    if (raw_write(j, j->ml1915 ? pjl_ml1915 : pjl, j->ml1915 ? sizeof(pjl_ml1915) - 1 : sizeof(pjl) - 1)) {
         free(j->col_buf);
         free(j->out_buf);
         free(j->err_cur);
@@ -266,10 +293,11 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
     put_be16(phdr + 2, 1);
     phdr[4] = qpdl_paper_code[j->paper];
     put_be16(phdr + 5, qpdl_w300[j->paper]);
-    put_be16(phdr + 7, qpdl_h300[j->paper]);
+    put_be16(phdr + 7, (j->ml1915 ? ml1915_h300 : qpdl_h300)[j->paper]);
     phdr[9] = 1;  // Auto paper source
     phdr[11] = 1; // Simplex
-    phdr[14] = 2; // QPDL v2
+    phdr[14] = j->ml1915 ? 3 : 2;
+    phdr[15] = j->ml1915 ? 1 : 0;
     phdr[16] = (uint8_t)(j->dpi / 100);
     if (raw_write(j, phdr, sizeof(phdr)))
         return -1;
@@ -281,6 +309,7 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
     j->next_y = 0;
     j->band_nr = 0;
     j->band_y = 0;
+    j->band_has_ink = false;
     memset(j->col_buf, 0xff, j->band_bytes);
     memset(j->err_cur, 0, (size_t)(j->width + 2) * sizeof(int16_t));
     memset(j->err_nxt, 0, (size_t)(j->width + 2) * sizeof(int16_t));
@@ -293,17 +322,22 @@ static int page_line(void *job, int y, const uint8_t *px)
     if (!j->open || j->failed || y != j->next_y || y >= j->src_h)
         return -1;
     j->next_y++;
-    if (y >= j->height)
+    // IPP supplies full-sheet pixels. SpliX's 0x11 band starts at the
+    // hardware origin (byte-aligned left crop and rounded top crop).
+    const int left = j->ml1915 ? ML1915_LEFT : 0;
+    const int top = j->ml1915 ? ML1915_TOP : 0;
+    if (y < top || y >= j->height - top)
         return 0;
 
-    if (px) {
-        int limit = j->src_w < j->width ? j->src_w : j->width;
+    if (px && j->src_w > left) {
+        int max_x = j->ml1915 ? ml1915_w600[j->paper] - left : j->width;
+        int limit = (j->src_w < max_x ? j->src_w : max_x) - left;
         memset(j->err_nxt, 0, (size_t)(j->width + 2) * sizeof(int16_t));
         uint8_t acc = 0;
         for (int x = 0; x < j->width; x++) {
             int lum = 255;
             if (x < limit) {
-                const uint8_t *p = px + (size_t)x * (size_t)j->bpp;
+                const uint8_t *p = px + (size_t)(x + left) * (size_t)j->bpp;
                 lum = j->bpp == 1 ? p[0] : (int)((77u * p[0] + 150u * p[1] + 29u * p[2] + 128u) >> 8);
             }
             int val = lum + j->err_cur[x + 1];
@@ -317,8 +351,11 @@ static int page_line(void *job, int y, const uint8_t *px)
             j->err_nxt[x + 0] += (int16_t)((qerr * 3) / 16);
             j->err_nxt[x + 1] += (int16_t)((qerr * 5) / 16);
             j->err_nxt[x + 2] += (int16_t)(qerr / 16);
-            if (black)
+            if (black && (!j->ml1915 || x < limit)) {
                 acc |= (uint8_t)(0x80u >> (x & 7));
+                if (j->ml1915)
+                    j->band_has_ink = true;
+            }
             if ((x & 7) == 7) {
                 // QPDL column-major inverted byte polarity: 0xff = white, 0x00 = black.
                 j->col_buf[(size_t)(x >> 3) * BAND_H + (size_t)j->band_y] = (uint8_t)(~acc);
@@ -411,6 +448,54 @@ static int test_page(const printer_driver_t *d, const printer_io_t *io, int dpi,
     int end = job_end(j);
     return rc || end ? -1 : 0;
 }
+
+const printer_driver_t samsung_ml1915_driver = {
+    .id = "samsung-ml1915",
+    .make_model = "Samsung ML-1915",
+    .usb_mfg = "Samsung",
+    .usb_mdl = "ML-1915",
+    .color = false,
+    .scanner = false,
+    .resolutions = {600},
+    .nresolutions = 1,
+    .papers = papers,
+    .npapers = 2,
+    .margin_left = ML1915_MARGIN_HMM,
+    .margin_right = ML1915_MARGIN_HMM,
+    .margin_top = ML1915_MARGIN_HMM,
+    .margin_bottom = ML1915_MARGIN_HMM,
+    .job_begin = job_begin,
+    .page_begin = page_begin,
+    .page_line = page_line,
+    .page_end = page_end,
+    .job_end = job_end,
+    .test_page = test_page,
+};
+
+// Shared-family candidate: use the ML-1915 transport and origin until
+// physical family-model margin differences can be validated.
+const printer_driver_t samsung_ml191x_252x_driver = {
+    .id = "samsung-ml191x-252x",
+    .make_model = "Samsung ML-191x / ML-252x (QPDL v3)",
+    .usb_mfg = "Samsung",
+    .usb_mdl = "ML-191x 252x",
+    .color = false,
+    .scanner = false,
+    .resolutions = {600},
+    .nresolutions = 1,
+    .papers = papers,
+    .npapers = 2,
+    .margin_left = ML1915_MARGIN_HMM,
+    .margin_right = ML1915_MARGIN_HMM,
+    .margin_top = ML1915_MARGIN_HMM,
+    .margin_bottom = ML1915_MARGIN_HMM,
+    .job_begin = job_begin,
+    .page_begin = page_begin,
+    .page_line = page_line,
+    .page_end = page_end,
+    .job_end = job_end,
+    .test_page = test_page,
+};
 
 const printer_driver_t generic_spl2_driver = {
     .id = "generic-spl2",

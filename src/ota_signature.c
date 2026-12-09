@@ -7,7 +7,7 @@
 static const uint8_t pub[] = {
 #ifdef PRINTSERVER_QEMU_SELFTEST
     // Known test key; never selected by a real-hardware build.
-    0x04,0x6b,0x17,0xd1,0xf2,0xe1,0x2c,0x42,0x47,0xf8,0xbc,0xe6,0xe5,0x63,0xa4,0x40,0xf2,0x77,0x03,0x7d,0x81,0x2d,0xeb,0x33,0xa0,0xf4,0xa1,0x39,0x45,0xd8,0x98,0xc2,0x96,0x4f,0xe3,0x42,0xe2,0xfe,0x1a,0x7f,0x9b,0x8e,0xe7,0xeb,0x4a,0x7c,0x0f,0x9e,0x16,0x2b,0xce,0x33,0x57,0x6b,0x31,0x5e,0xce,0xcb,0xb6,0x40,0x68,0x37,0xbf,0x51,0xf5
+#include "qemu_signing_key.inc"
 #else
 #include "ota_public_key.inc"
 #endif
@@ -29,14 +29,8 @@ static bool version(const uint8_t *s, unsigned *v)
     return !*s || *s=='-';
 }
 
-bool ota_signed_header(const uint8_t h[OTA_SIGNED_PREFIX], uint32_t size, const char current[32])
+static bool verify_release_signature(const uint8_t *message, size_t len, const uint8_t signature[64])
 {
-    if(memcmp(h,"ESPSIGN1",8)) return false;
-    uint32_t stated=(uint32_t)h[40] | (uint32_t)h[41]<<8 | (uint32_t)h[42]<<16 | (uint32_t)h[43]<<24;
-    unsigned a[3], b[3];
-    if(stated!=size || !version(h+8,a) || !version((const uint8_t*)current,b)) return false;
-    unsigned i=0; while(i<3 && a[i]==b[i]) ++i;
-    if(i==3 || a[i]<b[i]) return false;
     if(psa_crypto_init()!=PSA_SUCCESS) return false;
     psa_key_attributes_t attr=PSA_KEY_ATTRIBUTES_INIT;
     psa_set_key_type(&attr,PSA_KEY_TYPE_ECC_PUBLIC_KEY(PSA_ECC_FAMILY_SECP_R1));
@@ -48,9 +42,29 @@ bool ota_signed_header(const uint8_t h[OTA_SIGNED_PREFIX], uint32_t size, const 
     psa_reset_key_attributes(&attr);
     if(rc!=PSA_SUCCESS) return false;
     uint8_t hash[32]; size_t n=0;
-    rc=psa_hash_compute(PSA_ALG_SHA_256,h,76,hash,sizeof(hash),&n);
-    if(rc==PSA_SUCCESS && n==32) rc=psa_verify_hash(key,PSA_ALG_ECDSA(PSA_ALG_SHA_256),hash,32,h+76,64);
+    rc=psa_hash_compute(PSA_ALG_SHA_256,message,len,hash,sizeof(hash),&n);
+    if(rc==PSA_SUCCESS && n==32) rc=psa_verify_hash(key,PSA_ALG_ECDSA(PSA_ALG_SHA_256),hash,32,signature,64);
     else rc=PSA_ERROR_INVALID_ARGUMENT;
     psa_destroy_key(key);
     return rc==PSA_SUCCESS;
+}
+
+// Domain and length are fixed, distinct from an OTA manifest.
+bool ota_cloud_grant(const uint8_t nonce[32], uint8_t flags, const uint8_t signature[64])
+{
+    uint8_t message[41] = "OPCLD001";
+    memcpy(message+8,nonce,32);
+    message[40]=flags;
+    return verify_release_signature(message,sizeof(message),signature);
+}
+
+bool ota_signed_header(const uint8_t h[OTA_SIGNED_PREFIX], uint32_t size, const char current[32])
+{
+    if(memcmp(h,"ESPSIGN1",8)) return false;
+    uint32_t stated=(uint32_t)h[40] | (uint32_t)h[41]<<8 | (uint32_t)h[42]<<16 | (uint32_t)h[43]<<24;
+    unsigned a[3], b[3];
+    if(stated!=size || !version(h+8,a) || !version((const uint8_t*)current,b)) return false;
+    unsigned i=0; while(i<3 && a[i]==b[i]) ++i;
+    if(i==3 || a[i]<b[i]) return false;
+    return verify_release_signature(h,76,h+76);
 }

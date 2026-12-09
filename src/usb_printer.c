@@ -951,8 +951,57 @@ bool usb_printer_get_status(usb_printer_status_t *out)
     return out->valid;
 }
 
+uint32_t usb_printer_generation(void)
+{
+    return atomic_load(&s_p.generation);
+}
+
+#ifdef PRINTSERVER_QEMU_G3810
+static _Atomic(qemu_g3810_usb_t) s_g3810 = QEMU_G3810_IVEC;
+
+void usb_printer_qemu_g3810_set(qemu_g3810_usb_t state)
+{
+    if (atomic_exchange(&s_g3810, state) != state)
+        atomic_fetch_add(&s_p.generation, 1);
+}
+#endif
+
+#ifdef PRINTSERVER_QEMU_CLOUD_TEST
+static atomic_bool s_qemu_cups;
+void usb_printer_qemu_cups_fixture(bool canon)
+{
+    if(atomic_exchange(&s_qemu_cups,canon)!=canon)atomic_fetch_add(&s_p.generation,1);
+}
+#endif
+
 bool usb_printer_get_info(usb_printer_info_t *out)
 {
+#ifdef PRINTSERVER_QEMU_CLOUD_TEST
+    if(atomic_load(&s_qemu_cups)) {
+        *out=(usb_printer_info_t){.vid=CANON_VID,.pid=0x183b,.product="Canon G3810",
+            .device_id="MFG:Canon;MDL:G3010 series;SN:fixture-private-serial;",.bidirectional=true};
+        return true;
+    }
+    // A synthetic ambiguous model: the built-in matcher must choose generic SPL2.
+    static const usb_printer_info_t fixture = {
+        .vid = 0x04e8, .pid = 0x3297, .product = "Samsung Test Fixture",
+        .serial = "fixture-private-serial",
+        .device_id = "MFG:Samsung;MDL:ML-191x Test Fixture;CMD:SPL;SN:fixture-private-serial;",
+    };
+    *out = fixture;
+    return true;
+#elif defined(PRINTSERVER_QEMU_G3810)
+    // Observed PID; IEEE 1284 and product strings are synthetic.
+    const qemu_g3810_usb_t state = atomic_load(&s_g3810);
+    if (state == QEMU_G3810_UNPLUGGED)
+        return false;
+    *out = (usb_printer_info_t){.vid = CANON_VID, .pid = 0x183b,
+        .product = "Canon G3810", .serial = "fixture-private-serial",
+        .device_id = "MFG:Canon;MDL:G3010 series;CMD:IVEC;SN:fixture-private-serial;", .bidirectional = true};
+    if (state == QEMU_G3810_CONFLICT)
+        strcpy(out->device_id, "MFG:Canon;MDL:G3010 series;CMD:PCL;SN:fixture-private-serial;");
+    return true;
+#endif
     if (!usb_printer_connected())
         return false;
     xSemaphoreTake(s_p.lock, portMAX_DELAY);
@@ -1078,7 +1127,12 @@ esp_err_t usb_printer_firmware_begin(uint32_t stall_ms)
 
 esp_err_t usb_printer_raw_job_begin_wait(uint32_t stall_ms)
 {
-    return begin_print(true, false, stall_ms, USB_JOB_WAIT_MS, NULL, NULL);
+    return usb_printer_raw_job_begin_interruptible(stall_ms, NULL, NULL);
+}
+
+esp_err_t usb_printer_raw_job_begin_interruptible(uint32_t stall_ms, usb_job_stop_fn stop, void *ctx)
+{
+    return begin_print(true, false, stall_ms, USB_JOB_WAIT_MS, stop, ctx);
 }
 
 static esp_err_t job_check(void)
@@ -1384,7 +1438,11 @@ static void scan_cb(usb_transfer_t *xfer)
 
 bool usb_scanner_present(void)
 {
+#ifdef PRINTSERVER_QEMU_G3810
+    return atomic_load(&s_g3810) != QEMU_G3810_UNPLUGGED; // transport provided by fake_scanner
+#else
     return usb_printer_connected() && s_p.scan_claimed && !s_p.scan_stuck;
+#endif
 }
 
 unsigned usb_scanner_last_endpoint(void)

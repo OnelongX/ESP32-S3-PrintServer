@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { cupsAvailable, cupsMaxSheets, renderCupsPdf, sendCupsPdf } from '../lib/cups';
   import { displayError } from '../lib/zh';
   import { onDestroy, onMount } from 'svelte';
   import { fetchPrintQueues, type PrintQueues } from '../lib/target';
@@ -59,6 +60,10 @@
   let queueId = $state(0);
   let loadingQueues = $state(true);
   let queueError = $state('');
+  let cupsReady = $state(false);
+  let cupsConsent = $state(false);
+  let cupsSending = $state(false);
+  const cups = $derived(cupsReady && queueId === 0 && device.target?.mode !== 'net' && !queues?.queues.some(q => q.mode === 'usb'));
   const queue = $derived(queues?.queues.find((q) => q.id === queueId));
   onMount(() => {
     const request = new AbortController();
@@ -69,7 +74,24 @@
     }).finally(() => {
       if (!closed) loadingQueues = false;
     });
-    return () => request.abort();
+    let pending = false;
+    const checkCups = async () => {
+      if (pending || closed || phase !== 'setup') return;
+      pending = true;
+      try {
+        const ready = await cupsAvailable(AbortSignal.any([request.signal, AbortSignal.timeout(2500)]));
+        if (!closed) cupsReady = ready;
+      } catch { if (!closed) cupsReady = false; }
+      finally { pending = false; }
+    };
+    void checkCups();
+    const timer = setInterval(checkCups, 3000);
+    return () => { request.abort(); clearInterval(timer); };
+  });
+
+  $effect(() => {
+    if (cups) paper = 'a4';
+    else cupsConsent = false;
   });
 
   $effect(() => {
@@ -98,10 +120,16 @@
     if (!device.online) return '无法连接打印桥。';
     if (loadingQueues) return '正在读取打印机列表…';
     if (queueError) return queueError;
+    if (!Number.isInteger(copies) || copies < 1 || copies > 99) return '请输入有效份数。';
     if (p?.active) return '打印桥正在处理其他打印作业。';
     if (queueId) {
       if (!queue) return '所选打印机不再可用。';
       if (queue.mode === 'usb' && device.scan?.reconnect_usb) return '请拔插打印机的 USB 线后重试。';
+      return '';
+    }
+    if (cups) {
+      if (!cupsConsent) return '请确认本次作业可以在线转换。';
+      if ((selected?.length ?? 0) * copies > cupsMaxSheets) return '在线转换每次最多 8 页（含份数）。';
       return '';
     }
     if (!p?.connected) return queues?.queues.length ? '默认打印机不可用，请选择其他目标。' : '打印桥未连接打印机。';
@@ -158,6 +186,7 @@
   async function print() {
     if (!src || !selected?.length || blocker) return;
     const destination = queueId;
+    cupsSending = cups;
     const selectedQueue = queue;
     const o: PrintOptions = { paper, fit, orientation, pages: selected, copies, gray, dpi };
     abort = new AbortController();
@@ -166,7 +195,7 @@
     const name = file.name;
     try {
       phase = 'render';
-      const doc = await renderJob(
+      const doc = await (cupsSending ? renderCupsPdf : renderJob)(
         src,
         o,
         (done, total) => {
@@ -178,6 +207,13 @@
       phase = 'send';
       frac = 0;
       detail = selectedQueue ? `正在发送给「${selectedQueue.name}」` : '正在发送给打印机';
+      if (cupsSending) {
+        detail = '后台正在转换，随后等待 USB 打印队列';
+        await sendCupsPdf(doc, signal);
+        toast(`「${name}」已发送至 USB 打印机，请确认出纸。`, 'ok');
+        if (!closed) onclose();
+        return;
+      }
       const outcome = await sendJob(
         doc,
         name,
@@ -200,13 +236,14 @@
       if (!closed) onclose();
     } catch (e) {
       if ((e as Error).name === 'AbortError') {
-        toast(phase === 'render' ? '已取消，未提交打印作业。' : '已停止发送，请在「最近的打印作业」确认设备端结果。');
+        toast(phase === 'render' ? '已取消，未提交打印作业。' : cupsSending ? '已停止等待，请先确认是否出纸，避免重复打印。' : '已停止发送，请在「最近的打印作业」确认设备端结果。');
       } else {
         toast(`打印失败：${displayError(e, '请检查打印机')}`, 'error', [], 9000);
       }
       phase = 'setup';
     } finally {
       abort = null;
+      cupsSending = false;
     }
   }
 
@@ -254,6 +291,8 @@
           <p class="small muted">
             {#if phase === 'render'}
               浏览器正在准备页面，完成后会发送给打印机。
+            {:else if cupsSending}
+              服务器转换后才会发送给打印机；转换成功不代表已出纸。
             {:else}
               打印机边接收边打印。可关闭此窗口，在「文件打印」查看进度。
             {/if}
@@ -271,6 +310,12 @@
                 <option value={q.id}>{q.name} ? {q.mode === 'usb' ? 'USB' : `${q.host}:${q.port}`}</option>
               {/each}
             </select>
+          </label>
+        {/if}
+        {#if cups}
+          <label class="field small">
+            <span><input type="checkbox" bind:checked={cupsConsent} /> 允许本次作业的页面通过加密连接在服务器临时转换</span>
+            <span class="muted">本地未匹配，已找到在线驱动。仅发送所选页面，不上传原文件或文件名。仅支持 A4。</span>
           </label>
         {/if}
         <div class="field">
@@ -292,7 +337,7 @@
           <span class="label">纸张</span>
           <div class="seg">
             <button class:on={paper === 'a4'} disabled={!!queue && !(queue.papers & 1)} onclick={() => (paper = 'a4')}>A4</button>
-            <button class:on={paper === 'letter'} disabled={!!queue && !(queue.papers & 2)} onclick={() => (paper = 'letter')}>美式信纸</button>
+            <button class:on={paper === 'letter'} disabled={cups || (!!queue && !(queue.papers & 2))} onclick={() => (paper = 'letter')}>美式信纸</button>
           </div>
         </div>
         <div class="field">
@@ -318,6 +363,7 @@
             <button class:on={gray} onclick={() => (gray = true)}>黑白</button>
           </div>
         </div>
+        {#if !cups}
         <div class="field">
           <span class="label">打印质量</span>
           <div class="seg">
@@ -326,6 +372,7 @@
           </div>
           <span class="small muted">300 dpi 的原始像素数据量约为 600 dpi 的四分之一，通常更快。</span>
         </div>
+        {/if}
       </fieldset>
     </div>
   </div>
@@ -340,7 +387,7 @@
     </div>
     <button class="btn" onclick={close}>{phase === 'setup' ? '取消' : '隐藏'}</button>
     <button class="btn primary" onclick={print} disabled={!src || !!loadError || !selected?.length || !!blocker || phase !== 'setup'}>
-      <Printer size={17} /> 打印 {selected && selected.length * copies > 1 ? `${selected.length * copies} 页` : ''}
+      <Printer size={17} /> {cups ? '在线转换并打印' : '打印'} {selected && selected.length * copies > 1 ? `${selected.length * copies} 页` : ''}
     </button>
   {/snippet}
 </Modal>

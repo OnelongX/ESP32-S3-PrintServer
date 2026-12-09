@@ -22,12 +22,16 @@ test('driverLabel formats generic and known drivers', () => {
   assert.match(driverLabel('generic-pcl5e'), /PCL5e/);
   assert.match(driverLabel('generic-pclxl'), /PCL 6/);
   assert.match(driverLabel('generic-pclxl-color'), /PCL 6 Color/);
+  assert.match(driverLabel('hp-laserjet-m125-m126'), /M125\/M126.*黑白 PCLmS/);
+  assert.match(driverLabel('hp-color-laserjet-m153-m154'), /M153-M154.*彩色 PCL 6/);
   assert.match(driverLabel('generic-ps'), /PostScript/);
   assert.match(driverLabel('generic-pclm'), /PCLm/);
   assert.match(driverLabel('generic-ipp-pwg'), /IPP.*PWG/);
   assert.match(driverLabel('generic-brlaser'), /Brother/);
   assert.match(driverLabel('epson-escpr'), /ESC\/P-R/);
   assert.match(driverLabel('generic-spl2'), /SPL2/);
+  assert.match(driverLabel('samsung-ml1915'), /ML-1915.*QPDL v3/);
+  assert.match(driverLabel('samsung-ml191x-252x'), /ML-191x.*ML-252x.*QPDL v3/);
   assert.match(driverLabel('hp-zjstream'), /1020|ZjStream/);
   assert.match(driverLabel('hp-zjstream-pro'), /P1102|ZjStream Pro/);
   assert.match(driverLabel('hp-xqx'), /P1005|XQX/);

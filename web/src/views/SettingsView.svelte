@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import CloudSupport from '../components/CloudSupport.svelte';
   import { device } from '../lib/device.svelte';
 
   type Network = { token: string; mode: 'dhcp' | 'static'; name: string; hostname: string; ip: string; mask: string; gateway: string; dns: string; defaultHostname: string };
@@ -13,6 +14,10 @@
   const networkUrl = '/api/settings/network';
   const accessUrl = '/api/settings/access';
   const messages: Record<string, string> = {
+    admin_required: '请先在设备设置中登录管理员账户。',
+    admin_password_invalid: '管理员密码不正确。',
+    admin_throttled: '请求过于频繁，请等待几秒再试。',
+    admin_password_format: '密码需要 16–63 个可打印 ASCII 字符。',
     invalid_network: '请检查名称格式、IP、掩码和网关。静态 IP 必须与网关同网段，且不能与网关或配网地址相同。',
     access_setup_only: 'USB/IP 模式下，只能在设备配网热点中修改白名单。',
     invalid_access: '请检查是否有重复或无效的 IP / MAC。每台设备需填写名称，并至少选择一种权限；开启时至少添加一台设备。',
@@ -20,6 +25,13 @@
     save_failed: '设备未能保存设置，请稍后重试。',
     network_unavailable: '暂时无法读取网络配置，请稍后重试。',
   };
+  type Admin = { enabled: boolean; authenticated: boolean; available: boolean; csrf: string };
+  let admin = $state<Admin | null>(null);
+  let adminPassword = $state('');
+  let adminConfirm = $state('');
+  let adminNote = $state('');
+  let adminBusy = $state(false);
+  const adminUrl = '/api/settings/admin';
   let network = $state<Network | null>(null);
   let access = $state<Access | null>(null);
   let loading = $state(true);
@@ -47,7 +59,14 @@
   async function load() {
     loading = true;
     loadError = '';
+    network = null;
+    access = null;
     try {
+      const reply = await fetch(adminUrl, { cache: 'no-store' });
+      // Older firmware has no admin endpoint; never treat other failures as open.
+      admin = reply.status === 404 ? null : reply.ok ? await reply.json() : null;
+      if (reply.status !== 404 && (!admin || !reply.ok)) throw new Error('admin status unavailable');
+      if (admin?.enabled && !admin.authenticated) return;
       const [net, acl] = await Promise.all([api<Network>(networkUrl), api<AccessReply>(accessUrl)]);
       network = net;
       access = { ...acl, devices: acl.devices.map(({ ip, mac, ...permissions }): Rule => ({
@@ -60,6 +79,25 @@
     }
   }
   onMount(() => { void load(); });
+
+  async function adminAction(action: 'login' | 'change' | 'logout') {
+    if (!admin || adminBusy || savingNetwork || savingAccess || restarting) return;
+    adminNote = '';
+    if (action === 'change' && (adminPassword !== adminConfirm || !/^[ -~]{16,63}$/.test(adminPassword))) {
+      adminNote = '请确认两次密码相同，且使用 16–63 个可打印 ASCII 字符。';
+      return;
+    }
+    adminBusy = true;
+    try {
+      await api(adminUrl, { token: admin.csrf, action, password: action === 'logout' ? '' : adminPassword });
+      adminNote = action === 'change' ? '密码已修改，请使用新密码登录。' : '';
+      await load();
+    } catch (err) {
+      adminNote = err instanceof Error ? err.message : '操作失败，请重试。';
+    } finally {
+      adminPassword = ''; adminConfirm = ''; adminBusy = false;
+    }
+  }
 
   async function saveNetwork(event: SubmitEvent) {
     event.preventDefault();
@@ -148,7 +186,37 @@
     <p role="status">正在读取设置…</p>
   {:else if loadError}
     <div class="card card-pad"><p role="alert">{loadError}</p><button class="btn" onclick={load}>重试</button></div>
-  {:else if network && access}
+  {:else}
+    {#if admin}
+      <section class="card card-pad" aria-labelledby="admin-heading">
+        <h2 id="admin-heading">管理员保护</h2>
+        {#if !admin.available}
+          <p role="alert">管理员凭据暂不可用。管理操作已锁定，请现场恢复；打印扫描不受影响。</p>
+        {:else if !admin.enabled}
+          <p>尚未启用 · 仅适合可信局域网。</p>
+          <p class="muted small">首次启用或忘记密码：现场进入配网模式，修改默认热点密码，重新进入私有热点后打开「工作台管理员设置」。启用后日常管理无需按键。</p>
+        {:else if !admin.authenticated}
+          <form onsubmit={(event) => { event.preventDefault(); void adminAction('login'); }}>
+            <fieldset disabled={adminBusy}>
+              <label class="field">管理员密码<input class="input" type="password" required maxlength="63" autocomplete="current-password" bind:value={adminPassword} /></label>
+              <button class="btn primary">{adminBusy ? '正在登录…' : '登录管理员'}</button>
+            </fieldset>
+          </form>
+        {:else}
+          <p>已登录 · 会话最长 8 小时，重启后需重新登录。</p>
+          <form onsubmit={(event) => { event.preventDefault(); void adminAction('change'); }}>
+            <fieldset disabled={adminBusy || savingNetwork || savingAccess || restarting}>
+              <label class="field">新管理员密码<input class="input" type="password" minlength="16" maxlength="63" required autocomplete="new-password" bind:value={adminPassword} /></label>
+              <label class="field">确认管理员密码<input class="input" type="password" minlength="16" maxlength="63" required autocomplete="new-password" bind:value={adminConfirm} /></label>
+              <div class="row wrap"><button class="btn primary">修改密码</button><button class="btn" type="button" onclick={() => void adminAction('logout')}>退出登录</button></div>
+            </fieldset>
+          </form>
+        {/if}
+        {#if adminNote}<p role="status">{adminNote}</p>{/if}
+        <small class="muted">局域网网页仍使用 HTTP，请勿在公共网络输入密码。签名固件升级和现场恢复保留独立授权。</small>
+      </section>
+    {/if}
+    {#if network && access}
     <section class="card card-pad" aria-labelledby="network-heading">
       <h2 id="network-heading">名称与网络</h2>
       <p class="muted small">当前地址：{device.network?.ipv4 || '—'}　·　名称或网络改动需重启打印桥，不会更改 Wi-Fi 密码。</p>
@@ -216,8 +284,10 @@
       </form>
       {#if !access.currentMac}<small class="muted">未识别到当前设备的 MAC。可手动填入；如果打印桥无法识别该设备，请改用 IP 规则。</small>{/if}
       {#if accessNote}<p role={accessError ? 'alert' : 'status'}>{accessNote}</p>{/if}
-      <small class="muted">白名单只限制打印和扫描。MAC 可被冒用，不是管理鉴权。目前同一局域网中的设备均可修改设置，仅限可信网络使用。</small>
+      <small class="muted">白名单只限制打印和扫描。MAC 可被冒用，不是管理鉴权。{admin?.enabled ? '管理操作需管理员登录。' : '当前未启用管理员保护，仅限可信网络使用。'}</small>
     </section>
+    <CloudSupport csrf={network.token} />
+    {/if}
   {/if}
 </div>
 

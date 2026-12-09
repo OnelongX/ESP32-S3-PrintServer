@@ -3,12 +3,15 @@
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import gzip
 from http.client import HTTPConnection, HTTPResponse, IncompleteRead
 import hashlib
 from pathlib import Path
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import struct
@@ -288,11 +291,13 @@ def check_raster_600(air, web, wait_for):
         print(f'PASS synthetic {fmt} RGB 600 dpi: input={len(doc)}, output=718647 bytes, CRC 55c86d56')
 
 
-def hp1020_raster(fmt):
-    # The same 600 dpi A4 fixture goes through two distinct raster decoders.
+def two_page_gray_a4(fmt, dpi=600, *, omit_second=False):
+    # The same A4 fixture goes through two distinct raster decoders.
     # Two pages with the black rectangle at different x offsets catch a lost,
     # blank or accidentally repeated second page in the independent decoder.
-    w, h, dpi = 4961, 7016, 600
+    if dpi not in (300, 600):
+        raise ValueError('fixture resolution must be 300 or 600 dpi')
+    w, h = (4961, 7016) if dpi == 600 else (2480, 3508)
 
     def repeat_rows(count, data):
         groups, rest = divmod(count, 256)
@@ -315,7 +320,7 @@ def hp1020_raster(fmt):
         row = repeat_pixels(x, 255) + repeat_pixels(320, 0) + b'\x80'
         pages.append(header + repeat_rows(246, b'\x80') + repeat_rows(140, row)
                      + repeat_rows(h - 386, b'\x80'))
-    return magic + b''.join(pages)
+    return magic + b''.join(pages[:1] if omit_second else pages)
 
 
 def check_hp1020(raw, air, web, wait_for, output, decoder):
@@ -329,7 +334,7 @@ def check_hp1020(raw, air, web, wait_for, output, decoder):
     assert http(web, 'GET', path)[0] == 404
     captures = []
     for fmt in ('image/urf', 'image/pwg-raster'):
-        doc = hp1020_raster(fmt)
+        doc = two_page_gray_a4(fmt)
         status, _ = ipp(air, 2, doc, doc_format=fmt)
         job = json.loads(http(web, 'GET', '/api/state')[2])['printer']['jobs'][0]
         assert status == 0 and (job['state'], job['pages'], job['bytes']) == ('completed', 2, len(doc)), job
@@ -352,7 +357,7 @@ def check_hp1020(raw, air, web, wait_for, output, decoder):
         verify_hp1020_pixels(first, decoder)
     # Backend success is not IPP job success: the driver may finalize a partial
     # page so it can eject. Check the terminal job state, not only its print reply.
-    status, _ = ipp(air, 2, hp1020_raster('image/urf')[:-1])
+    status, _ = ipp(air, 2, two_page_gray_a4('image/urf')[:-1])
     job = json.loads(http(web, 'GET', '/api/state')[2])['printer']['jobs'][0]
     assert (job['state'], job['pages'], job['diagnostic']['result']) == ('aborted', 1, 'read-error'), job
     print(f'PASS HP 1020 truncated URF: job aborted, read-error (response 0x{status:04x})')
@@ -367,6 +372,196 @@ def check_hp1020(raw, air, web, wait_for, output, decoder):
         output.write_bytes(first)
 
 
+def check_g3810(raw, air, web, wait_for):
+    wait_for('QEMU_DRIVER_PROBE canon-g3010-ivec 8792 '
+             '4b74031295cc711197cb69f24de1ef9dbb6f04a730b95aa717943c7d2ffe7ccd', 5)
+    diag = json.loads(http(web, 'GET', '/api/usb-diagnostics')[2])
+    assert (diag['claimed'], diag['vid'], diag['pid'], diag['driver']) == (True, 0x04A9, 0x183B, 'canon-g3010-ivec'), diag
+    assert any((e['kind'], e['a'], e['b']) == ('scan_if', 0, 0x0788) for e in diag['events']), diag
+    status, headers, body = http(web, 'GET', '/api/usb-printer')
+    expected = {'connected': True, 'model': 'Canon G3810', 'vid': 0x04a9, 'pid': 0x183b,
+                'driver': 'canon-g3010-ivec', 'scan': True}
+    assert status == 200 and json.loads(body) == expected, (status, body)
+    assert {k.lower(): v for k, v in headers.items()}.get('cache-control') == 'no-store', headers
+    assert http(web, 'POST', '/api/usb-printer')[0] == 405
+    print('PASS G3810 local automatic USB match and independent scan status with no cloud consent')
+
+    queue = '/ipp/queues/1'
+    for event, want in (
+        ('unplug', {'connected': False}),
+        ('plug', expected),
+        ('unplug', {'connected': False}),
+        ('plug-conflict', dict(expected, driver="")),
+        ('unplug', {'connected': False}),
+        ('plug', expected),
+    ):
+        assert http(web, 'POST', '/test/g3810-' + event)[0] == 204, event
+        status, _, body = http(web, 'GET', '/api/usb-printer')
+        assert status == 200 and json.loads(body) == want, (event, body)
+        scan = json.loads(http(web, 'GET', '/scan/status')[2])
+        assert scan['scanner'] == want.get('scan', False), (event, scan)
+        exists = bool(want.get('driver'))
+        status, _, body = http(web, 'POST', queue, ipp_request(0x000b, path=queue), 'application/ipp')
+        assert status == (200 if exists else 404), (event, status, body[:100])
+        if exists:
+            assert struct.unpack_from('!H', body, 2)[0] == 0 and b'Canon G3010 series' in body, event
+    assert wait_for('QEMU_SELFTEST ipp ready', 5).count('QEMU_SELFTEST ipp ready') == 1
+    print('PASS G3810 simulated USB hotplug: disconnect clears queue and scan, conflict retains scan, reattach restores both')
+
+    snapshot = json.loads(http(web, 'GET', '/api/state')[2])
+    assert snapshot['printer']['connected'] and snapshot['scan']['scanner'], snapshot
+    for i, (port, path, fmt) in enumerate(((web, '/ipp/queues/1', 'image/pwg-raster'),
+                                          (air, '/ipp/print', 'image/urf')), 1):
+        code, caps = ipp(port, 0x000b, path=path)
+        assert code == 0 and b'Canon G3010 series' in caps and b'RS600' in caps, (code, caps[:2200])
+        assert b'\x22\x00\x0fcolor-supported\x00\x01\x01' in caps
+        assert ipp(port, 2, two_page_gray_a4(fmt, 300), path=path, doc_format=fmt)[0] >= 0x0400
+        rejected = json.loads(http(web, 'GET', '/api/state')[2])['printer']['jobs'][0]
+        assert rejected['diagnostic']['bytes_out'] == 0, rejected
+        doc = two_page_gray_a4(fmt)
+        code, _ = ipp(port, 2, doc, path=path, doc_format=fmt)
+        job = json.loads(http(web, 'GET', '/api/state')[2])['printer']['jobs'][0]
+        assert code == 0 and (job['state'], job['pages']) == ('completed', 2), (code, job)
+        assert job['diagnostic']['bytes_out'] > 10000, job
+        wait_for(f"QEMU_JOB bytes={job['diagnostic']['bytes_out']} ", 5, occurrences=i)
+        print(f'PASS G3810 {path}: two 600 dpi pages')
+        if fmt == 'image/urf':
+            for partial, missing_page in ((two_page_gray_a4(fmt, omit_second=True), True), (doc[:-1], False)):
+                before = wait_for('QEMU_JOB bytes=', 2).count('QEMU_JOB bytes=')
+                code, _ = ipp(port, 2, partial, path=path, doc_format=fmt)
+                rejected = json.loads(http(web, 'GET', '/api/state')[2])['printer']['jobs'][0]
+                diag = rejected['diagnostic']
+                assert code >= 0x0400 and rejected['state'] == 'aborted' and diag['result'] == 'read-error', (code, rejected)
+                assert (diag['bytes_out'] == 0) == missing_page, rejected
+                wait_for(f"QEMU_JOB bytes={diag['bytes_out']} ", 5)
+                wait_for('QEMU_JOB bytes=', 5, occurrences=before+1)
+            code, _ = ipp(port, 2, doc, path=path, doc_format=fmt)
+            job = json.loads(http(web, 'GET', '/api/state')[2])['printer']['jobs'][0]
+            assert code == 0 and (job['state'], job['pages']) == ('completed', 2), (code, job)
+            print('PASS G3810: missing page / truncated URF rejected; next job completed')
+    payload = b'OnePrint synthetic RAW G3810\x00\xff'
+    with socket.create_connection(('127.0.0.1', raw), timeout=10) as client:
+        client.sendall(payload)
+        client.shutdown(socket.SHUT_WR)
+        assert client.recv(1) == b''
+    log = wait_for(f'QEMU_RAW bytes={len(payload)} crc32={zlib.crc32(payload):08x} abort=0', 10)
+    assert 'QEMU_RAW' in log
+    status, headers, jpeg = http(web, 'GET', '/scan/stream.jpg?paper=card&dpi=150')
+    assert status == 200 and headers['Content-Type'] == 'image/jpeg', (status, headers)
+    assert jpeg.startswith(b'\xff\xd8') and jpeg.endswith(b'\xff\xd9')
+    st = json.loads(http(web, 'GET', '/scan/status')[2])
+    assert st['state'] == 'done' and st['lines'] == st['height'] > 0, st
+    status, _, cap = http(web, 'GET', '/eSCL/ScannerCapabilities')
+    assert status == 200 and b'Canon G3010 series' in cap, cap
+    settings = b'<ScanSettings><XResolution>75</XResolution><Width>384</Width><Height>256</Height></ScanSettings>'
+    status, headers, reply = http(web, 'POST', '/eSCL/ScanJobs', settings)
+    assert status == 201, (status, reply)
+    status, _, jpeg = http(web, 'GET', headers['Location'] + '/NextDocument')
+    assert status == 200 and jpeg.startswith(b'\xff\xd8') and jpeg.endswith(b'\xff\xd9')
+    log = wait_for('QEMU_SCAN violations=0', 5, occurrences=2)
+    assert log.count('QEMU_SCAN violations=0') == 2 and not re.search(r'QEMU_SCAN violations=[1-9]', log), log[-2000:]
+    print('PASS G3810: IVEC print, web/eSCL JPEG, RAW passthrough unchanged')
+
+
+def check_hp126(raw, air, web, wait_for, fixture):
+    wait_for('QEMU_DRIVER_PROBE hp-laserjet-m125-m126 653411 '
+             '19970d41678d621e359eb9b815db24c9e293f096557ef927474112b5e12eb167', 5)
+    diag = json.loads(http(web, 'GET', '/api/usb-diagnostics')[2])
+    assert (diag['claimed'], diag['vid'], diag['pid'], diag['driver']) == (
+        True, 0x03f0, 0x222a, 'hp-laserjet-m125-m126'), diag
+    assert not json.loads(http(web, 'GET', '/scan/status')[2])['scanner']
+    ref = fixture.read_bytes()
+    crc = zlib.crc32(ref)
+    routes = ((web, '/ipp/queues/1', 'image/pwg-raster'), (air, '/ipp/print', 'image/urf'))
+    for i, (port, path, fmt) in enumerate(routes, 1):
+        code, caps = ipp(port, 0x000b, path=path)
+        assert code == 0 and b'HP LaserJet Pro MFP M125/M126' in caps and b'RS600' in caps and b'RS300' not in caps
+        assert b'\x22\x00\x0fcolor-supported\x00\x01\x00' in caps
+        for doc, mime in ((two_page_gray_a4(fmt, 300), fmt), (b'\xff\xd8\xff\xd9', 'image/jpeg')):
+            code, _ = ipp(port, 2, doc, path=path, doc_format=mime)
+            assert code >= 0x0400, (code, mime)
+            if mime == fmt:
+                job = json.loads(http(web, 'GET', '/api/state')[2])['printer']['jobs'][0]
+                assert job['state'] == 'aborted' and job['diagnostic']['bytes_out'] == 0, job
+        doc = two_page_gray_a4(fmt)
+        code, _ = ipp(port, 2, doc, path=path, doc_format=fmt)
+        job = json.loads(http(web, 'GET', '/api/state')[2])['printer']['jobs'][0]
+        assert code == 0 and (job['state'], job['pages'], job['bytes']) == ('completed', 2, len(doc)), (code, job)
+        assert job['diagnostic']['bytes_out'] == len(ref) and job['diagnostic']['driver_end_ok'], job
+        wait_for(f'QEMU_JOB bytes={len(ref)} crc32={crc:08x} ok=1', 10, occurrences=i)
+        print(f'PASS HP M126 {path}: two monochrome 600 dpi {fmt} pages, {len(ref)} bytes PCLmS CRC {crc:08x}')
+    with socket.create_connection(('127.0.0.1', raw), timeout=20) as client:
+        client.sendall(ref)
+        client.shutdown(socket.SHUT_WR)
+        assert client.recv(1) == b''
+    log = wait_for(f'QEMU_RAW bytes={len(ref)} crc32={crc:08x} abort=0', 10)
+    assert log.count(f'QEMU_JOB bytes={len(ref)} crc32={crc:08x} ok=1') == 2
+    print('PASS HP M126 RAW 9100: driver stream forwarded unchanged')
+
+
+def check_hp154(air, web, wait_for):
+    diag = json.loads(http(web, 'GET', '/api/usb-diagnostics')[2])
+    assert (diag['claimed'], diag['vid'], diag['pid'], diag['driver']) == (
+        True, 0x03f0, 0xae2a, 'hp-color-laserjet-m153-m154'), diag
+    assert not json.loads(http(web, 'GET', '/scan/status')[2])['scanner']
+    width, height = 4960, 7016
+    fmt = 'image/urf'
+    def urf(dpi, w, h):
+        def rows(n, row):
+            whole, tail = divmod(n, 256)
+            return (b'\xff' + row) * whole + (bytes([tail - 1]) + row if tail else b'')
+        def run(n, rgb):
+            whole, tail = divmod(n, 128)
+            return (b'\x7f' + rgb) * whole + (bytes([tail - 1]) + rgb if tail else b'')
+        stripe = run(300, b'\xff\xff\xff') + run(240, b'\xfa\20\10') + b'\x80'
+        return (b'UNIRAST\0' + struct.pack('!I', 1) + bytes([24, 1]) + bytes(10)
+                + struct.pack('!III', w, h, dpi) + bytes(8) + rows(300, b'\x80')
+                + rows(60, stripe) + rows(h - 360, b'\x80'))
+
+    for port, path in ((web, '/ipp/queues/1'), (air, '/ipp/print')):
+        code, caps = ipp(port, 0x000b, path=path)
+        assert code == 0 and b'HP Color LaserJet M153-M154' in caps and b'RS600' in caps and b'RS300' not in caps
+        assert b'\x22\x00\x0fcolor-supported\x00\x01\x01' in caps
+        code, _ = ipp(port, 2, urf(300, 2480, 3508), path=path, doc_format=fmt)
+        job = json.loads(http(web, 'GET', '/api/state')[2])['printer']['jobs'][0]
+        assert code != 0 and job['state'] == 'aborted' and job['diagnostic']['bytes_out'] == 0, (code, job)
+        doc = urf(600, width, height)
+        code, _ = ipp(port, 2, doc, path=path, doc_format=fmt)
+        job = json.loads(http(web, 'GET', '/api/state')[2])['printer']['jobs'][0]
+        assert code == 0 and (job['state'], job['pages'], job['bytes']) == ('completed', 1, len(doc)), (code, job)
+        assert job['diagnostic']['bytes_out'] > 0, job
+        wait_for(f"QEMU_JOB bytes={job['diagnostic']['bytes_out']} ", 5)
+        print(f'PASS HP M154 {path}: color-capable 600 dpi, RGB URF job completes; no 300 dpi fallback')
+
+
+def check_ml1915(raw, air, web, wait_for, fixture):
+    from ml1915_qpdl_verify import inspect
+
+    diag = json.loads(http(web, 'GET', '/api/usb-diagnostics')[2])
+    assert (diag['claimed'], diag['vid'], diag['pid'], diag['driver']) == (True, 0x04e8, 0x3297, 'samsung-ml191x-252x'), diag
+    wait_for('QEMU_ML1915 family class ID selected samsung-ml191x-252x; shared VID/PID fallback', 5)
+    assert not json.loads(http(web, 'GET', '/scan/status')[2])['scanner']
+    print('PASS synthetic Samsung family IEEE ID, product and VID/PID fallback; no scanner')
+    for port, path, fmt in ((web, '/ipp/queues/1', 'image/pwg-raster'), (air, '/ipp/print', 'image/urf')):
+        code, attrs = ipp(port, 0x000b, path=path)
+        assert code == 0 and b'Samsung ML-191x / ML-252x' in attrs and b'RS600' in attrs and b'RS300' not in attrs
+        doc = two_page_gray_a4(fmt, 300)
+        code, _ = ipp(port, 2, doc, path=path, doc_format=fmt)
+        job = json.loads(http(web, 'GET', '/api/state')[2])['printer']['jobs'][0]
+        assert code != 0 and job['state'] == 'aborted' and job['pages'] == 0, (code, job)
+        assert job['diagnostic']['bytes_out'] == 0, job
+        print(f'PASS ML-1915 {path}: advertises RS600 and refuses 300 dpi without any printer data')
+    if fixture:
+        capture = fixture.read_bytes()
+        inspect(capture, model=True)
+        with socket.create_connection(('127.0.0.1', raw), timeout=10) as client:
+            client.sendall(capture)
+            client.shutdown(socket.SHUT_WR)
+            assert client.recv(1) == b''
+        wait_for(f'QEMU_RAW bytes={len(capture)} crc32={zlib.crc32(capture):08x} abort=0', 10)
+        print('PASS RAW 9100: native 600 dpi fixture reaches the synthetic USB sink unchanged')
+
+
 def check_lbp3000(raw, air, web, wait_for, output=None, decoder=None):
     diag = json.loads(http(web, 'GET', '/api/usb-diagnostics')[2])
     assert (diag['vid'], diag['pid'], diag['driver']) == (0x04a9, 0x266a, 'canon-capt-lbp3000'), diag
@@ -379,7 +574,7 @@ def check_lbp3000(raw, air, web, wait_for, output=None, decoder=None):
         job = json.loads(http(web, 'GET', '/api/state')[2])['printer']['jobs'][0]
         return code, job, job['diagnostic']
 
-    doc = hp1020_raster('image/urf')  # reused synthetic A4, two 600 dpi gray pages
+    doc = two_page_gray_a4('image/urf')  # reused synthetic A4, two 600 dpi gray pages
     assert http(web, 'POST', '/test/capt-capture', b'')[0] == 204
     code, job, d = submit(web, doc)
     assert code == 0 and (job['state'], job['pages'], job['bytes']) == ('completed', 2, len(doc)), job
@@ -719,7 +914,7 @@ def test_setup(portal, web, air, wait_for, access, mac_acl=False):
         raise AssertionError(f'missing setup page marker {marker!r}')
 
     page = wait_setup(b'<div class=nets>')
-    assert b'lang="zh-CN"' in page
+    assert re.search(rb'lang=(?:"zh-CN"|zh-CN)(?:[ >])', page)
     values = re.findall(rb'type=radio name=ssid required value="([^"]+)">', page)
     assert values == [b'QEMU &amp; WiFi', b'Cafe &lt;Guest&gt;', b'Studio &quot;2F&quot;'], values
     assert b'Cafe <Guest>' not in page and print_mode in page and b'href=/network' in page
@@ -877,6 +1072,77 @@ def test_setup(portal, web, air, wait_for, access, mac_acl=False):
         print('PASS Wi-Fi setup: legacy DHCP, static addressing and DNS, no password reentry, NVS, new IP and IPP name')
 
 
+def test_admin_setup(portal, web, air, debug, wait_for):
+    ap, host = '192.168.4.1', 'qemu-bridge.local'
+    form, media = 'application/x-www-form-urlencoded', 'application/x-espprint-settings'
+    admin, net = '/api/settings/admin', '/api/settings/network'
+    password, replacement = secrets.token_hex(18), secrets.token_hex(18)
+    wait_for('QEMU_SETUP ready', 120)
+    status, _, page = http(portal, 'GET', '/admin', host=ap)
+    assert status == 200
+    csrf = re.search(rb'name=token value=([a-f0-9]{32})', page).group(1).decode()
+    def setup(current, authority=ap):
+        return http(portal, 'POST', '/admin', urlencode(dict(token=csrf,current=current,replacement=password,confirm=password)), form, authority)
+    assert setup('wrong-private-key')[0] == 403
+    assert setup('qemu-private-fixture', 'bad.example')[0] == 403
+    code, _, body = setup('qemu-private-fixture')
+    assert code == 200 and password.encode() not in body, (code, body[:200])
+    config = dict(token=csrf, mode='static', ip='192.168.4.50', mask='255.255.255.0', gateway='192.168.4.2',dns='',hostname='qemu-bridge',name='QEMU admin')
+    assert http(portal, 'POST', '/network', urlencode(config), form, ap)[0] == 303
+    wait_for('QEMU_SELFTEST ipp ready', 35)
+    def req(method, path, body=None, cookie=None, authority=host, ctype=media):
+        return http(web, method, path, body, ctype, authority, {'Cookie': cookie} if cookie else None)
+    def status(cookie=None):
+        code, _, body = req('GET', admin, cookie=cookie)
+        assert code == 200 and password.encode() not in body
+        return json.loads(body)
+    def action(command, value='', cookie=None):
+        return req('POST', admin, urlencode(dict(token=status(cookie)['csrf'],action=command,password=value)), cookie)
+    assert status()['enabled'] and not status()['authenticated']
+    assert req('GET', admin, authority='bad.example')[0] == 403
+    assert req('GET', net)[0] == 401
+    assert req('GET', '/api/settings/access')[0] == 401
+    assert req('GET', '/api/settings/cloud')[0] == 401
+    assert req('GET', '/api/usb-diagnostics')[0] == 401
+    for path in ('/api/printer-target','/api/scan-target/test','/api/printer-fw/auto?enabled=1','/api/printer-fw?pid=1','/api/settings/printer-queues'):
+        assert req('POST', path, '{}', ctype='application/json')[0] == 401, path
+    assert json.loads(req('GET', '/api/settings/printer-queues')[2])['token'] == ''
+    assert req('GET', '/api/printer-target')[0] == 200
+    assert req('GET', '/update/status')[0] == 200
+    assert ipp(air, 0x000b)[0] == 0
+    # This cloud fixture is a Samsung print-only device; scan status is still public.
+    assert req('GET', '/scan/status')[0] == 200
+    assert req('GET', '/eSCL/ScannerCapabilities')[0] in (200, 503, 404)
+    assert action('change', replacement)[0] == 401
+    assert action('login','wrong-password-fixture')[0] == 401
+    assert action('login',password)[0] == 429
+    time.sleep(3.1)
+    def login(value):
+        code, headers, _ = action('login', value)
+        assert code == 200, code
+        raw = headers['Set-Cookie']
+        assert 'HttpOnly' in raw and 'SameSite=Strict' in raw
+        return raw.split(';',1)[0]
+    cookie = login(password)
+    assert status(cookie)['authenticated']
+    assert req('GET', net, cookie=cookie)[0] == 200
+    assert req('GET', net, cookie=cookie, authority='bad.example')[0] == 403
+    assert req('POST','/api/printer-target','{}',cookie,ctype='text/plain')[0] == 415
+    assert action('logout',cookie=cookie)[0] == 200
+    assert req('GET',net,cookie=cookie)[0] == 401
+    time.sleep(3.1)
+    cookie = login(password)
+    assert action('change',replacement,cookie)[0] == 200
+    assert req('GET',net,cookie=cookie)[0] == 401
+    time.sleep(3.1)
+    cookie = login(replacement)
+    assert http(debug, 'POST','/reboot')[0] == 200
+    wait_for('QEMU_SELFTEST ipp ready', 90, occurrences=2)
+    assert status()['enabled'] and not status(cookie)['authenticated']
+    assert status(login(replacement))['authenticated']
+    print('PASS LAN admin: explicit private setup, credential persistence, login throttling, logout, password change, reboot, management route protection and public print/scan discovery')
+
+
 def test_lan_settings(web, air, wait_for):
     host = 'qemu-bridge.local'
     net = '/api/settings/network'
@@ -927,6 +1193,594 @@ def test_lan_settings(web, air, wait_for):
     applied = get(net)
     assert applied['mode'] == 'dhcp' and applied['ip'] == '' and applied['name'] == 'Office "Bridge"'
     print('PASS LAN settings: host and CSRF checks, no secrets, network persistence, live ACL without reboot')
+
+
+def test_cloud_consent(web, log_text, exercise=None, debug=None):
+    authority = 'qemu-bridge.local'
+    path = '/api/settings/cloud'
+    media = 'application/x-espprint-settings'
+    def get():
+        code, _, data = http(web, 'GET', path, host=authority)
+        assert code == 200, (code, data)
+        return json.loads(data)
+    def csrf():
+        code, _, body = http(web, 'GET', '/api/settings/network', host=authority)
+        assert code == 200, code
+        return json.loads(body)['token']
+
+    actual = get()
+    assert {k: actual[k] for k in ('enabled','flags','online')} == {'enabled': True, 'flags': 0, 'online': False}
+    assert http(web, 'GET', path, host='unrelated.example')[0] == 403
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec, utils
+
+    def request(*, body_csrf=None, host=authority):
+        return http(web, 'POST', path, f'{csrf() if body_csrf is None else body_csrf}\nchallenge', media, host)
+
+    def proof(nonce, flags, scalar=1, domain=b'OPCLD001'):
+        signed = domain + bytes.fromhex(nonce) + bytes([flags])
+        key = ec.derive_private_key(scalar, ec.SECP256R1())  # QEMU test key only.
+        r, s = utils.decode_dss_signature(key.sign(signed, ec.ECDSA(hashes.SHA256())))
+        return 'grant:' + (r.to_bytes(32, 'big') + s.to_bytes(32, 'big')).hex()
+
+    def post(command):
+        return http(web, 'POST', path, f'{csrf()}\n{command}', media, authority)
+
+    def submit(flags, proof, rotate=False):
+        command = 'rotate\n' if rotate else ''
+        return post(f'{command}{flags}\n{proof}')
+
+    def retry_submit(flags, proof, rotate=False):
+        for _ in range(60):
+            answer = submit(flags, proof, rotate)
+            if answer[0] != 503:
+                return answer
+            time.sleep(0.2)
+        raise AssertionError('cloud settings remained busy')
+
+    assert retry_submit(7, '00000000')[0] == 403
+
+    def challenge():
+        status, _, data = request()
+        assert status == 200, (status, data)
+        parsed = json.loads(data)
+        assert re.fullmatch('[0-9a-f]{64}', parsed['challenge']) and 1 <= parsed['expiresIn'] <= 600
+        return parsed['challenge']
+
+    def authorize_web(flags):
+        assert request(body_csrf='wrong')[0] == 403
+        assert request(host='unrelated.example')[0] == 403
+        nonce = challenge()
+        assert challenge() == nonce  # A reload or second browser does not cancel an active request.
+        signature = proof(nonce, flags)
+        assert retry_submit(flags ^ 4, signature)[0] == 403, 'grant must bind exact permissions'
+        assert retry_submit(flags, proof('00'*32, flags))[0] == 403, 'grant must bind device challenge'
+        assert retry_submit(flags, proof(nonce, flags, scalar=2))[0] == 403, 'unknown signer'
+        assert retry_submit(flags, proof(nonce, flags, domain=b'ESPSIGN1'))[0] == 403, 'wrong signature domain'
+        assert retry_submit(flags, signature[:-1])[0] == 403, 'malformed signature'
+        status, _, data = retry_submit(flags, signature)
+        assert status == 200, (status, data)
+        reply = json.loads(data)
+        assert reply['flags'] == flags and re.fullmatch('[0-9a-f]{64}', reply['enrollment'])
+        assert get()['flags'] == flags
+        assert retry_submit(flags, signature)[0] == 403, 'one-use grant replay'
+        assert challenge() != nonce
+        assert retry_submit(flags, signature)[0] == 403, 'old grant under new challenge'
+        print('PASS signed workbench cloud authorization without UART: CSRF, host, signer, device nonce, exact scope, replay')
+        return reply['enrollment']
+
+    def authorize(flags):
+        start = len(log_text())
+        assert http(web, 'POST', '/test/ota-arm')[0] == 204
+        for _ in range(30):
+            if match := re.search(r'OTA one-time code: (\d{8})', log_text()[start:]):
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError('missing fixture authorization code')
+        time.sleep(0.2)
+        payload = f'{csrf()}\n{flags}\n{match[1]}'
+        status, _, data = http(web, 'POST', path, payload, media, authority)
+        assert status == 200, (status, data)
+        reply = json.loads(data)
+        assert reply['flags'] == flags and re.fullmatch('[0-9a-f]{64}', reply['enrollment'])
+        assert get()['flags'] == flags
+        assert retry_submit(flags, match[1])[0] == 403
+        return reply['enrollment']
+
+    enrollment = authorize_web(1 if exercise else 7)
+    if exercise:
+        exercise(enrollment, authorize_web, get)
+    else:
+        assert authorize(7) == enrollment  # Existing physical fallback does not rotate the device identity.
+    nonce = challenge()
+    assert post('off')[0] == 200
+    disabled = {'enabled': False, 'flags': 0, 'online': False, 'autoRegistration': True,
+                'autoManaged': False, 'registration': 'off', 'deviceRef': '',
+                'cloudLink': 'off', 'lastCloudSuccessAgo': -1}
+    assert get() == disabled
+    assert request()[0] == 403
+    assert submit(3, proof(nonce, 3))[0] == 403
+    if debug:
+        start = len(log_text())
+        assert http(debug, 'POST', '/reboot')[0] == 200
+        deadline = time.monotonic() + 45
+        while 'QEMU_SELFTEST ipp ready' not in log_text()[start:]:
+            assert time.monotonic() < deadline, 'QEMU did not restart'
+            time.sleep(0.2)
+        assert get() == disabled, 'explicit off must survive restart'
+    assert post('on')[0] == 200
+    actual = get()
+    assert {k: actual[k] for k in ('enabled','flags','online')} == {'enabled': True, 'flags': 0, 'online': False}
+    assert retry_submit(3, proof(nonce, 3))[0] == 403, 'turning off invalidates pending grants'
+    nonce = challenge()
+    assert retry_submit(3, proof(nonce, 3), rotate=True)[0] == 403, 'normal consent cannot re-key'
+    rekey = proof(nonce, 11)
+    assert retry_submit(3, rekey)[0] == 403, 'rotation grants cannot be used for normal consent'
+    status, _, data = retry_submit(3, rekey, rotate=True)
+    assert status == 200, (status, data)
+    changed = json.loads(data)['enrollment']
+    assert re.fullmatch('[0-9a-f]{64}', changed) and changed != enrollment
+    assert retry_submit(3, rekey, rotate=True)[0] == 403
+    assert authorize_web(3) == changed, 'new code remains stable until another rotation'
+    assert post('off')[0] == 200
+    print('PASS local cloud preference: default ready, disable/re-enable, scoped rotation and old grant rejection')
+
+
+CLOUD_PORT = 18767  # Fixed by the dedicated QEMU image; never a configurable remote host.
+
+
+@contextmanager
+def local_cloud(folder, cups_fixture=None):
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    node = shutil.which('node')
+    if not node:
+        raise RuntimeError('--cloud requires Node.js with node:sqlite')
+    key = ec.derive_private_key(1, ec.SECP256R1())  # QEMU fixture only
+    public = key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo).hex()
+    admin = secrets.token_hex(32)
+    env = dict(os.environ, QEMU_CONTROL_DIR=str(folder), QEMU_CONTROL_PUBLIC=public,
+               QEMU_CONTROL_ADMIN_HASH=hashlib.sha256(admin.encode()).hexdigest())
+    if cups_fixture:
+        env['QEMU_CUPS_FIXTURE'] = str(cups_fixture.resolve())
+    script = rf"""
+import {{ driverSpecs }} from './server/oneprint-control/driver-check.js';
+import {{ control }} from './server/oneprint-control/server.js';
+import {{ createServer as releaseServer }} from './server/oneprint-api/server.js';
+import {{ checkOtaForProfile }} from './server/oneprint-api/publish.js';
+import {{ createServer }} from 'node:http';
+import {{ existsSync, readFileSync }} from 'node:fs';
+import {{ createPublicKey }} from 'node:crypto';
+import {{ join }} from 'node:path';
+const dir=process.env.QEMU_CONTROL_DIR;
+const key=createPublicKey({{key:Buffer.from(process.env.QEMU_CONTROL_PUBLIC,'hex'),format:'der',type:'spki'}});
+const cups=process.env.QEMU_CUPS_FIXTURE;
+const cupsOptions=cups?{{
+  references:()=>({{'canon-g3010-ivec':{{signature:driverSpecs['canon-g3010-ivec'].signature,ppdSha256:'a'.repeat(64),outputSha256:'b'.repeat(64)}}}}),
+  convert:async()=>{{
+    if(existsSync(join(dir,'cups-delay')))await new Promise(r=>setTimeout(r,1100));
+    return readFileSync(cups);
+  }},
+}}:{{}};
+const cloud=control({{...cupsOptions,allowLegacyAdmin:true,dbPath:join(dir,'control.sqlite'),dataDir:dir,adminHash:process.env.QEMU_CONTROL_ADMIN_HASH,
+  profileKey:()=>key,otaKey:()=>key,validateOta:(bytes,k)=>checkOtaForProfile(bytes,k,'ESPPRINT/QEMU/1\0')}});
+const release=releaseServer({{dataDir:dir,privateDir:null}});
+const artifact=/^\/ota\/v1\/esp32s3-n16r8\/([a-f0-9]{{64}})\.espota$/;
+createServer((req,res)=>{{
+  const sha=artifact.exec(req.url)?.[1];
+  if(req.method==='GET' && sha && existsSync(join(dir,'interrupt-download'))) {{
+    const bytes=readFileSync(join(dir,'ota','esp32s3-n16r8',`${{sha}}.espota`));
+    res.writeHead(200,{{'Content-Length':bytes.length,'Connection':'close','Content-Type':'application/octet-stream'}});
+    return res.end(bytes.subarray(0,8192));
+  }}
+  if(req.method==='POST' && req.url==='/api/v1/control/register' && existsSync(join(dir,'registration-offline'))) {{
+    res.writeHead(503,{{'Content-Type':'application/json','Content-Length':2}});
+    return res.end('{{}}');
+  }}
+  if(cups && req.method==='POST' && req.url==='/api/v1/control/cups' && existsSync(join(dir,'cups-corrupt'))) {{
+    const write=res.writeHead.bind(res);
+    res.writeHead=(code,headers)=>write(code,code===200?{{...headers,'X-Output-SHA256':'0'.repeat(64)}}:headers);
+  }}
+  (sha ? release : cloud).emit('request',req,res);
+}}).listen({CLOUD_PORT},'127.0.0.1',()=>console.log('ready'));
+"""
+    with (folder / 'control.log').open('w+b') as log:
+        server = subprocess.Popen([node, '--input-type=module', '-e', script], cwd=ROOT, env=env,
+                                  stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                  creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        try:
+            for _ in range(80):
+                if server.poll() is not None:
+                    break
+                if b'ready' in (folder / 'control.log').read_bytes():
+                    yield admin, key
+                    return
+                time.sleep(0.1)
+            raise RuntimeError('Local cloud fixture did not start: ' +
+                               (folder / 'control.log').read_text('utf-8', errors='replace'))
+        finally:
+            if server.poll() is None:
+                server.terminate()
+            server.wait(timeout=10)
+
+
+def test_cloud_auto(web, debug, log_text, folder):
+    path = '/api/settings/cloud'
+    with local_cloud(folder) as (token, _):
+        def api(route, payload=None):
+            status, _, body = http(CLOUD_PORT, 'GET' if payload is None else 'POST', '/api/v1/control/admin/' + route,
+                                   None if payload is None else json.dumps(payload), 'application/json',
+                                   extra_headers={'Authorization': 'Bearer ' + token})
+            return status, json.loads(body)
+
+        def local(route=path):
+            status, _, body = http(web, 'GET', route, host='qemu-bridge.local')
+            assert status == 200, status
+            return json.loads(body)
+
+        def post(command):
+            csrf = local('/api/settings/network')['token']
+            return http(web, 'POST', path, csrf+'\n'+command, 'application/x-espprint-settings', 'qemu-bridge.local')[0]
+
+        def wait(fn, predicate):
+            deadline = time.monotonic()+35
+            while time.monotonic()<deadline:
+                value=fn()
+                if predicate(value):
+                    return value
+                time.sleep(.25)
+            raise AssertionError('Automatic cloud state did not converge: '+str(value))
+
+        def view():
+            status, data=api('devices')
+            assert status==200
+            return data
+
+        def reboot():
+            start=len(log_text())
+            assert http(debug, 'POST', '/reboot')[0]==200
+            wait(lambda:log_text()[start:], lambda s:'QEMU_SELFTEST ipp ready' in s)
+
+        pending=wait(view,lambda data:len(data['pending'])==1)
+        assert not pending['devices'] and not pending['tasks']
+        ref=pending['pending'][0]['id']
+        assert re.fullmatch(r'op-[0-9a-f]{24}',ref)
+        state=wait(local,lambda s:s['registration']=='pending')
+        assert state['deviceRef']==ref and state['flags']==0 and not state['online']
+        assert state['cloudLink']=='ok' and state['lastCloudSuccessAgo']>=0
+        assert post('permissions\n7')==403
+        outage=folder/'registration-offline'
+        outage.touch()
+        try:
+            failed=wait(local,lambda s:s['cloudLink']=='unreachable')
+            assert failed['registration']=='pending' and failed['lastCloudSuccessAgo']>=0
+            assert failed['deviceRef']==ref and not failed['online']
+        finally:
+            outage.unlink()
+        wait(local,lambda s:s['cloudLink']=='ok')
+        reboot()
+        state=wait(local,lambda s:s['registration']=='pending')
+        assert state['deviceRef']==ref and len(view()['pending'])==1
+        assert api('action',{'action':'approve_registration','id':ref})[0]==200
+        approved=wait(local,lambda s:s['online'])
+        assert approved['autoManaged'] and approved['flags']==1 and approved['deviceRef']==ref
+        assert approved['cloudLink']=='ok' and approved['lastCloudSuccessAgo']>=0
+        data=wait(view,lambda d:d['devices'][0]['online'])
+        assert not data['pending'] and not data['devices'][0]['report']['allowOta'] and not data['devices'][0]['report']['allowProfile']
+        assert post('permissions\n7')==200
+        wait(view,lambda d:d['devices'][0]['report']['allowOta'] and d['devices'][0]['report']['allowProfile'])
+        reboot()
+        assert wait(local,lambda s:s['online'])['flags']==7
+        assert post('off')==200
+        reboot()
+        assert not local()['enabled'] and local()['registration']=='off'
+        assert local()['cloudLink']=='off' and local()['lastCloudSuccessAgo']==-1
+        assert api('action',{'action':'revoke','id':ref})[0]==200
+        assert post('on')==200
+        revoked=wait(local,lambda s:s['registration']=='revoked')
+        assert revoked['deviceRef']==ref and revoked['flags']==0 and not revoked['online']
+        assert revoked['cloudLink']=='ok' and revoked['lastCloudSuccessAgo']>=0
+        assert not view()['pending'] and view()['devices'][0]['report'] is None
+        print('PASS auto registration: zero local steps, private pending, approval, separate scopes, persistence and revocation')
+
+
+def test_cloud_protocol(web, debug, log_text, folder, image, rollback=False):
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec, utils
+    with local_cloud(folder) as (token, key):
+        def api(path, data=None, authenticated=True):
+            return http(CLOUD_PORT, 'GET' if data is None else 'POST', '/api/v1/control/admin/' + path,
+                        None if data is None else json.dumps(data), 'application/json',
+                        extra_headers={'Authorization': 'Bearer ' + token} if authenticated else None)
+
+        def view():
+            code, _, data = api('devices')
+            assert code == 200, code
+            return json.loads(data)
+
+        def wait_for_view(predicate, timeout=30):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                value = view()
+                if predicate(value):
+                    return value
+                time.sleep(0.25)
+            raise AssertionError(f'Unexpected cloud fixture state: {value}')
+
+        def exercise(enrollment, authorize, local):
+            assert api('devices', authenticated=False)[0] == 401
+            assert view()['devices'] == [] and not local()['online']
+            device = 'qemu-samsung'
+            assert api('action', {'action': 'enroll', 'id': device, 'enrollment': enrollment})[0] == 200
+            identity = hashlib.sha256(b'04e8:3297\nSamsung\nML-191x Test Fixture\nSPL').digest()
+
+            def wire(revision, selector, signer=key, target=identity):
+                data = struct.pack('<4sII32s', b'OPP1', revision, selector, target)
+                r, s = utils.decode_dss_signature(signer.sign(data, ec.ECDSA(hashes.SHA256())))
+                return (data + r.to_bytes(32, 'big') + s.to_bytes(32, 'big')).hex()
+
+            def action(payload):
+                return api('action', {'id': device, **payload})[0]
+
+            def report(data):
+                return data['devices'][0]['report'] or {}
+
+            def profile(payload):
+                return action({'action': 'profile', 'wire': payload})
+
+            snapshot = wait_for_view(report)
+            status = report(snapshot)
+            assert status['printer'] == dict(vid=0x04e8, pid=0x3297, mfg='Samsung',
+                                             mdl='ML-191x Test Fixture', cmd='SPL',
+                                             driver='generic-spl2', identity=identity.hex()), status
+            assert status['diagnostics']['events'] and 'fixture-private-serial' not in json.dumps(snapshot)
+            assert not status['allowOta'] and not status['allowProfile'] and profile(wire(1, 1)) == 400
+            assert authorize(5) == enrollment
+            wait_for_view(lambda v: report(v).get('allowProfile'))
+            assert profile(wire(1, 1, ec.derive_private_key(2, ec.SECP256R1()))) == 400
+            assert profile(wire(1, 1, target=bytes(32))) == 400
+
+            def run_profile(payload, state, driver):
+                old_ids = {t['id'] for t in view()['tasks']}
+                assert profile(payload) == 200
+                current = wait_for_view(lambda v: any(t['id'] not in old_ids and t['state'] == state
+                                                       for t in v['tasks']))
+                assert report(current)['printer']['driver'] == driver
+                assert report(current)['result']['state'] == state
+                queues = json.loads(http(web, 'GET', '/api/settings/printer-queues', host='qemu-bridge.local')[2])
+                assert queues['queues'][0]['driver'] == driver, queues
+
+            run_profile(wire(2, 1), 'applied', 'samsung-ml191x-252x')
+            run_profile(wire(1, 0), 'failed', 'samsung-ml191x-252x')
+            run_profile(wire(3, 0), 'applied', 'generic-spl2')
+            test_cloud_ota(web, debug, log_text, folder, image, action, report, wait_for_view,
+                           authorize, enrollment, rollback)
+            assert action({'action': 'revoke'}) == 200
+            snapshot = view()['devices'][0]
+            assert snapshot['report'] is None and not snapshot['online']
+            deadline = time.monotonic() + 12
+            while local()['online'] and time.monotonic() < deadline:
+                time.sleep(0.25)
+            assert not local()['online'] and view()['devices'][0]['report'] is None
+            print('PASS cloud protocol: real control server, private snapshot, consent, signed apply/restore, downgrade and revocation')
+
+        test_cloud_consent(web, log_text, exercise, debug=debug)
+
+
+def test_cloud_cups(web, log_text, folder, fixture):
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec, utils
+    from concurrent.futures import ThreadPoolExecutor
+    host = 'qemu-bridge.local'
+    path = '/api/cups-print'
+    payload = b'%PDF-1.4\n%% Synthetic transport test only\n%%EOF\n'
+    out = fixture.read_bytes()
+    marker = f'QEMU_RAW bytes={len(out)} crc32={zlib.crc32(out):08x} abort=0'
+    with local_cloud(folder, fixture) as (token, key):
+        def api(endpoint, data=None):
+            return http(CLOUD_PORT, 'GET' if data is None else 'POST', '/api/v1/control/admin/' + endpoint,
+                        None if data is None else json.dumps(data), 'application/json',
+                        extra_headers={'Authorization': 'Bearer ' + token})
+
+        def action(data):
+            return api('action', {'id': 'qemu-cups', **data})[0]
+
+        def ready(value):
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                code, _, data = http(web, 'GET', path, host=host)
+                if code == 200 and json.loads(data) == {'ready': value}:
+                    return
+                time.sleep(0.2)
+            raise AssertionError((code, data, value))
+
+        def submit():
+            return http(web, 'POST', path, payload, 'application/x-oneprint-cups-pdf', host)
+
+        def records():
+            code, _, data = api('cups')
+            assert code == 200, data
+            return json.loads(data)
+
+        def exercise(enrollment, authorize, local):
+            assert action({'action': 'enroll', 'enrollment': enrollment}) == 200
+            ready(False)
+            assert http(web, 'GET', path, host='not-oneprint.invalid')[0] == 403
+            assert submit()[0] == 409
+            assert http(web, 'POST', '/test/cups-canon')[0] == 204
+            ready(True)
+            assert http(web, 'POST', path, payload, 'application/pdf', host)[0] == 400
+            # Existing print/scan permissions also govern the conversion path.
+            acl_path = '/api/settings/access'
+            acl = json.loads(http(web, 'GET', acl_path, host=host)[2])
+            acl_fields = {'token': acl['token'], 'enabled': '1'}
+            for i in range(12):
+                acl_fields.update({f'ip{i}':'', f'name{i}':'', f'print{i}':'0', f'scan{i}':'0'})
+            acl_fields.update(ip0='192.168.4.77', name0='Not this client', scan0='1')
+            assert http(web, 'POST', acl_path, urlencode(acl_fields), 'application/x-espprint-settings', host)[0] == 200
+            assert submit()[0] == 403
+            assert http(web, 'POST', acl_path, urlencode(acl_fields | {'enabled':'0'}), 'application/x-espprint-settings', host)[0] == 200
+            # Check that a complete but corrupted response is never sent to USB.
+            bad = folder / 'cups-corrupt'
+            bad.touch()
+            status, _, body = submit()
+            assert status == 502 and json.loads(body) == {'error':'conversion_failed'}, (status, body)
+            assert any(j['state'] == 'usb_unconfirmed' for j in records()['jobs']), records()
+            bad.unlink()
+            assert marker not in log_text()
+            # Replacing the attached printer while the job is converting is
+            # prohibited, even if a same-model printer comes back subsequently.
+            delay = folder / 'cups-delay'
+            delay.touch()
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                job = executor.submit(submit)
+                for _ in range(80):
+                    if job.done():
+                        raise AssertionError(('conversion exited early', job.result(), records()))
+                    if any(j['state'] == 'converting' for j in records()['jobs']):
+                        break
+                    time.sleep(0.03)
+                else:
+                    raise AssertionError('conversion was not started')
+                assert http(web, 'POST', '/test/cups-samsung')[0] == 204
+                assert job.result()[0] == 502
+            delay.unlink()
+            assert marker not in log_text()
+            assert http(web, 'POST', '/test/cups-canon')[0] == 204
+            ready(True)
+            status, _, body = submit()
+            assert status == 200 and json.loads(body) == {'sent': True}, (status, body)
+            assert log_text().count(marker) == 1
+            jobs = records()['jobs']
+            job = next(j['id'] for j in jobs if j['state'] == 'usb_sent')
+            expected = hashlib.sha256(b'04a9:183b\nCanon\nG3010 series\n').digest()
+            assert action({'action': 'confirm_cups_print', 'job': job, 'verdict': 'passed'}) == 200
+            signed = struct.pack('<4sII32s', b'OPP1', 1, 2, expected)
+            r,s = utils.decode_dss_signature(key.sign(signed, ec.ECDSA(hashes.SHA256())))
+            wire = (signed+r.to_bytes(32,'big')+s.to_bytes(32,'big')).hex()
+            assert action({'action': 'approve_cups_profile', 'id': expected.hex(), 'wire': wire}) == 200
+            ready(True)  # signed local promotion is still disabled without independent consent
+            assert authorize(5) == enrollment
+            deadline = time.monotonic() + 24
+            while time.monotonic() < deadline:
+                code, _, body = api('devices')
+                assert code == 200
+                if any(t['kind'] == 'profile' and t['state'] == 'applied' for t in json.loads(body)['tasks']):
+                    break
+                time.sleep(0.2)
+            else:
+                raise AssertionError(body)
+            ready(False)
+            status, _, body = http(web, 'GET', '/api/usb-printer')
+            assert status == 200 and json.loads(body)['driver'] == 'canon-g3010-ivec', body
+            assert submit()[0] == 409
+            print('PASS CUPS fallback: reviewed identity, LAN ACL, PDF conversion transport, CRC, hot-swap rejection, receipt and signed local promotion')
+
+        test_cloud_consent(web, log_text, exercise)
+
+
+def test_cloud_ota(web, debug, log_text, folder, image, action, report, wait_for_view,
+                   authorize, enrollment, rollback):
+    def status():
+        code, _, body = http(web, 'GET', '/update/status')
+        assert code == 200, code
+        return body.decode().splitlines()[:3]
+
+    def wait_slot(expected):
+        deadline = time.monotonic() + 90
+        current = None
+        while time.monotonic() < deadline:
+            try:
+                current = status()
+                if current == expected:
+                    return
+            except (OSError, IncompleteRead):
+                pass  # Connections close/reset while the emulator reboots.
+            time.sleep(0.35)
+        raise AssertionError(f'Cloud OTA did not reach {expected}; last={current}')
+
+    version, slot, verify = status()
+    assert slot == 'ota_0' and verify == 'valid', (version, slot, verify)
+    other = 'ota_1'
+    new, oldver, newver = next_qemu_image(image, version)
+    next_version = newver.rstrip(b'\0').decode()
+    original = [version, slot, 'valid']
+    candidate = [next_version, other, 'valid']
+    files = folder / 'ota' / 'esp32s3-n16r8'
+    files.mkdir(parents=True)
+
+    def stage(app, ver, scalar=1):
+        package = signed_ota_manifest(app, ver, app[-32:], scalar) + app
+        digest = hashlib.sha256(package).hexdigest()
+        (files / (digest + '.espota')).write_bytes(package)
+        return digest
+
+    digest = stage(new, newver)
+    task = {'action': 'ota', 'sha256': digest}
+    assert action(task) == 400  # Diagnostic and profile consent are insufficient.
+    assert authorize(7) == enrollment
+    wait_for_view(lambda v: report(v).get('allowOta') and report(v).get('otaValid'))
+    assert action({'action': 'ota', 'sha256': stage(image, oldver)}) == 400
+    assert action({'action': 'ota', 'sha256': stage(new, newver, scalar=2)}) == 400
+
+    def queue():
+        seen = {t['id'] for t in wait_for_view(lambda v: True)['tasks']}
+        assert action(task) == 200
+        current = wait_for_view(lambda v: any(t['id'] not in seen for t in v['tasks']))
+        created, = [t for t in current['tasks'] if t['id'] not in seen]
+        assert created['kind'] == 'ota'
+        return created['id']
+
+    def terminal(task_id, state, expected_version):
+        current = wait_for_view(lambda v: any(t['id'] == task_id and t['state'] == state
+                                              for t in v['tasks']), timeout=90)
+        r = report(current)
+        assert r['result'] == {'id': task_id, 'state': state}, r
+        assert r['otaValid'] and r['version'] == expected_version, r
+        # A later normal poll clears the device receipt but must not add a
+        # second terminal transition or change the stored result.
+        after = wait_for_view(lambda v: report(v).get('result', True) is None)
+        assert [t['state'] for t in after['tasks'] if t['id'] == task_id] == [state]
+        assert [a['action'] for a in reversed(after['audit']) if a['task'] == task_id] == [
+            'ota', 'dispatched', state]
+
+    if not rollback:
+        interrupt = folder / 'interrupt-download'
+        interrupt.touch()
+        try:
+            terminal(queue(), 'failed', version)
+            assert status() == original
+        finally:
+            interrupt.unlink()
+        print('PASS cloud OTA guards: separate consent, stale/untrusted packages, interrupted download leaves old slot valid')
+
+    started = len(log_text())
+    task_id = queue()
+    wait_for_view(lambda v: any(t['id'] == task_id and t['state'] == 'dispatched'
+                                for t in v['tasks']))
+    # Do not open more guest connections while resetting OpenEth. Wait on
+    # UART for the new boot to restore the LAN listeners, then check via HTTP.
+    deadline = time.monotonic() + 90
+    while 'QEMU_SELFTEST ipp ready' not in log_text()[started:]:
+        if time.monotonic() >= deadline:
+            raise AssertionError('Cloud OTA did not boot back to ready')
+        time.sleep(0.2)
+    wait_slot([next_version, other, 'pending'])
+    p = wait_for_view(lambda v: report(v).get('version') == next_version and not report(v)['otaValid'])
+    assert [t['state'] for t in p['tasks'] if t['id'] == task_id] == ['dispatched']
+    assert report(p)['result'] is None
+
+    if rollback:
+        assert http(debug, 'POST', '/reboot')[0] == 200  # This port forwards only to the emulator.
+        terminal(task_id, 'rolled_back', version)
+        assert status() == original
+        print(f'PASS cloud OTA rollback: pending {other} -> {slot}/valid with rolled_back receipt')
+    else:
+        terminal(task_id, 'installed', next_version)
+        assert status() == candidate
+        assert action(task) == 400  # No reinstall of the same numeric version.
+        print(f'PASS cloud OTA install: real release download, signed image, {slot} -> {other}/valid, installed receipt')
 
 
 def test_printer_queues(web, air, wait_for):
@@ -1124,6 +1978,32 @@ def test_access(raw, air, web, wait_for, access):
     print(f'PASS device access ({access}): peer-based IPP/AirPrint, RAW and web/eSCL enforcement')
 
 
+def next_qemu_image(image, version):
+    # Change only the version in the synthetic app descriptor and repair its
+    # ESP image checksum and digest. Never mutate a hardware candidate.
+    assert image[288:].startswith(b'ESPPRINT/QEMU/1\0')
+    assert hashlib.sha256(image[:-32]).digest() == image[-32:]
+    new = bytearray(image)
+    oldver = new[48:80]
+    assert oldver.rstrip(b'\0').decode() == version
+    numbers = list(map(int, version.split('-')[0].split('.')))
+    numbers[2] += 1
+    newver = ('.'.join(map(str, numbers)) + '-qemu-test').encode().ljust(32, b'\0')
+    new[48:80] = newver
+    for a, b in zip(oldver, newver):
+        new[-33] ^= a ^ b
+    new[-32:] = hashlib.sha256(new[:-32]).digest()
+    return new, oldver, newver
+
+
+def signed_ota_manifest(data, ver, digest, scalar=1):
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec, utils
+    header = b'ESPSIGN1' + ver + struct.pack('<I', len(data)) + digest
+    sig = ec.derive_private_key(scalar, ec.SECP256R1()).sign(header, ec.ECDSA(hashes.SHA256()))
+    return header + b''.join(x.to_bytes(32, 'big') for x in utils.decode_dss_signature(sig))
+
+
 def test_ota(raw, web, debug, image, real_image, log_text, temp_dir, rollback=False):
     ctype = 'application/octet-stream'
     profile_at = 32 + 256
@@ -1260,22 +2140,8 @@ def test_ota(raw, web, debug, image, real_image, log_text, temp_dir, rollback=Fa
     assert state()[0:2] == [version, slot]
     print('PASS web OTA guards: locked, wrong code, profile, busy, short upload and corrupt hash')
 
-    # Change the synthetic app descriptor only, repair its ESP image checksum and hash.
-    # The known QEMU signing key is never present in a hardware build.
-    from cryptography.hazmat.primitives import hashes
-    from cryptography.hazmat.primitives.asymmetric import ec, utils
-    new = bytearray(image)
-    oldver = new[48:80]
-    numbers = list(map(int, version.split('-')[0].split('.')))
-    numbers[2] += 1
-    newver = ('.'.join(map(str,numbers))+'-qemu-test').encode().ljust(32,b'\0')
-    new[48:80] = newver
-    for a,b in zip(oldver,newver): new[-33] ^= a ^ b
-    new[-32:] = hashlib.sha256(new[:-32]).digest()
-    def manifest(data, ver, digest, scalar=1):
-        h = b'ESPSIGN1'+ver+struct.pack('<I',len(data))+digest
-        sig = ec.derive_private_key(scalar,ec.SECP256R1()).sign(h,ec.ECDSA(hashes.SHA256()))
-        return h+b''.join(x.to_bytes(32,'big') for x in utils.decode_dss_signature(sig))
+    new, oldver, newver = next_qemu_image(image, version)
+    manifest = signed_ota_manifest
     route='/update/signed'
     # Refuse unsigned/untrusted/old before accepting image data. Also verify
     # that an otherwise valid image cannot be substituted for the signed digest.
@@ -1305,12 +2171,23 @@ def main():
     profile.add_argument('--provisioning', action='store_true', help='exercise the setup portal on emulated Ethernet')
     profile.add_argument('--hp1020', action='store_true', help='exercise the emulated HP LaserJet 1020 profile')
     profile.add_argument('--lbp3000', action='store_true', help='exercise the emulated Canon LBP3000 CAPT profile')
+    profile.add_argument('--g3810', action='store_true', help='exercise the synthetic Canon G3810 print/scan identity')
+    profile.add_argument('--hp126', action='store_true', help='exercise the synthetic HP M125/M126 identity')
+    parser.add_argument('--hp126-fixture', type=Path, help='A4 output from bjl_host hp126-sample')
+    profile.add_argument('--hp154', action='store_true', help='exercise the synthetic HP Color LaserJet M154 identity')
+    profile.add_argument('--ml1915', action='store_true', help='exercise the synthetic Samsung ML-1915 identity')
+    parser.add_argument('--ml1915-fixture', type=Path, help='send a verified native A4 QPDL capture over RAW 9100')
     parser.add_argument('--lbp3000-output', type=Path, help='write the captured synthetic CAPT job')
     parser.add_argument('--lbp3000-decoder', type=Path, help='verify pages with the external Hi-SCoA decoder wrapper')
     parser.add_argument('--hp1020-output', type=Path, help='optional capture path for the synthetic HP IPP job')
     parser.add_argument('--hp1020-jbgtopbm', type=Path, help='independently decode HP 1020 captures using JBIG-KIT')
     parser.add_argument('--access', choices=['off', 'print', 'scan', 'deny'], default='off',
                         help='provisioning ACL scenario, default off')
+    parser.add_argument('--cloud', action='store_true', help='exercise the dedicated local cloud build')
+    parser.add_argument('--cloud-cups-fixture', type=Path, help='exercise fallback using prior CUPS-generated Canon bytes (requires --cloud)')
+    parser.add_argument('--lan-admin', action='store_true', help='exercise private setup and LAN admin (QEMU admin fixture)')
+    parser.add_argument('--cloud-auto', action='store_true', help='exercise automatic discovery and one-step admin approval')
+    parser.add_argument('--cloud-rollback', action='store_true', help='exercise early reboot instead of confirming cloud OTA')
     parser.add_argument('--mac-acl', action='store_true', help='exercise a directly reachable MAC on OpenEth')
     parser.add_argument('--ota', type=Path, metavar='HARDWARE_APP',
                         help='test web OTA using this real-board app only as a wrong-profile fixture')
@@ -1320,7 +2197,11 @@ def main():
         parser.error('--hp1020-output and --hp1020-jbgtopbm require --hp1020')
     if (args.lbp3000_output or args.lbp3000_decoder) and not args.lbp3000:
         parser.error('--lbp3000-output and --lbp3000-decoder require --lbp3000')
-    if (args.hp1020 or args.lbp3000) and (args.ota or args.check_timeout):
+    if args.ml1915_fixture and not args.ml1915:
+        parser.error('--ml1915-fixture requires --ml1915')
+    if args.hp126 and (not args.hp126_fixture or not args.hp126_fixture.is_file()):
+        parser.error('--hp126 needs --hp126-fixture with the native A4 sample')
+    if (args.hp1020 or args.lbp3000 or args.ml1915 or args.hp154 or args.g3810 or args.hp126) and (args.ota or args.check_timeout):
         parser.error('specialized printer profiles do not run OTA or the generic RAW timeout suite')
     if args.ota_rollback and not args.ota:
         parser.error('--ota-rollback requires --ota HARDWARE_APP')
@@ -1328,6 +2209,16 @@ def main():
         parser.error('--access requires --provisioning')
     if args.mac_acl and (not args.provisioning or args.access != 'off'):
         parser.error('--mac-acl requires --provisioning and no --access scenario')
+    if args.lan_admin and not args.cloud:
+        parser.error('--lan-admin requires --cloud and the admin QEMU fixture')
+    if args.cloud and (not args.provisioning or args.mac_acl or args.access != 'off' or args.check_timeout):
+        parser.error('--cloud requires plain --provisioning with the dedicated cloud build')
+    if args.cloud_cups_fixture and (not args.cloud or args.cloud_rollback or not args.cloud_cups_fixture.is_file()):
+        parser.error('--cloud-cups-fixture requires --cloud, an existing capture and no --cloud-rollback')
+    if args.cloud_auto and (not args.cloud or args.cloud_rollback or args.cloud_cups_fixture):
+        parser.error('--cloud-auto requires --cloud without CUPS or rollback')
+    if args.cloud_rollback and not args.cloud:
+        parser.error('--cloud-rollback requires --cloud')
     if args.ota and args.provisioning:
         parser.error('--ota requires the non-provisioning QEMU image')
     expected_prn = args.expected_7470d_prn or args.expected_brother_prn
@@ -1335,6 +2226,8 @@ def main():
                        else (b'Brother MFC-7360 series', 'HBP') if args.expected_brother_prn
                        else (b'Canon MG2500', None) if args.provisioning else (None, None))
     build = args.build.resolve(strict=True)
+    if (b'QEMU_CLOUD loopback fixture enabled' in (build / 'usb_host_probe.bin').read_bytes()) != args.cloud:
+        parser.error('use --cloud only with the PRINTSERVER_QEMU_CLOUD_TEST image')
     raw, air, web, debug, portal = ports(5)
     with tempfile.TemporaryDirectory(prefix='esp32-print-smoke-') as tmp:
         dest = Path(tmp)
@@ -1348,8 +2241,8 @@ def main():
         nic += f'hostfwd=tcp:127.0.0.1:{air}-{guest}:631,hostfwd=tcp:127.0.0.1:{web}-{guest}:80'
         if args.provisioning:
             nic += f',hostfwd=tcp:127.0.0.1:{portal}-192.168.4.1:80'
-        if args.ota_rollback:
-            nic += f',hostfwd=tcp:127.0.0.1:{debug}-:8080'
+        if args.ota_rollback or args.cloud:
+            nic += f',hostfwd=tcp:127.0.0.1:{debug}-{guest}:8080'
         with (dest / 'qemu.log').open('w+b') as err:
             qemu = subprocess.Popen([args.qemu, '-nographic', '-machine', 'esp32s3', '-drive',
                                      f'file={flash},if=mtd,format=raw', '-nic', nic,
@@ -1359,11 +2252,11 @@ def main():
             def log_text():
                 return log.read_text('utf-8', errors='replace') if log.exists() else ''
 
-            def wait_for(marker, seconds):
+            def wait_for(marker, seconds, occurrences=1):
                 deadline = time.monotonic() + seconds
                 while time.monotonic() < deadline and qemu.poll() is None:
                     text = log_text()
-                    if marker in text:
+                    if text.count(marker) >= occurrences:
                         return text
                     if any(msg in text for msg in ('Guru Meditation', 'abort() was called', 'no IP address')):
                         break
@@ -1371,14 +2264,34 @@ def main():
                 raise RuntimeError(f'QEMU did not report: {marker}')
 
             try:
+                if args.lan_admin:
+                    test_admin_setup(portal, web, air, debug, wait_for)
+                    return
                 if args.provisioning:
                     test_setup(portal, web, air, wait_for, args.access, args.mac_acl)
                 else:
                     wait_for('QEMU_SELFTEST ipp ready', 120)
-                if args.hp1020:
+                if args.cloud_auto:
+                    test_cloud_auto(web, debug, log_text, dest)
+                elif args.cloud_cups_fixture:
+                    wait_for('QEMU_CLOUD loopback fixture enabled', 2)
+                    test_cloud_cups(web, log_text, dest, args.cloud_cups_fixture)
+                elif args.cloud:
+                    wait_for('QEMU_CLOUD loopback fixture enabled', 2)
+                    test_cloud_protocol(web, debug, log_text, dest, (build / 'usb_host_probe.bin').read_bytes(),
+                                        rollback=args.cloud_rollback)
+                elif args.hp1020:
                     check_hp1020(raw, air, web, wait_for, args.hp1020_output, args.hp1020_jbgtopbm)
                 elif args.lbp3000:
                     check_lbp3000(raw, air, web, wait_for, args.lbp3000_output, args.lbp3000_decoder)
+                elif args.g3810:
+                    check_g3810(raw, air, web, wait_for)
+                elif args.hp126:
+                    check_hp126(raw, air, web, wait_for, args.hp126_fixture)
+                elif args.hp154:
+                    check_hp154(air, web, wait_for)
+                elif args.ml1915:
+                    check_ml1915(raw, air, web, wait_for, args.ml1915_fixture)
                 elif args.mac_acl:
                     test_mac_acl(raw, air, web, wait_for)
                 elif args.access != 'off':
@@ -1388,6 +2301,7 @@ def main():
                     if args.provisioning:
                         test_printer_queues(web, air, wait_for)
                         test_lan_settings(web, air, wait_for)
+                        test_cloud_consent(web, log_text)
                 if args.ota:
                     test_ota(raw, web, debug, (build / 'usb_host_probe.bin').read_bytes(),
                              args.ota.read_bytes(), log_text, dest, rollback=args.ota_rollback)

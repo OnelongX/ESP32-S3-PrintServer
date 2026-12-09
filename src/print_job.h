@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "airprint.h"
 #include "esp_err.h"
 #include "printer_driver.h"
 #include "usb_printer.h"
@@ -24,6 +25,10 @@ typedef struct {
 const printer_driver_t *print_job_driver(void);
 // No fallback: NULL for disconnected or unsupported hardware.
 const printer_driver_t *print_job_usb_driver(void);
+// USB scanner identity if the scan interface is usable (independent of print match).
+const char *print_job_usb_scan_model(void);
+// Current USB identity and the local backends, without network or USB I/O.
+bool print_job_usb_status_http(airprint_http_t *h, const char *method, const char *path);
 // Active target driver (network driver when in net mode, else matched USB driver).
 const printer_driver_t *print_job_active_driver(void);
 // True when the currently configured backend (USB or net) can accept a job.

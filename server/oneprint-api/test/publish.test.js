@@ -70,3 +70,20 @@ test('approved OTA publication writes exact artifact before stable, and rejects 
   await assert.rejects(() => publish(['ota', root, file, '0.3.31-queue', '--approve'], key), /must increase/);
   assert.equal(await readFile(stablePath, 'utf8'), stable);
 });
+
+test('approved pilot artifact does not replace stable OTA index', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'oneprint-pilot-'));
+  const pkg = image(), file = join(root, 'candidate.espota');
+  await writeFile(file, pkg);
+  const key = async () => publicKey;
+  const qemuFile = join(root, 'never-publish.espota');
+  await writeFile(qemuFile, image('ESPPRINT/QEMU/1\0'));
+  for (const channel of ['ota', 'ota-test']) {
+    await assert.rejects(() => publish([channel, root, qemuFile, '0.3.31', '--approve'], key), /build identity/);
+  }
+  await publish(['ota-test', root, file, '0.3.31', '--approve'], key);
+  const target = join(root, 'ota', 'esp32s3-n16r8');
+  await assert.rejects(readFile(join(target, 'stable.json')), {code:'ENOENT'});
+  const release = checkOta(pkg, publicKey);
+  assert.deepEqual(await readFile(join(target, `${release.sha256}.espota`)), pkg);
+});

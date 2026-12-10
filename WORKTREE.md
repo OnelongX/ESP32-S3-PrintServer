@@ -12,6 +12,7 @@ sessions were building/flashing the same checkout and board.
   - `72b5f20` worktree / verification notes
   - `4341d6b` expose the printer-class interface when it is not interface 0
   - `1296eba` local ESPSIGN1 verifier + 0.3.116 OTA test
+  - `674b42b` host proxy regression (Canon interface 1, 1284 prefix, 261 KB OUT)
 - Patch for the main worktree: `usbip-all.patch`
   (EOJ + interface + host tests + device lock + OTA verifier; verified with
   `git apply --check` against `oneprint-main-integration`). `usbip-eoj.patch` is
@@ -39,7 +40,13 @@ sessions were building/flashing the same checkout and board.
 4. **Device lock** (`tools/device-lock.ps1`): cross-worktree lock at
    `<Desktop>\esp32\.device-lock`; `run` holds the lock while a command runs and
    refuses when another esptool/serial/COM6 process is active.
-5. Version in this worktree: `0.3.116-ota-test` (the focused patch excludes
+5. **Host proxy regression** (`host/usbip_session_host.c`,
+   `host/usbip_test_hal.h`): the session test compiles again and its `main` now
+   exercises the proxy path with a Canon interface-1 config, USBPRINT's 4-byte
+   GET_DEVICE_ID probe and one 261 KB bulk OUT URB. The old export-design
+   assertions were removed because the proxy no longer claims or hands off the
+   device.
+6. Version in this worktree: `0.3.116-ota-test` (the focused patch excludes
    `CMakeLists.txt`, so bump the version when applying it to main).
 
 ## Verified on hardware
@@ -66,6 +73,9 @@ sessions were building/flashing the same checkout and board.
   parallel session flashed 0.3.112 while the 0.3.110 package was uploading, so
   the target was no longer newer. The 0.3.116 package's header, image digest,
   version field and P-256 signature were verified locally before upload.
+- Host tests: `host/usbip_session_host` (proxy regression: Canon interface 1,
+  GET_DEVICE_ID prefix, 261 KB OUT) and `host/usbip_wire_host` both pass with
+  gcc; the session test replaces the stale export-design `main`.
 
 ## Signed OTA verification
 
@@ -86,7 +96,7 @@ git apply ..\oneprint-usbip-opt\usbip-all.patch
 # then bump CMakeLists.txt PROJECT_VER if needed
 ```
 
-The patch only touches the USB/IP source, the host test, the Windows README,
+The patch only touches the USB/IP source, the host tests, the Windows README,
 the device lock and the OTA verifier. It does not include the unrelated
 cloud/CA snapshot or the worktree version bump.
 

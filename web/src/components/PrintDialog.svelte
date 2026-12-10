@@ -23,6 +23,16 @@
     type PaperId,
   } from '../lib/layout';
   import { renderJob, sendJob, type PrintOptions } from '../lib/print';
+  import { analyzePdfFonts, fontWarning, type FontReport } from '../lib/preflight';
+  import {
+    loadPresets,
+    MAX_NAME,
+    removePreset,
+    sanitizeName,
+    storePresets,
+    upsertPreset,
+    type PrintPreset,
+  } from '../lib/print-presets';
   import { whiteCanvas, type Source } from '../lib/source';
   import { toast } from '../lib/ui.svelte';
 
@@ -48,6 +58,10 @@
   let gray = $state<boolean>(saved.gray ?? false);
   let dpi = $state<300 | 600>(saved.dpi || 600);
   let pageIdx = $state(0);
+  let fontReport = $state.raw<FontReport | null>(null);
+  let presets = $state<PrintPreset[]>(loadPresets());
+  let presetName = $state('');
+  let presetDraft = $state('');
   let previewEl: HTMLDivElement;
 
   type Phase = 'setup' | 'render' | 'send' | 'finish';
@@ -103,10 +117,18 @@
 
   // svelte-ignore state_referenced_locally
   fileSource(file).then(
-    (s) => {
+    async (s) => {
       if (closed) return;
       s.pin?.();
       src = s;
+      if (s.kind === 'pdf') {
+        try {
+          const report = analyzePdfFonts(new Uint8Array(await file.blob.arrayBuffer()));
+          if (!closed) fontReport = report;
+        } catch {
+          /* a preflight failure must never block printing */
+        }
+      }
     },
     (e) => {
       if (!closed) loadError = displayError(e, '无法读取文件');
@@ -259,6 +281,35 @@
     src?.unpin?.();
   });
 
+  function applyPreset(name: string) {
+    const p = presets.find((x) => x.name === name);
+    if (!p) return;
+    paper = p.paper;
+    fit = p.fit;
+    orientation = p.orientation;
+    gray = p.gray;
+    dpi = p.dpi;
+  }
+
+  function savePreset() {
+    const name = sanitizeName(presetDraft);
+    if (!name) return;
+    presets = upsertPreset(presets, { name, paper, fit, orientation, gray, dpi });
+    storePresets(presets);
+    presetName = name;
+    presetDraft = '';
+    toast(`已保存预设「${name}」`, 'ok');
+  }
+
+  function deletePreset() {
+    if (!presetName) return;
+    presets = removePreset(presets, presetName);
+    storePresets(presets);
+    presetName = '';
+  }
+
+  const fontWarningText = $derived(fontWarning(fontReport));
+
   const marginStyle = $derived.by(() => {
     const P = PAPERS[paper];
     return `left:${(MARGINS.left / P.w) * 100}%;right:${(MARGINS.right / P.w) * 100}%;top:${(MARGINS.top / P.h) * 100}%;bottom:${(MARGINS.bottom / P.h) * 100}%`;
@@ -279,6 +330,9 @@
           <span class="small muted">第 {pageIdx + 1} 页，共 {count} 页</span>
           <button class="icon-btn" onclick={() => pageIdx++} disabled={pageIdx >= count - 1} aria-label="下一页"><ChevronRight /></button>
         </div>
+      {/if}
+      {#if fontWarningText}
+        <p class="warn small">{fontWarningText}</p>
       {/if}
       <p class="small muted center">虚线框内是打印机可打印的区域。</p>
     </div>
@@ -318,6 +372,22 @@
             <span class="muted">本地未匹配，已找到在线驱动。仅发送所选页面，不上传原文件或文件名。仅支持 A4。</span>
           </label>
         {/if}
+        <div class="field">
+          <span class="label">打印预设</span>
+          <div class="row">
+            <select class="input" bind:value={presetName} aria-label="打印预设">
+              <option value="">选择预设…</option>
+              {#each presets as pr (pr.name)}<option value={pr.name}>{pr.name}</option>{/each}
+            </select>
+            <button class="btn" onclick={() => applyPreset(presetName)} disabled={!presetName}>应用</button>
+            {#if presetName}<button class="btn danger" onclick={deletePreset}>删除</button>{/if}
+          </div>
+          <div class="row">
+            <input class="input" placeholder="新预设名称" maxlength={MAX_NAME} bind:value={presetDraft} />
+            <button class="btn" onclick={savePreset} disabled={!presetDraft.trim()}>保存当前设置</button>
+          </div>
+          <span class="small muted">保存纸张、缩放、方向、色彩和质量的组合；份数不保存。</span>
+        </div>
         <div class="field">
           <span class="label">份数</span>
           <div class="stepper">
@@ -473,6 +543,14 @@
   }
   .progress .btn {
     justify-self: start;
+  }
+  .warn {
+    color: #7a4b00;
+    background: #fff6e0;
+    border: 1px solid #f0d48a;
+    border-radius: 8px;
+    padding: 8px 10px;
+    max-width: 380px;
   }
   @media (max-width: 760px) {
     .layout {

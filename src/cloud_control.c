@@ -354,8 +354,12 @@ const printer_driver_t *cloud_profile_driver(const usb_printer_info_t *i,const p
         const printer_driver_t *drv=printer_driver_find(selector==2?"canon-g3010-ivec":"samsung-ml191x-252x");
         if(drv)return drv;
     }
+    // The catalog fills a gap: it never overrides a driver the firmware
+    // already matched. A wrong catalog entry can therefore cost a model its
+    // cloud match, but cannot break a working printer.
+    if(base)return base;
     const printer_driver_t *cat=catalog_driver(i);
-    return cat?cat:base;
+    return cat;
 }
 static bool enabled(unsigned bit) {
     return (atomic_load(&mode)&(1|bit))==(1|bit);

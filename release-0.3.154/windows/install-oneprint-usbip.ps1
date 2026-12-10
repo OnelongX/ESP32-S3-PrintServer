@@ -68,6 +68,7 @@ param(
     [switch]$Recreate,
     [switch]$Clean,
     [switch]$WhatIf,
+    [switch]$FixDiscovery,
     [int]$WaitSeconds = 30
 )
 
@@ -78,6 +79,35 @@ function Test-Admin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     return ([Security.Principal.WindowsPrincipal]$id).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# Allow the OnePrint tray to receive the AirUSB mDNS replies (UDP 5353).
+# One-time, elevation required; the discovery itself is optional because the
+# tray always falls back to the configured device IP.
+function Enable-AirUsbFirewall {
+    $name = 'OnePrint AirUSB mDNS'
+    if (Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue) {
+        Write-Output "firewall rule already present: $name"
+        return
+    }
+    if (-not (Test-Admin)) { throw 'Administrator rights are required for -FixDiscovery.' }
+    $rule = @{
+        DisplayName = $name
+        Direction   = 'Inbound'
+        Protocol    = 'UDP'
+        LocalPort   = 5353
+        Action      = 'Allow'
+        Profile     = 'Domain,Private'
+    }
+    $tray = Join-Path $PSScriptRoot 'OnePrintTray.exe'
+    if (Test-Path -LiteralPath $tray) { $rule['Program'] = $tray }
+    New-NetFirewallRule @rule | Out-Null
+    Write-Output "firewall rule added: $name ($($rule['Program']))"
+}
+
+if ($FixDiscovery) {
+    Enable-AirUsbFirewall
+    exit 0
 }
 
 function Find-Usbip {

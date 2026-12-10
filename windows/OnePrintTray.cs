@@ -169,6 +169,7 @@ namespace OnePrintTray
         private readonly ToolStripMenuItem cleanPreviewItem = new ToolStripMenuItem("清理预览");
         private readonly ToolStripMenuItem cleanItem = new ToolStripMenuItem("清理队列");
         private readonly ToolStripMenuItem discoverItem = new ToolStripMenuItem("重新发现 AirUSB");
+        private readonly ToolStripMenuItem repairDiscoveryItem = new ToolStripMenuItem("修复 AirUSB 发现（防火墙）");
         private readonly ToolStripMenuItem settingsItem = new ToolStripMenuItem("设置...");
         private readonly ToolStripMenuItem autostartItem = new ToolStripMenuItem("开机启动");
         private readonly ToolStripMenuItem logItem = new ToolStripMenuItem("查看日志");
@@ -252,6 +253,7 @@ namespace OnePrintTray
             ToolStripSeparator sep3 = new ToolStripSeparator();
             connectItem.Click += delegate { paused = false; ThreadPool.QueueUserWorkItem(delegate { Attach(); }); };
             discoverItem.Click += delegate { paused = false; ThreadPool.QueueUserWorkItem(delegate { AutoHost(); Attach(); }); };
+            repairDiscoveryItem.Click += delegate { ThreadPool.QueueUserWorkItem(delegate { RepairDiscovery(); }); };
             detachItem.Click += delegate { Detach(); };
             testItem.Click += delegate { TestPage(); };
             printersItem.Click += delegate { OpenPrinters(); };
@@ -270,7 +272,7 @@ namespace OnePrintTray
             adminItem.Click += delegate { RestartAdmin(); };
             exitItem.Click += delegate { Cleanup(); ExitThread(); };
             menu.Items.AddRange(new ToolStripItem[] {
-                statusItem, sep1, connectItem, discoverItem, detachItem, testItem, printersItem,
+                statusItem, sep1, connectItem, discoverItem, repairDiscoveryItem, detachItem, testItem, printersItem,
                 sep2, cleanPreviewItem, cleanItem, settingsItem, autostartItem,
                 logItem, adminItem, sep3, exitItem
             });
@@ -353,6 +355,45 @@ namespace OnePrintTray
             busid = string.IsNullOrEmpty(t.BusId) ? "1-1" : t.BusId;
             SaveConfig();
             Log("airusb: host=" + device + " busid=" + busid + " model=" + (t.Model ?? "?"));
+        }
+
+        private void RepairDiscovery()
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string output;
+                int code = RunProcessElevated(Program.PowerShell(),
+                    "-NoProfile -ExecutionPolicy Bypass -File \"" + scriptPath + "\" -FixDiscovery", 120000, out output);
+                Log("fix discovery exit=" + code + Environment.NewLine + output);
+                Post(delegate
+                {
+                    SetState(code == 0 ? State.Ready : State.Error,
+                        code == 0 ? "发现修复已执行" : "发现修复失败（需要管理员）");
+                });
+            });
+        }
+
+        internal static int RunProcessElevated(string file, string args, int timeoutMs, out string output)
+        {
+            output = "";
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo(file, args);
+                psi.Verb = "runas";
+                psi.UseShellExecute = true;
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
+                using (Process p = Process.Start(psi))
+                {
+                    if (p == null) return 1;
+                    if (!p.WaitForExit(timeoutMs)) return 124;
+                    return p.ExitCode;
+                }
+            }
+            catch (Exception ex)
+            {
+                output = ex.Message;
+                return 1;
+            }
         }
 
         private void Attach()

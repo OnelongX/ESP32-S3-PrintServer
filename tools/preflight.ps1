@@ -16,6 +16,9 @@ param(
     [switch]$SkipTray,
     [switch]$SkipSign,
     [switch]$SkipWeb,
+    [switch]$E2e,
+    [switch]$HostFull,
+    [switch]$QemuFull,
     [switch]$SkipQemu
 )
 
@@ -173,6 +176,35 @@ if (-not $SkipWeb) {
         } finally { Pop-Location }
     }
 } else { Skip 'web unit tests' 'skipped by flag' }
+
+if (-not $SkipWeb) {
+    Run 'web type check' {
+        Push-Location (Join-Path $root 'web')
+        try {
+            & npm.cmd run check
+            if ($LASTEXITCODE -ne 0) { throw "svelte-check exited $LASTEXITCODE" }
+        } finally { Pop-Location }
+    }
+} else { Skip 'web type check' 'skipped by flag' }
+
+if ($E2e) {
+    Run 'web e2e (headless Chrome)' {
+        Push-Location (Join-Path $root 'web')
+        try {
+            & node tests/e2e.mjs
+            if ($LASTEXITCODE -ne 0) { throw "web e2e exited $LASTEXITCODE" }
+        } finally { Pop-Location }
+    }
+} else { Skip 'web e2e' 'opt-in (-E2e)' }
+
+if ($HostFull) {
+    Run 'host full tests' {
+        $bash = (Get-Command bash -ErrorAction SilentlyContinue).Source
+        if (-not $bash) { throw 'bash not found for the host full suite' }
+        & $bash (Join-Path $Root 'tools/run_tests.sh')
+        if ($LASTEXITCODE -ne 0) { throw "run_tests.sh exited $LASTEXITCODE" }
+    }
+} else { Skip 'host full tests' 'opt-in (-HostFull)' }
 
 if (-not $SkipSign) {
     Run 'OTA sign + verify (USB/IP)' {

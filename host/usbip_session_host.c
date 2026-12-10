@@ -368,6 +368,21 @@ int main(void)
     CHECK(output[48] == (uint8_t)(idlen >> 8) && output[49] == (uint8_t)idlen);
     CHECK(output[50] == 'M' && output[51] == 'F');
 
+    // String descriptor 0 (LANGID) is the only string the cleared device
+    // descriptor can reference.
+    usbip_request_t lang = {.command = USBIP_CMD_SUBMIT, .seq = 102, .ep = 0, .in = true,
+                            .length = 255, .setup = {0x80, 6, 0x00, 0x03, 0x09, 0x04, 0xff, 0x00}};
+    wr = 0;
+    CHECK(proxy_request(&ps, &lang));
+    CHECK(wr == 48 + 4);
+    CHECK(!memcmp(output + 48, "\x04\x03\x09\x04", 4));
+
+    // UNLINK is acknowledged for any endpoint, not just EP0.
+    usbip_request_t un = {.command = USBIP_CMD_UNLINK, .seq = 103, .ep = 1, .in = false};
+    wr = 0;
+    CHECK(proxy_request(&ps, &un));
+    CHECK(wr == 48 && word(0) == USBIP_RET_UNLINK && word(4) == 103);
+
     // One usbprint test page is a single 261 KB bulk OUT URB; it must stream
     // through proxy_write instead of being rejected at 64 KiB.
     memset(input, 0x41, 261187);
@@ -381,11 +396,25 @@ int main(void)
     CHECK(streamed_len == 261187);
     CHECK(!memcmp(streamed, input, 16) &&
           !memcmp(streamed + 261187 - 16, input + 261187 - 16, 16));
+
+    // ACL refresh: a revoked peer makes the next OUT fail before any data.
+    allowed = false;
+    ticks += 2001; // > ACL_INTERVAL_MS (2000)
+    memset(input, 0x42, 1024);
+    input_len = 1024;
+    rd = wr = 0;
+    streamed_len = 0;
+    usbip_request_t revoked = {.command = USBIP_CMD_SUBMIT, .seq = 104, .ep = 1, .in = false,
+                               .length = 1024};
+    CHECK(!proxy_request(&ps, &revoked));
+    CHECK(!wr && !streamed_len);
+    allowed = true;
+
     atomic_store(&s_proxy_active, false);
     s_proxy_sb = NULL;
     atomic_store(&s_gate, FREE);
     atomic_store(&s_attached, false);
 
-    puts("USB/IP proxy: Canon interface-1 descriptor, GET_DEVICE_ID prefix and 261 KB bulk OUT passed (fake USB)");
+    puts("USB/IP proxy: Canon interface-1 descriptor, 1284 prefix, string 0, any-endpoint UNLINK, ACL revoke and 261 KB bulk OUT passed (fake USB)");
     return 0;
 }

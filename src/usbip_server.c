@@ -776,6 +776,15 @@ static bool proxy_request(session_t *s, const usbip_request_t *r)
                 memcpy(out, s_proxy_dev, n);
             } else if (r->setup[1] == 6 && r->setup[3] == 2) {
                 n = proxy_config(out, sizeof(out));
+            } else if (r->setup[1] == 6 && r->setup[3] == 3 && r->setup[2] == 0) {
+                // String 0 is the LANGID table (en-US). All string indices in
+                // the virtual device descriptor are cleared, so this is the
+                // only string Windows may ask for.
+                out[0] = 4;
+                out[1] = 3;
+                out[2] = 0x09;
+                out[3] = 0x04;
+                n = 4;
             } else if (r->setup[1] == 8) {
                 out[0] = s_meta.config;
                 n = 1;

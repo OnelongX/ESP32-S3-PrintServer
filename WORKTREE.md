@@ -27,9 +27,8 @@ sessions were building/flashing the same checkout and board.
   - `12b1f59` Windows GUI EXE (later merged into the tray; GUI removed)
   - `74e3b2a` OnePrint tray client (auto-attach/queue/reconnect)
   - `f8b5d5b` single OnePrint tray app (GUI merged/removed)
-- Canon package: `OnePrint-0.3.134-usbip-canon.espota` (signed and locally
-  verified; acceptance deferred, see below). The earlier 0.3.130–0.3.133
-  packages are superseded.
+- Canon package: `OnePrint-0.3.143-usbip.espota` in the main worktree
+  (signed and locally verified); Canon acceptance pending.
 - Patches:
   - `usbip-all.patch`: delta from the shared snapshot `60b3c9f`; it applies to
     the **dirty** main worktree (the baseline USB/IP changes are uncommitted
@@ -42,14 +41,32 @@ sessions were building/flashing the same checkout and board.
 ## Merged to main (2026-12-10)
 
 - `main` fast-forwarded to `28b81a0` (`merge/usbip`), then `262c328`
-  (job-gate/printer-fw dependencies + 0.3.135).
+  (job-gate/printer-fw dependencies + 0.3.135) and `62981d7` (USB/9100
+  coexistence, ACL LAN, loopback; 0.3.143).
 - Verified on main: both host tests pass, firmware `0.3.135-usbip` builds,
   signed `OnePrint-0.3.135-usbip.espota`, tray builds and `--selftest`/
   `--clean-whatif` pass.
 - Parallel work is preserved on `wip/parallel-session` (`796bd47`); main does
   not include its extra cloud/CUPS changes.
-- `_deploy-*` and `windows/dist/` remain untracked. Real-device validation
-  (Canon, tray auto-attach, reverse bulk IN) still pending.
+- `_deploy-*` and `windows/dist/` remain untracked. Brother acceptance passed
+  on 0.3.143; Canon and tray auto-attach still pending.
+
+## Brother acceptance (2026-12-10)
+
+- 0.3.143 `ota_0 valid`; Brother MFC-7470D connected/idle, scanner true; ACL
+  enabled with 192.168.3.125 print+scan.
+- `usbip attach` OK; USBPRINT `USBPRINT\BROTHERMFC-7470D\...USB002`;
+  `USBIP Fixed`/`USBIP Diag` queues on USB002; Windows test page printed.
+- Serial: `proxy OUT ep=1 len=261273 ok=1`, `proxy OUT ep=1 len=45 ok=1`;
+  direct local 9100 raw test printed (`raw9100: job sent to USB`).
+- Fixes found during acceptance (all committed on main `62981d7`):
+  - USB/IP mode skipped `usb_printer_start`/`raw9100_start`; the proxy needs
+    both (0.3.138).
+  - USB/IP requires an enabled ACL with print+scan; LAN ACL writes are now
+    allowed with Host/CSRF (0.3.142), rule 192.168.3.125.
+  - Local 9100 ACL blocked the loopback proxy; loopback is exempt (0.3.143).
+- Canon MG2580S pending (user will swap the USB cable); then tag
+  `v0.3.143-usbip`. No tag yet.
 
 ## What changed
 
@@ -98,9 +115,10 @@ sessions were building/flashing the same checkout and board.
 8. **OTA release wrapper** (`tools/ota-release.ps1`): signs, runs the local
    verifier and only uploads with `-Upload`; `sign_ota.ps1` self-checks the
    76-byte `ESPSIGN1` header before writing the package.
-9. Version in this worktree: `0.3.134-usbip-canon` (string 0, PS EOF gated on
-   `%!PS`, cached port status, reverse bulk IN; the focused patch excludes
-   `CMakeLists.txt`, so bump the version when applying it to main).
+9. Version in this worktree: `0.3.143-usbip` on `main` (local USB/9100
+   coexistence, ACL LAN, loopback exemption, cached status/reverse IN; the
+   focused patch excludes `CMakeLists.txt`, so bump the version when applying
+   it to main).
 10. **Build version override** (`tools/build-n16r8.ps1 -Version`): rewrites
     `PROJECT_VER` for one build and restores the exact `CMakeLists.txt` bytes
     (including the UTF-8 BOM) in `finally`, avoiding manual version edits
@@ -180,29 +198,21 @@ sessions were building/flashing the same checkout and board.
 - Local verify then device accept is the reliable two-step check; a device-only
   403 can also mean the device is no longer on a lower version.
 
-## Canon MG2580S attempt (2026-12-10, deferred)
+## Canon MG2580S (pending)
 
-- Canon MG2580S was connected and detected on 0.3.105: `Canon MG2500 series`,
-  idle, scanner true. That firmware lacks the interface-selection change.
-- Built/signed/verified `0.3.134-usbip-canon` (string 0, PS `%!PS` gate,
-  cached port status, reverse bulk IN); local verifier returned OK for header,
-  image digest, version and P-256 signature.
-- The parallel session repeatedly flashed the board (0.3.105 → 0.3.123 …) and
-  overwrote ota_1 during both the 0.3.130 OTA and the serial app-only write.
-  The board ended on 0.3.123-cloudtest with Canon stopped, USB/IP disabled and
-  scanner false. Acceptance was stopped at the user's request.
-- To resume: pause the other session, flash `OnePrint-0.3.134-usbip-canon.espota`
-  (or the app-only serial image) with no concurrent esptool, verify Canon idle
-  + scanner true, then attach/print/scan.
+- Brother acceptance passed on 0.3.143; the USB cable is currently on the
+  Brother. Swap it to the Canon MG2580S, power on, then attach/test on 0.3.143.
+- Expected: `/api/state` shows `Canon MG2500 series` connected and scanner
+  true; Windows creates the Canon USBPRINT node and queue; the test page
+  prints. The interface-1 selection is host-tested and included in 0.3.143.
 
 ## Remaining (hardware/Windows only)
 
 These cannot be fixed by a pure host simulation, so they were left unchanged:
-- Canon MG2580S real-hardware acceptance: needs a stable device window and the
-  0.3.130 package; the parallel session overwrote it twice.
-- Reverse bulk IN and cached `GET_PORT_STATUS` are implemented and host-tested,
-  but not validated with a real vendor driver; the reverse ring can drop data
-  when no client drains it, and paper/error bits can lag.
+- Canon MG2580S real-hardware acceptance: pending (Brother passed on 0.3.143).
+- Reverse bulk IN and cached `GET_PORT_STATUS` are implemented/host-tested;
+  the Brother test page printed, but reverse status behavior with Canon is
+  still to check.
 - `s_gate = EXPORTED` proxy semantics: it serializes one USB/IP client; a
   change needs real attach/list/local-job testing, not just host simulation.
 - Installer PnP-node cleanup: `-Clean` removes `USBIP *` queues (the `-WhatIf`

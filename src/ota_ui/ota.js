@@ -3,13 +3,40 @@ const official='https://oneprint.cloud', target='esp32s3-n16r8';
 function numbers(v){const m=typeof v==='string'&&v.length<32&&/^(\d+)\.(\d+)\.(\d+)(?:-[A-Za-z0-9.-]+)?$/.exec(v);if(!m||m.slice(1).some(n=>+n>65535))throw Error();return m.slice(1).map(Number)}
 async function onlineBytes(url,max,exact,ms){const r=await fetch(url,{credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(ms)});const n=Number(r.headers.get('content-length'));if(!r.ok||!Number.isInteger(n)||n<1||n>max||exact&&n!==exact||!r.body)throw Error();const out=new Uint8Array(n), reader=r.body.getReader();let at=0,ok=false;try{for(;;){const {done,value}=await reader.read();if(done)break;if(value.length>n-at)throw Error();out.set(value,at);at+=value.length}if(at!==n)throw Error();ok=true;return out}finally{if(!ok)await reader.cancel().catch(()=>{});reader.releaseLock()}}
 async function onlineCheck(current){const meta=JSON.parse(new TextDecoder().decode(await onlineBytes(official+'/api/v1/ota/'+target+'/stable.json',1024,0,8000)));if(meta.schema!==1||meta.target!==target||meta.channel!=='stable')throw Error();const r=meta.release;if(r===null)return null;if(!r||!Number.isInteger(r.size)||r.size<4236||r.size>4194444||typeof r.sha256!=='string'||!/^[a-f0-9]{64}$/.test(r.sha256)||r.url!==official+'/ota/v1/'+target+'/'+r.sha256+'.espota')throw Error();const a=numbers(r.version),b=numbers(current), i=a.findIndex((n,j)=>n!==b[j]);return i>=0&&a[i]>b[i]?r:null}
-async function onlinePackage(r){const data=await onlineBytes(r.url,4194444,r.size,60000),dec=new TextDecoder();if(dec.decode(data.subarray(0,8))!=='ESPSIGN1'||dec.decode(data.subarray(8,40)).split('\0')[0]!==r.version)throw Error();return data}
+async function onlinePackage(r){const data=await onlineBytes(r.url,4194444,r.size,300000),dec=new TextDecoder();if(dec.decode(data.subarray(0,8))!=='ESPSIGN1'||dec.decode(data.subarray(8,40)).split('\0')[0]!==r.version)throw Error();return data}
 /* End online OTA helpers */
 
 const $ = id => document.getElementById(id);
 const image = $('image'), code = $('code');
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 let status = null, offer = null, busy = false, interacted = false, epoch = 0;
+let fileVersion = '', fileVersionError = '', fileReadEpoch = 0;
+
+// The device rejects a signed package that is not strictly newer. Checking the
+// version here avoids uploading a full 2 MB body only to lose the connection
+// when the device answers before consuming it.
+function versionNumbers(v) {
+  const m = typeof v === 'string' && v.length < 32 &&
+    /^(\d+)\.(\d+)\.(\d+)(?:-[A-Za-z0-9.-]+)?$/.exec(v);
+  if (!m || m.slice(1).some(n => +n > 65535)) return null;
+  return m.slice(1).map(Number);
+}
+
+function newerVersion(candidate, current) {
+  const a = versionNumbers(candidate), b = versionNumbers(current);
+  if (!a || !b) return false;
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] > b[i];
+  return false;
+}
+
+function signedIssue() {
+  if (fileKind(image.files[0]) !== 'signed') return '';
+  if (fileVersionError) return fileVersionError;
+  if (!fileVersion) return '无法读取签名包版本，请重新选择文件。';
+  if (status && !newerVersion(fileVersion, status.version))
+    return `目标版本 ${fileVersion} 不高于当前 ${status.version}，不能上传。请选择更高版本。`;
+  return '';
+}
 
 async function readState() {
   const timer = new AbortController();
@@ -38,6 +65,7 @@ function canInstall(s, kind, pin) {
 
 function render() {
   const kind = fileKind(image.files[0]);
+  const issue = signedIssue();
   const connection = $('connection');
   connection.classList.toggle('offline', !status);
   connection.lastChild.textContent = status ? ' 设备在线' : busy ? ' 等待设备' : ' 暂未连接';
@@ -53,8 +81,14 @@ function render() {
   image.disabled = busy;
   image.closest('.file-row').classList.toggle('inactive', busy);
   code.disabled = busy;
-  $('go').disabled = busy || !canInstall(status, kind, code.value);
+  $('go').disabled = busy || !canInstall(status, kind, code.value) ||
+                    (kind === 'signed' && !!issue);
   $('code-field').hidden = kind !== 'raw';
+  const file = image.files[0];
+  $('file-name').textContent = file
+    ? `${file.name}${fileVersion ? ` · ${fileVersion}` : ''}${issue ? '（不可上传）' : ''}`
+    : '尚未选择文件';
+  if (!busy && kind === 'signed' && issue) message(issue, 'error');
 }
 
 function message(text, tone = '') {
@@ -110,17 +144,39 @@ $('check').addEventListener('click', async () => {
   finally { finish(); }
 });
 
-image.addEventListener('change', () => {
+image.addEventListener('change', async () => {
+  const seq = ++fileReadEpoch;
   const file = image.files[0], kind = fileKind(file);
+  fileVersion = '';
+  fileVersionError = '';
   code.value = '';
-  $('file-name').textContent = file?.name ?? '尚未选择文件';
   if (kind === 'raw') $('bin-help').open = true;
   interacted = true;
   progress(null);
-  if (!file) message('尚未开始更新。');
-  else if (!kind) message('请选择 .espota 签名包或 .bin 应用镜像。', 'error');
-  else if (kind === 'raw') message('请在设备上解锁手动更新，并输入串口显示的 8 位验证码。');
-  else message('已选择签名包，可以上传到设备校验。');
+  if (!file) {
+    message('尚未开始更新。');
+  } else if (!kind) {
+    message('请选择 .espota 签名包或 .bin 应用镜像。', 'error');
+  } else if (kind === 'raw') {
+    message('请在设备上解锁手动更新，并输入串口显示的 8 位验证码。');
+  } else {
+    try {
+      const header = new TextDecoder().decode(await file.slice(0, 40).arrayBuffer());
+      if (seq !== fileReadEpoch) return;
+      if (!header.startsWith('ESPSIGN1')) {
+        fileVersionError = '不是有效的 .espota 签名包，请重新选择。';
+      } else {
+        fileVersion = header.slice(8).split('\0')[0];
+        if (!versionNumbers(fileVersion)) fileVersionError = '签名包版本无法识别，请重新选择。';
+        else if (status && !newerVersion(fileVersion, status.version))
+          fileVersionError = `目标版本 ${fileVersion} 不高于当前 ${status.version}，不能上传。请选择更高版本。`;
+      }
+    } catch {
+      if (seq === fileReadEpoch) fileVersionError = '无法读取签名包头部，请重新选择。';
+    }
+    if (seq !== fileReadEpoch) return;
+    message(fileVersionError || '已选择签名包，可以上传到设备校验。', fileVersionError ? 'error' : '');
+  }
   render();
 });
 code.addEventListener('input', render);
@@ -192,14 +248,21 @@ $('upload').addEventListener('submit', async e => {
   try {
     status = await readState();
     if (!canInstall(status, kind, pin)) throw Error('设备尚未就绪，请确认启动状态或重新解锁。');
-    if (!confirm('确认上传固件？校验通过后打印桥会重启。')) { message('已取消更新。'); return; }
+    const unsigned = kind === 'raw';
+    const issue = signedIssue();
+    if (!unsigned && issue) throw Error(issue);
+    if (!confirm(unsigned ? '确认上传固件？校验通过后打印桥会重启。'
+                          : `确认上传签名包 ${fileVersion}？校验通过后打印桥会重启。`)) {
+      message('已取消更新。'); return;
+    }
     code.value = '';
     const signed = kind === 'signed';
-    let expected = '';
-    if (signed) {
+    let expected = signed ? fileVersion : '';
+    if (signed && !expected) {
       const header = new TextDecoder().decode(await file.slice(0, 40).arrayBuffer());
       expected = header.startsWith('ESPSIGN1') ? header.slice(8).split('\0')[0] : '';
     }
+    if (signed && !expected) throw Error('签名包版本无法识别，请重新选择。');
     await upload(signed ? file : new Blob([pin, file]), signed, status, expected);
   } catch (err) { message(err.message || '更新失败，请检查设备状态后再试。', 'error'); }
   finally { finish(); }

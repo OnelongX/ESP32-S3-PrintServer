@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { checkOta, trustAnchor, newer } from '../oneprint-api/publish.js';
 import { boundedRead, OTA_MAX } from '../oneprint-api/server.js';
 import { assess, summarizeCheck, canRecordPrint, evidenceKey, readReferences, validHash, identityFor } from './driver-check.js';
-import {cupsRoute, readPdf, workerClient, looksLikePrint, digestBytes, CupsFailure, conversionFailure} from './cups-job.js';
+import {cupsRoute, sameCupsRoute, readPdf, workerClient, looksLikePrint, digestBytes, CupsFailure, conversionFailure} from './cups-job.js';
 import {adminAuth} from './admin-auth.js';
 const hex = /^[a-f0-9]{64}$/;
 const version = /^\d{1,5}\.\d{1,5}\.\d{1,5}(?:-[A-Za-z0-9.-]+)?$/;
@@ -22,6 +22,16 @@ const num = n => Number.isSafeInteger(n) && n>=0 && n<=0xffffffff;
 const signed = n => Number.isSafeInteger(n) && n>=-2147483648 && n<=0xffffffff;
 const states = ['idle','pending','held','processing','completed','canceled','aborted','waiting','scanning','done','failed',''];
 const kinds = ['host','attach','ids','open_failed','no_print','setup_failed','print_if','scan_if','no_scan','scan_claim_failed','driver','detach','transfer','timeout','reconnect','scan_failed','ignored','brother_reject','brother_wait','raw_result','scan_driver'];
+const otaReasons = new Set(['memory','download','deadline','image_profile','flash_write','image_digest','image_validation','finalize','boot_partition','signature_or_version','package_digest','settings_busy','permission','persistence']);
+function otaFailure(req,r) {
+  const values=req.headersDistinct['x-oneprint-ota-failure'];
+  if(values?.length!==1||r.result?.state!=='failed')return null;
+  const match=/^v1 ([a-z_]{1,31}) (0|[1-9][0-9]{0,7}) (0|[1-9][0-9]{0,7})$/.exec(values[0]);
+  if(!match||!otaReasons.has(match[1]))return null;
+  const received=Number(match[2]),total=Number(match[3]);
+  if(total<4236||total>4*1024*1024+140||received>total)return null;
+  return {reason:match[1],received,total};
+}
 export function validReport(r) {
   return keys(r,['version','uptime','heap','rssi','otaValid','allowOta','allowProfile','printer','print','scan','diagnostics','cupsFallback','result','scanner','boot','usbGeneration','probe']) && (r.usbGeneration===undefined || num(r.usbGeneration)) &&
     (r.cupsFallback===undefined||typeof r.cupsFallback==='boolean') && (r.scanner===undefined || typeof r.scanner==='boolean') && (r.boot===undefined || typeof r.boot==='string' && /^[a-f0-9]{32}$/.test(r.boot)) &&
@@ -47,6 +57,10 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
     CREATE TABLE IF NOT EXISTS cups_candidate(identity TEXT PRIMARY KEY, vid INTEGER, pid INTEGER, mfg TEXT, mdl TEXT, cmd TEXT, seen INTEGER, conversions INTEGER DEFAULT 0, physical TEXT DEFAULT 'unverified');
     CREATE TABLE IF NOT EXISTS cups_profile(identity TEXT PRIMARY KEY, wire TEXT NOT NULL, revision INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS audit(at INTEGER, action TEXT, device TEXT, task TEXT);
+    CREATE TABLE IF NOT EXISTS ota_failure(task TEXT PRIMARY KEY, reason TEXT NOT NULL, received INTEGER NOT NULL, total INTEGER NOT NULL);
+    CREATE TRIGGER IF NOT EXISTS task_remove_failure AFTER DELETE ON task BEGIN
+      DELETE FROM ota_failure WHERE task=OLD.id;
+    END;
     CREATE TABLE IF NOT EXISTS cups_job_failure(job TEXT PRIMARY KEY, reason TEXT NOT NULL);
     CREATE TRIGGER IF NOT EXISTS cups_job_remove_failure AFTER DELETE ON cups_job BEGIN
       DELETE FROM cups_job_failure WHERE job=OLD.id;
@@ -89,14 +103,16 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
     }
     return 202;
   });
-  function acceptPoll(d,r,digest){
+  function acceptPoll(d,r,digest,failure){
     return transaction(()=>{
       const current=db.prepare('SELECT seen FROM device WHERE id=? AND revoked=0 AND token_hash=?').get(d.id,digest);
       if(!current)return {status:404};
       if(current.seen&&now()-current.seen<3000)return {status:429};
       db.prepare('UPDATE device SET seen=?,report=? WHERE id=?').run(now(),JSON.stringify(r),d.id);
       const p=r.printer;
-      if(convert&&r.diagnostics.claimed&&!p.driver&&!r.diagnostics.driver&&p.vid&&p.pid&&p.vid===r.diagnostics.vid&&p.pid===r.diagnostics.pid&&p.identity===identityFor(p)) {
+      const route=convert&&cupsRoute(r,references());
+      if(convert&&r.diagnostics.claimed&&p.vid&&p.pid&&p.vid===r.diagnostics.vid&&p.pid===r.diagnostics.pid&&p.identity===identityFor(p)&&
+         ((!p.driver&&!r.diagnostics.driver)||route?.local)) {
         db.prepare('INSERT INTO cups_candidate(identity,vid,pid,mfg,mdl,cmd,seen) VALUES(?,?,?,?,?,?,?) ON CONFLICT(identity) DO UPDATE SET seen=excluded.seen').run(p.identity,p.vid,p.pid,p.mfg,p.mdl,p.cmd,now());
         db.exec('DELETE FROM cups_candidate WHERE identity IN (SELECT identity FROM cups_candidate ORDER BY seen DESC,identity LIMIT -1 OFFSET 1000)');
       }
@@ -110,7 +126,11 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
             (state==='rolled_back'&&r.otaValid&&r.version!==p.version)||state==='failed'||
             (state==='rebooting'&&t.state==='dispatched'))||
             t.kind==='profile'&&['applied','failed'].includes(state);
-          if(valid&&state!==t.state){db.prepare('UPDATE task SET state=? WHERE id=?').run(state,t.id);audit(state,d.id,t.id);}
+          if(valid&&state!==t.state){
+            db.prepare('UPDATE task SET state=? WHERE id=?').run(state,t.id);audit(state,d.id,t.id);
+            if(t.kind==='ota'&&state==='failed'&&failure&&failure.total===p.size)
+              db.prepare('INSERT OR IGNORE INTO ota_failure VALUES(?,?,?,?)').run(t.id,failure.reason,failure.received,failure.total);
+          }
         }
       }
       const t=db.prepare("SELECT * FROM task WHERE device=? AND state IN ('queued','dispatched','rebooting') ORDER BY created LIMIT 1").get(d.id);
@@ -132,7 +152,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
           command=`profile ${id} ${p.wire}`;
         }
       }
-      if(command==='none'&&convert&&r.cupsFallback&&r.boot&&r.usbGeneration!==undefined&&cupsRoute(r,references()))command='cups-ready';
+      if(command==='none'&&r.cupsFallback&&r.boot&&r.usbGeneration!==undefined&&route)command=route.local?'cups-ready-mismatch':'cups-ready';
       return {status:200,command};
     });
   }
@@ -163,7 +183,11 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         const d=db.prepare('SELECT * FROM device WHERE token_hash=? AND revoked=0').get(digest);
         if(!d)return reply(res,404,{});
         const r=await body(req);if(!validReport(r))return reply(res,400,{});
-        const p=acceptPoll(d,r,digest);
+        // Negotiate out of band so a firmware upgraded before the service (or
+        // a service rollback) still reports to the legacy strict JSON schema.
+        const cap=req.headersDistinct['x-oneprint-cups-capability'];
+        if(cap?.length===1&&cap[0]==='mismatch-v1')r.cupsMismatch=true;
+        const p=acceptPoll(d,r,digest,otaFailure(req,r));
         return p.status===200?reply(res,200,p.command,'text/plain'):reply(res,p.status,{});
       }
       if(url==='/api/v1/control/cups' || url==='/api/v1/control/cups/receipt') {
@@ -191,7 +215,11 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         const report=snapshot();
         const route=convert&&report?.cupsFallback&&cupsRoute(report,references());
         if(method==='GET')return reply(res,200,route?'ready':'unavailable','text/plain');
-        if(!route)return reply(res,409,{error:'no_reviewed_driver'});
+        // Legacy unmatched-only firmware does not send this header. A device
+        // capable of bypassing a driver must bind its request to the same one.
+        const local=req.headersDistinct['x-local-driver'];
+        if(!route||(local ? local.length!==1||local[0]!==(route.local||'none') : report.cupsMismatch===true))
+          return reply(res,409,{error:'no_reviewed_driver'});
         if(converting)return reply(res,503,{error:'converter_busy'});
         converting=true;
         const abort=new AbortController();
@@ -213,13 +241,13 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
           const latest=snapshot();
           const candidate=latest?.cupsFallback&&cupsRoute(latest,references());
           if(abort.signal.aborted){failJob('client_disconnected');return;}
-          if(candidate?.id!==route.id||candidate.ppd!==route.ppd){failJob('connection_changed');return reply(res,409,{});}
+          if(!sameCupsRoute(candidate,route)){failJob('connection_changed');return reply(res,409,{});}
           stage='convert';
           const output=await convert(route,pdf,abort.signal);
           const current=snapshot();
           const still=current?.cupsFallback&&cupsRoute(current,references());
           if(abort.signal.aborted)throw new CupsFailure('client_disconnected');
-          if(still?.id!==route.id||still.ppd!==route.ppd)throw new CupsFailure('connection_changed');
+          if(!sameCupsRoute(still,route))throw new CupsFailure('connection_changed');
           if(!looksLikePrint(route.id,output))throw new CupsFailure('output_invalid');
           transaction(()=>{
             db.prepare("UPDATE cups_job SET state='converted' WHERE id=?").run(job);
@@ -257,7 +285,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         const at=now();
         const pending=db.prepare('SELECT id,seen FROM pending_device WHERE created>? ORDER BY seen DESC,id').all(at-PENDING_TTL)
           .map(p=>({...p,fresh:p.seen>at-PENDING_FRESH}));
-        return reply(res,200,{devices,pending,tasks:db.prepare('SELECT id,device,kind,state,expires,created FROM task ORDER BY created DESC LIMIT 200').all(),audit:db.prepare('SELECT * FROM audit ORDER BY rowid DESC LIMIT 100').all()});
+        return reply(res,200,{devices,pending,tasks:db.prepare('SELECT t.id,t.device,t.kind,t.state,t.expires,t.created,f.reason AS failure,f.received,f.total FROM task t LEFT JOIN ota_failure f ON f.task=t.id ORDER BY t.created DESC LIMIT 200').all(),audit:db.prepare('SELECT * FROM audit ORDER BY rowid DESC LIMIT 100').all()});
       }
       if(url!=='/api/v1/control/admin/action'||method!=='POST')return reply(res,404,{});
       const a=await body(req); if(!authorized())return; if(!a||typeof a.id!=='string'||!name.test(a.id))return reply(res,400,{});

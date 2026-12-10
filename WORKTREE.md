@@ -1,0 +1,283 @@
+# USB/IP optimization worktree
+
+Isolated worktree for the USB/IP printer work, created 2026-12-10 because two
+sessions were building/flashing the same checkout and board.
+
+- Worktree: `C:\Users\GYKJ\Desktop\esp32\oneprint-usbip-opt`
+- Branch: `usbip-opt`
+- Base: `8aa6586` (main)
+- Commits:
+  - `60b3c9f` snapshot of the shared working tree at 2026-12-10 12:35
+  - `3d20990` PJL EOJ job boundary + device lock
+  - `72b5f20` worktree / verification notes
+  - `4341d6b` expose the printer-class interface when it is not interface 0
+  - `1296eba` local ESPSIGN1 verifier + 0.3.116 OTA test
+  - `674b42b` host proxy regression (Canon interface 1, 1284 prefix, 261 KB OUT)
+  - `e28cf56` docs: host proxy regression
+  - `065c802` canonical 0.3.130 package; Canon acceptance deferred
+  - `12dcc0f` string 0 descriptor; any-endpoint UNLINK and ACL revoke tests
+  - `1d99799` proxy IMPORT handshake test (no claim, gate returned)
+  - `7d4968c` multi-page PJL EOJ and proxy_write backpressure simulations
+  - `5f144da` PS %%EOF, warning-free host build, OTA release wrapper
+  - `0d663eb` build: one-shot `-Version` override
+  - `5530a2c` PS %%EOF gated on %!PS; Windows host test runner; docs 0.3.132
+  - `dbd85d4` installer `-Clean -WhatIf`; control/status/abort host tests
+  - `e47ed9e` cached local port status; 0.3.133
+  - `bac287f` reverse bulk IN; 0.3.134
+  - `12b1f59` Windows GUI EXE (later merged into the tray; GUI removed)
+  - `74e3b2a` OnePrint tray client (auto-attach/queue/reconnect)
+  - `f8b5d5b` single OnePrint tray app (GUI merged/removed)
+- Canon package: `OnePrint-0.3.143-usbip.espota` in the main worktree
+  (signed and locally verified); Canon acceptance pending.
+- Patches:
+  - `usbip-all.patch`: delta from the shared snapshot `60b3c9f`; it applies to
+    the **dirty** main worktree (the baseline USB/IP changes are uncommitted
+    there), not to a clean `main`.
+  - `usbip-main.patch`: self-contained from `8aa6586`; verified in a clean
+    worktree (`git apply --check` + apply + both host tests passed).
+- Merge branch: `merge/usbip` at `28b81a0` (parent `8aa6586`; 19 files, the
+  same tree as `usbip-main.patch`).
+
+## Merged to main (2026-12-10)
+
+- `main` fast-forwarded to `28b81a0` (`merge/usbip`), then `262c328`
+  (job-gate/printer-fw dependencies + 0.3.135) and `62981d7` (USB/9100
+  coexistence, ACL LAN, loopback; 0.3.143).
+- Verified on main: both host tests pass, firmware `0.3.135-usbip` builds,
+  signed `OnePrint-0.3.135-usbip.espota`, tray builds and `--selftest`/
+  `--clean-whatif` pass.
+- Parallel work is preserved on `wip/parallel-session` (`796bd47`); main does
+  not include its extra cloud/CUPS changes.
+- `_deploy-*` and `windows/dist/` remain untracked. Brother acceptance passed
+  on 0.3.152; Canon and tray auto-attach still pending.
+
+## Brother acceptance (2026-12-10)
+
+- 0.3.143 `ota_0 valid`; Brother MFC-7470D connected/idle, scanner true; ACL
+  enabled with 192.168.3.125 print+scan.
+- `usbip attach` OK; USBPRINT `USBPRINT\BROTHERMFC-7470D\...USB002`;
+  `USBIP Fixed`/`USBIP Diag` queues on USB002; Windows test page printed.
+- Serial: `proxy OUT ep=1 len=261273 ok=1`, `proxy OUT ep=1 len=45 ok=1`;
+  direct local 9100 raw test printed (`raw9100: job sent to USB`).
+- Fixes found during acceptance (all committed on main `62981d7`):
+  - USB/IP mode skipped `usb_printer_start`/`raw9100_start`; the proxy needs
+    both (0.3.138).
+  - USB/IP requires an enabled ACL with print+scan; LAN ACL writes are now
+    allowed with Host/CSRF (0.3.142), rule 192.168.3.125.
+  - Local 9100 ACL blocked the loopback proxy; loopback is exempt (0.3.143).
+- Canon MG2580S pending (user will swap the USB cable); then tag
+  `v0.3.152-usbip` (0.3.135 failed acceptance). No tag yet.
+
+## 0.3.152 phone/web/USB/IP acceptance (2026-12-10)
+
+- 0.3.152-harness `ota_0 valid`; Brother MFC-7470D connected/idle; boot heap
+  `internal free 74251, largest 32768, min 42208, psram 900172`.
+- `usbip attach` OK; while attached, `/scan/stream.jpg` returned 280,371 bytes
+  with JPEG SOI/EOI (`scan: streamed scan`).
+- `/events` SSE HTTP 200 `text/event-stream`; web scan OK; **Android print OK**;
+  **iPhone AirPrint OK** (user-confirmed 2026-12-10).
+- Resource fixes: USB OUT DMA `2 x 16 KB -> 2 x 4 KB`; `SPIRAM_MALLOC_ALWAYSINTERNAL=2048`;
+  HTTP connection pthread stacks in PSRAM (`esp_pthread_set_cfg` in the airprint
+  listen thread); scan worker 20 KB; events hub 12 KB; JPEG strip buffers PSRAM.
+- Harness: `tools/preflight.ps1` (main `859cb74`) checks the embedded budgets,
+  host USB/IP tests, normal + USB/IP builds, tray, OTA sign/verify, and QEMU
+  when available. Static `_Static_assert` guards are in the sources.
+- Residual risk: the first boot after flashing 0.3.152 produced one core
+  dump/reboot (~4 s); the second boot was stable. Keep it under review.
+- Canon MG2580S still pending; tag not created. Proposed tag
+  `v0.3.152-usbip` (not `v0.3.135-usbip`; 0.3.135 failed).
+
+## What changed
+
+1. **PJL/PS end-of-job detection** (`src/usbip_wire.c/.h`):
+   `usbip_eoj_feed()` streaming detector for `@PJL EOJ` (case-insensitive) and
+   PostScript `%%EOF` (case-sensitive), split-chunk safe. `%%EOF` is honored
+   only after a `%!PS` magic so a PCL/binary chance match cannot close a job.
+   Host tests cover a false `@PJL JOB`, cross-chunk match, lowercase, reset, a
+   multi-page stream with form feeds, a `%%EOF`-looking binary stream and the
+   PS trailer with/without the magic.
+2. **Job close** (`src/usbip_server.c`): the proxy closes the local 9100 job
+   250 ms after the last byte once either marker was seen, with a 5 s idle
+   fallback for streams without a marker (raw PCL). The old behavior was a blind
+   1.5 s idle close, which could split a slow multi-page job and always held
+   the local job for 1.5 s.
+3. **Printer interface selection** (`src/usbip_wire.c/.h`,
+   `src/usbip_server.c`): `usbip_config_printer_only()` takes the actual
+   printer-class interface (preferring protocol 2), copies its endpoints and
+   renumbers it to interface 0 with `bNumInterfaces=1`. The proxy previously
+   copied interface 0 unconditionally, so a Canon whose scanner is interface 0
+   would not expose a USBPRINT interface. Host tests cover a Canon-like
+   interface 1 layout, a Brother-like interface 0 layout, a missing interface
+   and a short output buffer.
+4. **Device lock** (`tools/device-lock.ps1`): cross-worktree lock at
+   `<Desktop>\esp32\.device-lock`; `run` holds the lock while a command runs and
+   refuses when another esptool/serial/COM6 process is active.
+5. **Host proxy regression** (`host/usbip_session_host.c`,
+   `host/usbip_test_hal.h`): the session test compiles again and its `main` now
+   exercises the proxy path with a Canon interface-1 config, USBPRINT's 4-byte
+   GET_DEVICE_ID probe and one 261 KB bulk OUT URB. The old export-design
+   assertions were removed because the proxy no longer claims or hands off the
+   device.
+6. **String 0 and proxy edge tests** (`src/usbip_server.c`,
+   `host/usbip_session_host.c`, `host/usbip_wire_host.c`): GET_DESCRIPTOR string
+   0 returns the en-US LANGID table (4 bytes); the host proxy test also covers
+   an UNLINK for a non-zero endpoint, a revoked ACL peer failing the next OUT
+   before data, the IMPORT handshake (8+312 reply, busid, no physical claim,
+   gate returns FREE after cancellation), a multi-page PJL stream (three
+   form-feed pages + one EOJ, fed in odd chunks), and `proxy_write` backpressure
+   (a full buffer never reports success; the 30 s budget or cancellation bounds
+   the wait).
+7. **PS EOF and clean host build**: `usbip_eoj_feed` also detects PostScript
+   `%%EOF`; the proxy logs `PS EOF` vs `PJL EOJ`. The host session test now
+   builds with zero warnings; the production export helpers that proxy mode
+   does not exercise are suppressed per target in `host/Makefile`.
+8. **OTA release wrapper** (`tools/ota-release.ps1`): signs, runs the local
+   verifier and only uploads with `-Upload`; `sign_ota.ps1` self-checks the
+   76-byte `ESPSIGN1` header before writing the package.
+9. Version in this worktree: `0.3.143-usbip` on `main` (local USB/9100
+   coexistence, ACL LAN, loopback exemption, cached status/reverse IN; the
+   focused patch excludes `CMakeLists.txt`, so bump the version when applying
+   it to main).
+10. **Build version override** (`tools/build-n16r8.ps1 -Version`): rewrites
+    `PROJECT_VER` for one build and restores the exact `CMakeLists.txt` bytes
+    (including the UTF-8 BOM) in `finally`, avoiding manual version edits
+    across sessions. Verified with `0.3.132-versiontest`; CMake returned to its
+    committed value and the final 0.3.132 bin/package match.
+11. **Windows host test runner** (`tools/run-usbip-tests.ps1`): builds and runs
+    both USB/IP host tests with gcc, no hardware; it produced the final
+    warning-free 0.3.132 host check.
+12. **Installer clean + control coverage**: `install-oneprint-usbip.ps1 -Clean
+    [-WhatIf]` lists/removes queues named `USBIP *` on USBPRINT ports (dry-run
+    listed `USBIP Diag`/`USBIP Fixed`); the host test adds
+    SET_CONFIGURATION/SOFT_RESET/GET_PORT_STATUS and an aborted OUT returning
+    EIO without streaming the tail.
+13. **Cached port status** (`src/usb_printer.c/.h`, `src/usbip_server.c`): the
+    local driver stores the last successful GET_PORT_STATUS; the proxy serves
+    that byte for the virtual printer (default `0x18`), avoiding a competing
+    control transfer on the physical device. Host test covers the default and a
+    cached `0x20` (paper-empty) byte.
+14. **Reverse bulk IN** (`src/usb_printer.c/.h`, `src/usbip_server.c`): the
+    local driver copies completed printer-class reverse data into a bounded
+    4 KB ring; the virtual bulk IN returns up to the client's buffer (an empty
+    queue returns 0) and the local driver still gets its own copy. Host test
+    covers two bytes and the empty reply. Needs real vendor-driver validation.
+15. **OnePrint (single tray app)** (`windows/OnePrintTray.cs`,
+    `windows/build-tray.ps1`): the only Windows app. On start it attaches and
+    sets up the queue; tray status, 10 s reconnect, detach + pause, test page,
+    clean preview/clean, settings (IP/autostart), log window and elevated
+    restart. The former separate GUI panel was merged into this menu and
+    removed. Headless modes: `--no-attach`, `--selftest`, `--status`,
+    `--clean-whatif`. Built with csc; selftest, clean-whatif and no-attach
+    smoke tests passed. Still uses usbip-win2.
+
+## Verified on hardware
+
+- Flashed app-only to `ota_0` under the device lock; `/update/status`:
+  `0.3.115-usbip-if`, `ota_0`, `valid`.
+- Brother MFC-7470D (printer interface 0) regression after the interface
+  change: Windows test page to `USBIP Diag` (USB002), serial log:
+  ```
+  proxy connected to local 9100
+  proxy OUT ep=1 len=261437 ok=1
+  proxy OUT ep=1 len=45 ok=1
+  proxy job end: PJL EOJ
+  raw9100: job sent to USB
+  ```
+  `proxyBytes=261482`, `proxyUrbs=2`, session stayed attached.
+- Local 9100/631/80 and the scanner came back after detach; USB/IP re-enabled
+  and left ready without a client.
+- Canon real-hardware acceptance is still pending: the host test proves the
+  descriptor rewrite, but a Canon printer swap is needed to see usbprint bind
+  interface 1 on real hardware.
+- Signed OTA chain: `0.3.113` (`ota_0`) → `0.3.116-ota-test`, HTTP 202,
+  confirmed `ota_1 valid`. The earlier 0.3.110 403 was a version race: the
+  parallel session flashed 0.3.112 while the 0.3.110 package was uploading, so
+  the target was no longer newer. The 0.3.116 package's header, image digest,
+  version field and P-256 signature were verified locally before upload.
+- Host tests: `tools/run-usbip-tests.ps1` builds and runs
+  `host/usbip_session_host` (proxy: Canon interface 1, GET_DEVICE_ID prefix,
+  string 0, control/cached status, reverse IN, any-endpoint UNLINK, ACL
+  revoke, abort EIO, IMPORT, backpressure, 261 KB OUT) and
+  `host/usbip_wire_host` (multi-page PJL EOJ, PS `%!PS` gate) with gcc, zero
+  warnings; the session test replaces the stale export-design `main`. This
+  round was simulated only: no flash, OTA or board access.
+
+## Signed OTA verification
+
+- `tools/verify_ota.py <package.espota> <ota_public_key.inc>` (IDF Python with
+  `cryptography`) checks magic, stated image size, image SHA-256, the header/
+  image version fields and the P-256 signature. ESPSIGN1 stores the raw r||s
+  signature; the tool converts it to DER for `cryptography`.
+- `tools/sign_ota.ps1` writes the `ESPSIGN1` package and self-checks the
+  76-byte header; `tools/signed_ota.py` uploads once and waits for the health
+  confirmation.
+- `tools/ota-release.ps1 -Image ... -Out ... [-Python ...] [-Upload]` signs,
+  runs the local verifier and only then optionally uploads; the default is
+  sign+verify only.
+- Local verify then device accept is the reliable two-step check; a device-only
+  403 can also mean the device is no longer on a lower version.
+
+## Canon MG2580S (pending)
+
+- Brother acceptance passed on 0.3.152; the USB cable is currently on the
+  Brother. Swap it to the Canon MG2580S, power on, then attach/test on 0.3.152.
+- Expected: `/api/state` shows `Canon MG2500 series` connected and scanner
+  true; Windows creates the Canon USBPRINT node and queue; the test page
+  prints; Android/iPhone and the web scan work. The interface-1 selection is
+  host-tested and included in 0.3.152.
+
+## Remaining (hardware/Windows only)
+
+These cannot be fixed by a pure host simulation, so they were left unchanged:
+- Canon MG2580S real-hardware acceptance: pending (Brother + Android + iPhone
+  passed on 0.3.152).
+- Reverse bulk IN and cached `GET_PORT_STATUS` are implemented/host-tested;
+  the Brother test page printed, but reverse status behavior with Canon is
+  still to check.
+- `s_gate = EXPORTED` proxy semantics: it serializes one USB/IP client; a
+  change needs real attach/list/local-job testing, not just host simulation.
+- Installer PnP-node cleanup: `-Clean` removes `USBIP *` queues (the `-WhatIf`
+  dry run was tested), but removing stale USBPRINT PnP nodes needs admin/device
+  and is not implemented.
+- Device ownership/version discipline: process, not firmware. The parallel
+  session flashed 0.3.105/0.3.123 over the 0.3.130 build during acceptance.
+
+## Merge to main
+
+`usbip-main.patch` is self-contained from `8aa6586`. The old `usbip-all.patch`
+depends on the uncommitted baseline in the dirty main worktree, so it is not a
+clean-main patch.
+
+Verified on a clean `8aa6586` worktree:
+- `git apply --check` and apply: OK;
+- `tools/run-usbip-tests.ps1`: both host tests passed.
+
+The same tree is on `merge/usbip` (`28b81a0`, parent `8aa6586`). The main
+worktree currently has dirty files from the parallel session; commit or stash
+them first, then:
+
+```powershell
+cd C:\Users\GYKJ\Desktop\esp32\oneprint-main-integration
+git status                 # commit/stash the parallel session's work
+git switch main
+git merge --ff-only merge/usbip   # or: git merge merge/usbip
+# bump CMakeLists.txt PROJECT_VER / rebuild
+```
+
+Do not merge the `usbip-opt` branch wholesale: it contains the shared
+`60b3c9f` snapshot. The patch touches the USB/IP source, host tests and
+Makefile, Windows README/tray source, device lock, OTA tools, build script and
+Windows host test runner; it does not include the unrelated cloud/CA snapshot.
+
+## Device lock
+
+```powershell
+.\tools\device-lock.ps1 status
+.\tools\device-lock.ps1 run -Purpose "flash 0.3.116-ota-test" -Command {
+    & esptool --port COM6 --baud 460800 write-flash 0x20000 build-usbip\usb_host_probe.bin
+}
+```
+
+A lock whose owner process is gone, or older than 120 minutes, is treated as
+stale. The lock is a convention; the other session must also use it to be
+effective.

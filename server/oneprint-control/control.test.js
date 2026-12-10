@@ -148,3 +148,63 @@ test('automatic registration is private, approval-gated, idempotent and revocabl
     assert.deepEqual((await view()).pending,[{id:otherId,seen:time,fresh:true}]);
   }finally{await new Promise(r=>app.close(r));}
 });
+
+
+test('OTA failure diagnostics are bounded, task-scoped, persistent and idempotent',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'oneprint-ota-failure-'));
+  let time=1800000000000,app,url;
+  const start=async()=>{
+    app=control({allowLegacyAdmin:true,dbPath:join(dir,'db'),adminHash:hash(admin),dataDir:dir,otaKey:async()=>pair.publicKey,now:()=>time});
+    await new Promise(r=>app.listen(0,'127.0.0.1',r));
+    url=`http://127.0.0.1:${app.address().port}/api/v1/control/`;
+  };
+  const stop=async()=>{if(app){await new Promise(r=>app.close(r));app=null;}};
+  const call=(p,t,b,headers={})=>fetch(url+p,{method:b?'POST':'GET',headers:{Authorization:`Bearer ${t}`,...(b?{'Content-Type':'application/json'}:{}),...headers},body:b?JSON.stringify(b):undefined});
+  const action=b=>call('admin/action',admin,b);
+  const poll=async(r=report(),failure,credential=device)=>{
+    time+=30000;
+    const res=await call('poll',credential,r,failure===undefined?{}:{'X-OnePrint-OTA-Failure':failure});
+    assert.equal(res.status,200);return res.text();
+  };
+  const view=async()=>(await call('admin/devices',admin)).json();
+  const pkg=image(),sha256=hash(pkg),detail=`v1 download 1500 ${pkg.length}`;
+  try{
+    await mkdir(join(dir,'ota','esp32s3-n16r8'),{recursive:true});
+    await writeFile(join(dir,'ota','esp32s3-n16r8',sha256+'.espota'),pkg);
+    await start();
+    for(const [id,credential] of [['desk',device],['other',other]]){
+      assert.equal((await action({action:'enroll',id,enrollment:hash(credential)})).status,200);
+      await poll(report(),undefined,credential);
+    }
+    const create=async()=>{
+      assert.equal((await action({action:'ota',id:'desk',sha256})).status,200);
+      return (await view()).tasks.find(t=>t.device==='desk'&&t.state==='queued').id;
+    };
+    const id=await create(),failed={...report(),result:{id,state:'failed'}};
+    await poll(failed,detail,other);
+    assert.equal((await view()).tasks.find(t=>t.id===id).failure,null);
+    // A receipt for a queued task cannot create failure evidence.
+    await poll({...failed,allowOta:false},detail);
+    assert.equal((await view()).tasks.find(t=>t.id===id).state,'queued');
+    assert.match(await poll(),/^ota /);
+    await poll(failed,detail);
+    let task=(await view()).tasks.find(t=>t.id===id);
+    assert.equal(task.state,'failed');assert.equal(task.failure,'download');
+    assert.equal(task.received,1500);assert.equal(task.total,pkg.length);
+    await stop();await start();
+    await poll(failed,`v1 flash_write 2000 ${pkg.length}`);
+    task=(await view()).tasks.find(t=>t.id===id);
+    assert.equal(task.failure,'download');assert.equal(task.received,1500);
+    for(const header of [undefined,`v1 unknown 0 ${pkg.length}`,`v1 download ${pkg.length+1} ${pkg.length}`,`v1 download 0 ${pkg.length+1}`,`v1 download 0 99999999`,`v1 download 0 ${pkg.length}, v1 memory 0 ${pkg.length}`]){
+      const rejected=await create();await poll();
+      await poll({...report(),result:{id:rejected,state:'failed'}},header);
+      task=(await view()).tasks.find(t=>t.id===rejected);
+      assert.equal(task.state,'failed');assert.equal(task.failure,null);
+    }
+    time+=31*86400000;
+    assert.equal((await view()).tasks.length,0);
+    const {DatabaseSync}=await import('node:sqlite');
+    const inspect=new DatabaseSync(join(dir,'db'),{readOnly:true});
+    try{assert.equal(inspect.prepare('SELECT count(*) AS n FROM ota_failure').get().n,0);}finally{inspect.close();}
+  }finally{await stop();await rm(dir,{recursive:true,force:true});}
+});

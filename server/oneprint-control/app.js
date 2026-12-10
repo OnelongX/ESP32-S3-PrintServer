@@ -1,3 +1,4 @@
+const otaFailureText={memory:'设备内存不足',download:'下载超时或连接中断',deadline:'下载与写入超过总时限',image_profile:'固件板型或版本不匹配',flash_write:'备用分区写入失败',image_digest:'镜像摘要校验失败',image_validation:'应用镜像校验失败',finalize:'升级提交前检查失败',boot_partition:'启动分区设置失败',signature_or_version:'签名或版本校验失败',package_digest:'更新包完整性校验失败',settings_busy:'设备设置正在修改',permission:'升级权限已关闭',persistence:'升级状态保存失败'};
 const taskState={queued:'等待设备',dispatched:'已下发 / 待确认',rebooting:'重启中',installed:'升级成功',rolled_back:'已回滚',failed:'失败',applied:'已应用',expired:'未下发 / 已过期',canceled:'已取消',unconfirmed:'结果未确认（超时或撤销授权）'};
 const kinds={ota:'固件升级',profile:'驱动适配'};
 const activity={idle:'空闲',pending:'等待',held:'暂停',processing:'处理中',completed:'已发送，未确认出纸',canceled:'已取消',aborted:'失败',waiting:'等待',scanning:'扫描中',done:'已完成',failed:'失败'};
@@ -18,7 +19,7 @@ actions.admin_password_changed='修改管理员密码';
 actions.print_verified='现场确认打印正常'; actions.print_failed='现场报告打印异常';
 const adaptationLabels={revoked:'已撤销',no_report:'等待首次上报',stale:'历史快照（离线）',conflict:'需要检查证据冲突',disconnected:'未取得打印接口',paper_failed:'现场打印异常',paper_verified:'现场确认正常',software_verified:'软件交叉校验通过',fixture_verified:'设备测试页校验通过',selected:'驱动已选定，等待自检',unreviewed:'已选驱动，尚无云端参考',protocol_unknown:'打印协议证据不足',unmatched:'尚未匹配驱动'};
 const nextSteps={register_again:'如需继续管理，请通过受控登记流程恢复授权。',await_report:'等待设备联网且空闲后重新上报。',review_conflict:'核对 USB 标识、型号、打印语言和选中的驱动；不要仅凭型号强制切换。',check_usb:'检查打印机电源、USB 连接及接口状态。',review_paper:'核对纸面异常及诊断信息。',monitor:'保留当前连接的现场验证记录，更换连接或固件后重新验证。',verify_paper:'请现场确认出纸；软件校验不代表已打印成功。',review_reference:'可补充独立 CUPS 参考，并安排现场验证。',await_probe:'等待设备空闲时完成固定测试页自检。',review_driver:'检查现有驱动和参考库，必要时新增适配。',review_protocol:'核对打印机报告的命令集与厂商驱动资料。'};
-const fallbackLabels={not_applicable:'不适用',disabled:'服务器未启用转换',no_reviewed_route:'暂无已审核的转换驱动',consent_required:'需启用设备在线转换；每次作业仍需同意上传',update_required:'需支持连接识别的固件',eligible:'符合转换条件（不代表转换已成功）'};
+const fallbackLabels={not_applicable:'不适用',disabled:'服务器未启用转换',no_reviewed_route:'暂无已审核的转换驱动',consent_required:'需启用设备在线转换；每次作业仍需同意上传',update_required:'需支持连接识别的固件',eligible:'符合转换条件（不代表转换已成功）',eligible_mismatch:'发现本地驱动错配，工作台可使用已审核的在线驱动'};
 function driverCheck(card,d){
   const c=d.driverCheck;
   if(!c)return;
@@ -175,6 +176,7 @@ function renderDevices(data){
   $('tasks').replaceChildren();
   for(const t of data.tasks){
     const row=el('article');row.append(el('strong',`${t.device} · ${kinds[t.kind]||t.kind}`),el('p',`${taskState[t.state]||t.state} · 创建 ${date(t.created)}`),el('p',`任务编号：${t.id}`));
+    if(t.kind==='ota'&&t.state==='failed')row.append(el('p',t.failure?`${otaFailureText[t.failure]||'升级失败'} · 已接收 ${t.received.toLocaleString()} / ${t.total.toLocaleString()} 字节`:'设备未上报失败详情（旧版固件）'));
     if(t.state==='queued'){const b=el('button','取消等待中的任务');b.onclick=()=>{if(confirm(`取消 ${t.device} 尚未下发的任务？`))action({action:'cancel',id:t.device,task:t.id});};row.append(b);}
     $('tasks').append(row);
   }

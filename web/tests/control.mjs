@@ -121,6 +121,25 @@ try {
   await page.setViewportSize({ width: 1280, height: 850 });
   await page.locator('#cups .conversion-error').waitFor();
   await page.getByRole('link', { name: '设备概览' }).click();
+  await page.route('**/api/v1/control/admin/devices',async route=>{
+    const response=await route.fetch(),data=await response.json();
+    data.tasks=[{id:'11111111-1111-1111-1111-111111111111',device:ref,kind:'ota',state:'failed',created:now,failure:'download',received:8192,total:2200000},
+      {id:'22222222-2222-2222-2222-222222222222',device:ref,kind:'ota',state:'failed',created:now,failure:null}];
+    await route.fulfill({json:data});
+  });
+  await page.getByRole('link',{name:'维护任务'}).click();
+  for(const width of [390,1280]){
+    await page.setViewportSize({width,height:850});
+    await page.getByRole('link',{name:'设备概览'}).click();
+    await page.locator('#refresh').click();
+    await page.getByRole('link',{name:'维护任务'}).click();
+    await page.locator('#tasks').getByText('下载超时或连接中断',{exact:false}).waitFor();
+    await page.locator('#tasks').getByText('设备未上报失败详情（旧版固件）',{exact:true}).waitFor();
+    assert.ok((await page.locator('#tasks').textContent()).includes((8192).toLocaleString()));
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+  }
+  await page.unroute('**/api/v1/control/admin/devices');
+  await page.getByRole('link', { name: '设备概览' }).click();
   // Log out while a read is in flight; late results may not restore the UI.
   let entered;
   const inFlight = new Promise(resolve => { entered = resolve; });

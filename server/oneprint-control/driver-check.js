@@ -99,9 +99,9 @@ export function evidenceKey(device,report) {
 // Presentation-only summary; not used to authorize conversion or maintenance.
 export function summarizeCheck(report, check, {online, revoked, cupsEnabled, route, verifiedAt = null}) {
   let fallback = 'not_applicable';
-  if (online && !revoked && report?.diagnostics?.claimed && !report.printer.driver && check.connection === 'claimed' && check.model !== 'conflict') {
+  if (online && !revoked && report?.diagnostics?.claimed && (!report.printer.driver || route?.local) && check.connection === 'claimed' && check.model !== 'conflict') {
     fallback = !cupsEnabled ? 'disabled' : !route ? 'no_reviewed_route' : !report.cupsFallback ? 'consent_required' :
-      !report.boot || !Number.isInteger(report.usbGeneration) ? 'update_required' : 'eligible';
+      !report.boot || !Number.isInteger(report.usbGeneration) ? 'update_required' : route.local ? 'eligible_mismatch' : 'eligible';
   }
   let level, next;
   if (revoked) [level,next] = ['revoked','register_again'];

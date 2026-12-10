@@ -1,5 +1,6 @@
 #pragma once
 #include "printer_fw_policy.h"
+#define PFW_MIN_NETWORK_TIME INT64_C(1735689600) // 2025-01-01, before signed validity checks
 #define PFW_WIRE_LIMIT 4096
 #define PFW_MANIFEST_LIMIT 2048
 #define PFW_ADAPTER_ROOT "https://oneprint.cloud"

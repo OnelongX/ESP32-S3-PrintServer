@@ -13,6 +13,9 @@ sessions were building/flashing the same checkout and board.
   - `4341d6b` expose the printer-class interface when it is not interface 0
   - `1296eba` local ESPSIGN1 verifier + 0.3.116 OTA test
   - `674b42b` host proxy regression (Canon interface 1, 1284 prefix, 261 KB OUT)
+  - `e28cf56` docs: host proxy regression
+- Canon package: `OnePrint-0.3.130-usbip-canon.espota` (signed and locally
+  verified; acceptance deferred, see below).
 - Patch for the main worktree: `usbip-all.patch`
   (EOJ + interface + host tests + device lock + OTA verifier; verified with
   `git apply --check` against `oneprint-main-integration`). `usbip-eoj.patch` is
@@ -46,7 +49,7 @@ sessions were building/flashing the same checkout and board.
    GET_DEVICE_ID probe and one 261 KB bulk OUT URB. The old export-design
    assertions were removed because the proxy no longer claims or hands off the
    device.
-6. Version in this worktree: `0.3.116-ota-test` (the focused patch excludes
+6. Version in this worktree: `0.3.130-usbip-canon` (the focused patch excludes
    `CMakeLists.txt`, so bump the version when applying it to main).
 
 ## Verified on hardware
@@ -87,6 +90,20 @@ sessions were building/flashing the same checkout and board.
   uploads once and waits for the health confirmation.
 - Local verify then device accept is the reliable two-step check; a device-only
   403 can also mean the device is no longer on a lower version.
+
+## Canon MG2580S attempt (2026-12-10, deferred)
+
+- Canon MG2580S was connected and detected on 0.3.105: `Canon MG2500 series`,
+  idle, scanner true. That firmware lacks the interface-selection change.
+- Built/signed/verified `0.3.130-usbip-canon`; local verifier returned OK for
+  header, image digest, version and P-256 signature.
+- The parallel session repeatedly flashed the board (0.3.105 → 0.3.123 …) and
+  overwrote ota_1 during both the 0.3.130 OTA and the serial app-only write.
+  The board ended on 0.3.123-cloudtest with Canon stopped, USB/IP disabled and
+  scanner false. Acceptance was stopped at the user's request.
+- To resume: pause the other session, flash `OnePrint-0.3.130-usbip-canon.espota`
+  (or the app-only serial image) with no concurrent esptool, verify Canon idle
+  + scanner true, then attach/print/scan.
 
 ## Apply to the main worktree
 

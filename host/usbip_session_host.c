@@ -45,6 +45,7 @@ static size_t input_len, rd, wr;
 static bool enum_exchange, stalled_recv, block_send, fail_large_alloc, fail_all_alloc;
 static unsigned write_waits, complete_during_send;
 static bool revoke_during_send;
+static bool cancel_after_import, cancel_on_events;
 // The production session no longer exposes this helper (the virtual-printer
 // proxy does not hand the device back). Keep the historical policy assertion
 // as a test-only shim so the rest of the session test still compiles.
@@ -120,6 +121,9 @@ static int fake_send(int fd, const void *data, size_t n, int flags)
     CHECK(n <= sizeof(output) - wr);
     memcpy(output + wr, data, n);
     wr += n;
+    // After the IMPORT reply (8 + 312 bytes), let the next event pump cancel
+    // the gate so the imported read loop exits deterministically.
+    if (cancel_after_import && !cancel_on_events && wr >= 8 + USBIP_DEVICE_SIZE) cancel_on_events = true;
     return (int)n;
 }
 static int fake_recv(int fd, void *data, size_t n, int flags)
@@ -252,6 +256,7 @@ static esp_err_t usb_host_lib_set_root_port_power(bool on)
 static esp_err_t usb_host_client_handle_events(usb_host_client_handle_t c, TickType_t wait)
 {
     CHECK(c);
+    if (cancel_on_events) { cancel_on_events = false; usbip_cancel(); }
     ticks += wait;
     CHECK(ticks < 2 * OUT_TIMEOUT_MS); // Fail instead of waiting forever on a missing reply.
     if (wait && revoke_during_send) { allowed = false; revoke_during_send = false; }
@@ -415,6 +420,28 @@ int main(void)
     atomic_store(&s_gate, FREE);
     atomic_store(&s_attached, false);
 
-    puts("USB/IP proxy: Canon interface-1 descriptor, 1284 prefix, string 0, any-endpoint UNLINK, ACL revoke and 261 KB bulk OUT passed (fake USB)");
+    // Proxy IMPORT: no physical claim/handoff; 8+312 reply; a canceled gate
+    // ends the session and returns FREE.
+    memset(s_urbs, 0, sizeof(s_urbs));
+    atomic_store(&s_gate, FREE);
+    atomic_store(&s_attached, true);
+    atomic_store(&s_denial, ALLOWED);
+    s_fault = false;
+    s_gone = false;
+    link_up = true;
+    allowed = true;
+    wire_input(8 + USBIP_BUSID_SIZE, USBIP_REQ_IMPORT);
+    memcpy(input + 8, "1-1", 4);
+    cancel_after_import = true;
+    cancel_on_events = false;
+    session_t is = {.fd = 1, .local = {AF_INET, 0, 1}, .peer = {AF_INET, 0, 2}};
+    serve(&is);
+    cancel_after_import = false;
+    CHECK(wr == 8 + USBIP_DEVICE_SIZE);
+    CHECK(word(4) == 0);
+    CHECK(!memcmp(output + 8 + 256, "1-1", 4));
+    CHECK(atomic_load(&s_gate) == FREE);
+
+    puts("USB/IP proxy: Canon interface-1 descriptor, 1284 prefix, string 0, any-endpoint UNLINK, ACL revoke, IMPORT and 261 KB bulk OUT passed (fake USB)");
     return 0;
 }

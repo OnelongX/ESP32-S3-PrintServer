@@ -47,6 +47,9 @@
 #else
 #define HOST "https://oneprint.cloud"
 #endif
+#ifndef OTA_HOST
+#define OTA_HOST HOST
+#endif
 #define PROFILE_SIZE 108
 #define CAP 16384
 // 0 = off; 8 = waiting for cloud approval; 1/3/5/7 = granted scopes.
@@ -608,7 +611,7 @@ static void ota(const char *id,const char *hash,unsigned n,const char *ver) {
     memcpy(t.id,id,37);
     snprintf(t.version,sizeof t.version,"%s",ver);
     char url[180];
-    snprintf(url,sizeof url,HOST "/ota/v1/esp32s3-n16r8/%s.espota",hash);
+    snprintf(url,sizeof url,OTA_HOST "/ota/v1/esp32s3-n16r8/%s.espota",hash);
     t.h=client(url);
     if(t.h)esp_http_client_set_timeout_ms(t.h,60000);
     if(!t.h){result(id,"failed");return;}

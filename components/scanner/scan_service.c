@@ -28,7 +28,7 @@
 #include "freertos/task.h"
 #define LOGI(...) ESP_LOGI("scan", __VA_ARGS__)
 #define LOGW(...) ESP_LOGW("scan", __VA_ARGS__)
-#define THREAD_STACK (16 * 1024)
+#define THREAD_STACK (20 * 1024)
 #define IN_CORE_DUMP COREDUMP_DRAM_ATTR     // kept in a crash's core dump
 #else
 #define LOGI(fmt, ...) fprintf(stderr, "I scan: " fmt "\n", ##__VA_ARGS__)

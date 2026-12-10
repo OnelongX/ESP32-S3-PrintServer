@@ -30,6 +30,8 @@
 
 #ifdef ESP_PLATFORM
 #include "esp_log.h"
+#include "esp_heap_caps.h"
+#include "esp_pthread.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #define LOGI(...) ESP_LOGI("airprint", __VA_ARGS__)
@@ -2127,6 +2129,13 @@ static int open_listen_socket(int port)
 
 static void *listen_thread(void *arg)
 {
+#ifdef ESP_PLATFORM
+    // Connection threads need a 16 KB stack. Internal RAM is fragmented, so
+    // inherit a PSRAM stack allocation for every pthread created from here.
+    esp_pthread_cfg_t pcfg = esp_pthread_get_default_config();
+    pcfg.stack_alloc_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    esp_pthread_set_cfg(&pcfg);
+#endif
     int port = (int)(intptr_t)arg;
     int ls = open_listen_socket(port);
     if (ls < 0) {
@@ -2170,6 +2179,12 @@ static void *listen_thread(void *arg)
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         pthread_t th;
         if (pthread_create(&th, &attr, conn_thread, c) != 0) {
+#ifdef ESP_PLATFORM
+            LOGW("conn task failed: int free %u largest %u tasks %u",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                 (unsigned)uxTaskGetNumberOfTasks());
+#endif
             close(fd);
             free(c);
             pthread_mutex_lock(&s_lock);

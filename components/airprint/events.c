@@ -18,7 +18,7 @@
 #include "esp_log.h"
 #define LOGI(...) ESP_LOGI("events", __VA_ARGS__)
 #define LOGW(...) ESP_LOGW("events", __VA_ARGS__)
-#define HUB_STACK (16 * 1024)  // >= SPIRAM_MALLOC_ALWAYSINTERNAL: internal heap is scarce
+#define HUB_STACK (12 * 1024)  // fits the largest internal block; connection stacks use PSRAM
 #else
 #define LOGI(fmt, ...) fprintf(stderr, "I events: " fmt "\n", ##__VA_ARGS__)
 #define LOGW(fmt, ...) fprintf(stderr, "W events: " fmt "\n", ##__VA_ARGS__)

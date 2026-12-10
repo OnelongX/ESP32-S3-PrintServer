@@ -79,6 +79,24 @@ windows\dist\OnePrintUsbip.exe --selftest
 windows\dist\OnePrintUsbip.exe --clean-whatif
 ```
 
+## OnePrint Tray
+
+A dedicated virtual-USB-printer front-end (still backed by the signed
+usbip-win2 UDE driver, no CLI/PowerShell for the user):
+
+```powershell
+.\windows\build-tray.ps1
+windows\dist\OnePrintTray.exe
+```
+
+On start it attaches the ESP32, reuses/creates the USBPRINT queue and shows a
+tray icon (green ready, orange connecting, blue paused, red error). The menu
+has reconnect, detach + pause auto-attach, test page, printers, settings
+(device IP, autostart), log and exit; a 10 s timer reconnects when the device
+drops. `--no-attach` starts in manual mode; `--selftest` and `--status` are
+headless checks. usbip-win2 and the vendor printer driver are still required;
+the EXE is unsigned.
+
 ## Driver fallback
 
 If the vendor driver is not installed, install the inbox PCL6 class driver and

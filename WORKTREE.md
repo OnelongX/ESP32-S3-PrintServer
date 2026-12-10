@@ -111,6 +111,11 @@ sessions were building/flashing the same checkout and board.
     install/attach, test page, detach, clean preview/clean, printer settings and
     elevated restart. Built with the system `csc`; `--selftest`/`--clean-whatif`
     headless checks passed (`USBIP Diag`/`USBIP Fixed` listed, no removal).
+16. **OnePrint tray client** (`windows/OnePrintTray.cs`,
+    `windows/build-tray.ps1`): auto-attach and queue setup on start, tray status,
+    10 s reconnect, detach+pause, test page, settings (IP/autostart), log;
+    `--no-attach`/`--selftest`/`--status` headless modes. Built with csc; the
+    selftest and no-attach smoke test passed. Still uses usbip-win2.
 
 ## Verified on hardware
 
@@ -199,8 +204,8 @@ git apply ..\oneprint-usbip-opt\usbip-all.patch
 ```
 
 The patch touches the USB/IP source, the host tests and Makefile, the Windows
-README and GUI source, the device lock, the OTA verifier/release wrapper, the
-build script and the Windows host test runner. It does not include the
+README, GUI and tray source, the device lock, the OTA verifier/release wrapper,
+the build script and the Windows host test runner. It does not include the
 unrelated cloud/CA snapshot or the worktree version bump.
 
 ## Device lock

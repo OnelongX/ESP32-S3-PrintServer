@@ -19,6 +19,7 @@ sessions were building/flashing the same checkout and board.
   - `1d99799` proxy IMPORT handshake test (no claim, gate returned)
   - `7d4968c` multi-page PJL EOJ and proxy_write backpressure simulations
   - `5f144da` PS %%EOF, warning-free host build, OTA release wrapper
+  - `0d663eb` build: one-shot `-Version` override
 - Canon package: `OnePrint-0.3.131-usbip-canon.espota` (signed and locally
   verified; acceptance deferred, see below). The earlier 0.3.130 package was
   built before string 0/PS EOF and is superseded.
@@ -75,6 +76,11 @@ sessions were building/flashing the same checkout and board.
 9. Version in this worktree: `0.3.131-usbip-canon` (built with string 0/PS EOF;
    the focused patch excludes `CMakeLists.txt`, so bump the version when
    applying it to main).
+10. **Build version override** (`tools/build-n16r8.ps1 -Version`): rewrites
+    `PROJECT_VER` for one build and restores `CMakeLists.txt` in `finally`,
+    avoiding manual version edits across sessions. Verified with
+    `0.3.132-versiontest`; the CMake version returned to 0.3.131 and the
+    final bin/package both report 0.3.131.
 
 ## Verified on hardware
 
@@ -160,8 +166,9 @@ git apply ..\oneprint-usbip-opt\usbip-all.patch
 ```
 
 The patch touches the USB/IP source, the host tests and Makefile, the Windows
-README, the device lock, the OTA verifier and the OTA release wrapper. It does
-not include the unrelated cloud/CA snapshot or the worktree version bump.
+README, the device lock, the OTA verifier/release wrapper and the build
+script. It does not include the unrelated cloud/CA snapshot or the worktree
+version bump.
 
 ## Device lock
 

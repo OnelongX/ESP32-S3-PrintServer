@@ -1551,6 +1551,24 @@ def test_cloud_auto(web, debug, log_text, folder):
         assert not data['pending'] and not data['devices'][0]['report']['allowOta'] and not data['devices'][0]['report']['allowProfile']
         assert post('permissions\n7')==200
         wait(view,lambda d:d['devices'][0]['report']['allowOta'] and d['devices'][0]['report']['allowProfile'])
+        # A signed catalog published from the admin page is downloaded, adopted
+        # and confirmed in a later report; a diagnostics request then completes.
+        import struct
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec, utils
+        entries = [(0x04a9, 0x176d, b'canon-mg2500', b'', b'MG2500 series', b'')]
+        body = bytearray(b'OPC1' + struct.pack('<III', 2, len(entries), 0))
+        for vid, pid, driver, mfg, mdl, cmd in entries:
+            body += struct.pack('<HHBBBB', vid, pid, len(driver), len(mfg), len(mdl), len(cmd))
+            body += driver + mfg + mdl + cmd
+        struct.pack_into('<I', body, 12, len(body))
+        r, s = utils.decode_dss_signature(key.sign(bytes(body), ec.ECDSA(hashes.SHA256())))
+        wire = (bytes(body) + r.to_bytes(32, 'big') + s.to_bytes(32, 'big')).hex()
+        assert api('action', {'action': 'publish_catalog', 'id': 'catalog', 'wire': wire})[0] == 200
+        wait(view, lambda d: d['devices'][0]['report'].get('catalog') == 2)
+        assert api('action', {'action': 'diagnostics', 'id': ref})[0] == 200
+        wait(view, lambda d: any(t['kind'] == 'diag' and t['state'] == 'completed' for t in d['tasks']))
+        print('PASS cloud catalog download/adoption and diagnostics upload')
         reboot()
         assert wait(local,lambda s:s['online'])['flags']==7
         assert post('off')==200

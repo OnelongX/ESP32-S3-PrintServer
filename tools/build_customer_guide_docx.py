@@ -211,7 +211,7 @@ r = p.add_run("普通用户版 · 不需要写代码")
 set_run(r, size=14, color=GREY)
 p = doc.add_paragraph()
 p.paragraph_format.space_after = Pt(24)
-r = p.add_run("适用版本：OnePrint 0.3.155")
+r = p.add_run("适用版本：OnePrint 0.3.156")
 set_run(r, size=12, color=DARK)
 
 body("本指南只讲两种升级方式：")
@@ -239,10 +239,10 @@ h2("操作步骤")
 step(1, "打开电脑或手机浏览器。")
 step(2, "输入设备地址，例如 http://192.168.3.151，打开 OnePrint 页面。")
 step(3, "找到“固件更新”或“升级”入口，点击进入。")
-step(4, "点击“选择文件”，选择发布包里的 OnePrint-0.3.155.espota。")
+step(4, "点击“选择文件”，选择发布包里的 OnePrint-0.3.156.espota。")
 step(5, "点击“上传/升级”，等待 2–3 分钟。")
 step(6, "设备会自动重启，页面恢复后刷新一次。")
-step(7, "在页面或“关于”里看到版本 0.3.155，就说明升级成功。")
+step(7, "在页面或“关于”里看到版本 0.3.156，就说明升级成功。")
 note("网页升级会保留 Wi-Fi、密码和所有设置，不需要重新配网。")
 
 h1("方式二：官方 Flash Download Tool")
@@ -251,14 +251,14 @@ h2("准备")
 bullet("一台 Windows 电脑。")
 bullet("一根能传数据的 USB 线。")
 bullet("官方 Flash Download Tool（在 Espressif 官网搜索 Flash Download Tool 下载）。")
-bullet("发布包里的 OnePrint-0.3.155-full.bin（恢复/首次）或 OnePrint-0.3.155.app.bin（只更新）。")
+bullet("发布包里的 OnePrint-0.3.156-full.bin（恢复/首次）或 OnePrint-0.3.156.app.bin（只更新）。")
 h2("操作步骤")
 step(1, "解压下载的 Flash Download Tool，双击 flash_download_tool_*.exe。")
 step(2, "芯片选择 ESP32-S3，工作模式选择 Develop，点击 OK。")
 step(3, "进入 SPIDownload 页面。")
 step(4, "勾选第一行，点击右侧的“…”选择文件。")
-body("   · 首次安装或恢复：选择 OnePrint-0.3.155-full.bin，地址填 0x0", size=11)
-body("   · 只更新固件：选择 OnePrint-0.3.155.app.bin，地址填 0x20000", size=11)
+body("   · 首次安装或恢复：选择 OnePrint-0.3.156-full.bin，地址填 0x0", size=11)
+body("   · 只更新固件：选择 OnePrint-0.3.156.app.bin，地址填 0x20000", size=11)
 step(5, "把右侧设置改成：SPI SPEED 80MHz、SPI MODE DIO、FLASH SIZE 16MB。")
 step(6, "选择设备对应的 COM 口（在“设备管理器 → 端口”里看，例如 COM6），BAUD 选 460800。")
 step(7, "点击 START，等待进度条完成并出现 FINISH。")
@@ -270,9 +270,9 @@ h1("三种文件怎么选")
 table(
     ["文件", "用在哪里", "会不会清空设置"],
     [
-        ["OnePrint-0.3.155.espota", "网页升级", "不会"],
-        ["OnePrint-0.3.155.app.bin", "官方工具 + USB 线", "不会"],
-        ["OnePrint-0.3.155-full.bin", "官方工具 + USB 线（首次/恢复）", "会，需要重新配网"],
+        ["OnePrint-0.3.156.espota", "网页升级", "不会"],
+        ["OnePrint-0.3.156.app.bin", "官方工具 + USB 线", "不会"],
+        ["OnePrint-0.3.156-full.bin", "官方工具 + USB 线（首次/恢复）", "会，需要重新配网"],
     ],
     [7.2, 5.6, 4.0],
 )
@@ -296,7 +296,7 @@ bullet("网页升级失败：重试一次；仍失败就用官方工具 + full �
 bullet("恢复后重新配网，再检查版本。")
 
 h1("升级完成后")
-bullet("打开设备网页，确认版本显示 0.3.155。")
+bullet("打开设备网页，确认版本显示 0.3.156。")
 bullet("打印一张测试页，确认打印正常。")
 bullet("在网页里扫一页，确认扫描正常。")
 bullet("如果使用 Windows 扫描，请以本机实际驱动支持为准；本地网页扫描不受影响。")

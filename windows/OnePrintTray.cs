@@ -116,7 +116,10 @@ namespace OnePrintTray
                 string o = p.StandardOutput.ReadToEnd();
                 string e = p.StandardError.ReadToEnd();
                 p.WaitForExit(30000);
-                File.WriteAllText(log, o + e, Encoding.UTF8);
+                OnePrintTarget t = AirUsbDiscovery.Discover(1500, "192.168.3.151");
+                string airusb = t == null ? "airusb=none"
+                    : "airusb=" + t.Host + " port=" + t.Port + " busid=" + t.BusId + " model=" + (t.Model ?? "?");
+                File.WriteAllText(log, o + e + Environment.NewLine + airusb, Encoding.UTF8);
                 return p.HasExited ? p.ExitCode : 1;
             }
         }

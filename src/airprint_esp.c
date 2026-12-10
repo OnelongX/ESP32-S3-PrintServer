@@ -40,6 +40,7 @@
 #include "status_led.h"
 #include "usb_printer.h"
 #include "usbip_server.h"
+#include "usbip_wire.h"
 #include "webui.h"
 #include "usb_diag.h"
 #include "web_ota.h"
@@ -728,6 +729,25 @@ static esp_err_t announce(const char *hostname)
     err = mdns_service_add(s_cfg.name, "_uscan", "_tcp", WEB_PORT, scan_txt, sizeof(scan_txt) / sizeof(scan_txt[0]));
     if (err != ESP_OK)
         ESP_LOGW(TAG, "cannot announce the scanner: %s", esp_err_to_name(err));
+    if (usbip_listening()) {
+        mdns_txt_item_t usbip_txt[] = {{"v", "1"}, {"busid", USBIP_BUSID}};
+        esp_err_t usbip_adv = mdns_service_add(s_cfg.name, "_oneprint-usbip", "_tcp", USBIP_PORT,
+                                               usbip_txt, sizeof(usbip_txt) / sizeof(usbip_txt[0]));
+        if (usbip_adv != ESP_OK)
+            ESP_LOGW(TAG, "cannot announce USB/IP: %s", esp_err_to_name(usbip_adv));
+        // AirUSB and its Windows app discover the standard _usbip._tcp service
+        // on port 3240; keep the normal USB/IP port and bus ID. The discovery
+        // flag follows this standard service; the project-specific
+        // _oneprint-usbip service is optional.
+        mdns_txt_item_t airusb_txt[] = {{"model", "OnePrint"}, {"v", "1"}, {"busid", USBIP_BUSID}};
+        esp_err_t airusb = mdns_service_add(s_cfg.name, "_usbip", "_tcp", USBIP_PORT,
+                                            airusb_txt, sizeof(airusb_txt) / sizeof(airusb_txt[0]));
+        usbip_discovery_registered(airusb == ESP_OK);
+        if (airusb != ESP_OK)
+            ESP_LOGW(TAG, "cannot announce AirUSB _usbip: %s", esp_err_to_name(airusb));
+        else
+            ESP_LOGI(TAG, "announced AirUSB _usbip._tcp (port %d, busid %s)", USBIP_PORT, USBIP_BUSID);
+    }
     ESP_LOGI(TAG, "announced \"%s\" as %s.local:%d", s_cfg.name, hostname, IPP_PORT);
     return ESP_OK;
 }

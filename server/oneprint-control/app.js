@@ -167,6 +167,7 @@ function renderDevices(data){
     if(!r)driverCheck(a,d);
     if(!d.revoked){
       if(r){const opt=el('option',d.id);opt.value=d.id;$('target').append(opt);}
+      const diag=el('button','请求诊断');diag.onclick=()=>{if(confirm(`请求 ${d.id} 上传一份诊断（含最近日志）？`))action({action:'diagnostics',id:d.id});};a.append(diag);
       const b=el('button','撤销授权');b.onclick=()=>{if(confirm(`撤销 ${d.id}？已执行的维护操作不会自动恢复。`))action({action:'revoke',id:d.id});};a.append(b);
     }
     $('devices').append(a);
@@ -278,6 +279,7 @@ submit('enroll',async ()=>{
   if(await action({action:replace?'replace_enrollment':'enroll',id,enrollment:$('enrollment').value.trim()}))$('enroll').reset();
 });
 $('task').onsubmit=async e=>{e.preventDefault();const kind=$('kind').value,id=$('target').value,p=$('payload').value.trim();if(!id||!confirm(`确认向 ${id} 下发维护任务？`))return;if(await action({action:kind,id,[kind==='ota'?'sha256':'wire']:p}))$('payload').value='';};
+$('catalog').onsubmit=async e=>{e.preventDefault();const wire=$('catalog-wire').value.trim();if(!wire||!confirm('发布新目录？设备会在下次轮询时更新。'))return;if(await action({action:'publish_catalog',id:'catalog',wire}))$('catalog-wire').value='';};
 try{useSession(await api('session'));}catch(e){useSession(null,e.code==='login_required'?'':e.message);}
 
 setInterval(()=>{if(['', '#overview', '#conversion'].includes(location.hash))refreshView();},10000);

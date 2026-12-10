@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -50,6 +50,8 @@
         </section>
         <section class="view" data-panel="maintenance" hidden><h2>新建维护任务</h2><p class="muted">仅发送到已授权的指定设备。</p>
           <form id="task" method="post"><label>设备<select id="target" required></select></label><label>类型<select id="kind"><option value="ota">指定签名 OTA</option><option value="profile">签名适配配置</option></select></label><label class="wide">固件 SHA256 / 签名配置 HEX<textarea id="payload" rows="3" required></textarea></label><button>创建单设备任务</button></form>
+          <h2 class="subheading">打印目录</h2>
+          <form id="catalog" method="post"><label class="wide">已签名 OPC1 目录（HEX，由 tools/sign_printer_catalog.py 生成）<textarea id="catalog-wire" rows="3" required></textarea></label><button>发布目录</button></form>
           <h2 class="subheading">任务记录</h2><div id="tasks"></div>
         </section>
         <section class="view" data-panel="conversion" hidden><div class="row"><h2>CUPS 转换与适配</h2><button id="refresh-cups" class="secondary" type="button">刷新转换状态</button></div><p id="cups-sync" class="muted"></p><p class="muted">转换、USB 发送和实机出纸分别记录；不保存作业文档。</p><div id="cups"></div></section>

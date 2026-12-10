@@ -254,6 +254,7 @@
       {#if access.setupOnly}
         <p role="status">USB/IP 独占模式已开启。白名单在工作台中只读；请先断开电脑端 USB/IP 连接，长按 BOOT 约 6 秒进入配网热点修改。</p>
       {/if}
+      <p class="muted small">USB/IP 使用明文 TCP 3240；白名单关闭时，同一局域网内的主机都可尝试连接，请只在可信网络使用。</p>
       <form onsubmit={saveAccess}>
         <fieldset disabled={access.setupOnly || savingAccess || savingNetwork || restarting}>
           <label class="check"><input type="checkbox" bind:checked={access.enabled} /> 启用白名单</label>

@@ -185,17 +185,26 @@ if (-not $qemu) {
     $c = Get-Command qemu-system-xtensa -ErrorAction SilentlyContinue
     if ($c) { $qemu = $c.Source }
 }
+if (-not $qemu) {
+    $local = Join-Path (Split-Path -Parent $root) 'qemu-win\qemu\bin\qemu-system-xtensa.exe'
+    if (Test-Path -LiteralPath $local) { $qemu = $local }
+}
 $bash = (Get-Command bash -ErrorAction SilentlyContinue).Source
 if ($SkipQemu) {
     Skip 'QEMU self test' 'skipped by flag'
-} elseif (-not $qemu -or -not $bash) {
-    Skip 'QEMU self test' 'qemu-system-xtensa or bash not found (run on the Linux/macOS host)'
-} else {
+} elseif ($qemu -and $bash) {
     Run 'QEMU self test' {
         $env:QEMU_XTENSA = $qemu
         & $bash (Join-Path $PSScriptRoot 'qemu_selftest.sh')
         if ($LASTEXITCODE -ne 0) { throw "qemu_selftest.sh exited $LASTEXITCODE" }
     }
+} elseif ($qemu) {
+    Run 'QEMU boot smoke' {
+        & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'qemu-smoke.ps1') -Qemu $qemu
+        if ($LASTEXITCODE -ne 0) { throw "qemu-smoke.ps1 exited $LASTEXITCODE" }
+    }
+} else {
+    Skip 'QEMU self test' 'qemu-system-xtensa not found (install the Espressif Windows build or run on Linux/macOS)'
 }
 
 # ---------------------------------------------------------------------------

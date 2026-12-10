@@ -917,8 +917,17 @@ static bool proxy_request(session_t *s, const usbip_request_t *r)
                 esp_err_t err = usb_printer_scanner_control(r->setup[0], r->setup[1], (uint16_t)wValue,
                                                             (uint16_t)wIndex, r->in ? out : ctl,
                                                             (uint16_t)(r->in ? want : ctl_len), &got);
-                if (err == ESP_OK) n = (unsigned)got;
-                else status = -UIP_EIO;
+                if (err == ESP_OK) {
+                    n = (unsigned)got;
+                    if (r->in && got) {
+                        char hx[3 * 16 + 1];
+                        size_t take = got < 16 ? got : 16;
+                        for (size_t i = 0; i < take; i++)
+                            snprintf(hx + i * 3, 4, "%02x ", (unsigned)out[i]);
+                        hx[take * 3] = 0;
+                        ESP_LOGI(TAG, "scanner ctl reply: %s%s", hx, got > take ? "..." : "");
+                    }
+                } else status = -UIP_EIO;
                 if (!session) proxy_scan_end();
             }
         }

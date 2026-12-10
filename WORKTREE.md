@@ -8,9 +8,13 @@ sessions were building/flashing the same checkout and board.
 - Base: `8aa6586` (main)
 - Commits:
   - `60b3c9f` snapshot of the shared working tree at 2026-12-10 12:35
-  - `3d20990` the optimization (PJL EOJ job boundary + device lock)
-- Focused patch for the main worktree: `usbip-eoj.patch`
-  (verified with `git apply --check` against `oneprint-main-integration`).
+  - `3d20990` PJL EOJ job boundary + device lock
+  - `72b5f20` worktree / verification notes
+  - `4341d6b` expose the printer-class interface when it is not interface 0
+- Patch for the main worktree: `usbip-all.patch`
+  (combined EOJ + interface changes; verified with `git apply --check` against
+  `oneprint-main-integration`). `usbip-eoj.patch` is the earlier first-step
+  patch and is superseded by `usbip-all.patch`.
 
 ## What changed
 
@@ -18,38 +22,50 @@ sessions were building/flashing the same checkout and board.
    `usbip_eoj_feed()` streaming detector for `@PJL EOJ`, case-insensitive,
    split-chunk safe. Host tests cover a false `@PJL JOB`, cross-chunk match,
    lowercase and reset.
-2. **Job close** (`src/usbip_server.c`): the proxy now closes the local 9100
-   job 250 ms after the last byte once `@PJL EOJ` was seen, with a 5 s idle
+2. **Job close** (`src/usbip_server.c`): the proxy closes the local 9100 job
+   250 ms after the last byte once `@PJL EOJ` was seen, with a 5 s idle
    fallback for streams without PJL (raw PCL/PS). The old behavior was a blind
    1.5 s idle close, which could split a slow multi-page job and always held
    the local job for 1.5 s.
-3. **Device lock** (`tools/device-lock.ps1`): cross-worktree lock at
+3. **Printer interface selection** (`src/usbip_wire.c/.h`,
+   `src/usbip_server.c`): `usbip_config_printer_only()` takes the actual
+   printer-class interface (preferring protocol 2), copies its endpoints and
+   renumbers it to interface 0 with `bNumInterfaces=1`. The proxy previously
+   copied interface 0 unconditionally, so a Canon whose scanner is interface 0
+   would not expose a USBPRINT interface. Host tests cover a Canon-like
+   interface 1 layout, a Brother-like interface 0 layout, a missing interface
+   and a short output buffer.
+4. **Device lock** (`tools/device-lock.ps1`): cross-worktree lock at
    `<Desktop>\esp32\.device-lock`; `run` holds the lock while a command runs and
    refuses when another esptool/serial/COM6 process is active.
-4. Version in this worktree: `0.3.114-usbip-eoj` (the focused patch excludes
+5. Version in this worktree: `0.3.115-usbip-if` (the focused patch excludes
    `CMakeLists.txt`, so bump the version when applying it to main).
 
 ## Verified on hardware
 
 - Flashed app-only to `ota_0` under the device lock; `/update/status`:
-  `0.3.114-usbip-eoj`, `ota_0`, `valid`.
-- Windows test page to `USBIP Diag` (USB002), serial log:
+  `0.3.115-usbip-if`, `ota_0`, `valid`.
+- Brother MFC-7470D (printer interface 0) regression after the interface
+  change: Windows test page to `USBIP Diag` (USB002), serial log:
   ```
   proxy connected to local 9100
-  proxy OUT ep=1 len=261170 ok=1
+  proxy OUT ep=1 len=261437 ok=1
   proxy OUT ep=1 len=45 ok=1
   proxy job end: PJL EOJ
   raw9100: job sent to USB
   ```
-  `proxyBytes=261215`, `proxyUrbs=2`, session stayed attached.
+  `proxyBytes=261482`, `proxyUrbs=2`, session stayed attached.
 - Local 9100/631/80 and the scanner came back after detach; USB/IP re-enabled
   and left ready without a client.
+- Canon real-hardware acceptance is still pending: the host test proves the
+  descriptor rewrite, but a Canon printer swap is needed to see usbprint bind
+  interface 1 on real hardware.
 
 ## Apply to the main worktree
 
 ```powershell
 cd C:\Users\GYKJ\Desktop\esp32\oneprint-main-integration
-git apply ..\oneprint-usbip-opt\usbip-eoj.patch
+git apply ..\oneprint-usbip-opt\usbip-all.patch
 # then bump CMakeLists.txt PROJECT_VER if needed
 ```
 
@@ -61,7 +77,7 @@ worktree version bump.
 
 ```powershell
 .\tools\device-lock.ps1 status
-.\tools\device-lock.ps1 run -Purpose "flash 0.3.114-usbip-eoj" -Command {
+.\tools\device-lock.ps1 run -Purpose "flash 0.3.115-usbip-if" -Command {
     & esptool --port COM6 --baud 460800 write-flash 0x20000 build-usbip\usb_host_probe.bin
 }
 ```

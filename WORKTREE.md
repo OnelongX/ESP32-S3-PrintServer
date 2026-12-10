@@ -17,6 +17,7 @@ sessions were building/flashing the same checkout and board.
   - `065c802` canonical 0.3.130 package; Canon acceptance deferred
   - `12dcc0f` string 0 descriptor; any-endpoint UNLINK and ACL revoke tests
   - `1d99799` proxy IMPORT handshake test (no claim, gate returned)
+  - `7d4968c` multi-page PJL EOJ and proxy_write backpressure simulations
 - Canon package: `OnePrint-0.3.130-usbip-canon.espota` (signed and locally
   verified; acceptance deferred, see below).
 - Patch for the main worktree: `usbip-all.patch`
@@ -53,11 +54,14 @@ sessions were building/flashing the same checkout and board.
    assertions were removed because the proxy no longer claims or hands off the
    device.
 6. **String 0 and proxy edge tests** (`src/usbip_server.c`,
-   `host/usbip_session_host.c`): GET_DESCRIPTOR string 0 returns the en-US
-   LANGID table (4 bytes); the host proxy test also covers an UNLINK for a
-   non-zero endpoint, a revoked ACL peer failing the next OUT before data, and
-   the IMPORT handshake (8+312 reply, busid, no physical claim, gate returns
-   FREE after cancellation).
+   `host/usbip_session_host.c`, `host/usbip_wire_host.c`): GET_DESCRIPTOR string
+   0 returns the en-US LANGID table (4 bytes); the host proxy test also covers
+   an UNLINK for a non-zero endpoint, a revoked ACL peer failing the next OUT
+   before data, the IMPORT handshake (8+312 reply, busid, no physical claim,
+   gate returns FREE after cancellation), a multi-page PJL stream (three
+   form-feed pages + one EOJ, fed in odd chunks), and `proxy_write` backpressure
+   (a full buffer never reports success; the 30 s budget or cancellation bounds
+   the wait).
 7. Version in this worktree: `0.3.130-usbip-canon` (the focused patch excludes
    `CMakeLists.txt`, so bump the version when applying it to main).
 
@@ -87,9 +91,9 @@ sessions were building/flashing the same checkout and board.
   version field and P-256 signature were verified locally before upload.
 - Host tests: `host/usbip_session_host` (proxy regression: Canon interface 1,
   GET_DEVICE_ID prefix, string 0, any-endpoint UNLINK, ACL revoke, IMPORT,
-  261 KB OUT) and `host/usbip_wire_host` both pass with gcc; the session test
-  replaces the stale export-design `main`. This round was simulated only: no
-  flash, OTA or board access.
+  backpressure, 261 KB OUT) and `host/usbip_wire_host` (multi-page PJL EOJ)
+  both pass with gcc; the session test replaces the stale export-design
+  `main`. This round was simulated only: no flash, OTA or board access.
 
 ## Signed OTA verification
 

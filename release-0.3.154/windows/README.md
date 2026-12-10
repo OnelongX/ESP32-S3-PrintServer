@@ -183,3 +183,17 @@ OnePrintTray.exe --discover
 If discovery stays empty, allow the tray through Windows Firewall for UDP 5353
 inbound, and confirm the PC and the device are on the same L2 network
 (no AP isolation / VLAN separation).
+### One-click firewall repair
+
+If discovery stays empty, right-click the tray icon and choose
+"修复 AirUSB 发现（防火墙）" (one UAC prompt), or run the installer once from an
+elevated PowerShell:
+
+```
+install-oneprint-usbip.ps1 -FixDiscovery
+```
+
+It adds an idempotent `OnePrint AirUSB mDNS` inbound UDP 5353 rule scoped to
+`OnePrintTray.exe` and touches no other firewall rule. Manual USB/IP attach by
+IP keeps working even when discovery is unavailable. Keep `pktmon`/Wireshark
+out of the product; they are only for diagnosing why a network never answers.

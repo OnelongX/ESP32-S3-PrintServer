@@ -197,3 +197,10 @@ It adds an idempotent `OnePrint AirUSB mDNS` inbound UDP 5353 rule scoped to
 `OnePrintTray.exe` and touches no other firewall rule. Manual USB/IP attach by
 IP keeps working even when discovery is unavailable. Keep `pktmon`/Wireshark
 out of the product; they are only for diagnosing why a network never answers.
+## Windows WIA/TWAIN over USB/IP is not supported
+
+The vendor WIA driver (`BrWi209d`) rejects the UDE virtual device: the WIA item
+enumerates 34 properties, but `Item.Transfer` fails with `0x80004005` and the
+firmware scan state never leaves `idle` (no request reaches USB/IP). Use the
+local web/phone scan for scanning, or connect the scanner directly to the PC for
+WIA/TWAIN. Details and evidence: `docs/usbip-wia-limitation.md`.

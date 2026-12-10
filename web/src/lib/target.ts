@@ -192,12 +192,14 @@ export interface PrinterFwStatus {
   connected_pid?: number;
   connected_model?: string;
   dual_slot?: boolean;
+  partition_size?: number;
   last_upload: 'idle' | 'queued' | 'uploading' | 'checking' | 'sent_unconfirmed' | 'ready' | 'ok' | 'failed';
   last_error: string;
   download_enabled?: boolean;
   device_enrollment_supported?: boolean;
   download_state?: 'idle' | 'downloading' | 'cached' | 'failed';
   download_error?: string;
+  download_waiting?: string;
   download_received?: number;
   download_retry_after?: number;
 }
@@ -266,7 +268,14 @@ export function printerFwDeliveryLabel(status: PrinterFwStatus): string {
   if (status.last_upload === 'ready' && !status.usb_needs_fw) return '已确认固件就绪（请以实际出纸为准）';
   if (status.last_upload === 'uploading') return '正在通过 USB 下发固件';
   if (status.last_upload === 'failed') return '最近 USB 固件下发未成功';
-  if (status.usb_needs_fw) return '当前连接仍需固件，等待下发';
+  if (status.usb_needs_fw) {
+    if (status.busy) return '当前连接需要冷启动固件，设备正在处理';
+    if (status.stored === false) return '当前连接需要冷启动固件，尚无缓存。请上传 .dl 或在线获取';
+    if (status.stored && status.eligible && status.connected_pid &&
+        (status.vid !== status.connected_vid || status.pid !== status.connected_pid))
+      return '缓存绑定了另一型号，当前打印机仍需固件';
+    return '当前连接仍需固件，等待下发';
+  }
   if (status.last_upload === 'ok') return '最近一次 USB 固件传输完成（不代表打印机已接受或打印成功）';
   return '当前未报告需要冷启动固件';
 }
@@ -276,10 +285,13 @@ export function printerFwMessage(reason: string): string {
   if (reason.includes('upload timed out')) return '上传超时，原缓存未更改，请待设备空闲后重试';
   if (reason.includes('app update confirmation pending')) return 'OnePrint 正在确认系统更新，请稍后再更改打印机固件缓存';
   if (reason.includes('legacy firmware overlaps delete marker')) return '旧缓存占用了删除标记所在区域，未清除；请联系维护人员';
+  if (reason.includes('USB printer ID request timed out')) return '读取打印机 USB 身份超时，固件尚未发送';
+  if (reason.includes('invalid USB printer ID reply')) return '打印机返回的 USB 身份不完整或格式无效，固件尚未发送';
   if (reason.includes('cannot confirm USB printer ID')) return '读取打印机 USB 身份失败，未下发固件；请检查 USB 连接';
   if (reason.includes('cannot spawn firmware supervisor')) return '无法启动冷启动固件任务，请检查设备状态';
   if (reason.includes('not retried automatically')) return 'USB 下发已中断，本次连接不会自动重发。请重启打印机，待重新识别后再试';
   if (reason.includes('firmware model does not match')) return '固件目标与当前 USB 打印机不匹配，未更改缓存';
+  if (reason.includes('USB interface does not support raw firmware delivery')) return '当前 USB 接口不支持冷启动固件下发，请重新连接并检查 USB 接口模式';
   if (reason.includes('firmware USB queue unavailable')) return '等待初始化获取 USB 超时或队列不可用，请检查打印机并重试';
   if (reason.includes('USB attachment changed')) return 'USB 连接已变化或打印机不再需要固件，未确认下发成功';
   if (reason.includes('invalid firmware slot')) return '固件缓存无效，请重新上传已核验版本';
@@ -287,6 +299,7 @@ export function printerFwMessage(reason: string): string {
   if (reason.includes('legacy wildcard')) return '旧固件未绑定型号，已禁止自动下发；请选择型号重新上传';
   if (reason.includes('model not reviewed')) return '该型号的冷启动固件尚未核验，已禁止自动下发';
   if (reason.includes('length does not match')) return '固件大小与所选型号不符，原缓存未更改';
+  if (reason.includes('SHA-256 not reviewed') && reason.includes('old firmware preserved')) return '文件大小匹配，但 SHA-256 与已核验的 .dl 版本不同，原缓存未更改';
   if (reason.includes('SHA-256 not reviewed')) return '缓存内容不在所选型号的已核验版本中，已禁止自动下发';
   if (reason.includes('incomplete or unreviewed')) return '文件接收不完整，或不是所选型号的已核验固件版本；原缓存未更改';
   if (reason.includes('explicit reviewed printer model')) return '请明确选择已核验的打印机型号（1018 或 1020）';
@@ -297,6 +310,10 @@ export function printerFwMessage(reason: string): string {
   if (reason.includes('online download not enabled')) return '在线固件下载未开启';
   if (reason.includes('cooldown')) return '刚才尝试失败，正在冷却；请稍后重试';
   if (reason.includes('device must be online')) return '请先让设备连入 Wi-Fi，并等待设备启动完成';
+  if (reason === 'waiting for Wi-Fi') return '等待 OnePrint 连接 Wi-Fi';
+  if (reason === 'network time not synchronized') return '等待 OnePrint 同步网络时间';
+  if (reason === 'USB printer ID unavailable for online matching') return '无法读取有效的 USB 打印机 ID，请检查 USB 连接并重新识别';
+  if (reason === 'HTTPS connection failed') return '无法连接 OnePrint 固件服务器，请检查设备联网和时间';
   if (reason.includes('device not enrolled')) return '请先获取设备登记码，并由管理员为这台设备授权';
   if (reason.includes('device not authorized')) return '设备未获该型号授权，或服务器尚未提供该型号的固件；也可手动上传';
   if (reason.includes('no approved online firmware')) return '官方目录暂无可下载的固件，可继续手动上传';

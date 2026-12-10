@@ -69,6 +69,10 @@ const waiters = new Map<string, ((f: StoredFile | null) => void)[]>();
 
 // Resolves with the file once the scan `id` is in Files (null if it failed).
 export function whenSaved(id: string): Promise<StoredFile | null> {
+  // Start reading the kept image immediately. Do not depend on a later
+  // /api/state or /events update: those connections can be reset while the
+  // scanner is running, and the scan itself would still finish.
+  void follow(id);
   return new Promise((resolve) => {
     const w = waiters.get(id) || [];
     w.push(resolve);
@@ -129,13 +133,31 @@ async function follow(id: string) {
   let state = 'scanning';
   let shown = 0;
   try {
+    let failures = 0;
     for (;;) {
-      const r = await fetch(`/scan/last.jpg?id=${encodeURIComponent(id)}&from=${from}`, { cache: 'no-store' });
+      let r: Response;
+      try {
+        r = await fetch(`/scan/last.jpg?id=${encodeURIComponent(id)}&from=${from}`, { cache: 'no-store' });
+      } catch (e) {
+        // The S3 closes idle web connections and is short of connection-task
+        // memory while the scanner is active. A transient reset is not a
+        // failed scan; keep reading the growing kept image.
+        if (++failures > 20) throw e;
+        await new Promise((res) => setTimeout(res, 500));
+        continue;
+      }
       if (r.status === 404) {
         state = 'gone';
         break;
       }
-      if (!r.ok) throw new Error(`读取扫描件失败（HTTP ${r.status}）`);
+      if (!r.ok) {
+        if (r.status >= 500 && ++failures <= 20) {
+          await new Promise((res) => setTimeout(res, 500));
+          continue;
+        }
+        throw new Error(`读取扫描件失败（HTTP ${r.status}）`);
+      }
+      failures = 0;
       state = r.headers.get('X-Scan-State') || 'done';
       const b = new Uint8Array(await r.arrayBuffer());
       if (b.length) {

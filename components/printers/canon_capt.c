@@ -175,12 +175,20 @@ static uint16_t get_bcd16(const uint8_t *p)
     return (uint16_t)(d3 * 1000u + d2 * 100u + d1 * 10u + d0);
 }
 
+#ifndef CAPT_POLL_SLEEP_MS
+#define CAPT_POLL_SLEEP_MS 100
+#endif
+
 static void poll_sleep(void)
 {
+    // Host regression fixtures set this to 0; the device keeps its 100 ms
+    // cadence. The counter/decision logic must not depend on wall time.
+    if (!CAPT_POLL_SLEEP_MS)
+        return;
 #ifdef ESP_PLATFORM
-    vTaskDelay(pdMS_TO_TICKS(100));
+    vTaskDelay(pdMS_TO_TICKS(CAPT_POLL_SLEEP_MS));
 #else
-    usleep(1000);
+    usleep(CAPT_POLL_SLEEP_MS * 1000);
 #endif
 }
 

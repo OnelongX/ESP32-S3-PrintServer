@@ -1,0 +1,22 @@
+{
+  "id": "brother-mfc7470d",
+  "tier": 2,
+  "status": "candidate",
+  "vendor": "Brother",
+  "worker": "brother",
+  "protocol": "BR-Script3",
+  "match": {
+    "vid": 1273,
+    "pid": 625,
+    "mfg": "^(brother|brother industries.*)$",
+    "mdl": "mfc[- ]?7470d",
+    "commands": ["PJL", "PCL", "PCLXL"]
+  },
+  "artifact": {
+    "ppd": "brother-mfc7470d-ps.ppd",
+    "reference": "none",
+    "note": "Generic PCLXL output produced blank/error pages. Do not promote until a BR-Script3 filter and paper verdict exist."
+  },
+  "physical": "failed",
+  "revision": 1
+}

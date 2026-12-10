@@ -43,12 +43,15 @@
 #define MAX_CONNECTIONS 8
 #ifdef ESP_PLATFORM
 #define CONN_STACK_SIZE (16 * 1024)     // IPP + raster + driver + USB/Wi-Fi calls share this stack
+#define WEB_CONN_STACK_SIZE (10 * 1024) // browser assets/API/scan; IPP stays on 631
 #define LISTEN_STACK_SIZE (4 * 1024)
 #else
 #define CONN_STACK_SIZE (512 * 1024)    // host build runs with sanitizers
+#define WEB_CONN_STACK_SIZE (512 * 1024)
 #define LISTEN_STACK_SIZE (256 * 1024)
 #endif
-#define IDLE_TIMEOUT_S 15
+#define IDLE_TIMEOUT_S 60
+#define WEB_IDLE_TIMEOUT_S 2
 #define MAX_JOBS 10
 #define MULTIPLE_OP_TIMEOUT_S 60
 
@@ -110,11 +113,13 @@ struct airprint_http {
     char if_none_match[48];
     char auth_token[64];
     char admin_session[65];
+    char cups_ticket[33];
     struct sockaddr_storage peer;
     socklen_t peer_len;
     char content_type[48];
     bool length_valid, transfer_encoding;
     bool keep_alive;
+    bool web_connection;        // separate web listener has a shorter between-request wait
     bool http10;                // HTTP/1.0 client: no chunked responses
     bool chunked_out;           // streaming response uses chunked encoding
     // body
@@ -391,6 +396,11 @@ const char *airprint_http_auth_token(airprint_http_t *c)
 const char *airprint_http_admin_session(airprint_http_t *c)
 {
     return c->admin_session;
+}
+
+const char *airprint_http_cups_ticket(airprint_http_t *c)
+{
+    return c->cups_ticket;
 }
 
 bool airprint_token_matches(const char *expected, const char *actual)
@@ -1469,6 +1479,10 @@ static void handle_ipp(conn_t *c)
     int status = ipp_request_read(req, body_read_exact, c);
     uint8_t major = req->major >= 1 && req->major <= 2 ? req->major : 1;
     uint8_t minor = req->major == 2 ? 0 : 1;
+    // Respond as IPP/1.1 for IPP/2.0 requests. The 2.0 request path is
+    // accepted, but the 2.0 response currently loses the connection on the
+    // real device; clients (including AirPrint) accept the 1.1 response.
+    if (major == 2) { major = 1; minor = 1; }
     if (status == IPP_BAD_REQUEST || status == IPP_INTERNAL_ERROR) {
         c->keep_alive = false;
         ipp_request_free(req);
@@ -1949,7 +1963,6 @@ static void *conn_thread(void *arg)
 {
     conn_t *c = arg;
     struct timeval tv = {.tv_sec = IDLE_TIMEOUT_S};
-    setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     int one = 1;
     setsockopt(c->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 #ifdef SO_NOSIGPIPE
@@ -1957,6 +1970,14 @@ static void *conn_thread(void *arg)
 #endif
 
     for (;;) {
+        // Release idle browser sockets promptly. Once a request starts, retain
+        // the full timeout for headers and streamed print/scan/upload bodies.
+        tv.tv_sec = c->web_connection ? WEB_IDLE_TIMEOUT_S : IDLE_TIMEOUT_S;
+        setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        if (conn_fill(c))
+            break;
+        tv.tv_sec = IDLE_TIMEOUT_S;
+        setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         char line[512];
         if (read_line(c, line, sizeof(line)) <= 0)
             break;
@@ -1973,6 +1994,7 @@ static void *conn_thread(void *arg)
         c->if_none_match[0] = 0;
         c->auth_token[0] = 0;
         c->admin_session[0] = 0;
+        c->cups_ticket[0] = 0;
         bool cookie_seen = false, host_seen = false;
         c->content_type[0] = 0;
         c->length_valid = false;
@@ -2034,6 +2056,9 @@ static void *conn_thread(void *arg)
                 if (hl == -2) break;
             } else if (!strcasecmp(line, "If-None-Match")) {
                 snprintf(c->if_none_match, sizeof(c->if_none_match), "%s", v);
+            } else if (!strcasecmp(line, "X-OnePrint-CUPS-Ticket")) {
+                if (c->cups_ticket[0] || !*v || strlen(v) >= sizeof(c->cups_ticket)) { hl = -2; break; }
+                snprintf(c->cups_ticket, sizeof(c->cups_ticket), "%s", v);
             } else if (!strcasecmp(line, "X-Print-Token")) {
                 if (strlen(v) < sizeof(c->auth_token))
                     snprintf(c->auth_token, sizeof(c->auth_token), "%s", v);
@@ -2162,14 +2187,16 @@ static void *listen_thread(void *arg)
             continue;
         }
         c->fd = fd;
+        c->web_connection = port == s_cfg->web_port && port != s_cfg->port;
         c->peer = peer;
         c->peer_len = peer_len;
         pthread_attr_t attr;
         pthread_attr_init(&attr);
-        pthread_attr_setstacksize(&attr, CONN_STACK_SIZE);
+        pthread_attr_setstacksize(&attr, c->web_connection ? WEB_CONN_STACK_SIZE : CONN_STACK_SIZE);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         pthread_t th;
         if (pthread_create(&th, &attr, conn_thread, c) != 0) {
+            ESP_LOGE("airprint", "cannot create connection task (web=%d)", c->web_connection);
             close(fd);
             free(c);
             pthread_mutex_lock(&s_lock);

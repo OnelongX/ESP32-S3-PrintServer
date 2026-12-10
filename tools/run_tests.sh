@@ -29,6 +29,8 @@ python3 tools/hp126_pclms_verify.py a4 "$OUT/hp126-a4.prn"
 host/bjl_host hp126-sample letter "$OUT/hp126-letter.prn"
 python3 tools/hp126_pclms_verify.py letter "$OUT/hp126-letter.prn"
 host/capt_host
+host/capt_sim 1 0 2 "$OUT/capt-sim-lbp3000.capt"
+python3 tools/test_capt_sim.py
 host/printer_fw_host
 host/printer_fw_online_host
 host/printer_fw_manifest_host
@@ -45,6 +47,10 @@ host/oled_host selftest
 host/raw9100_host
 host/usbip_wire_host
 host/usbip_session_host
+host/usb_share_host
+python3 tools/test_oneprint_usbip.py
+python3 tools/test_usbip_airusb_harness.py
+python3 tools/test_gdi_zjstream_harness.py
 python3 tools/test_lbp3000_usbip_probe.py
 python3 tools/test_lbp3000_raw_probe.py
 python3 tools/test_lbp3000_raster_verify.py
@@ -74,7 +80,7 @@ done
 echo "== web UI unit tests (web/tests)"
 if [ -d web/node_modules ]; then
     (cd web && node --test --test-reporter=spec tests/*.test.ts > /tmp/web-tests.log 2>&1 || { cat /tmp/web-tests.log; exit 1; }
-     grep -E "^(ℹ|#) (pass|fail)|^✖" /tmp/web-tests.log | tr '\n' ' ' || true; echo)
+     grep -E "^(鈩箌#) (pass|fail)|^鉁? /tmp/web-tests.log | tr '\n' ' ' || true; echo)
     # the browser's URF, decoded by the independent Python decoder
     python3 - <<'PY'
 import sys, numpy as np
@@ -308,3 +314,4 @@ if [ -z "${SKIP_FIRMWARE_BUILD:-}" ] && command -v pio >/dev/null 2>&1; then
     pio run -e esp32s3 | grep -E "RAM:|Flash:|SUCCESS|FAILED"
     python3 tools/gen_symbols.py check .pio/build/esp32s3/firmware.elf .pio/build/esp32s3/firmware.bin
 fi
+

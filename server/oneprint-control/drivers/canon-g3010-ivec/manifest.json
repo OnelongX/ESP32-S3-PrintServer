@@ -1,0 +1,21 @@
+{
+  "id": "canon-g3010-ivec",
+  "tier": 1,
+  "status": "reviewed",
+  "vendor": "Canon",
+  "worker": "canon",
+  "protocol": "IVEC/PWG",
+  "match": {
+    "vid": 1193,
+    "pid": 6203,
+    "mfg": "^(canon|canon inc\\.)$",
+    "mdl": "^(?:canon\\s+)?(?:pixma\\s+)?g(?:3010|3012|3110|3111|3410|3510|3610|3810|3910|3915)(?:\\s+series)?$",
+    "commands": ["IVEC"]
+  },
+  "artifact": {
+    "ppd": "canong3010.ppd",
+    "reference": "reviewed"
+  },
+  "physical": "unverified",
+  "revision": 1
+}

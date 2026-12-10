@@ -1,0 +1,21 @@
+{
+  "id": "hp-laserjet-m125-m126",
+  "tier": 1,
+  "status": "reviewed",
+  "vendor": "HP",
+  "worker": "hp",
+  "protocol": "PCLmS",
+  "match": {
+    "vid": 1008,
+    "pid": 8746,
+    "mfg": "^(hp|hewlett[- ]packard)$",
+    "mdl": "^(?:hp\\s+)?laserjet\\s+pro\\s+mfp\\s+m126a$",
+    "commands": ["PCLMS"]
+  },
+  "artifact": {
+    "ppd": "hp-laserjet_pro_mfp_m126a.ppd",
+    "reference": "reviewed"
+  },
+  "physical": "unverified",
+  "revision": 1
+}

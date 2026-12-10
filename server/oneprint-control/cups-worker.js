@@ -1,6 +1,6 @@
 ﻿import {createServer} from 'node:http';
 import {mkdtemp, readFile, writeFile, rm, chmod, lstat} from 'node:fs/promises';
-import {join} from 'node:path';
+import {join, resolve} from 'node:path';
 import {tmpdir} from 'node:os';
 import {driverSpecs} from './driver-check.js';
 import {runCups} from './cups-reference.js';
@@ -19,7 +19,7 @@ const serve=createServer({requestTimeout:15000, headersTimeout:5000},async(req,r
   busy=true;
   let dir;
   try {
-    const ppd=join('/usr/local/share/oneprint/ppds',spec.ppd);
+    const ppd=spec.ppd.startsWith('/')?spec.ppd:join('/usr/local/share/oneprint/ppds',spec.ppd);
     if(digestBytes(await readFile(ppd))!==req.headers['x-ppd-sha256'])return deny(409);
     const pdf=await readPdf(req);
     if(!pdf)return deny(400);

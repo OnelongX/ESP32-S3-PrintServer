@@ -37,6 +37,8 @@
 #include "shared_buf.h"
 #include "status_led.h"
 #include "usb_printer.h"
+#include "usbip_server.h"
+#include "usbip_wire.h"
 #include "webui.h"
 #include "usb_diag.h"
 #include "web_ota.h"
@@ -101,12 +103,25 @@ static void get_status(void *ctx, airprint_status_t *st)
         return;
     }
     usb_status(ctx, st);
-    if (print_job_usb_driver() != s_cfg.driver) st->connected = false;
+    // While USB/IP owns the device the local driver is intentionally closed,
+    // but a 9100/631 job is still admissible: it waits in the shared FIFO and
+    // runs when the idle remote session hands USB back.
+    if (print_job_usb_driver() != s_cfg.driver && !usbip_enabled()) st->connected = false;
 }
 
 static void usb_status(void *ctx, airprint_status_t *st)
 {
     const printer_driver_t *drv = print_job_usb_driver();
+    if (usbip_enabled()) {
+        // Accept local print/scan submissions while USB/IP is enabled. The
+        // FIFO runs them after the idle remote session hands USB back, or
+        // immediately when the device is already local. Never report busy
+        // here, otherwise IPP rejects instead of queueing.
+        st->connected = true;
+        st->busy = false;
+        snprintf(st->message, sizeof(st->message), "USB/IP active, queued locally");
+        return;
+    }
     st->connected = drv != NULL;
     if (!st->connected)
         return;
@@ -171,8 +186,14 @@ static int job_open(void *ctx)
 static int usb_job_open(const printer_driver_t *expected, airprint_stop_fn stop, void *stop_ctx)
 {
     if (management_restarting() || web_ota_busy()) return -1;
+    // begin_print claims the shared FIFO first and then waits for the local
+    // USB client to be restored. A queued IPP/9100 job therefore reserves its
+    // turn before USB/IP is asked to hand the device back.
     esp_err_t err = stop ? usb_printer_job_begin_wait(stop, stop_ctx) : usb_printer_job_begin();
     if (err != ESP_OK) {
+        ESP_LOGE(TAG, "usb_job_open begin failed: %s (0x%x) conn=%d drv=%p expected=%p share=%d exported=%d",
+                 esp_err_to_name(err), err, usb_printer_connected(), (void *)print_job_usb_driver(),
+                 (void *)expected, usb_printer_share_active(), usbip_exported());
         if (err == ESP_ERR_TIMEOUT && stop) {
             ESP_LOGW(TAG, "timed out waiting for HP firmware initialization");
             return AIRPRINT_OPEN_FW_TIMEOUT;
@@ -180,8 +201,12 @@ static int usb_job_open(const printer_driver_t *expected, airprint_stop_fn stop,
         ESP_LOGW(TAG, "printer not available: %s", esp_err_to_name(err));
         return -1;
     }
+    for (int i = 0; i < 100 && print_job_usb_driver() != expected; ++i)
+        vTaskDelay(pdMS_TO_TICKS(50));
     const printer_driver_t *drv = print_job_usb_driver();
     if (!drv || drv != expected) {
+        ESP_LOGE(TAG, "usb_job_open driver mismatch: drv=%p expected=%p conn=%d",
+                 (void *)drv, (void *)expected, usb_printer_connected());
         usb_printer_job_end(false);
         return -1;
     }
@@ -722,7 +747,9 @@ void airprint_esp_driver_changed(void)
     }
     set_scan_identity();
     if (strcmp(MODE, "dev") != 0) {
-        mdns_service_remove_all();
+        // Preserve the independently registered USB/IP discovery service.
+        mdns_service_remove("_ipp", "_tcp");
+        mdns_service_remove("_uscan", "_tcp");
         if (print_job_active_driver() || scan_available(NULL))
             announce(s_hostname);
     }
@@ -915,6 +942,7 @@ esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_j
     }
     scan_service_init(&s_scan_cfg);
     // live state for the web UI (GET /events)
+    events_add_source("usbip", usbip_status_json, NULL);
     events_add_source("printer", airprint_status_json, NULL);
     events_add_source("scan", scan_service_status_json, NULL);
     events_add_source("target", printer_target_status_json, NULL);
@@ -928,6 +956,23 @@ esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_j
     // plugged in while this started is caught up here
     if (err != ESP_OK)
         return err;
+    // Wi-Fi provisioning completes before network services start. The
+    // service advertises the listener, not USB presence or client permission.
+    if (usbip_listening()) {
+        mdns_txt_item_t txt[] = {{"v", "1"}, {"busid", USBIP_BUSID}};
+        esp_err_t advertised = mdns_service_add(s_cfg.name, "_oneprint-usbip", "_tcp", USBIP_PORT,
+                                                txt, sizeof(txt) / sizeof(txt[0]));
+        usbip_discovery_registered(advertised == ESP_OK);
+        if (advertised != ESP_OK)
+            ESP_LOGW(TAG, "cannot announce USB/IP: %s", esp_err_to_name(advertised));
+        // AirUSB and its Windows app discover the standard _usbip._tcp service
+        // on port 3240. The port and bus ID remain the normal USB/IP values.
+        mdns_txt_item_t airusb_txt[] = {{"model", "OnePrint"}, {"v", "1"}, {"busid", USBIP_BUSID}};
+        esp_err_t airusb = mdns_service_add(s_cfg.name, "_usbip", "_tcp", USBIP_PORT,
+                                            airusb_txt, sizeof(airusb_txt) / sizeof(airusb_txt[0]));
+        if (airusb != ESP_OK)
+            ESP_LOGW(TAG, "cannot announce AirUSB _usbip: %s", esp_err_to_name(airusb));
+    }
     xSemaphoreTake(s_identity_lock, portMAX_DELAY);
     if (s_cfg.driver != print_job_driver())
         set_identity(print_job_driver());

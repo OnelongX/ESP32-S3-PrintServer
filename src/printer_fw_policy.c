@@ -1,5 +1,6 @@
 #include "printer_fw_policy.h"
 #include <string.h>
+#include <strings.h>
 static const printer_fw_profile_t profiles[] = {
     {0x4117, 129143, "HP LaserJet 1018", {
         0x5a,0xea,0xca,0x1a,0xfb,0x6c,0x9e,0x0b,0xaa,0x8f,0x20,0xb7,0x0b,0x8b,0x5c,0x49,
@@ -25,6 +26,54 @@ bool printer_fw_decode_device_id(const uint8_t *data, size_t got, char *out, siz
     memcpy(out, data + 2, len);
     out[len] = 0;
     return true;
+}
+
+
+bool printer_fw_decode_hp_device_id(const uint8_t *data, size_t got, char *out, size_t cap)
+{
+    if (!data || !out || cap < 2 || got < 2) return false;
+    size_t declared = ((size_t)data[0] << 8) | data[1];
+    if (declared < 2 || declared > got || memchr(data + 2, 0, declared - 2)) return false;
+    if (declared - 2 < cap) return printer_fw_decode_device_id(data, got, out, cap);
+
+    // Reserve room for the first FWVER field even when it follows long metadata.
+    const uint8_t *firmware = NULL;
+    size_t firmware_len = 0;
+    for (size_t pos = 2; pos < declared;) {
+        size_t end = pos;
+        while (end < declared && data[end] != ';') end++;
+        size_t start = pos;
+        while (start < end && (data[start] == ' ' || data[start] == '\t')) start++;
+        if (!firmware && end - start >= 6 && !strncasecmp((const char *)data + start, "FWVER:", 6)) {
+            firmware = data + start;
+            firmware_len = end - start;
+        }
+        pos = end < declared ? end + 1 : end;
+    }
+    if (firmware_len && firmware_len + 2 > cap) return false;
+    size_t reserved = firmware_len ? firmware_len + 1 : 0;
+    size_t used = 0;
+    for (size_t pos = 2; pos < declared;) {
+        size_t end = pos;
+        while (end < declared && data[end] != ';') end++;
+        size_t start = pos;
+        while (start < end && (data[start] == ' ' || data[start] == '\t')) start++;
+        size_t length = end - start;
+        bool is_firmware = length >= 6 && !strncasecmp((const char *)data + start, "FWVER:", 6);
+        if (length && !is_firmware && used + length + 1 + reserved < cap) {
+            memcpy(out + used, data + start, length);
+            used += length;
+            out[used++] = ';';
+        }
+        pos = end < declared ? end + 1 : end;
+    }
+    if (firmware) {
+        memcpy(out + used, firmware, firmware_len);
+        used += firmware_len;
+        out[used++] = ';';
+    }
+    out[used] = 0;
+    return used != 0;
 }
 
 static int hex(unsigned char c)

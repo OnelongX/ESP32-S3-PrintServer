@@ -73,19 +73,27 @@ bool usbip_request_decode(const uint8_t in[USBIP_HEADER], uint32_t devid, usbip_
     *r = (usbip_request_t){.command = cmd, .seq = be32(in + 4), .ep = ep, .in = dir != 0};
     if (cmd == USBIP_CMD_UNLINK) {
         r->unlink_seq = be32(in + 20);
-        return ep == 0 && dir == 0;
+        // An unlink may target any endpoint the client submitted, not just
+        // EP0. Rejecting a bulk cancellation would close the whole tunnel.
+        return true;
     }
     if (cmd != USBIP_CMD_SUBMIT) return false;
     r->length = be32(in + 24);
     // Linux specifies -1 for non-ISO, some implementations send zero.
     uint32_t packets = be32(in + 32);
-    if (r->length > USBIP_MAX_PAYLOAD || (packets && packets != UINT32_MAX)) return false;
+    // Bulk transfers are streamed, so their transfer buffer may be much larger
+    // than the control limit; usbprint puts a whole test page in one OUT URB.
+    uint32_t limit = ep ? USBIP_MAX_BULK : USBIP_MAX_PAYLOAD;
+    if (r->length > limit || (packets && packets != UINT32_MAX)) return false;
     r->flags = be32(in + 20);
     memcpy(r->setup, in + 40, 8);
     if (!ep) {
         unsigned size = r->setup[6] | (r->setup[7] << 8);
         // For control with no data the direction bit does not affect framing.
-        if (size != r->length || (size && r->in != ((r->setup[0] & 0x80) != 0)))
+        // Windows usbprint submits a 1024-byte transfer buffer for a 4-byte
+        // GET_DEVICE_ID probe: the buffer may be larger than wLength, but it
+        // must never be smaller.
+        if (size > r->length || (size && r->in != ((r->setup[0] & 0x80) != 0)))
             r->rejection = -UIP_EINVAL;
         else if (size > USBIP_MAX_CONTROL)
             r->rejection = -UIP_EOPNOTSUPP;
@@ -103,4 +111,22 @@ void usbip_transfer_reply(uint8_t out[USBIP_HEADER], uint32_t cmd, uint32_t seq,
         usbip_put32(out + 24, actual);
         usbip_put32(out + 32, UINT32_MAX);
     }
+}
+
+unsigned usbip_printer_id_encode(uint8_t *out, unsigned capacity, const char *id, unsigned max_length)
+{
+    if (!out || !id || !id[0] || capacity < 2) return 0;
+    size_t len = strlen(id);
+    if (len > capacity - 2) len = capacity - 2;
+    if (len > 0xFFFFu) len = 0xFFFFu;
+    unsigned total = (unsigned)len + 2;
+    // usbprint reads this prefix as the length of the IEEE 1284 string, then
+    // reads that many bytes after the two prefix bytes and appends a NUL. The
+    // value is the string length, not the transfer length; Windows verified
+    // USBPRINT\BrotherMFC-7470D with 0x0050 for an 80-byte ID.
+    out[0] = (uint8_t)(len >> 8);
+    out[1] = (uint8_t)len;
+    memcpy(out + 2, id, len);
+    // A control IN must never return more than its wLength.
+    return total < max_length ? total : max_length;
 }

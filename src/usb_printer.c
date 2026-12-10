@@ -1,4 +1,4 @@
-// USB printer class host driver (single device, no hub support).
+﻿// USB printer class host driver (single device, no hub support).
 //
 // Tasks:
 //   usb_lib     - runs usb_host_lib_handle_events()
@@ -7,6 +7,9 @@
 // A print job runs in its own task and talks to the printer through
 // usb_printer_write()/flush()/wait_response(). A scan uses the device's
 // vendor interface through usb_scanner_*(); it holds the device like a job.
+#ifdef ONEPRINT_USB_SHARE_TEST
+#include "usb_share_test_hal.h"
+#else
 #include "usb_printer.h"
 #include "printer_fw_store.h"
 #include "printer_fw_policy.h"
@@ -31,7 +34,8 @@ static const char *TAG = "usb_printer";
 #define OUT_XFER_SIZE 16384     // two of these: one filling while one is sent
 #define OUT_XFER_COUNT 2
 #define IN_XFER_SIZE 512        // multiple of the 64-byte full-speed MPS
-#define CTRL_XFER_SIZE (sizeof(usb_setup_packet_t) + 1024)
+#define PRN_ID_BUFFER_SIZE 1024
+#define CTRL_XFER_SIZE (sizeof(usb_setup_packet_t) + PRN_ID_BUFFER_SIZE)
 #define RESP_BUF_SIZE 2048
 #define MSG_BUF_SIZE 4096       // reassembly of one XML reply (status is ~1 KB)
 #define BIN_RX_BUF_SIZE 1024    // binary back-channel ring buffer (Canon CAPT)
@@ -59,7 +63,7 @@ typedef struct {
     atomic_bool gone;
     atomic_bool connected;
     usb_device_handle_t dev;
-    uint8_t intf, alt, ep_out, ep_in, protocol, config_index;
+    uint8_t intf, alt, ep_out, ep_in, protocol, config_index, ep0_mps;
     bool claimed;
     usb_printer_info_t info;
 
@@ -115,6 +119,10 @@ typedef struct {
 
 static printer_t s_p;
 static usb_job_gate_t s_jobs = USB_JOB_GATE_INIT;
+static atomic_bool s_share_owned, s_share_requested, s_share_suspended, s_import_waiting;
+static atomic_bool s_scan_capable;
+static TickType_t s_share_restore_at;
+
 
 // ---------------------------------------------------------------------------
 // transfer callbacks (run in the client task)
@@ -142,7 +150,7 @@ static bool is_capt_printer(const usb_printer_info_t *info)
 
 static void in_submit(void)
 {
-    if (s_p.gone || s_p.scan_active || s_p.scan_stuck || atomic_load(&s_p.bin_rx_active) ||
+    if (s_share_owned || s_p.gone || s_p.scan_active || s_p.scan_stuck || atomic_load(&s_p.bin_rx_active) ||
         is_capt_printer(&s_p.info) || (s_p.info.vid != CANON_VID && s_p.protocol != 4) ||
         !s_p.ep_in || atomic_load(&s_p.in_stopped))
         return;
@@ -333,7 +341,8 @@ static esp_err_t ctrl_request(uint8_t bmRequestType, uint8_t bRequest, uint16_t 
     if (wLength > CTRL_XFER_SIZE - sizeof(usb_setup_packet_t))
         return ESP_ERR_INVALID_SIZE;
     xSemaphoreTake(s_p.ctrl_mutex, portMAX_DELAY);
-    if (!s_p.ctrl || !s_p.dev || s_p.gone || atomic_load(&s_p.ctrl_inflight)) {
+    if (!s_p.ctrl || !s_p.dev || s_p.gone || atomic_load(&s_p.ctrl_inflight) ||
+        (s_share_owned && xTaskGetCurrentTaskHandle() != s_p.client_task)) {
         xSemaphoreGive(s_p.ctrl_mutex);
         return ESP_ERR_INVALID_STATE;
     }
@@ -345,7 +354,12 @@ static esp_err_t ctrl_request(uint8_t bmRequestType, uint8_t bRequest, uint16_t 
     setup->wLength = wLength;
     if (!(bmRequestType & USB_BM_REQUEST_TYPE_DIR_IN) && wLength && data)
         memcpy(s_p.ctrl->data_buffer + sizeof(usb_setup_packet_t), data, wLength);
-    s_p.ctrl->num_bytes = sizeof(usb_setup_packet_t) + wLength;
+    // Control IN DMA needs room for complete endpoint packets. The device
+    // still sees the original wLength, and callers receive at most that length.
+    unsigned data_len = wLength;
+    if (bmRequestType & USB_BM_REQUEST_TYPE_DIR_IN)
+        data_len = usb_round_up_to_mps(wLength, s_p.ep0_mps);
+    s_p.ctrl->num_bytes = sizeof(usb_setup_packet_t) + data_len;
     s_p.ctrl->device_handle = s_p.dev;
     s_p.ctrl->bEndpointAddress = 0;
     atomic_store(&s_p.ctrl_inflight, true);
@@ -605,9 +619,21 @@ static bool find_scanner_interface(const usb_config_desc_t *cfg, bool brother)
     return found && s_p.scan_mps > 0;
 }
 
+// Use the same GET_DEVICE_ID request at enumeration and after an HP RAM
+// firmware load. The wire reply budget is independent of our cached ID size.
+static esp_err_t read_printer_id(uint8_t data[PRN_ID_BUFFER_SIZE], size_t *actual)
+{
+    const uint8_t req = USB_BM_REQUEST_TYPE_DIR_IN | USB_BM_REQUEST_TYPE_TYPE_CLASS |
+                        USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
+    return ctrl_request(req, PRN_REQ_GET_DEVICE_ID, s_p.config_index, (s_p.intf << 8) | s_p.alt,
+                        PRN_ID_BUFFER_SIZE - 1, data, actual);
+}
+
 // Keep older USB identity matching tolerant outside the guarded HP path.
 static bool decode_attach_id(const uint8_t *data, size_t got, usb_printer_info_t *info)
 {
+    if (printer_fw_coldboot_model(info->vid, info->pid))
+        return printer_fw_decode_hp_device_id(data, got, info->device_id, sizeof(info->device_id));
     if (printer_fw_decode_device_id(data, got, info->device_id, sizeof(info->device_id))) return true;
     if (printer_fw_coldboot_model(info->vid, info->pid) || got <= 2) return false;
     size_t len = ((size_t)data[0] << 8) | data[1];
@@ -642,6 +668,13 @@ static void open_device(uint8_t addr)
     usb_host_get_active_config_descriptor(s_p.dev, &cfg);
     usb_host_device_info(s_p.dev, &di);
     s_p.config_index = cfg->bConfigurationValue - 1;
+    s_p.ep0_mps = dd->bMaxPacketSize0;
+    if (s_p.ep0_mps != 8 && s_p.ep0_mps != 16 && s_p.ep0_mps != 32 && s_p.ep0_mps != 64) {
+        usb_diag_event(UD_SETUP_FAIL, 0, ESP_ERR_INVALID_SIZE);
+        usb_host_device_close(s_p.client, s_p.dev);
+        s_p.dev = NULL;
+        return;
+    }
 
     usb_printer_info_t info = {.vid = dd->idVendor, .pid = dd->idProduct};
     usb_diag_event(UD_IDS, info.vid, info.pid);
@@ -676,7 +709,7 @@ static void open_device(uint8_t addr)
     }
     s_p.ctrl->callback = ctrl_cb;
 
-    static uint8_t idbuf[1024];
+    static uint8_t idbuf[PRN_ID_BUFFER_SIZE];
     if (has_std) {
         err = usb_host_interface_claim(s_p.client, s_p.dev, s_p.intf, s_p.alt);
         if (err != ESP_OK) {
@@ -693,9 +726,7 @@ static void open_device(uint8_t addr)
                 ESP_LOGW(TAG, "SET_INTERFACE alt %d failed", s_p.alt);
         }
         size_t got = 0;
-        uint8_t req = USB_BM_REQUEST_TYPE_DIR_IN | USB_BM_REQUEST_TYPE_TYPE_CLASS | USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
-        if (ctrl_request(req, PRN_REQ_GET_DEVICE_ID, cfg->bConfigurationValue - 1, (s_p.intf << 8) | s_p.alt,
-                         sizeof(idbuf) - 1, idbuf, &got) == ESP_OK &&
+        if (read_printer_id(idbuf, &got) == ESP_OK &&
             decode_attach_id(idbuf, got, &info)) {
             ESP_LOGI(TAG, "IEEE 1284 ID: %s", info.device_id);
         } else {
@@ -739,9 +770,7 @@ static void open_device(uint8_t addr)
         }
         if (!info.device_id[0]) {
             size_t got = 0;
-            uint8_t req = USB_BM_REQUEST_TYPE_DIR_IN | USB_BM_REQUEST_TYPE_TYPE_CLASS | USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
-            if (ctrl_request(req, PRN_REQ_GET_DEVICE_ID, cfg->bConfigurationValue - 1, (s_p.intf << 8) | s_p.alt,
-                             sizeof(idbuf) - 1, idbuf, &got) == ESP_OK &&
+            if (read_printer_id(idbuf, &got) == ESP_OK &&
                 decode_attach_id(idbuf, got, &info)) {
                 ESP_LOGI(TAG, "IEEE 1284 ID: %s", info.device_id);
             } else {
@@ -751,6 +780,7 @@ static void open_device(uint8_t addr)
     }
 
     info.bidirectional = s_p.ep_in != 0;
+    info.raw_stream = s_p.protocol == 1 || s_p.protocol == 2;
     ESP_LOGI(TAG, "printer interface %d alt %d proto %d, bulk OUT 0x%02x, bulk IN 0x%02x%s",
              s_p.intf, s_p.alt, s_p.protocol, s_p.ep_out, s_p.ep_in, info.ipp_usb ? " (IPP-over-USB)" : "");
     usb_diag_event(UD_PRINT_IF, s_p.intf, (s_p.ep_out << 8) | s_p.ep_in);
@@ -793,20 +823,30 @@ static void open_device(uint8_t addr)
                  (st & 0x10) ? "selected " : "", (st & 0x08) ? "no error" : "ERROR");
 
     xSemaphoreTake(s_p.lock, portMAX_DELAY);
+    bool changed = s_share_owned && s_p.connected &&
+        (s_p.info.vid != info.vid || s_p.info.pid != info.pid ||
+         strcmp(s_p.info.serial, info.serial) || strcmp(s_p.info.product, info.product));
     s_p.info = info;
     s_p.resp_len = 0;
     s_p.resp[0] = 0;
     xSemaphoreGive(s_p.lock);
+    if (changed) {
+        atomic_fetch_add(&s_p.generation, 1);
+        if (s_p.conn_cb) s_p.conn_cb(false, NULL);
+    }
     s_p.msg_len = 0;
     atomic_store(&s_p.ipp_resp_logged, false);
     s_p.last_status[0] = 0;
     memset(&s_p.status, 0, sizeof(s_p.status));
     atomic_store(&s_p.in_stopped, false);
+    s_scan_capable = s_p.scan_claimed;
     s_p.connected = true;
     in_submit();
     if (s_p.conn_cb)
         s_p.conn_cb(true, &info);
 }
+
+#endif // ONEPRINT_USB_SHARE_TEST
 
 static void abort_endpoint(uint8_t ep)
 {
@@ -817,6 +857,140 @@ static void abort_endpoint(uint8_t ep)
     usb_host_endpoint_clear(s_p.dev, ep);
 }
 
+// Runs only in the local USB client task. Acknowledgement happens after
+// callbacks have returned, including idle IN and scanner interrupt requests.
+static bool share_release_device(void)
+{
+    if (!s_p.dev) return true;
+    if (s_p.out_inflight) abort_endpoint(s_p.ep_out);
+    if (s_p.in_inflight) abort_endpoint(s_p.ep_in);
+    if (s_p.scan_intr_pending) {
+        abort_endpoint(s_p.scan_ep_intr);
+        if (xSemaphoreTake(s_p.scan_intr_sem, 0) == pdTRUE)
+            s_p.scan_intr_pending = false;
+    }
+    if (s_p.scan_wait.ep) {
+        abort_endpoint(s_p.scan_wait.ep);
+        SemaphoreHandle_t sem = (s_p.scan_wait.ep & 0x80) ? s_p.scan_in_sem : s_p.scan_out_sem;
+        if (xSemaphoreTake(sem, 0) == pdTRUE) scan_wait_complete(&s_p.scan_wait);
+    }
+    if (s_p.out_inflight || s_p.in_inflight || s_p.ctrl_inflight ||
+        s_p.scan_intr_pending || s_p.scan_wait.ep ||
+        xSemaphoreTake(s_p.ctrl_mutex, 0) != pdTRUE) return false;
+    bool ok = true;
+    if (s_p.scan_claimed) {
+        ok = usb_host_interface_release(s_p.client, s_p.dev, s_p.scan_intf) == ESP_OK;
+        if (ok) s_p.scan_claimed = false;
+    }
+    if (ok && s_p.claimed) {
+        ok = usb_host_interface_release(s_p.client, s_p.dev, s_p.intf) == ESP_OK;
+        if (ok) s_p.claimed = false;
+    }
+    if (ok) {
+        ok = usb_host_device_close(s_p.client, s_p.dev) == ESP_OK;
+        if (ok) {
+            s_p.dev = NULL;
+            release_device();
+        }
+    }
+    xSemaphoreGive(s_p.ctrl_mutex);
+    return ok;
+}
+
+static void share_poll(void)
+{
+    if (!s_share_owned) return;
+    if (!s_share_suspended) {
+        if (!share_release_device()) return;
+        atomic_store(&s_share_suspended, true);
+        ESP_LOGI(TAG, "USB interfaces handed to USB/IP");
+    }
+    if (s_share_requested) return;
+    if (!s_share_restore_at) s_share_restore_at = xTaskGetTickCount();
+    // The USB/IP session frees its URBs and DMA after it has been asked to
+    // stop. Reopening immediately can return ESP_ERR_NO_MEM for every attempt;
+    // give the cleanup a short grace before restoring the local driver.
+    if (xTaskGetTickCount() - s_share_restore_at < pdMS_TO_TICKS(2000)) return;
+    uint8_t addresses[8];
+    int count = 0;
+    s_p.pending_addr = 0;
+    s_p.gone = false;
+    if (usb_host_device_addr_list_fill(sizeof(addresses), addresses, &count) == ESP_OK)
+        for (int i = 0; i < count && !s_p.dev; ++i) open_device(addresses[i]);
+    if (!s_p.dev && s_p.connected &&
+        xTaskGetTickCount() - s_share_restore_at < pdMS_TO_TICKS(5000)) return;
+    if (!s_p.dev && s_p.connected) {
+        s_p.connected = false;
+        atomic_fetch_add(&s_p.generation, 1);
+        if (s_p.conn_cb) s_p.conn_cb(false, NULL);
+    }
+    s_share_suspended = false;
+    s_share_owned = false;
+    usb_job_gate_give(&s_jobs);
+    ESP_LOGI(TAG, "USB returned to local print/scan queue");
+}
+
+bool usb_printer_share_active(void) { return atomic_load(&s_share_owned); }
+
+static atomic_bool s_local_want;
+
+void usb_printer_local_want(bool on) { atomic_store(&s_local_want, on); }
+
+bool usb_printer_wait_connected(uint32_t ms)
+{
+    TickType_t start = xTaskGetTickCount(), budget = pdMS_TO_TICKS(ms);
+    while (!usb_printer_connected()) {
+        if (xTaskGetTickCount() - start >= budget) return false;
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    return true;
+}
+
+bool usb_printer_local_waiting(void)
+{
+    unsigned waiting = usb_job_gate_waiting(&s_jobs);
+    // A USB/IP import also waits in this FIFO. Do not mistake that one
+    // remote request for local print/scan work that should reclaim USB.
+    if (waiting && atomic_load(&s_import_waiting)) --waiting;
+    return waiting != 0 || atomic_load(&s_local_want);
+}
+
+bool usb_printer_share_begin(usb_job_stop_fn stop, void *ctx)
+{
+    if (!s_p.lock) return false;
+    // This caller is USB/IP, not local print/scan. usb_printer_local_waiting()
+    // subtracts it so an idle exported session cannot hand back for its own
+    // pending import.
+    atomic_store(&s_import_waiting, true);
+    bool taken = usb_job_gate_take(&s_jobs, USB_JOB_WAIT_MS, stop, ctx);
+    atomic_store(&s_import_waiting, false);
+    if (!taken) return false;
+    s_share_restore_at = 0;
+    s_share_suspended = false;
+    s_share_requested = true;
+    s_share_owned = true;
+    TickType_t start = xTaskGetTickCount();
+    while (!s_share_suspended) {
+        if ((stop && stop(ctx)) || xTaskGetTickCount() - start >= pdMS_TO_TICKS(5000)) {
+            usb_printer_share_end();
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    return true;
+}
+
+void usb_printer_share_end(void) { atomic_store(&s_share_requested, false); }
+
+void usb_printer_share_detached(void)
+{
+    atomic_fetch_add(&s_p.generation, 1);
+    s_p.connected = false;
+    if (s_p.conn_cb) s_p.conn_cb(false, NULL);
+}
+
+
+#ifndef ONEPRINT_USB_SHARE_TEST
 static void client_event_cb(const usb_host_client_event_msg_t *msg, void *arg)
 {
     if (msg->event == USB_HOST_CLIENT_EVENT_NEW_DEV)
@@ -832,6 +1006,10 @@ static void client_task(void *arg)
     bool teardown = false;
     while (1) {
         usb_host_client_handle_events(s_p.client, pdMS_TO_TICKS(50));
+        bool sharing = s_share_owned;
+        share_poll();
+        if (s_share_owned) continue;
+        if (sharing) { teardown = false; s_p.cancel = false; }
         // Both events can arrive in one pump. Don't drop the new address
         // while the old device is marked gone but still owns its handle.
         if (s_p.pending_addr && !teardown && !s_p.gone) {
@@ -938,7 +1116,7 @@ bool usb_printer_connected(void)
 
 bool usb_printer_job_active(void)
 {
-    return s_p.job_active;
+    return s_p.job_active || s_share_owned;
 }
 
 bool usb_printer_get_status(usb_printer_status_t *out)
@@ -967,19 +1145,25 @@ void usb_printer_qemu_g3810_set(qemu_g3810_usb_t state)
 #endif
 
 #ifdef PRINTSERVER_QEMU_CLOUD_TEST
-static atomic_bool s_qemu_cups;
-void usb_printer_qemu_cups_fixture(bool canon)
+static _Atomic(qemu_cups_usb_t) s_qemu_cups;
+void usb_printer_qemu_cups_fixture(qemu_cups_usb_t mode)
 {
-    if(atomic_exchange(&s_qemu_cups,canon)!=canon)atomic_fetch_add(&s_p.generation,1);
+    if(atomic_exchange(&s_qemu_cups,mode)!=mode)atomic_fetch_add(&s_p.generation,1);
+}
+bool usb_printer_qemu_cups_mismatch(void)
+{
+    return atomic_load(&s_qemu_cups)==QEMU_CUPS_MISMATCH;
 }
 #endif
 
 bool usb_printer_get_info(usb_printer_info_t *out)
 {
 #ifdef PRINTSERVER_QEMU_CLOUD_TEST
-    if(atomic_load(&s_qemu_cups)) {
+    qemu_cups_usb_t mode=atomic_load(&s_qemu_cups);
+    if(mode!=QEMU_CUPS_SAMSUNG) {
         *out=(usb_printer_info_t){.vid=CANON_VID,.pid=0x183b,.product="Canon G3810",
-            .device_id="MFG:Canon;MDL:G3010 series;SN:fixture-private-serial;",.bidirectional=true};
+            .device_id="MFG:Canon;MDL:G3010 series;SN:fixture-private-serial;",.bidirectional=true,.raw_stream=true};
+        if(mode==QEMU_CUPS_MISMATCH)strcat(out->device_id,"CMD:IVEC;");
         return true;
     }
     // A synthetic ambiguous model: the built-in matcher must choose generic SPL2.
@@ -1027,21 +1211,45 @@ typedef struct { usb_job_stop_fn stop; void *ctx; unsigned generation; } claim_t
 static bool abandoned(void *ctx)
 {
     const claim_t *c = ctx;
-    return !usb_printer_connected() || s_p.scan_stuck || c->generation != atomic_load(&s_p.generation) ||
-           (c->stop && c->stop(c->ctx));
+    // Do not abandon a queued local job just because USB/IP currently owns the
+    // device. The ticket must stay in the FIFO so the handback can hand the
+    // gate directly to it; claim_device accepts the new generation after the
+    // local device is re-enumerated. Only a stuck scan, an explicit stop, or
+    // the caller's own deadline may remove the ticket.
+    (void)c->generation;
+    return s_p.scan_stuck || (c->stop && c->stop(c->ctx));
 }
 
 // Admit only while the original device remains attached. A reconnect must
 // not redirect queued data to a different device (even the same model).
 static bool claim_device(uint32_t wait_ms, usb_job_stop_fn stop, void *ctx)
 {
-    if (!s_p.lock) return false; // USB/IP owns the USB Host library.
+    if (!s_p.lock) return false;
     claim_t claim = {stop, ctx, atomic_load(&s_p.generation)};
+    // Claim the FIFO before waiting for the USB driver to come back. This is
+    // what lets a queued local 9100/631/scan job reserve its turn while USB/IP
+    // owns the device: the USB/IP handback closes its session, then the gate is
+    // handed directly to this already-queued local ticket. Without the early
+    // claim Windows can re-import and steal the device in the gap.
     if (!usb_job_gate_take(&s_jobs, wait_ms, abandoned, &claim)) return false;
+    const TickType_t start = xTaskGetTickCount(), budget = pdMS_TO_TICKS(wait_ms);
     bool canceled = stop && stop(ctx);
+    bool ready = false;
+    while (!canceled && !ready) {
+        xSemaphoreTake(s_p.lock, portMAX_DELAY);
+        // Re-enumeration after a handback changes the generation; accept the
+        // new device once it is actually connected instead of failing the job.
+        ready = usb_printer_connected() && !s_p.scan_stuck;
+        if (ready) claim.generation = atomic_load(&s_p.generation);
+        xSemaphoreGive(s_p.lock);
+        if (ready) break;
+        TickType_t elapsed = xTaskGetTickCount() - start;
+        if (elapsed >= budget) break;
+        vTaskDelay(pdMS_TO_TICKS(50));
+        canceled = stop && stop(ctx);
+    }
     xSemaphoreTake(s_p.lock, portMAX_DELAY);
-    bool ok = !canceled && usb_printer_connected() && !s_p.scan_stuck &&
-              claim.generation == atomic_load(&s_p.generation);
+    bool ok = !canceled && ready;
     if (ok) {
         s_p.cancel = false;
         s_p.job_active = true;
@@ -1062,27 +1270,24 @@ static esp_err_t begin_print(bool raw, bool firmware, uint32_t stall_ms, uint32_
 {
     if (!s_p.lock) return ESP_ERR_INVALID_STATE;
     const TickType_t start = xTaskGetTickCount(), budget = pdMS_TO_TICKS(wait_ms);
-    const unsigned generation = atomic_load(&s_p.generation);
+    // Cold-boot waiters must not take a USB queue slot ahead of the initializer;
+    // begin_print(true, true, ...) is the initializer itself and bypasses this.
     if (!firmware) {
-        // Cold-boot waiters must not take a USB queue slot ahead of the initializer.
-        while (!printer_fw_ready_for_jobs()) {
-            if (!usb_printer_connected() || generation != atomic_load(&s_p.generation) ||
-                (stop && stop(ctx))) return ESP_ERR_INVALID_STATE;
-            TickType_t elapsed = xTaskGetTickCount() - start;
-            if (elapsed >= budget) return ESP_ERR_TIMEOUT;
-            TickType_t tick = pdMS_TO_TICKS(50);
-            TickType_t remaining = budget - elapsed;
-            if (!tick || tick > remaining) tick = remaining;
-            vTaskDelay(tick);
-        }
         TickType_t elapsed = xTaskGetTickCount() - start;
-        wait_ms = elapsed < budget ? (uint32_t)pdTICKS_TO_MS(budget - elapsed) : 0;
+        if (elapsed >= budget) return ESP_ERR_TIMEOUT;
+        wait_ms = (uint32_t)pdTICKS_TO_MS(budget - elapsed);
     }
-    if (generation != atomic_load(&s_p.generation) || !claim_device(wait_ms, stop, ctx))
-        return ESP_ERR_INVALID_STATE;
-    if (generation != atomic_load(&s_p.generation) || (!firmware && !printer_fw_ready_for_jobs())) {
-        release_claim();
-        return ESP_ERR_INVALID_STATE;
+    if (!claim_device(wait_ms, stop, ctx)) return ESP_ERR_INVALID_STATE;
+    if (!firmware) {
+        // The gate is already ours, so a local driver that is still restoring
+        // after the USB/IP handback can finish before the first byte is sent.
+        while (!printer_fw_ready_for_jobs()) {
+            if ((stop && stop(ctx)) || xTaskGetTickCount() - start >= budget) {
+                release_claim();
+                return ESP_ERR_TIMEOUT;
+            }
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
     }
     // IEEE 1284.4 and IPP-over-USB do not carry a bare printer byte stream.
     if (raw && s_p.protocol != 1 && s_p.protocol != 2) {
@@ -1402,15 +1607,18 @@ esp_err_t usb_printer_refresh_device_id(void)
 {
     if (!usb_printer_job_ready()) return ESP_ERR_INVALID_STATE;
     // The caller owns the current device and therefore pins its interface.
-    uint8_t data[sizeof(s_p.info.device_id) + 2];
+    uint8_t *data = malloc(PRN_ID_BUFFER_SIZE);
+    if (!data) return ESP_ERR_NO_MEM;
     size_t got = 0;
-    uint8_t req = USB_BM_REQUEST_TYPE_DIR_IN | USB_BM_REQUEST_TYPE_TYPE_CLASS | USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
-    esp_err_t err = ctrl_request(req, PRN_REQ_GET_DEVICE_ID, s_p.config_index, (s_p.intf << 8) | s_p.alt,
-                                 sizeof(data), data, &got);
-    if (err != ESP_OK) return err;
+    esp_err_t err = read_printer_id(data, &got);
     char id[sizeof(s_p.info.device_id)];
     // No positive evidence from a short, malformed, embedded-NUL or truncated reply.
-    if (!printer_fw_decode_device_id(data, got, id, sizeof(id)) || !id[0]) return ESP_ERR_INVALID_SIZE;
+    if (err == ESP_OK && (!(printer_fw_coldboot_model(s_p.info.vid, s_p.info.pid)
+          ? printer_fw_decode_hp_device_id(data, got, id, sizeof(id))
+          : printer_fw_decode_device_id(data, got, id, sizeof(id))) || !id[0]))
+        err = ESP_ERR_INVALID_SIZE;
+    free(data);
+    if (err != ESP_OK) return err;
     xSemaphoreTake(s_p.lock, portMAX_DELAY);
     bool present = usb_printer_connected() && !s_p.cancel;
     if (present) strcpy(s_p.info.device_id, id);
@@ -1441,7 +1649,7 @@ bool usb_scanner_present(void)
 #ifdef PRINTSERVER_QEMU_G3810
     return atomic_load(&s_g3810) != QEMU_G3810_UNPLUGGED; // transport provided by fake_scanner
 #else
-    return usb_printer_connected() && s_p.scan_claimed && !s_p.scan_stuck;
+    return usb_printer_connected() && (s_p.scan_claimed || (s_share_owned && s_scan_capable)) && !s_p.scan_stuck;
 #endif
 }
 
@@ -1683,3 +1891,6 @@ void usb_scanner_end(void)
     s_p.in_last = xTaskGetTickCount();     // resume the printer's status polling later
     release_claim();
 }
+
+#endif // ONEPRINT_USB_SHARE_TEST
+

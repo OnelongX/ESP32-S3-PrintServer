@@ -96,6 +96,12 @@ export function inspect(id,b) {
     const end=b.toString('ascii',at+n);
     if(!/^<\?xml[^]*<ivec:operation>EndJob<\/ivec:operation>[^]*<\/cmd>$/.test(end) || end.length>2048) throw Error('IVEC end');
     decodePwg(b.subarray(at,at+n),4800,6826);
+  } else if(id==='brother-mfc7470d') {
+    const head=b.subarray(0,2048).toString('latin1');
+    const tail=b.subarray(-4096).toString('latin1');
+    if(!head.startsWith('\x1b%-12345X@PJL') || !head.includes('ENTER LANGUAGE = POSTSCRIPT') ||
+       !head.includes('%!PS-Adobe-3.0') || !head.includes('%%LanguageLevel: 2')) throw Error('not BR-Script3 output');
+    if(!tail.includes('%%EOF') || !tail.includes('\x1b%-12345X')) throw Error('BR-Script3 end marker missing');
   } else if(id==='hp-laserjet-m125-m126') {
     const pdf=b.toString('latin1');
     if(!pdf.startsWith('%PDF-1.7\n%PCLm 1.0') || !pdf.includes('%  PCLmS-Job-Ticket') || !pdf.includes('/RunLengthDecode') || !pdf.includes('/DeviceGray')) throw Error('not 600 dpi monochrome PCLmS');

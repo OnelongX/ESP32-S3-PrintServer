@@ -211,6 +211,21 @@ int main(void)
     CHECK(bn == 32 && c[11] == 0 && c[13] == 2 && c[14] == 7);
     CHECK(usbip_config_printer_only(c, sizeof(c), canon_like, sizeof(canon_like), 9) == 0);
     CHECK(usbip_config_printer_only(c, 16, canon_like, sizeof(canon_like), 1) == 0);
-    puts("USB/IP wire: discovery, descriptors, control, bounds, malformed frames, 1284 ID, multi-page PJL EOJ/PS EOF, printer-only config and replies passed");
+
+    // Scanner export: printer becomes interface 0, scanner interface 1.
+    unsigned cs = usbip_config_printer_scanner(c, sizeof(c), canon_like, sizeof(canon_like), 1, 0);
+    CHECK(cs == 62);
+    CHECK(c[2] == 62 && c[3] == 0 && c[4] == 2);
+    CHECK(c[9 + 2] == 0 && c[9 + 4] == 2 && c[9 + 5] == 7);   // printer
+    CHECK(c[18 + 2] == 0x01 && c[25 + 2] == 0x82);
+    CHECK(c[32 + 2] == 1 && c[32 + 4] == 3 && c[32 + 5] == 0xff); // scanner
+    CHECK(c[41 + 2] == 0x07 && c[48 + 2] == 0x88 && c[55 + 2] == 0x89);
+    unsigned bs = usbip_config_printer_scanner(c, sizeof(c), brother_like, sizeof(brother_like), 0, 1);
+    CHECK(bs == 48);
+    CHECK(c[4] == 2 && c[9 + 2] == 0 && c[9 + 5] == 7);
+    CHECK(c[32 + 2] == 1 && c[32 + 4] == 1 && c[32 + 5] == 0xff);
+    CHECK(c[41 + 2] == 0x07);
+    CHECK(usbip_config_printer_scanner(c, sizeof(c), canon_like, sizeof(canon_like), 1, 1) == 0);
+    puts("USB/IP wire: discovery, descriptors, control, bounds, malformed frames, 1284 ID, multi-page PJL EOJ/PS EOF, printer-only/scanner config and replies passed");
     return 0;
 }

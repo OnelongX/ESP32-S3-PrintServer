@@ -87,3 +87,8 @@ bool usbip_eoj_feed(usbip_eoj_t *e, const uint8_t *data, size_t len);
 // bindable by usbprint.sys.
 unsigned usbip_config_printer_only(uint8_t *out, unsigned cap, const uint8_t *cfg,
                                    unsigned cfg_len, unsigned printer_if);
+
+// Same, but keeps one scanner interface as interface 1 (printer stays 0) and
+// sets bNumInterfaces=2. Returns the descriptor length or 0.
+unsigned usbip_config_printer_scanner(uint8_t *out, unsigned cap, const uint8_t *cfg,
+                                      unsigned cfg_len, unsigned printer_if, unsigned scanner_if);

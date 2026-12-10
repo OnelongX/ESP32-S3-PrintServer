@@ -188,8 +188,7 @@ bool usbip_eoj_feed(usbip_eoj_t *e, const uint8_t *data, size_t len)
 
 unsigned usbip_config_printer_only(uint8_t *out, unsigned cap, const uint8_t *cfg,
                                    unsigned cfg_len, unsigned printer_if)
-{
-    if (!out || !cfg || cfg_len < 9 || cfg[0] < 9 || cfg[1] != 2 || cap < 9) return 0;
+{    if (!out || !cfg || cfg_len < 9 || cfg[0] < 9 || cfg[1] != 2 || cap < 9) return 0;
     unsigned total = (unsigned)cfg[2] | ((unsigned)cfg[3] << 8);
     if (total > cfg_len) total = cfg_len;
     for (unsigned p = 9; p + 2 <= total;) {
@@ -224,4 +223,58 @@ unsigned usbip_config_printer_only(uint8_t *out, unsigned cap, const uint8_t *cf
         return n;
     }
     return 0;
+}
+
+// Copy one alt-0 interface (descriptor + endpoints) to out, renumbering it.
+// Returns false for a malformed config or a missing interface.
+static bool copy_interface(uint8_t *out, unsigned *n, unsigned cap,
+                           const uint8_t *cfg, unsigned total,
+                           unsigned ifnum, unsigned new_if)
+{
+    for (unsigned p = 9; p + 2 <= total;) {
+        unsigned len = cfg[p];
+        if (len < 2 || p + len > total) return false;
+        if (cfg[p + 1] == 4 && cfg[p + 2] == ifnum && cfg[p + 3] == 0) {
+            if (len < 9 || *n + len > cap) return false;
+            unsigned endpoints = cfg[p + 4];
+            memcpy(out + *n, cfg + p, len);
+            out[*n + 2] = (uint8_t)new_if;
+            *n += len;
+            p += len;
+            unsigned copied = 0;
+            while (copied < endpoints && p + 2 <= total) {
+                unsigned elen = cfg[p];
+                if (elen < 2 || p + elen > total || cfg[p + 1] != 5) return false;
+                if (*n + elen > cap) return false;
+                memcpy(out + *n, cfg + p, elen);
+                *n += elen;
+                p += elen;
+                ++copied;
+            }
+            return copied == endpoints;
+        }
+        p += len;
+    }
+    return false;
+}
+
+// Export the printer interface followed by one scanner interface. The remote
+// host sees interface 0 as the printer and interface 1 as the scanner, which
+// is what the vendor scanner drivers expect. Printer-only builds keep using
+// usbip_config_printer_only().
+unsigned usbip_config_printer_scanner(uint8_t *out, unsigned cap, const uint8_t *cfg,
+                                      unsigned cfg_len, unsigned printer_if, unsigned scanner_if)
+{
+    if (!out || !cfg || cfg_len < 9 || cfg[0] < 9 || cfg[1] != 2 || cap < 9) return 0;
+    if (printer_if == scanner_if) return 0;
+    unsigned total = (unsigned)cfg[2] | ((unsigned)cfg[3] << 8);
+    if (total > cfg_len) total = cfg_len;
+    memcpy(out, cfg, 9);
+    unsigned n = 9;
+    if (!copy_interface(out, &n, cap, cfg, total, printer_if, 0)) return 0;
+    if (!copy_interface(out, &n, cap, cfg, total, scanner_if, 1)) return 0;
+    out[2] = (uint8_t)n;
+    out[3] = (uint8_t)(n >> 8);
+    out[4] = 2;
+    return n;
 }

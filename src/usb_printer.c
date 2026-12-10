@@ -1948,6 +1948,27 @@ int usb_scanner_brother_session(uint8_t request, uint8_t reply[5])
     return r == ESP_OK ? (int)got : r == ESP_ERR_TIMEOUT ? USB_SCAN_TIMEOUT : USB_SCAN_ERROR;
 }
 
+esp_err_t usb_printer_scanner_control(uint8_t bmRequestType, uint8_t bRequest, uint16_t wValue,
+                                      uint16_t wIndex, uint8_t *data, uint16_t len, size_t *actual)
+{
+    if (!s_p.scan_active || s_p.gone)
+        return ESP_ERR_INVALID_STATE;
+    size_t got = 0;
+    esp_err_t err = ctrl_request(bmRequestType, bRequest, wValue, wIndex, len, data, &got);
+    if (actual) *actual = got;
+    return err;
+}
+
+void usb_printer_proxy_endpoints(uint8_t *printer_out, uint8_t *printer_in,
+                                 uint8_t *scanner_out, uint8_t *scanner_in, uint8_t *scanner_intr)
+{
+    if (printer_out) *printer_out = s_p.ep_out;
+    if (printer_in) *printer_in = s_p.ep_in;
+    if (scanner_out) *scanner_out = s_p.scan_ep_out;
+    if (scanner_in) *scanner_in = s_p.scan_ep_in;
+    if (scanner_intr) *scanner_intr = s_p.scan_ep_intr;
+}
+
 void usb_scanner_mark_unsynced(void)
 {
     if (!s_p.scan_active || s_p.gone)

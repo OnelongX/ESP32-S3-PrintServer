@@ -138,6 +138,13 @@ int usb_scanner_read_interrupt(uint8_t *buf, size_t len, uint32_t timeout_ms);
 // Only the supported Brother interface can issue scanner session controls.
 bool usb_scanner_is_brother(void);
 int usb_scanner_brother_session(uint8_t request, uint8_t reply[5]);
+// Raw scanner control/endpoints for the USB/IP passthrough. The control call
+// is only valid while a scan session is open (usb_scanner_begin* succeeded);
+// the endpoint getters return 0 for absent endpoints.
+esp_err_t usb_printer_scanner_control(uint8_t bmRequestType, uint8_t bRequest, uint16_t wValue,
+                                      uint16_t wIndex, uint8_t *data, uint16_t len, size_t *actual);
+void usb_printer_proxy_endpoints(uint8_t *printer_out, uint8_t *printer_in,
+                                 uint8_t *scanner_out, uint8_t *scanner_in, uint8_t *scanner_intr);
 // Quarantine an open scanner session whose bulk response boundary is unknown.
 void usb_scanner_mark_unsynced(void);
 void usb_scanner_end(void);

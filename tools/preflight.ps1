@@ -235,6 +235,14 @@ if (-not $qemu) {
 $bash = (Get-Command bash -ErrorAction SilentlyContinue).Source
 if ($SkipQemu) {
     Skip 'QEMU self test' 'skipped by flag'
+} elseif ($QemuFull) {
+    Run 'QEMU full self test' {
+        if (-not $qemu) { throw 'qemu-system-xtensa not found (QEMU_XTENSA or qemu-win)' }
+        if (-not $bash) { throw 'bash not found for qemu_selftest.sh' }
+        $env:QEMU_XTENSA = $qemu
+        & $bash (Join-Path $PSScriptRoot 'qemu_selftest.sh')
+        if ($LASTEXITCODE -ne 0) { throw "qemu_selftest.sh exited $LASTEXITCODE" }
+    }
 } elseif ($qemu -and $bash) {
     Run 'QEMU self test' {
         $env:QEMU_XTENSA = $qemu

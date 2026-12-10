@@ -51,6 +51,35 @@ if (Test-Path -LiteralPath $full) {
     if ($len -ne 16777216) { $errors += "full image is $len bytes, expected 16777216" }
 }
 
+$app = Join-Path $rel "firmware/OnePrint-$Version.app.bin"
+$py = Join-Path $root '..\idf-tools\python_env\idf6.1_py3.13_env\Scripts\python.exe'
+if ((Test-Path -LiteralPath $app) -and (Test-Path -LiteralPath $py)) {
+    $info = & $py -m esptool --chip esp32s3 image-info $app 2>&1 | Out-String
+    if ($LASTEXITCODE -eq 0) {
+        if ($info -notmatch "App version:\s*$([regex]::Escape($Version))") {
+            $errors += "app image version does not match $Version"
+        }
+    } else {
+        $errors += 'esptool image-info failed'
+    }
+} else {
+    $errors += 'app image or esptool python missing'
+}
+
+$spdir = Join-Path (Split-Path -Parent $root) "OnePrint-$Version-service-pack"
+if (Test-Path -LiteralPath $spdir) {
+    $pkg = Get-ChildItem -LiteralPath $spdir -Directory | Where-Object { $_.Name -like '03-*' } | Select-Object -First 1
+    if ($pkg) {
+        foreach ($f in @("firmware/OnePrint-$Version.app.bin", "ota/OnePrint-$Version.espota")) {
+            if (-not (Test-Path -LiteralPath (Join-Path $pkg.FullName ($f.Replace('/', '\'))))) { $errors += "service pack missing $f" }
+        }
+    } else {
+        $errors += 'service pack 03 folder missing'
+    }
+} else {
+    $errors += "service pack folder missing: $spdir"
+}
+
 if ($errors.Count -gt 0) {
     Write-Host 'RELEASE CHECK FAILED'
     $errors | ForEach-Object { Write-Host "  - $_" }

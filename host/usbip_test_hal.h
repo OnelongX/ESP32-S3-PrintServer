@@ -36,6 +36,28 @@ typedef uint32_t TickType_t;
 #define pdMS_TO_TICKS(ms) ((TickType_t)(ms))
 static TickType_t xTaskGetTickCount(void);
 static void vTaskDelay(TickType_t ticks);
+
+// The proxy's 9100 side and stream buffer are faked; the session/proxy logic
+// under test still uses the production read_exact/proxy_write paths.
+#define SOCK_STREAM 1
+typedef void *StreamBufferHandle_t;
+static uint16_t fake_htons(uint16_t v);
+static uint32_t fake_inet_addr(const char *s);
+static int fake_socket(int domain, int type, int protocol);
+static int fake_connect(int fd, const void *addr, int len);
+static int fake_close(int fd);
+#define socket fake_socket
+#define connect(fd, addr, len) fake_connect((fd), (const void *)(addr), (len))
+#define close fake_close
+#define htons(v) fake_htons(v)
+#define inet_addr(s) fake_inet_addr(s)
+static size_t fake_stream_send(StreamBufferHandle_t sb, const void *data, size_t len, TickType_t wait);
+static size_t fake_stream_receive(StreamBufferHandle_t sb, void *data, size_t len, TickType_t wait);
+static void fake_stream_reset(StreamBufferHandle_t sb);
+#define xStreamBufferSend fake_stream_send
+#define xStreamBufferReceive fake_stream_receive
+#define xStreamBufferReset fake_stream_reset
+
 #define MALLOC_CAP_SPIRAM 1
 #define MALLOC_CAP_8BIT 2
 static void *heap_caps_malloc(size_t n, unsigned caps);
@@ -46,9 +68,12 @@ enum { ESP_OK, ESP_FAIL, ESP_ERR_NO_MEM };
 typedef void *usb_host_client_handle_t;
 typedef void *usb_device_handle_t;
 typedef struct {
+    uint8_t bLength, bDescriptorType;
+    uint16_t bcdUSB;
+    uint8_t bDeviceClass, bDeviceSubClass, bDeviceProtocol, bMaxPacketSize0;
     uint16_t idVendor, idProduct, bcdDevice;
-    uint8_t bNumConfigurations, bDeviceClass, bDeviceSubClass, bDeviceProtocol;
-} usb_device_desc_t;
+    uint8_t iManufacturer, iProduct, iSerial, bNumConfigurations;
+} __attribute__((packed)) usb_device_desc_t;
 typedef struct {
     uint8_t bLength, bDescriptorType;
     uint16_t wTotalLength;
@@ -59,6 +84,12 @@ typedef struct {
     struct { usb_device_handle_t dev_hdl; } parent;
     uint8_t bMaxPacketSize0;
 } usb_device_info_t;
+typedef struct {
+    uint16_t vid, pid;
+    char manufacturer[48], product[48], serial[48], device_id[384];
+    bool bidirectional, raw_stream, ipp_usb;
+} usb_printer_info_t;
+static bool usb_printer_get_info(usb_printer_info_t *out);
 enum { USB_SPEED_FULL, USB_HOST_CLIENT_EVENT_NEW_DEV, USB_HOST_CLIENT_EVENT_DEV_GONE };
 typedef struct {
     int event;

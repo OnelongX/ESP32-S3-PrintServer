@@ -101,7 +101,9 @@ static int usb_scanner_read_interrupt(uint8_t *buf, size_t len, uint32_t timeout
 static esp_err_t usb_printer_scanner_control(uint8_t bmRequestType, uint8_t bRequest, uint16_t wValue,
                                              uint16_t wIndex, uint8_t *data, uint16_t len, size_t *actual);
 static void usb_printer_proxy_endpoints(uint8_t *printer_out, uint8_t *printer_in,
-                                        uint8_t *scanner_out, uint8_t *scanner_in, uint8_t *scanner_intr);
+                                        uint8_t *scanner_out, uint8_t *scanner_in, uint8_t *scanner_intr,
+                                        uint8_t *printer_intr);
+static int usb_printer_read_interrupt(uint8_t *buf, size_t len, uint32_t timeout_ms);
 static esp_err_t usb_printer_get_string(uint8_t index, uint16_t langid, uint8_t *out, size_t cap, size_t *len);
 static bool usb_printer_cached_port_status(uint8_t *status);
 static size_t usb_printer_usbip_rx_take(uint8_t *dst, size_t cap);

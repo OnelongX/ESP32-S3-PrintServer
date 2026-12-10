@@ -144,7 +144,9 @@ int usb_scanner_brother_session(uint8_t request, uint8_t reply[5]);
 esp_err_t usb_printer_scanner_control(uint8_t bmRequestType, uint8_t bRequest, uint16_t wValue,
                                       uint16_t wIndex, uint8_t *data, uint16_t len, size_t *actual);
 void usb_printer_proxy_endpoints(uint8_t *printer_out, uint8_t *printer_in,
-                                 uint8_t *scanner_out, uint8_t *scanner_in, uint8_t *scanner_intr);
+                                 uint8_t *scanner_out, uint8_t *scanner_in, uint8_t *scanner_intr,
+                                 uint8_t *printer_intr);
+int usb_printer_read_interrupt(uint8_t *buf, size_t len, uint32_t timeout_ms);
 // Read a physical string descriptor (GET_DESCRIPTOR type 3) for the virtual
 // device's cached descriptor indices. No scan session is required.
 esp_err_t usb_printer_get_string(uint8_t index, uint16_t langid, uint8_t *out, size_t cap, size_t *len);

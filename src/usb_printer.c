@@ -74,6 +74,8 @@ typedef struct {
     atomic_bool connected;
     usb_device_handle_t dev;
     uint8_t intf, alt, ep_out, ep_in, protocol, config_index, ep0_mps;
+    uint8_t p_intr;                     // printer-class interrupt IN (0x81)
+    uint16_t p_intr_mps;
     bool claimed;
     usb_printer_info_t info;
 
@@ -530,7 +532,8 @@ static int proto_rank(int proto)
 static bool find_printer_interface(const usb_config_desc_t *cfg, bool canon_legacy)
 {
     int offset = 0, best_rank = -1;
-    uint8_t cur_intf = 0, cur_alt = 0, cur_out = 0, cur_in = 0;
+    uint8_t cur_intf = 0, cur_alt = 0, cur_out = 0, cur_in = 0, cur_intr = 0;
+    uint16_t cur_intr_mps = 0;
     bool in_printer = false;
     const usb_standard_desc_t *d = (const usb_standard_desc_t *)cfg;
 
@@ -545,6 +548,8 @@ static bool find_printer_interface(const usb_config_desc_t *cfg, bool canon_lega
                 s_p.alt = cur_alt;                                                          \
                 s_p.ep_out = cur_out;                                                       \
                 s_p.ep_in = cur_proto == 2 ? cur_in : 0;                                    \
+                s_p.p_intr = cur_intr;                                                      \
+                s_p.p_intr_mps = cur_intr_mps;                                              \
             }                                                                               \
         } while (0)
 
@@ -558,7 +563,8 @@ static bool find_printer_interface(const usb_config_desc_t *cfg, bool canon_lega
             cur_intf = intf->bInterfaceNumber;
             cur_alt = intf->bAlternateSetting;
             cur_proto = intf->bInterfaceProtocol;
-            cur_out = cur_in = 0;
+            cur_out = cur_in = cur_intr = 0;
+            cur_intr_mps = 0;
         } else if (in_printer && d->bDescriptorType == USB_B_DESCRIPTOR_TYPE_ENDPOINT) {
             const usb_ep_desc_t *ep = (const usb_ep_desc_t *)d;
             if ((ep->bmAttributes & USB_BM_ATTRIBUTES_XFERTYPE_MASK) == USB_BM_ATTRIBUTES_XFER_BULK) {
@@ -566,6 +572,10 @@ static bool find_printer_interface(const usb_config_desc_t *cfg, bool canon_lega
                     cur_in = ep->bEndpointAddress;
                 else
                     cur_out = ep->bEndpointAddress;
+            } else if ((ep->bmAttributes & USB_BM_ATTRIBUTES_XFERTYPE_MASK) == USB_BM_ATTRIBUTES_XFER_INT &&
+                       (ep->bEndpointAddress & USB_B_ENDPOINT_ADDRESS_EP_DIR_MASK)) {
+                cur_intr = ep->bEndpointAddress;
+                cur_intr_mps = ep->wMaxPacketSize & 0x7ff;
             }
         }
     }
@@ -580,7 +590,8 @@ static bool find_ipp_usb_interface(const usb_config_desc_t *cfg, uint8_t *out_in
     int offset = 0;
     const usb_standard_desc_t *d = (const usb_standard_desc_t *)cfg;
     bool in_ipp = false;
-    uint8_t cur_intf = 0, cur_alt = 0, cur_out = 0, cur_in = 0;
+    uint8_t cur_intf = 0, cur_alt = 0, cur_out = 0, cur_in = 0, cur_intr = 0;
+    uint16_t cur_intr_mps = 0;
     for (;;) {
         d = usb_parse_next_descriptor(d, cfg->wTotalLength, &offset);
         if (!d || d->bDescriptorType == USB_B_DESCRIPTOR_TYPE_INTERFACE) {
@@ -598,7 +609,8 @@ static bool find_ipp_usb_interface(const usb_config_desc_t *cfg, uint8_t *out_in
                      intf->bInterfaceProtocol == 4;
             cur_intf = intf->bInterfaceNumber;
             cur_alt = intf->bAlternateSetting;
-            cur_out = cur_in = 0;
+            cur_out = cur_in = cur_intr = 0;
+            cur_intr_mps = 0;
         } else if (in_ipp && d->bDescriptorType == USB_B_DESCRIPTOR_TYPE_ENDPOINT) {
             const usb_ep_desc_t *ep = (const usb_ep_desc_t *)d;
             if ((ep->bmAttributes & USB_BM_ATTRIBUTES_XFERTYPE_MASK) == USB_BM_ATTRIBUTES_XFER_BULK) {
@@ -606,6 +618,10 @@ static bool find_ipp_usb_interface(const usb_config_desc_t *cfg, uint8_t *out_in
                     cur_in = ep->bEndpointAddress;
                 else
                     cur_out = ep->bEndpointAddress;
+            } else if ((ep->bmAttributes & USB_BM_ATTRIBUTES_XFERTYPE_MASK) == USB_BM_ATTRIBUTES_XFER_INT &&
+                       (ep->bEndpointAddress & USB_B_ENDPOINT_ADDRESS_EP_DIR_MASK)) {
+                cur_intr = ep->bEndpointAddress;
+                cur_intr_mps = ep->wMaxPacketSize & 0x7ff;
             }
         }
     }
@@ -665,8 +681,8 @@ static bool find_scanner_interface(const usb_config_desc_t *cfg, bool brother)
             const usb_ep_desc_t *ep = (const usb_ep_desc_t *)d;
             unsigned type = ep->bmAttributes & USB_BM_ATTRIBUTES_XFERTYPE_MASK;
             unsigned packet = ep->wMaxPacketSize & 0x7ff;
-            if (!brother && type == USB_BM_ATTRIBUTES_XFER_INT &&
-                (ep->bEndpointAddress & USB_B_ENDPOINT_ADDRESS_EP_DIR_MASK) && packet >= 16 && packet <= 64) {
+            if (type == USB_BM_ATTRIBUTES_XFER_INT &&
+                (ep->bEndpointAddress & USB_B_ENDPOINT_ADDRESS_EP_DIR_MASK) && packet >= 8 && packet <= 64) {
                 intr = ep->bEndpointAddress;
                 intr_mps = packet;
             }
@@ -1960,13 +1976,57 @@ esp_err_t usb_printer_scanner_control(uint8_t bmRequestType, uint8_t bRequest, u
 }
 
 void usb_printer_proxy_endpoints(uint8_t *printer_out, uint8_t *printer_in,
-                                 uint8_t *scanner_out, uint8_t *scanner_in, uint8_t *scanner_intr)
+                                 uint8_t *scanner_out, uint8_t *scanner_in, uint8_t *scanner_intr,
+                                 uint8_t *printer_intr)
 {
     if (printer_out) *printer_out = s_p.ep_out;
     if (printer_in) *printer_in = s_p.ep_in;
     if (scanner_out) *scanner_out = s_p.scan_ep_out;
     if (scanner_in) *scanner_in = s_p.scan_ep_in;
     if (scanner_intr) *scanner_intr = s_p.scan_ep_intr;
+    if (printer_intr) *printer_intr = s_p.p_intr;
+}
+
+static void printer_intr_cb(usb_transfer_t *x)
+{
+    if (x && x->context) xSemaphoreGive((SemaphoreHandle_t)x->context);
+}
+
+// One synchronous read of the printer-class interrupt IN (0x81). The virtual
+// USB/IP printer interface exposes this endpoint and the Brother WIA driver
+// polls it; without it the scan item never initialises.
+int usb_printer_read_interrupt(uint8_t *buf, size_t len, uint32_t timeout_ms)
+{
+    if (!buf || !len || !s_p.p_intr || !s_p.dev || s_p.gone)
+        return USB_SCAN_ERROR;
+    usb_transfer_t *x = NULL;
+    if (usb_host_transfer_alloc(len, 0, &x) != ESP_OK)
+        return USB_SCAN_ERROR;
+    SemaphoreHandle_t sem = xSemaphoreCreateBinary();
+    if (!sem) {
+        usb_host_transfer_free(x);
+        return USB_SCAN_ERROR;
+    }
+    x->device_handle = s_p.dev;
+    x->bEndpointAddress = s_p.p_intr;
+    x->callback = printer_intr_cb;
+    x->context = sem;
+    x->num_bytes = len;
+    x->timeout_ms = timeout_ms;
+    esp_err_t err = usb_host_transfer_submit(x);
+    int got = USB_SCAN_ERROR;
+    if (err == ESP_OK && xSemaphoreTake(sem, pdMS_TO_TICKS(timeout_ms + 100)) == pdTRUE) {
+        if (x->status == USB_TRANSFER_STATUS_COMPLETED) {
+            got = (int)x->actual_num_bytes;
+            if (got > (int)len) got = (int)len;
+            if (got > 0) memcpy(buf, x->data_buffer, (size_t)got);
+        } else if (x->status == USB_TRANSFER_STATUS_TIMED_OUT) {
+            got = USB_SCAN_TIMEOUT;
+        }
+    }
+    vSemaphoreDelete(sem);
+    usb_host_transfer_free(x);
+    return got;
 }
 
 esp_err_t usb_printer_get_string(uint8_t index, uint16_t langid, uint8_t *out, size_t cap, size_t *len)

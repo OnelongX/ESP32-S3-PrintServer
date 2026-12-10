@@ -904,9 +904,12 @@ static bool proxy_request(session_t *s, const usbip_request_t *r)
                 n = usbip_printer_id_encode(out, sizeof(out), info.device_id, want);
         } else if (r->in && type == 0x20 && r->setup[1] == 1) {
             // Serve the last status the local driver read; 0x18 (selected, no
-            // error) until it has one.
+            // error) until it has one. Some printers briefly report 0x00 while
+            // idle; the Windows class/WIA driver treats that as a hard error,
+            // so never pass 0x00 through to the virtual device.
             uint8_t st = 0x18;
-            (void)usb_printer_cached_port_status(&st);
+            if (!usb_printer_cached_port_status(&st) || st == 0x00)
+                st = 0x18;
             out[0] = st;
             n = 1;
         }
@@ -943,8 +946,16 @@ static bool proxy_request(session_t *s, const usbip_request_t *r)
         return reply(s, USBIP_RET_SUBMIT, r->seq, status, n, n ? out : NULL);
     }
 
-    uint8_t po = 0, pi = 0, so = 0, si = 0, sint = 0;
-    usb_printer_proxy_endpoints(&po, &pi, &so, &si, &sint);
+    uint8_t po = 0, pi = 0, so = 0, si = 0, sint = 0, pint = 0;
+    usb_printer_proxy_endpoints(&po, &pi, &so, &si, &sint, &pint);
+    if (pint && r->ep == pint) {
+        uint8_t ibuf[64];
+        size_t icap = r->length < sizeof(ibuf) ? r->length : sizeof(ibuf);
+        int got = usb_printer_read_interrupt(ibuf, icap, 500);
+        ESP_LOGI(TAG, "printer INTR ep=%u got=%d", r->ep, got);
+        if (got < 0) return reply(s, USBIP_RET_SUBMIT, r->seq, -UIP_EIO, 0, NULL);
+        return reply(s, USBIP_RET_SUBMIT, r->seq, 0, (unsigned)got, got ? ibuf : NULL);
+    }
     bool scanner_out = s_scan_export && so && r->ep == so;
     bool scanner_in = s_scan_export && si && r->ep == si;
     bool scanner_intr = s_scan_export && sint && r->ep == sint;

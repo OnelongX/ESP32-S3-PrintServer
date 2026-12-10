@@ -205,13 +205,23 @@ static esp_err_t usb_printer_scanner_control(uint8_t bmRequestType, uint8_t bReq
     return ESP_OK;
 }
 static void usb_printer_proxy_endpoints(uint8_t *printer_out, uint8_t *printer_in,
-                                        uint8_t *scanner_out, uint8_t *scanner_in, uint8_t *scanner_intr)
+                                        uint8_t *scanner_out, uint8_t *scanner_in, uint8_t *scanner_intr,
+                                        uint8_t *printer_intr)
 {
     if (printer_out) *printer_out = 0x01;
     if (printer_in) *printer_in = 0x82;
     if (scanner_out) *scanner_out = 0x07;
     if (scanner_in) *scanner_in = 0x88;
     if (scanner_intr) *scanner_intr = 0x89;
+    if (printer_intr) *printer_intr = 0x81;
+}
+static int usb_printer_read_interrupt(uint8_t *buf, size_t len, uint32_t timeout)
+{
+    (void)timeout;
+    if (!buf || !len) return -1;
+    size_t n = len < 8 ? len : 8;
+    memset(buf, 0x44, n);
+    return (int)n;
 }
 static esp_err_t usb_printer_get_string(uint8_t index, uint16_t langid, uint8_t *out, size_t cap, size_t *len)
 {

@@ -22,6 +22,7 @@ sessions were building/flashing the same checkout and board.
   - `0d663eb` build: one-shot `-Version` override
   - `5530a2c` PS %%EOF gated on %!PS; Windows host test runner; docs 0.3.132
   - `dbd85d4` installer `-Clean -WhatIf`; control/status/abort host tests
+  - `e47ed9e` cached local port status; 0.3.133
 - Canon package: `OnePrint-0.3.133-usbip-canon.espota` (signed and locally
   verified; acceptance deferred, see below). The earlier 0.3.130–0.3.132
   packages are superseded.

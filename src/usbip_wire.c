@@ -155,3 +155,43 @@ bool usbip_eoj_feed(usbip_eoj_t *e, const uint8_t *data, size_t len)
     }
     return e->seen;
 }
+
+unsigned usbip_config_printer_only(uint8_t *out, unsigned cap, const uint8_t *cfg,
+                                   unsigned cfg_len, unsigned printer_if)
+{
+    if (!out || !cfg || cfg_len < 9 || cfg[0] < 9 || cfg[1] != 2 || cap < 9) return 0;
+    unsigned total = (unsigned)cfg[2] | ((unsigned)cfg[3] << 8);
+    if (total > cfg_len) total = cfg_len;
+    for (unsigned p = 9; p + 2 <= total;) {
+        unsigned len = cfg[p];
+        if (len < 2 || p + len > total) return 0;
+        if (cfg[p + 1] != 4 || cfg[p + 2] != printer_if || cfg[p + 3] != 0) {
+            p += len;
+            continue;
+        }
+        if (len < 9) return 0;
+        unsigned endpoints = cfg[p + 4];
+        if (9 + len > cap) return 0;
+        memcpy(out, cfg, 9);
+        memcpy(out + 9, cfg + p, len);
+        out[9 + 2] = 0; // bInterfaceNumber: the printer is always interface 0
+        unsigned n = 9 + len;
+        p += len;
+        unsigned copied = 0;
+        while (copied < endpoints && p + 2 <= total) {
+            unsigned elen = cfg[p];
+            if (elen < 2 || p + elen > total || cfg[p + 1] != 5) return 0;
+            if (n + elen > cap) return 0;
+            memcpy(out + n, cfg + p, elen);
+            n += elen;
+            p += elen;
+            ++copied;
+        }
+        if (copied != endpoints) return 0;
+        out[2] = (uint8_t)n;
+        out[3] = (uint8_t)(n >> 8);
+        out[4] = 1;
+        return n;
+    }
+    return 0;
+}

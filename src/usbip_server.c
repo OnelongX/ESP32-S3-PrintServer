@@ -108,6 +108,8 @@ static TickType_t s_proxy_last_out;
 static usbip_eoj_t s_proxy_eoj; // worker-only: end of the current PJL job
 static uint8_t s_mps0, s_ifnum[USBIP_MAX_INTERFACES], s_alt[USBIP_MAX_INTERFACES];
 static uint8_t s_classes[USBIP_MAX_INTERFACES][4];
+static uint8_t s_printer_if;   // printer-class interface number (may be != 0)
+static int s_printer_rank;     // protocol preference, -1 until discovery
 static unsigned s_claimed;
 static bool s_halted[EP_SLOTS];
 
@@ -179,7 +181,18 @@ static bool discover_interfaces(void)
     while ((p = descriptor_next(&cursor, &left))) {
         if (p[1] != 4) continue;
         if (p[0] < 9) return false;
-        if (p[5] == 7) printer = true;
+        if (p[5] == 7) {
+            printer = true;
+            // Prefer the bidirectional printer protocol when a device exposes
+            // more than one printer-class alternate setting.
+            if (p[3] == 0) {
+                int rank = p[7] == 2 ? 3 : p[7] == 1 ? 2 : p[7] == 3 ? 1 : 0;
+                if (rank > s_printer_rank) {
+                    s_printer_rank = rank;
+                    s_printer_if = p[2];
+                }
+            }
+        }
         if (p[3]) continue;
         if (count >= s_meta.interfaces) return false;
         for (unsigned i = 0; i < count; ++i) if (s_ifnum[i] == p[2]) return false;
@@ -246,6 +259,8 @@ static bool open_device(uint8_t addr)
         memcpy(s_proxy_cfg, s_cfg, s_proxy_cfg_len);
         s_mps0 = info.bMaxPacketSize0;
         memset(s_alt, 0, sizeof(s_alt));
+        s_printer_if = 0;
+        s_printer_rank = -1;
         if (discover_interfaces() && map_endpoints()) {
             s_fault = false;
             atomic_store(&s_attached, true);
@@ -722,36 +737,12 @@ static void proxy_finish(void)
     atomic_store(&s_proxy_active, false);
 }
 
-// Copy only interface 0 (the printer) into the descriptor Windows sees.
+// Expose only the printer-class interface, renumbered to 0. The printer may be
+// interface 1 on devices whose interface 0 is a scanner (e.g. Canon MG2500).
 static unsigned proxy_config(uint8_t *out, unsigned cap)
 {
-    if (!s_proxy_cfg_len || cap < 9) return 0;
-    const uint8_t *p = s_proxy_cfg, *end = p + s_proxy_cfg_len;
-    unsigned n = 0, interfaces = 0;
-    bool include = false;
-    while (p + 2 <= end) {
-        unsigned len = p[0];
-        if (len < 2 || p + len > end) break;
-        if (p[1] == 2) {
-            memcpy(out, p, 9);
-            n = 9;
-            include = false;
-        } else if (p[1] == 4) {
-            include = interfaces == 0;
-            interfaces++;
-        }
-        if (include && p[1] != 2) {
-            if (n + len > cap) return 0;
-            memcpy(out + n, p, len);
-            n += len;
-        }
-        p += len;
-    }
-    if (n < 9) return 0;
-    out[2] = (uint8_t)n;
-    out[3] = (uint8_t)(n >> 8);
-    out[4] = 1;
-    return n;
+    if (s_printer_rank < 0) return 0;
+    return usbip_config_printer_only(out, cap, s_proxy_cfg, s_proxy_cfg_len, s_printer_if);
 }
 
 static bool proxy_request(session_t *s, const usbip_request_t *r)

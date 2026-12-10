@@ -137,6 +137,38 @@ int main(void)
     usbip_eoj_reset(&eoj);
     CHECK(!usbip_eoj_feed(&eoj, (const uint8_t *)"@PJL EO", 7));
     CHECK(!usbip_eoj_feed(&eoj, (const uint8_t *)"X", 1) && !eoj.seen);
-    puts("USB/IP wire: discovery, descriptors, control, bounds, malformed frames, 1284 ID, PJL EOJ and replies passed");
+
+    // Printer-only config: the printer may be interface 1 (Canon) or 0
+    // (Brother); both must be exposed as interface 0 with two endpoints.
+    static const uint8_t canon_like[] = {
+        9, 2, 62, 0, 2, 1, 0, 0x80, 50,
+        9, 4, 0, 0, 3, 0xff, 0, 0, 0,
+        7, 5, 0x07, 2, 64, 0, 0,
+        7, 5, 0x88, 2, 64, 0, 0,
+        7, 5, 0x89, 3, 8, 0, 10,
+        9, 4, 1, 0, 2, 7, 1, 2, 0,
+        7, 5, 0x01, 2, 64, 0, 0,
+        7, 5, 0x82, 2, 64, 0, 0,
+    };
+    static const uint8_t brother_like[] = {
+        9, 2, 48, 0, 2, 1, 0, 0x80, 50,
+        9, 4, 0, 0, 2, 7, 1, 2, 0,
+        7, 5, 0x01, 2, 64, 0, 0,
+        7, 5, 0x82, 2, 64, 0, 0,
+        9, 4, 1, 0, 1, 0xff, 0, 0, 0,
+        7, 5, 0x07, 2, 64, 0, 0,
+    };
+    uint8_t c[128];
+    unsigned cn = usbip_config_printer_only(c, sizeof(c), canon_like, sizeof(canon_like), 1);
+    CHECK(cn == 32);
+    CHECK(c[2] == 32 && c[3] == 0 && c[4] == 1);
+    CHECK(c[10] == 4 && c[11] == 0 && c[13] == 2 && c[14] == 7 && c[15] == 1 && c[16] == 2);
+    CHECK(c[18 + 1] == 5 && c[18 + 2] == 0x01);
+    CHECK(c[25 + 1] == 5 && c[25 + 2] == 0x82);
+    unsigned bn = usbip_config_printer_only(c, sizeof(c), brother_like, sizeof(brother_like), 0);
+    CHECK(bn == 32 && c[11] == 0 && c[13] == 2 && c[14] == 7);
+    CHECK(usbip_config_printer_only(c, sizeof(c), canon_like, sizeof(canon_like), 9) == 0);
+    CHECK(usbip_config_printer_only(c, 16, canon_like, sizeof(canon_like), 1) == 0);
+    puts("USB/IP wire: discovery, descriptors, control, bounds, malformed frames, 1284 ID, PJL EOJ, printer-only config and replies passed");
     return 0;
 }

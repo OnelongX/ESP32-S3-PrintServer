@@ -73,3 +73,12 @@ typedef struct {
 void usbip_eoj_reset(usbip_eoj_t *e);
 // True once a marker has been seen (including a marker ending in this chunk).
 bool usbip_eoj_feed(usbip_eoj_t *e, const uint8_t *data, size_t len);
+
+// Build the configuration descriptor Windows should see for the virtual
+// printer: the original header, the selected printer-class interface and its
+// endpoints, renumbered to interface 0, with bNumInterfaces=1. Returns the
+// descriptor length, or 0 if cfg is malformed or printer_if is absent. This
+// keeps devices whose printer is not interface 0 (e.g. Canon interface 1)
+// bindable by usbprint.sys.
+unsigned usbip_config_printer_only(uint8_t *out, unsigned cap, const uint8_t *cfg,
+                                   unsigned cfg_len, unsigned printer_if);

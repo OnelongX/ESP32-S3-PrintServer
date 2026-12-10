@@ -20,9 +20,10 @@ sessions were building/flashing the same checkout and board.
   - `7d4968c` multi-page PJL EOJ and proxy_write backpressure simulations
   - `5f144da` PS %%EOF, warning-free host build, OTA release wrapper
   - `0d663eb` build: one-shot `-Version` override
-- Canon package: `OnePrint-0.3.131-usbip-canon.espota` (signed and locally
-  verified; acceptance deferred, see below). The earlier 0.3.130 package was
-  built before string 0/PS EOF and is superseded.
+  - `5530a2c` PS %%EOF gated on %!PS; Windows host test runner; docs 0.3.132
+- Canon package: `OnePrint-0.3.132-usbip-canon.espota` (signed and locally
+  verified; acceptance deferred, see below). The earlier 0.3.130/0.3.131
+  packages were built before the PS magic gate and are superseded.
 - Patch for the main worktree: `usbip-all.patch`
   (EOJ + interface + host tests + device lock + OTA verifier; verified with
   `git apply --check` against `oneprint-main-integration`). `usbip-eoj.patch` is
@@ -32,9 +33,11 @@ sessions were building/flashing the same checkout and board.
 
 1. **PJL/PS end-of-job detection** (`src/usbip_wire.c/.h`):
    `usbip_eoj_feed()` streaming detector for `@PJL EOJ` (case-insensitive) and
-   PostScript `%%EOF` (case-sensitive), split-chunk safe. Host tests cover a
-   false `@PJL JOB`, cross-chunk match, lowercase, reset, a multi-page stream
-   with form feeds and the PS trailer.
+   PostScript `%%EOF` (case-sensitive), split-chunk safe. `%%EOF` is honored
+   only after a `%!PS` magic so a PCL/binary chance match cannot close a job.
+   Host tests cover a false `@PJL JOB`, cross-chunk match, lowercase, reset, a
+   multi-page stream with form feeds, a `%%EOF`-looking binary stream and the
+   PS trailer with/without the magic.
 2. **Job close** (`src/usbip_server.c`): the proxy closes the local 9100 job
    250 ms after the last byte once either marker was seen, with a 5 s idle
    fallback for streams without a marker (raw PCL). The old behavior was a blind
@@ -73,14 +76,17 @@ sessions were building/flashing the same checkout and board.
 8. **OTA release wrapper** (`tools/ota-release.ps1`): signs, runs the local
    verifier and only uploads with `-Upload`; `sign_ota.ps1` self-checks the
    76-byte `ESPSIGN1` header before writing the package.
-9. Version in this worktree: `0.3.131-usbip-canon` (built with string 0/PS EOF;
-   the focused patch excludes `CMakeLists.txt`, so bump the version when
-   applying it to main).
+9. Version in this worktree: `0.3.132-usbip-canon` (built with string 0, PS
+   EOF gated on `%!PS`; the focused patch excludes `CMakeLists.txt`, so bump
+   the version when applying it to main).
 10. **Build version override** (`tools/build-n16r8.ps1 -Version`): rewrites
     `PROJECT_VER` for one build and restores the exact `CMakeLists.txt` bytes
     (including the UTF-8 BOM) in `finally`, avoiding manual version edits
-    across sessions. Verified with `0.3.132-versiontest`; the CMake version
-    returned to 0.3.131 and the final bin/package both report 0.3.131.
+    across sessions. Verified with `0.3.132-versiontest`; CMake returned to its
+    committed value and the final 0.3.132 bin/package match.
+11. **Windows host test runner** (`tools/run-usbip-tests.ps1`): builds and runs
+    both USB/IP host tests with gcc, no hardware; it produced the final
+    warning-free 0.3.132 host check.
 
 ## Verified on hardware
 
@@ -106,12 +112,12 @@ sessions were building/flashing the same checkout and board.
   parallel session flashed 0.3.112 while the 0.3.110 package was uploading, so
   the target was no longer newer. The 0.3.116 package's header, image digest,
   version field and P-256 signature were verified locally before upload.
-- Host tests: `host/usbip_session_host` (proxy regression: Canon interface 1,
-  GET_DEVICE_ID prefix, string 0, any-endpoint UNLINK, ACL revoke, IMPORT,
-  backpressure, 261 KB OUT) and `host/usbip_wire_host` (multi-page PJL EOJ,
-  PS EOF) both pass with gcc, zero warnings; the session test replaces the
-  stale export-design `main`. This round was simulated only: no flash, OTA or
-  board access.
+- Host tests: `tools/run-usbip-tests.ps1` builds and runs
+  `host/usbip_session_host` (proxy: Canon interface 1, GET_DEVICE_ID prefix,
+  string 0, any-endpoint UNLINK, ACL revoke, IMPORT, backpressure, 261 KB OUT)
+  and `host/usbip_wire_host` (multi-page PJL EOJ, PS `%!PS` gate) with gcc,
+  zero warnings; the session test replaces the stale export-design `main`.
+  This round was simulated only: no flash, OTA or board access.
 
 ## Signed OTA verification
 
@@ -132,13 +138,14 @@ sessions were building/flashing the same checkout and board.
 
 - Canon MG2580S was connected and detected on 0.3.105: `Canon MG2500 series`,
   idle, scanner true. That firmware lacks the interface-selection change.
-- Built/signed/verified `0.3.131-usbip-canon` (includes string 0/PS EOF); local
-  verifier returned OK for header, image digest, version and P-256 signature.
+- Built/signed/verified `0.3.132-usbip-canon` (includes string 0 and the PS
+  `%!PS` gate); local verifier returned OK for header, image digest, version
+  and P-256 signature.
 - The parallel session repeatedly flashed the board (0.3.105 → 0.3.123 …) and
   overwrote ota_1 during both the 0.3.130 OTA and the serial app-only write.
   The board ended on 0.3.123-cloudtest with Canon stopped, USB/IP disabled and
   scanner false. Acceptance was stopped at the user's request.
-- To resume: pause the other session, flash `OnePrint-0.3.131-usbip-canon.espota`
+- To resume: pause the other session, flash `OnePrint-0.3.132-usbip-canon.espota`
   (or the app-only serial image) with no concurrent esptool, verify Canon idle
   + scanner true, then attach/print/scan.
 
@@ -166,9 +173,9 @@ git apply ..\oneprint-usbip-opt\usbip-all.patch
 ```
 
 The patch touches the USB/IP source, the host tests and Makefile, the Windows
-README, the device lock, the OTA verifier/release wrapper and the build
-script. It does not include the unrelated cloud/CA snapshot or the worktree
-version bump.
+README, the device lock, the OTA verifier/release wrapper, the build script and
+the Windows host test runner. It does not include the unrelated cloud/CA
+snapshot or the worktree version bump.
 
 ## Device lock
 

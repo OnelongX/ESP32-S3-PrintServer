@@ -110,6 +110,14 @@ static uint8_t s_mps0, s_ifnum[USBIP_MAX_INTERFACES], s_alt[USBIP_MAX_INTERFACES
 static uint8_t s_classes[USBIP_MAX_INTERFACES][4];
 static uint8_t s_printer_if;   // printer-class interface number (may be != 0)
 static int s_printer_rank;     // protocol preference, -1 until discovery
+// Scanner passthrough (opt-in). s_scan_if is the physical scanner interface
+// number; 0xff means none. The proxy claims the local scan session only while
+// a scan is active, so local printing is not blocked by an idle Windows driver.
+static uint8_t s_scan_if = 0xff;
+static bool s_scan_export;
+static bool s_scan_claim;
+static TickType_t s_scan_last;
+static void proxy_scan_end(void);
 static unsigned s_claimed;
 static bool s_halted[EP_SLOTS];
 
@@ -196,6 +204,7 @@ static bool discover_interfaces(void)
         if (p[3]) continue;
         if (count >= s_meta.interfaces) return false;
         for (unsigned i = 0; i < count; ++i) if (s_ifnum[i] == p[2]) return false;
+        if (p[5] == 0xff && s_scan_if == 0xff) s_scan_if = p[2];
         s_ifnum[count] = p[2];
         memcpy(s_classes[count++], p + 5, 3);
     }
@@ -261,6 +270,8 @@ static bool open_device(uint8_t addr)
         memset(s_alt, 0, sizeof(s_alt));
         s_printer_if = 0;
         s_printer_rank = -1;
+        s_scan_if = 0xff;
+        s_scan_claim = false;
         if (discover_interfaces() && map_endpoints()) {
             s_fault = false;
             atomic_store(&s_attached, true);
@@ -554,6 +565,10 @@ static bool progress(session_t *s)
     pump(0);
     if (!stage2_alive()) return false;
     TickType_t now = xTaskGetTickCount();
+    // Release an idle remote scanner so local printing is not blocked by a
+    // Windows driver that keeps the scanner interface open between scans.
+    if (s_scan_claim && now - s_scan_last >= pdMS_TO_TICKS(5000))
+        proxy_scan_end();
     if (now - s->acl_at >= pdMS_TO_TICKS(ACL_INTERVAL_MS)) {
         if (!peer_allowed(s)) return false;
         s->acl_at = now;
@@ -744,7 +759,72 @@ static void proxy_finish(void)
 static unsigned proxy_config(uint8_t *out, unsigned cap)
 {
     if (s_printer_rank < 0) return 0;
+    if (s_scan_export && s_scan_if != 0xff)
+        return usbip_config_printer_scanner(out, cap, s_proxy_cfg, s_proxy_cfg_len, s_printer_if, s_scan_if);
     return usbip_config_printer_only(out, cap, s_proxy_cfg, s_proxy_cfg_len, s_printer_if);
+}
+
+// Opt in to exposing the scanner interface. Kept off until the Windows driver
+// and the ownership tests pass; the enable is a single policy switch.
+void usbip_scanner_export_enable(bool on) { s_scan_export = on; }
+
+// USB/IP device-info interface count: 0 keeps the legacy printer-only view,
+// 2 is the printer + scanner configuration built by usbip_config_printer_scanner().
+static uint8_t exported_interfaces(void)
+{
+    return (s_scan_export && s_scan_if != 0xff) ? 2 : 0;
+}
+
+// Drain an OUT URB that will not be consumed (error path), keeping the
+// USB/IP stream in sync.
+static bool drain_urb(session_t *s, const usbip_request_t *r)
+{
+    if (r->in || !r->length) return true;
+    uint8_t tmp[64];
+    size_t left = r->length;
+    while (left) {
+        size_t take = left < sizeof(tmp) ? left : sizeof(tmp);
+        if (!read_exact(s, tmp, take, true, false)) return false;
+        left -= take;
+    }
+    return true;
+}
+
+static bool proxy_scan_stop(void *ctx)
+{
+    session_t *s = ctx;
+    if (s_gone || !s) return true;
+    uint8_t byte;
+    int n = recv(s->fd, &byte, 1, MSG_DONTWAIT | MSG_PEEK);
+    return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
+
+// Take the local scanner session for a remote scan. The local web/eSCL scan
+// joins the same usb_job_gate and therefore returns busy while this claim is
+// held; the claim is released by proxy_scan_end() on idle/session teardown.
+static bool proxy_scan_begin(session_t *s)
+{
+    if (!s_scan_export || s_scan_if == 0xff) return false;
+    if (s_scan_claim) {
+        s_scan_last = xTaskGetTickCount();
+        return true;
+    }
+    if (usb_scanner_begin_wait(proxy_scan_stop, s) != ESP_OK) {
+        ESP_LOGW(TAG, "scanner busy; USB/IP scan rejected");
+        return false;
+    }
+    s_scan_claim = true;
+    s_scan_last = xTaskGetTickCount();
+    ESP_LOGI(TAG, "scanner session acquired for USB/IP");
+    return true;
+}
+
+static void proxy_scan_end(void)
+{
+    if (!s_scan_claim) return;
+    s_scan_claim = false;
+    usb_scanner_end();
+    ESP_LOGI(TAG, "scanner session released");
 }
 
 static bool proxy_request(session_t *s, const usbip_request_t *r)
@@ -755,13 +835,18 @@ static bool proxy_request(session_t *s, const usbip_request_t *r)
     if (r->rejection) return reply(s, USBIP_RET_SUBMIT, r->seq, r->rejection, 0, NULL);
 
     if (r->ep == 0) {
-        uint8_t out[512];
-        unsigned n = 0, want = (unsigned)r->setup[6] | ((unsigned)r->setup[7] << 8);
+        uint8_t out[512], ctl[512];
+        unsigned n = 0, ctl_len = 0;
+        unsigned want = (unsigned)r->setup[6] | ((unsigned)r->setup[7] << 8);
+        unsigned wValue = (unsigned)r->setup[2] | ((unsigned)r->setup[3] << 8);
+        unsigned wIndex = (unsigned)r->setup[4] | ((unsigned)r->setup[5] << 8);
+        unsigned type = r->setup[0] & 0x60;
+        // Scanner vendor requests (Canon pixma/Brother session) use the vendor
+        // type; the class requests below stay with the printer's cached
+        // device-ID/status so existing Canon/Brother printer behavior is kept.
+        bool scanner_ctl = s_scan_export && s_scan_if != 0xff && type == 0x40;
         ESP_LOGI(TAG, "proxy ctl %02x/%02x v=%u i=%u len=%u in=%d",
-                 r->setup[0], r->setup[1],
-                 (unsigned)(r->setup[2] | (r->setup[3] << 8)),
-                 (unsigned)(r->setup[4] | (r->setup[5] << 8)),
-                 want, r->in);
+                 r->setup[0], r->setup[1], wValue, wIndex, want, r->in);
         int status = 0;
         if (!r->in && r->length) {
             uint8_t tmp[64];
@@ -769,10 +854,15 @@ static bool proxy_request(session_t *s, const usbip_request_t *r)
             while (left) {
                 size_t take = left < sizeof(tmp) ? left : sizeof(tmp);
                 if (!read_exact(s, tmp, take, true, false)) return false;
+                if (scanner_ctl && ctl_len < sizeof(ctl)) {
+                    size_t copy = take < sizeof(ctl) - ctl_len ? take : sizeof(ctl) - ctl_len;
+                    memcpy(ctl + ctl_len, tmp, copy);
+                    ctl_len += copy;
+                }
                 left -= take;
             }
         }
-        if (r->in && (r->setup[0] & 0x60) == 0) {
+        if (r->in && type == 0) {
             if (r->setup[1] == 6 && r->setup[3] == 1 && s_proxy_dev_len) {
                 n = s_proxy_dev_len;
                 memcpy(out, s_proxy_dev, n);
@@ -795,11 +885,11 @@ static bool proxy_request(session_t *s, const usbip_request_t *r)
                 out[1] = 0;
                 n = 2;
             }
-        } else if (r->in && (r->setup[0] & 0x60) == 0x20 && r->setup[1] == 0) {
+        } else if (r->in && type == 0x20 && r->setup[1] == 0) {
             usb_printer_info_t info;
             if (usb_printer_get_info(&info))
                 n = usbip_printer_id_encode(out, sizeof(out), info.device_id, want);
-        } else if (r->in && (r->setup[0] & 0x60) == 0x20 && r->setup[1] == 1) {
+        } else if (r->in && type == 0x20 && r->setup[1] == 1) {
             // Serve the last status the local driver read; 0x18 (selected, no
             // error) until it has one.
             uint8_t st = 0x18;
@@ -807,13 +897,68 @@ static bool proxy_request(session_t *s, const usbip_request_t *r)
             out[0] = st;
             n = 1;
         }
+        if (scanner_ctl) {
+            if (!proxy_scan_begin(s)) {
+                status = -UIP_EIO;
+            } else {
+                size_t got = 0;
+                esp_err_t err = usb_printer_scanner_control(r->setup[0], r->setup[1], (uint16_t)wValue,
+                                                            (uint16_t)wIndex, r->in ? out : ctl,
+                                                            (uint16_t)(r->in ? want : ctl_len), &got);
+                if (err == ESP_OK) n = (unsigned)got;
+                else status = -UIP_EIO;
+            }
+        }
         if (n > want) n = want;
         ESP_LOGI(TAG, "proxy ctl done len=%u status=%d", n, status);
         return reply(s, USBIP_RET_SUBMIT, r->seq, status, n, n ? out : NULL);
     }
 
+    uint8_t po = 0, pi = 0, so = 0, si = 0, sint = 0;
+    usb_printer_proxy_endpoints(&po, &pi, &so, &si, &sint);
+    bool scanner_out = s_scan_export && so && r->ep == so;
+    bool scanner_in = s_scan_export && si && r->ep == si;
+    bool scanner_intr = s_scan_export && sint && r->ep == sint;
+    if (scanner_out || scanner_in || scanner_intr) {
+        if (!proxy_scan_begin(s)) {
+            if (!drain_urb(s, r)) return false;
+            return reply(s, USBIP_RET_SUBMIT, r->seq, -UIP_EIO, 0, NULL);
+        }
+        s_scan_last = xTaskGetTickCount();
+        if (scanner_out) {
+            if (!r->length) return reply(s, USBIP_RET_SUBMIT, r->seq, 0, 0, NULL);
+            uint8_t buf[1024];
+            size_t left = r->length;
+            bool ok = true;
+            while (left) {
+                size_t take = left < sizeof(buf) ? left : sizeof(buf);
+                if (!read_exact(s, buf, take, true, false)) return false;
+                if (ok && usb_scanner_write(buf, take, 2000) < 0) ok = false;
+                left -= take;
+            }
+            ESP_LOGI(TAG, "scanner OUT ep=%u len=%u ok=%d", r->ep, (unsigned)r->length, ok);
+            return reply(s, USBIP_RET_SUBMIT, r->seq, ok ? 0 : -UIP_EIO, ok ? r->length : 0, NULL);
+        }
+        if (scanner_in) {
+            uint8_t buf[512];
+            size_t cap = r->length < sizeof(buf) ? r->length : sizeof(buf);
+            int got = usb_scanner_read(buf, cap, 2000);
+            if (got < 0) return reply(s, USBIP_RET_SUBMIT, r->seq, -UIP_EIO, 0, NULL);
+            return reply(s, USBIP_RET_SUBMIT, r->seq, 0, (unsigned)got, got ? buf : NULL);
+        }
+        uint8_t buf[64];
+        size_t cap = r->length < sizeof(buf) ? r->length : sizeof(buf);
+        int got = usb_scanner_read_interrupt(buf, cap, 500);
+        if (got < 0) return reply(s, USBIP_RET_SUBMIT, r->seq, -UIP_EIO, 0, NULL);
+        return reply(s, USBIP_RET_SUBMIT, r->seq, 0, (unsigned)got, got ? buf : NULL);
+    }
+
     if (!r->in) {
         if (!r->length) return reply(s, USBIP_RET_SUBMIT, r->seq, 0, 0, NULL);
+        if (po && r->ep != po) {
+            if (!drain_urb(s, r)) return false;
+            return reply(s, USBIP_RET_SUBMIT, r->seq, -UIP_EIO, 0, NULL);
+        }
         // Stream the URB straight into the proxy buffer. Windows usbprint
         // submits the whole test page as one bulk OUT URB (hundreds of KiB);
         // allocating it would exhaust PSRAM and reject the job.
@@ -834,6 +979,7 @@ static bool proxy_request(session_t *s, const usbip_request_t *r)
     }
     // Bulk IN: forward reverse-channel bytes the local driver queued. An empty
     // queue returns a zero-length reply, as before.
+    if (pi && r->ep != pi) return reply(s, USBIP_RET_SUBMIT, r->seq, -UIP_EIO, 0, NULL);
     uint8_t tmp[512];
     size_t cap = r->length < sizeof(tmp) ? r->length : sizeof(tmp);
     size_t n = usb_printer_usbip_rx_take(tmp, cap);
@@ -1034,7 +1180,7 @@ static void serve(session_t *s)
         usbip_operation_reply(h, op, 0);
         usbip_put32(h + 8, ready ? 1 : 0);
         if (send_all(s, h, 12) && ready) {
-            usbip_device_t visible=s_meta; visible.interfaces=0;
+            usbip_device_t visible=s_meta; visible.interfaces=exported_interfaces();
             usbip_device_encode(h, &visible);
             if (send_all(s, h, USBIP_DEVICE_SIZE)) send_all(s, s_classes, 0);
         }
@@ -1065,7 +1211,7 @@ static void serve(session_t *s)
     usbip_operation_reply(h, op, ready ? 0 : 1);
     if (send_all(s, h, 8) && ready) {
         usbip_device_t visible = s_meta;
-        visible.interfaces = 0;
+        visible.interfaces = exported_interfaces();
         usbip_device_encode(h, &visible);
         if (send_all(s, h, USBIP_DEVICE_SIZE) && send_all(s, s_classes, 0)) {
             atomic_store(&s_report, REPORT_IMPORTED);
@@ -1086,11 +1232,13 @@ static void serve(session_t *s)
                 if (!process_request(s, &r)) break;
             }
             s->imported = false;
+            proxy_scan_end();
             proxy_finish();
             ESP_LOGI(TAG, "USB/IP virtual printer detached");
         }
     }
     shutdown(s->fd, SHUT_RDWR);
+    proxy_scan_end();
     proxy_finish();
     if (owned) {
         atomic_store(&s_report, REPORT_IDLE);

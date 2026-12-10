@@ -154,6 +154,62 @@ static size_t usb_printer_usbip_rx_take(uint8_t *out, size_t cap)
     reverse_len -= n;
     return n;
 }
+
+// Scanner passthrough fakes. The Canon-like descriptor uses scanner
+// endpoints 0x07/0x88/0x89 and printer endpoints 0x01/0x82.
+static bool scan_claimed;
+static bool scan_busy;
+static unsigned scanner_control_calls, scanner_write_calls, scanner_read_calls;
+static uint8_t scanner_last_control;
+static esp_err_t usb_scanner_begin_wait(usb_job_stop_fn stop, void *ctx)
+{
+    (void)stop, (void)ctx;
+    if (scan_busy) return ESP_FAIL;
+    CHECK(!scan_claimed);
+    scan_claimed = true;
+    return ESP_OK;
+}
+static void usb_scanner_end(void) { CHECK(scan_claimed); scan_claimed = false; }
+static bool usb_scanner_active(void) { return scan_claimed; }
+static int usb_scanner_write(const uint8_t *data, size_t len, uint32_t timeout)
+{
+    (void)data, (void)timeout;
+    ++scanner_write_calls;
+    return (int)len;
+}
+static int usb_scanner_read(uint8_t *buf, size_t len, uint32_t timeout)
+{
+    (void)timeout;
+    ++scanner_read_calls;
+    memset(buf, 0x5a, len);
+    return (int)len;
+}
+static int usb_scanner_read_interrupt(uint8_t *buf, size_t len, uint32_t timeout)
+{
+    (void)timeout;
+    memset(buf, 0x33, len);
+    return (int)len;
+}
+static esp_err_t usb_printer_scanner_control(uint8_t bmRequestType, uint8_t bRequest, uint16_t wValue,
+                                             uint16_t wIndex, uint8_t *data, uint16_t len, size_t *actual)
+{
+    (void)wValue, (void)wIndex;
+    ++scanner_control_calls;
+    scanner_last_control = bRequest;
+    if (actual) *actual = len;
+    if (!(bmRequestType & 0x80) && data && len) return ESP_OK;
+    if (data && len) memset(data, 0x44, len);
+    return ESP_OK;
+}
+static void usb_printer_proxy_endpoints(uint8_t *printer_out, uint8_t *printer_in,
+                                        uint8_t *scanner_out, uint8_t *scanner_in, uint8_t *scanner_intr)
+{
+    if (printer_out) *printer_out = 0x01;
+    if (printer_in) *printer_in = 0x82;
+    if (scanner_out) *scanner_out = 0x07;
+    if (scanner_in) *scanner_in = 0x88;
+    if (scanner_intr) *scanner_intr = 0x89;
+}
 static uint16_t fake_htons(uint16_t v) { return v; }
 static uint32_t fake_inet_addr(const char *s) { (void)s; return 0x0100007f; }
 static int fake_socket(int domain, int type, int protocol)
@@ -406,6 +462,65 @@ int main(void)
     cached_port_valid = false;
     cached_port = 0x18;
 
+    // Scanner export: the virtual config gains the scanner interface; vendor
+    // controls and scanner endpoints route to the local scanner API, the
+    // local-scan busy path is a clean EIO, and the printer path is unchanged.
+    usbip_scanner_export_enable(true);
+    CHECK(s_scan_if == 0); // Canon-like: scanner interface 0
+    n = proxy_config(cfg, sizeof(cfg));
+    CHECK(n == 62);
+    CHECK(cfg[4] == 2);
+    CHECK(cfg[9 + 2] == 0 && cfg[9 + 5] == 7);
+    CHECK(cfg[32 + 2] == 1 && cfg[32 + 5] == 0xff);
+    CHECK(cfg[41 + 2] == 0x07 && cfg[48 + 2] == 0x88 && cfg[55 + 2] == 0x89);
+    CHECK(exported_interfaces() == 2);
+    CHECK(!scan_claimed);
+
+    usbip_request_t scan_ctl = {.command = USBIP_CMD_SUBMIT, .seq = 200, .ep = 0, .in = true,
+                                .length = 8, .setup = {0xC0, 1, 0, 0, 0x00, 0, 8, 0}};
+    wr = 0;
+    CHECK(proxy_request(&ps, &scan_ctl));
+    CHECK(scan_claimed);
+    CHECK(scanner_control_calls == 1 && scanner_last_control == 1);
+    CHECK(wr == 48 + 8 && word(4) == 200 && word(24) == 8);
+    CHECK(output[48] == 0x44);
+
+    memset(input, 0x37, 32);
+    input_len = 32;
+    rd = wr = 0;
+    usbip_request_t scan_out = {.command = USBIP_CMD_SUBMIT, .seq = 201, .ep = 0x07, .in = false,
+                                .length = 32};
+    CHECK(proxy_request(&ps, &scan_out));
+    CHECK(scanner_write_calls == 1 && wr == 48 && word(24) == 32);
+    wr = 0;
+    usbip_request_t scan_in = {.command = USBIP_CMD_SUBMIT, .seq = 202, .ep = 0x88, .in = true,
+                               .length = 32};
+    CHECK(proxy_request(&ps, &scan_in));
+    CHECK(scanner_read_calls == 1 && wr == 48 + 32 && word(24) == 32);
+    CHECK(output[48] == 0x5a && output[79] == 0x5a);
+    wr = 0;
+    usbip_request_t scan_intr = {.command = USBIP_CMD_SUBMIT, .seq = 203, .ep = 0x89, .in = true,
+                                 .length = 8};
+    CHECK(proxy_request(&ps, &scan_intr));
+    CHECK(wr == 48 + 8 && output[48] == 0x33);
+
+    proxy_scan_end();
+    CHECK(!scan_claimed);
+    scan_busy = true;
+    usbip_request_t scan_busy_req = {.command = USBIP_CMD_SUBMIT, .seq = 204, .ep = 0, .in = true,
+                                     .length = 8, .setup = {0xC0, 1, 0, 0, 0x00, 0, 8, 0}};
+    wr = 0;
+    CHECK(proxy_request(&ps, &scan_busy_req));
+    CHECK(wr == 48 && word(4) == 204 && word(20) == (uint32_t)-UIP_EIO);
+    scan_busy = false;
+    CHECK(!scan_claimed);
+
+    wr = 0;
+    usbip_request_t printer_id2 = {.command = USBIP_CMD_SUBMIT, .seq = 205, .ep = 0, .in = true,
+                                   .length = 1024, .setup = {0xA1, 0, 0, 0, 0, 0, 0x04, 0}};
+    CHECK(proxy_request(&ps, &printer_id2));
+    CHECK(wr == 48 + 4 && output[48] == (uint8_t)(idlen >> 8));
+
     // Bulk IN forwards queued reverse data; empty returns a zero-length reply.
     reverse_data[0] = 0x41;
     reverse_data[1] = 0x42;
@@ -520,6 +635,6 @@ int main(void)
     CHECK(!memcmp(output + 8 + 256, "1-1", 4));
     CHECK(atomic_load(&s_gate) == FREE);
 
-    puts("USB/IP proxy: Canon interface-1 descriptor, 1284 prefix, string 0, control/cached status, reverse IN, any-endpoint UNLINK, ACL revoke, abort EIO, IMPORT, backpressure and 261 KB bulk OUT passed (fake USB)");
+    puts("USB/IP proxy: Canon interface-1 descriptor, 1284 prefix, string 0, control/cached status, reverse IN, any-endpoint UNLINK, ACL revoke, abort EIO, IMPORT, scanner export/config/routing/busy, backpressure and 261 KB bulk OUT passed (fake USB)");
     return 0;
 }

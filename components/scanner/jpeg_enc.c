@@ -11,6 +11,17 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+static void *jpeg_malloc(size_t n)
+{
+    void *p = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return p ? p : malloc(n);
+}
+#else
+#define jpeg_malloc malloc
+#endif
+
 #define OUT_BUF 1024
 
 struct jpeg_enc {
@@ -410,11 +421,11 @@ jpeg_enc_t *jpeg_enc_create_ex(int width, int height, int quality, int dpi, bool
     e->pw = gray ? (width + 7) & ~7 : (width + 15) & ~15;
     e->write = write;
     e->user = user;
-    e->y = malloc((size_t)(gray ? 8 : 16) * e->pw);
+    e->y = jpeg_malloc((size_t)(gray ? 8 : 16) * e->pw);
     if (!gray) {
-        e->cb = malloc((size_t)8 * e->pw / 2);
-        e->cr = malloc((size_t)8 * e->pw / 2);
-        e->acc = malloc(sizeof(int32_t) * e->pw);
+        e->cb = jpeg_malloc((size_t)8 * e->pw / 2);
+        e->cr = jpeg_malloc((size_t)8 * e->pw / 2);
+        e->acc = jpeg_malloc(sizeof(int32_t) * e->pw);
     }
     if (!e->y || (!gray && (!e->cb || !e->cr || !e->acc))) {
         jpeg_enc_free(e);
@@ -514,7 +525,7 @@ int jpeg_enc_add_line(jpeg_enc_t *e, const uint8_t *rgb)
 int jpeg_enc_finish(jpeg_enc_t *e)
 {
     if (e->line < e->h) {
-        uint8_t *white = malloc((size_t)e->w * 3);
+        uint8_t *white = jpeg_malloc((size_t)e->w * 3);
         if (!white)
             return -1;
         memset(white, 255, (size_t)e->w * 3);

@@ -32,7 +32,7 @@
 
 static const char *TAG = "usb_printer";
 
-#define OUT_XFER_SIZE 16384     // two of these: one filling while one is sent
+#define OUT_XFER_SIZE 4096      // two of these: one filling while one is sent; DMA/internal RAM is scarce
 #define OUT_XFER_COUNT 2
 #define IN_XFER_SIZE 512        // multiple of the 64-byte full-speed MPS
 #define PRN_ID_BUFFER_SIZE 1024

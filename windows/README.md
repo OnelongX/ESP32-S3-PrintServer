@@ -78,9 +78,10 @@ On Windows, with gcc in PATH:
 
 It builds and runs `host/usbip_wire_host` and `host/usbip_session_host` with no
 board access. The session test covers the proxy path (Canon interface 1,
-GET_DEVICE_ID prefix, string 0, control/status, UNLINK, ACL revoke, abort EIO,
-IMPORT, backpressure and a 261 KB bulk OUT); the wire test covers framing, the
-1284 prefix, printer-only config, multi-page PJL EOJ and the PS `%%EOF` gate.
+GET_DEVICE_ID prefix, string 0, control/cached status, reverse IN, UNLINK, ACL
+revoke, abort EIO, IMPORT, backpressure and a 261 KB bulk OUT); the wire test
+covers framing, the 1284 prefix, printer-only config, multi-page PJL EOJ and
+the PS `%%EOF` gate.
 
 ## Verified on hardware (2026-12-10)
 
@@ -106,10 +107,10 @@ IMPORT, backpressure and a 261 KB bulk OUT); the wire test covers framing, the
 
 ## Known limitations
 
-- Bulk IN is not forwarded; `GET_PORT_STATUS` serves the last cached port
-  status the local driver read (default `0x18`), so paper/error bits can lag
-  and the reverse channel is still one-way. The queue "offline" seen earlier
-  was a stale registry bit, not this path.
+- Bulk IN forwards the printer's reverse data that the local driver queued
+  (bounded 4 KB ring; empty returns 0), and `GET_PORT_STATUS` serves the last
+  cached port status (default `0x18`). Both are host-tested but not yet
+  validated with a real vendor driver; paper/error bits can lag.
 - Canon MG2580S interface-1 binding is host-tested only; real acceptance was
   deferred because the parallel session repeatedly overwrote the 0.3.13x test
   build.

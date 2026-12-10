@@ -23,8 +23,8 @@ sessions were building/flashing the same checkout and board.
   - `5530a2c` PS %%EOF gated on %!PS; Windows host test runner; docs 0.3.132
   - `dbd85d4` installer `-Clean -WhatIf`; control/status/abort host tests
   - `e47ed9e` cached local port status; 0.3.133
-- Canon package: `OnePrint-0.3.133-usbip-canon.espota` (signed and locally
-  verified; acceptance deferred, see below). The earlier 0.3.130–0.3.132
+- Canon package: `OnePrint-0.3.134-usbip-canon.espota` (signed and locally
+  verified; acceptance deferred, see below). The earlier 0.3.130–0.3.133
   packages are superseded.
 - Patch for the main worktree: `usbip-all.patch`
   (EOJ + interface + host tests + device lock + OTA verifier; verified with
@@ -78,9 +78,9 @@ sessions were building/flashing the same checkout and board.
 8. **OTA release wrapper** (`tools/ota-release.ps1`): signs, runs the local
    verifier and only uploads with `-Upload`; `sign_ota.ps1` self-checks the
    76-byte `ESPSIGN1` header before writing the package.
-9. Version in this worktree: `0.3.133-usbip-canon` (string 0, PS EOF gated on
-   `%!PS`, cached port status; the focused patch excludes `CMakeLists.txt`, so
-   bump the version when applying it to main).
+9. Version in this worktree: `0.3.134-usbip-canon` (string 0, PS EOF gated on
+   `%!PS`, cached port status, reverse bulk IN; the focused patch excludes
+   `CMakeLists.txt`, so bump the version when applying it to main).
 10. **Build version override** (`tools/build-n16r8.ps1 -Version`): rewrites
     `PROJECT_VER` for one build and restores the exact `CMakeLists.txt` bytes
     (including the UTF-8 BOM) in `finally`, avoiding manual version edits
@@ -99,6 +99,11 @@ sessions were building/flashing the same checkout and board.
     that byte for the virtual printer (default `0x18`), avoiding a competing
     control transfer on the physical device. Host test covers the default and a
     cached `0x20` (paper-empty) byte.
+14. **Reverse bulk IN** (`src/usb_printer.c/.h`, `src/usbip_server.c`): the
+    local driver copies completed printer-class reverse data into a bounded
+    4 KB ring; the virtual bulk IN returns up to the client's buffer (an empty
+    queue returns 0) and the local driver still gets its own copy. Host test
+    covers two bytes and the empty reply. Needs real vendor-driver validation.
 
 ## Verified on hardware
 
@@ -126,11 +131,11 @@ sessions were building/flashing the same checkout and board.
   version field and P-256 signature were verified locally before upload.
 - Host tests: `tools/run-usbip-tests.ps1` builds and runs
   `host/usbip_session_host` (proxy: Canon interface 1, GET_DEVICE_ID prefix,
-  string 0, control/cached status, any-endpoint UNLINK, ACL revoke, abort EIO,
-  IMPORT, backpressure, 261 KB OUT) and `host/usbip_wire_host` (multi-page PJL
-  EOJ, PS `%!PS` gate) with gcc, zero warnings; the session test replaces the
-  stale export-design `main`. This round was simulated only: no flash, OTA or
-  board access.
+  string 0, control/cached status, reverse IN, any-endpoint UNLINK, ACL
+  revoke, abort EIO, IMPORT, backpressure, 261 KB OUT) and
+  `host/usbip_wire_host` (multi-page PJL EOJ, PS `%!PS` gate) with gcc, zero
+  warnings; the session test replaces the stale export-design `main`. This
+  round was simulated only: no flash, OTA or board access.
 
 ## Signed OTA verification
 
@@ -151,14 +156,14 @@ sessions were building/flashing the same checkout and board.
 
 - Canon MG2580S was connected and detected on 0.3.105: `Canon MG2500 series`,
   idle, scanner true. That firmware lacks the interface-selection change.
-- Built/signed/verified `0.3.133-usbip-canon` (string 0, PS `%!PS` gate,
-  cached port status); local verifier returned OK for header, image digest,
-  version and P-256 signature.
+- Built/signed/verified `0.3.134-usbip-canon` (string 0, PS `%!PS` gate,
+  cached port status, reverse bulk IN); local verifier returned OK for header,
+  image digest, version and P-256 signature.
 - The parallel session repeatedly flashed the board (0.3.105 → 0.3.123 …) and
   overwrote ota_1 during both the 0.3.130 OTA and the serial app-only write.
   The board ended on 0.3.123-cloudtest with Canon stopped, USB/IP disabled and
   scanner false. Acceptance was stopped at the user's request.
-- To resume: pause the other session, flash `OnePrint-0.3.133-usbip-canon.espota`
+- To resume: pause the other session, flash `OnePrint-0.3.134-usbip-canon.espota`
   (or the app-only serial image) with no concurrent esptool, verify Canon idle
   + scanner true, then attach/print/scan.
 
@@ -167,9 +172,9 @@ sessions were building/flashing the same checkout and board.
 These cannot be fixed by a pure host simulation, so they were left unchanged:
 - Canon MG2580S real-hardware acceptance: needs a stable device window and the
   0.3.130 package; the parallel session overwrote it twice.
-- Bulk IN is still not forwarded; `GET_PORT_STATUS` now serves the local
-  cached status (default `0x18`), but paper/error bits can lag and the reverse
-  channel is one-way. The queue "offline" symptom was a stale registry bit.
+- Reverse bulk IN and cached `GET_PORT_STATUS` are implemented and host-tested,
+  but not validated with a real vendor driver; the reverse ring can drop data
+  when no client drains it, and paper/error bits can lag.
 - `s_gate = EXPORTED` proxy semantics: it serializes one USB/IP client; a
   change needs real attach/list/local-job testing, not just host simulation.
 - Installer PnP-node cleanup: `-Clean` removes `USBIP *` queues (the `-WhatIf`

@@ -832,8 +832,12 @@ static bool proxy_request(session_t *s, const usbip_request_t *r)
         if (!ok) proxy_close();
         return reply(s, USBIP_RET_SUBMIT, r->seq, ok ? 0 : -UIP_EIO, ok ? r->length : 0, NULL);
     }
-    // Bulk IN: the virtual printer has no back-channel data of its own.
-    return reply(s, USBIP_RET_SUBMIT, r->seq, 0, 0, NULL);
+    // Bulk IN: forward reverse-channel bytes the local driver queued. An empty
+    // queue returns a zero-length reply, as before.
+    uint8_t tmp[512];
+    size_t cap = r->length < sizeof(tmp) ? r->length : sizeof(tmp);
+    size_t n = usb_printer_usbip_rx_take(tmp, cap);
+    return reply(s, USBIP_RET_SUBMIT, r->seq, 0, n, n ? tmp : NULL);
 }
 
 static bool process_request(session_t *s, const usbip_request_t *r)

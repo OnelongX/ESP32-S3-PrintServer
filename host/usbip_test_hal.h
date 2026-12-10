@@ -88,6 +88,7 @@ typedef struct {
 } usb_printer_info_t;
 static bool usb_printer_get_info(usb_printer_info_t *out);
 static bool usb_printer_cached_port_status(uint8_t *status);
+static size_t usb_printer_usbip_rx_take(uint8_t *dst, size_t cap);
 enum { USB_SPEED_FULL, USB_HOST_CLIENT_EVENT_NEW_DEV, USB_HOST_CLIENT_EVENT_DEV_GONE };
 typedef struct {
     int event;

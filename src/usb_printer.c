@@ -39,6 +39,7 @@ static const char *TAG = "usb_printer";
 #define RESP_BUF_SIZE 2048
 #define MSG_BUF_SIZE 4096       // reassembly of one XML reply (status is ~1 KB)
 #define BIN_RX_BUF_SIZE 1024    // binary back-channel ring buffer (Canon CAPT)
+#define USBIP_RX_BUF_SIZE 4096  // reverse data forwarded to a USB/IP client
 #define IN_POLL_IDLE_MS 2000    // back-channel poll interval; every read returns
 #define IN_POLL_JOB_MS 250      // a fresh ~1 KB status, so don't read back-to-back
 
@@ -117,6 +118,8 @@ typedef struct {
     usb_printer_status_t status;        // parsed GetStatusResponse (under lock)
     uint8_t port_status;                // last successful GET_PORT_STATUS
     bool port_status_valid;             // port_status can be served to USB/IP
+    uint8_t usbip_rx[USBIP_RX_BUF_SIZE]; // reverse data for a USB/IP client
+    size_t usbip_rx_head, usbip_rx_len;
 } printer_t;
 
 static printer_t s_p;
@@ -261,10 +264,53 @@ static size_t bin_rx_pop(uint8_t *dst, size_t cap)
     return n;
 }
 
+// A USB/IP client may read the printer's reverse channel through the virtual
+// bulk IN endpoint. Keep a separate bounded copy: the local driver still gets
+// the original bytes and this ring only drops data when no client drains it.
+static void usbip_rx_push(const uint8_t *src, size_t n)
+{
+    if (!n)
+        return;
+    xSemaphoreTake(s_p.lock, portMAX_DELAY);
+    if (n >= USBIP_RX_BUF_SIZE) {
+        src += n - USBIP_RX_BUF_SIZE;
+        n = USBIP_RX_BUF_SIZE;
+        s_p.usbip_rx_head = 0;
+        s_p.usbip_rx_len = 0;
+    } else if (s_p.usbip_rx_len + n > USBIP_RX_BUF_SIZE) {
+        size_t drop = s_p.usbip_rx_len + n - USBIP_RX_BUF_SIZE;
+        s_p.usbip_rx_head = (s_p.usbip_rx_head + drop) % USBIP_RX_BUF_SIZE;
+        s_p.usbip_rx_len -= drop;
+    }
+    for (size_t i = 0; i < n; i++) {
+        size_t idx = (s_p.usbip_rx_head + s_p.usbip_rx_len) % USBIP_RX_BUF_SIZE;
+        s_p.usbip_rx[idx] = src[i];
+        s_p.usbip_rx_len++;
+    }
+    xSemaphoreGive(s_p.lock);
+}
+
+size_t usb_printer_usbip_rx_take(uint8_t *dst, size_t cap)
+{
+    if (!dst || !cap) return 0;
+    xSemaphoreTake(s_p.lock, portMAX_DELAY);
+    size_t n = s_p.usbip_rx_len < cap ? s_p.usbip_rx_len : cap;
+    for (size_t i = 0; i < n; i++) {
+        dst[i] = s_p.usbip_rx[s_p.usbip_rx_head];
+        s_p.usbip_rx_head = (s_p.usbip_rx_head + 1) % USBIP_RX_BUF_SIZE;
+        s_p.usbip_rx_len--;
+    }
+    xSemaphoreGive(s_p.lock);
+    return n;
+}
+
 static void in_cb(usb_transfer_t *xfer)
 {
     atomic_store(&s_p.in_inflight, false);
     s_p.in_last = xTaskGetTickCount();
+    if (xfer->status == USB_TRANSFER_STATUS_COMPLETED && xfer->actual_num_bytes > 0 &&
+        s_p.protocol != 4)
+        usbip_rx_push(xfer->data_buffer, (size_t)xfer->actual_num_bytes);
     if (atomic_load(&s_p.bin_rx_active)) {
         if (xfer->status == USB_TRANSFER_STATUS_COMPLETED && xfer->actual_num_bytes > 0) {
             bin_rx_push(xfer->data_buffer, (size_t)xfer->actual_num_bytes);
@@ -845,6 +891,8 @@ static void open_device(uint8_t addr)
     s_p.connected = true;
     s_p.port_status = 0x18;
     s_p.port_status_valid = false;
+    s_p.usbip_rx_head = 0;
+    s_p.usbip_rx_len = 0;
     in_submit();
     if (s_p.conn_cb)
         s_p.conn_cb(true, &info);

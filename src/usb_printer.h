@@ -110,6 +110,9 @@ esp_err_t usb_printer_port_status(uint8_t *status);
 // proxy serves the virtual printer's status byte from this without issuing a
 // competing control transfer. False until the local driver has read one.
 bool usb_printer_cached_port_status(uint8_t *status);
+// Pop reverse-channel bytes the local driver queued for a USB/IP client; 0
+// when nothing is pending. The local driver keeps its own copy.
+size_t usb_printer_usbip_rx_take(uint8_t *dst, size_t cap);
 
 // --- scanner: the device's vendor-specific interface (interface 0 on the
 // MG2500, interface 1 on supported Brother models). A scan holds the

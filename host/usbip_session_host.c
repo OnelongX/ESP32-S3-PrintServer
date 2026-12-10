@@ -143,6 +143,17 @@ static bool usb_printer_cached_port_status(uint8_t *out)
     *out = cached_port;
     return true;
 }
+static uint8_t reverse_data[64];
+static size_t reverse_len;
+static size_t usb_printer_usbip_rx_take(uint8_t *out, size_t cap)
+{
+    if (!out || !cap) return 0;
+    size_t n = reverse_len < cap ? reverse_len : cap;
+    memcpy(out, reverse_data, n);
+    memmove(reverse_data, reverse_data + n, reverse_len - n);
+    reverse_len -= n;
+    return n;
+}
 static uint16_t fake_htons(uint16_t v) { return v; }
 static uint32_t fake_inet_addr(const char *s) { (void)s; return 0x0100007f; }
 static int fake_socket(int domain, int type, int protocol)
@@ -395,6 +406,23 @@ int main(void)
     cached_port_valid = false;
     cached_port = 0x18;
 
+    // Bulk IN forwards queued reverse data; empty returns a zero-length reply.
+    reverse_data[0] = 0x41;
+    reverse_data[1] = 0x42;
+    reverse_len = 2;
+    wr = 0;
+    usbip_request_t bin = {.command = USBIP_CMD_SUBMIT, .seq = 110, .ep = 0x82, .in = true,
+                           .length = 16};
+    CHECK(proxy_request(&ps, &bin));
+    CHECK(wr == 48 + 2 && word(4) == 110 && word(24) == 2);
+    CHECK(output[48] == 0x41 && output[49] == 0x42);
+    CHECK(reverse_len == 0);
+    wr = 0;
+    usbip_request_t bin_empty = {.command = USBIP_CMD_SUBMIT, .seq = 111, .ep = 0x82, .in = true,
+                                 .length = 16};
+    CHECK(proxy_request(&ps, &bin_empty));
+    CHECK(wr == 48 && word(24) == 0);
+
     // One usbprint test page is a single 261 KB bulk OUT URB; it must stream
     // through proxy_write instead of being rejected at 64 KiB.
     memset(input, 0x41, 261187);
@@ -492,6 +520,6 @@ int main(void)
     CHECK(!memcmp(output + 8 + 256, "1-1", 4));
     CHECK(atomic_load(&s_gate) == FREE);
 
-    puts("USB/IP proxy: Canon interface-1 descriptor, 1284 prefix, string 0, control/status, any-endpoint UNLINK, ACL revoke, abort EIO, IMPORT, backpressure and 261 KB bulk OUT passed (fake USB)");
+    puts("USB/IP proxy: Canon interface-1 descriptor, 1284 prefix, string 0, control/cached status, reverse IN, any-endpoint UNLINK, ACL revoke, abort EIO, IMPORT, backpressure and 261 KB bulk OUT passed (fake USB)");
     return 0;
 }

@@ -15,7 +15,7 @@ INC = -I../components/canon_bjl/include -I../components/airprint/include -I../co
       -I../components/scanner/include -I../components/scanner -I../components/webui/include \
       -I../components/oled/include
 
-all: ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_host usbip_wire_host usbip_session_host mfc7360_shared_host capt_host bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host
+all: ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host capt_host capt_sim bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host
 
 bjl_host: bjl_host.c $(BJL) $(PRINTERS) $(JPEG_ENC) ../components/airprint/printer_driver.c ../components/canon_bjl/include/*.h \
           ../components/airprint/include/printer_driver.h
@@ -24,10 +24,13 @@ bjl_host: bjl_host.c $(BJL) $(PRINTERS) $(JPEG_ENC) ../components/airprint/print
 # Redirect allocations only in this test object, not production or other drivers.
 # Compiler renaming also works with Apple ld, unlike GNU --wrap.
 capt_alloc.o: ../components/printers/canon_capt.c ../components/airprint/include/printer_driver.h
-	$(CC) $(CFLAGS) $(INC) -Dmalloc=capt_test_malloc -Dcalloc=capt_test_calloc -Dfree=capt_test_free -c $< -o $@
+	$(CC) $(CFLAGS) $(INC) -DCAPT_POLL_SLEEP_MS=0 -Dmalloc=capt_test_malloc -Dcalloc=capt_test_calloc -Dfree=capt_test_free -c $< -o $@
 
 capt_host: capt_host.c capt_alloc.o $(BJL) $(filter-out ../components/printers/canon_capt.c,$(PRINTERS)) $(JPEG_ENC) ../components/airprint/printer_driver.c ../components/airprint/include/printer_driver.h
 	$(CC) $(CFLAGS) $(INC) capt_host.c capt_alloc.o $(BJL) $(filter-out ../components/printers/canon_capt.c,$(PRINTERS)) $(JPEG_ENC) ../components/airprint/printer_driver.c -lm -o $@
+
+capt_sim: capt_sim.c capt_host.c capt_alloc.o $(BJL) $(filter-out ../components/printers/canon_capt.c,$(PRINTERS)) $(JPEG_ENC) ../components/airprint/printer_driver.c ../components/airprint/include/printer_driver.h
+	$(CC) $(CFLAGS) $(INC) capt_sim.c capt_alloc.o $(BJL) $(filter-out ../components/printers/canon_capt.c,$(PRINTERS)) $(JPEG_ENC) ../components/airprint/printer_driver.c -lm -o $@
 
 airprint_host: airprint_host.c $(BJL) $(AIRPRINT) $(PRINTERS) $(SCANNER) $(WEBUI) $(OLED) ../components/airprint/include/*.h \
                ../components/airprint/*.h ../components/scanner/include/*.h ../components/webui/include/*.h \
@@ -53,8 +56,13 @@ oled_host: oled_host.c $(OLED) ../components/oled/include/*.h ../components/airp
 usbip_wire_host: usbip_wire_host.c ../src/usbip_wire.c ../src/usbip_wire.h
 	$(CC) $(CFLAGS) -I../src usbip_wire_host.c ../src/usbip_wire.c -o $@
 
+usb_share_host: usb_share_host.c usb_share_test_hal.h ../src/usb_printer.c
+	$(CC) $(CFLAGS) -I. usb_share_host.c -o $@
+
+# This target compiles the whole server in proxy mode; the physical-export
+# helpers (claim/import/worker) are intentionally not exercised here.
 usbip_session_host: usbip_session_host.c usbip_test_hal.h ../src/usbip_server.c ../src/usbip_wire.c ../src/usbip_wire.h
-	$(CC) $(CFLAGS) -I. -I../src usbip_session_host.c ../src/usbip_wire.c -o $@
+	$(CC) $(CFLAGS) -Wno-unused-function -Wno-unused-variable -I. -I../src usbip_session_host.c ../src/usbip_wire.c -o $@
 
 mfc7360_shared_host: mfc7360_shared_host.c ../src/mfc7360_boundary.c ../src/mfc7360_share.c ../src/mfc7360_boundary.h ../src/mfc7360_share.h
 	$(CC) $(CFLAGS) -I../src $(filter %.c,$^) -o $@
@@ -94,4 +102,4 @@ status_led_host: status_led_host.c ../src/led_state.h
 	$(CC) $(CFLAGS) -I../src status_led_host.c -o $@
 
 clean:
-	rm -rf ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_host usbip_wire_host usbip_session_host mfc7360_shared_host capt_host capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host out *.prn *.png *.raw
+	rm -rf ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host capt_host capt_sim capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host out *.prn *.png *.raw

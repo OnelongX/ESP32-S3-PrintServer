@@ -22,6 +22,9 @@ try {
     $digest = $sha.ComputeHash($data,0,$data.Length-32)
     if ([Convert]::ToBase64String($digest) -cne [Convert]::ToBase64String($data,$data.Length-32,32)) {throw 'Invalid ESP image checksum'}
     [byte[]]$header = [Text.Encoding]::ASCII.GetBytes('ESPSIGN1') + $data[48..79] + [BitConverter]::GetBytes([int]$data.Length) + $digest
+    if ($header.Length -ne 76 -or [Text.Encoding]::ASCII.GetString($header,0,8) -cne 'ESPSIGN1') {
+        throw "Internal error: malformed ESPSIGN1 header ($($header.Length) bytes)"
+    }
     $ec = [Security.Cryptography.ECDsaCng]::new($key)
     $sig = $ec.SignHash($sha.ComputeHash($header))
     if ($sig.Length -ne 64) {throw 'Unexpected ECDSA signature length'}

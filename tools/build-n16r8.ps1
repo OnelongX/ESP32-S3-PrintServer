@@ -1,9 +1,11 @@
 # Build with ESP-IDF already exported, or use the existing workspace toolchain.
 [CmdletBinding()]
-param([switch]$Qemu, [switch]$Brother, [switch]$Brother7470D, [switch]$Provisioning, [switch]$UsbIp)
+param([switch]$Qemu, [switch]$Brother, [switch]$Brother7470D, [switch]$Provisioning, [switch]$UsbIp,
+      [string]$Version)
 if (($Brother -or $Brother7470D -or $Provisioning) -and -not $Qemu) { throw 'Test profiles require -Qemu.' }
 if (($Brother -and ($Brother7470D -or $Provisioning)) -or ($Brother7470D -and $Provisioning)) { throw 'Choose only one QEMU test profile.' }
 if ($UsbIp -and $Qemu) { throw 'USB/IP mode requires a real ESP32-S3.' }
+if ($Version -match '["\\]') { throw 'Version must not contain quotes or backslashes.' }
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
 if (-not $env:IDF_PATH) {
@@ -12,7 +14,24 @@ if (-not $env:IDF_PATH) {
     . $localEnv
 }
 Push-Location -LiteralPath $project
+$cmake = Join-Path $project 'CMakeLists.txt'
+$cmakeOriginal = $null
 try {
+    if ($Version) {
+        # Override PROJECT_VER for this build only, then restore the exact
+        # bytes (including a possible UTF-8 BOM) in `finally`.
+        $cmakeOriginal = [IO.File]::ReadAllBytes($cmake)
+        $bom = $cmakeOriginal.Length -ge 3 -and $cmakeOriginal[0] -eq 0xEF -and
+               $cmakeOriginal[1] -eq 0xBB -and $cmakeOriginal[2] -eq 0xBF
+        $offset = if ($bom) { 3 } else { 0 }
+        $text = [Text.Encoding]::UTF8.GetString($cmakeOriginal, $offset, $cmakeOriginal.Length - $offset)
+        $updated = [regex]::Replace($text, '(?m)^set\(PROJECT_VER\s+"[^"]*"\)',
+                                    "set(PROJECT_VER `"$Version`")")
+        if ($updated -eq $text) { throw "PROJECT_VER not found in $cmake" }
+        $bytes = [Text.Encoding]::UTF8.GetBytes($updated)
+        if ($bom) { $bytes = [byte[]](0xEF, 0xBB, 0xBF) + $bytes }
+        [IO.File]::WriteAllBytes($cmake, $bytes)
+    }
     python tools/gen_local_config.py
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     python tools/gen_web.py
@@ -28,5 +47,6 @@ try {
     python (Join-Path $env:IDF_PATH 'tools/idf.py') -B $build -DIDF_TARGET=esp32s3 -DCOMPONENTS=src "-DSDKCONFIG=$project/$build/sdkconfig" @extra build
     exit $LASTEXITCODE
 } finally {
+    if ($null -ne $cmakeOriginal) { [IO.File]::WriteAllBytes($cmake, $cmakeOriginal) }
     Pop-Location
 }

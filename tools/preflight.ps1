@@ -107,6 +107,10 @@ Run 'static resource budgets' {
     if ($air -notmatch 'esp_pthread_set_cfg' -or $air -notmatch 'MALLOC_CAP_SPIRAM') {
         throw 'airprint listen thread does not route connection stacks to PSRAM'
     }
+    $esp = Get-Content (Join-Path $root 'src/airprint_esp.c') -Raw
+    if ($esp -notmatch 'http_touches_flash' -or $esp -notmatch 'MALLOC_CAP_INTERNAL') {
+        throw 'management/cloud flash paths are not dispatched to internal stacks'
+    }
 
     if ($sdk -notmatch 'CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y') {
         throw 'CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY is not enabled'

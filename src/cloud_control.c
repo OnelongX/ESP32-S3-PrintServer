@@ -132,6 +132,25 @@ static const char *state(const char *s) {
     for(size_t i=0;s&&i<sizeof safe_states/sizeof *safe_states;i++)if(!strcmp(s,safe_states[i]))return safe_states[i];
     return "";
 }
+// Printer strings (IEEE-1284 MFG/MDL/CMD) are not JSON-safe; escape quotes,
+// backslashes and control bytes before they enter the poll body.
+static void json_escape(char *out,size_t cap,const char *in) {
+    size_t o=0;
+    if(!cap)return;
+    for(;in&&*in&&o+7<cap;in++) {
+        unsigned char c=(unsigned char)*in;
+        switch(c) {
+        case '"': case '\\': out[o++]='\\'; out[o++]=(char)c; break;
+        case '\n': out[o++]='\\'; out[o++]='n'; break;
+        case '\r': out[o++]='\\'; out[o++]='r'; break;
+        case '\t': out[o++]='\\'; out[o++]='t'; break;
+        default:
+            if(c<0x20)o+=(size_t)snprintf(out+o,cap-o,"\\u%04x",c);
+            else out[o++]=(char)c;
+        }
+    }
+    out[o]=0;
+}
 static void erase(void *p,size_t n) {
     volatile uint8_t *b=p;
     while(n--)*b++=0;
@@ -438,6 +457,7 @@ static void ota(const char *id,const char *hash,unsigned n,const char *ver) {
     char url[180];
     snprintf(url,sizeof url,HOST "/ota/v1/esp32s3-n16r8/%s.espota",hash);
     t.h=client(url);
+    if(t.h)esp_http_client_set_timeout_ms(t.h,60000);
     if(!t.h){result(id,"failed");return;}
     const char *err="download";
     if(esp_http_client_open(t.h,0)==ESP_OK&&esp_http_client_fetch_headers(t.h)==n&&!esp_http_client_is_chunked_response(t.h)&&esp_http_client_get_status_code(t.h)==200&&psa_crypto_init()==PSA_SUCCESS&&psa_hash_setup(&t.hash,PSA_ALG_SHA_256)==PSA_SUCCESS)err=web_ota_signed_stream(n,ota_read,ota_finish,&t);
@@ -528,7 +548,7 @@ static void cloud_poll(void) {
     };
     const uint32_t usb_generation = usb_printer_generation();
     usb_printer_get_info(&i);
-    char m[96],d[96],c[96],hx[65];
+    char m[96],d[96],c[96],hx[65],em[256],ed[256],ec[256];
     uint8_t h[32]= {
         0
     };
@@ -536,6 +556,9 @@ static void cloud_poll(void) {
         goto done;
     }
     hex(hx,h,32);
+    json_escape(em,sizeof em,m);
+    json_escape(ed,sizeof ed,d);
+    json_escape(ec,sizeof ec,c);
     if(!c[0]&&has_command_field(i.device_id))strcpy(c,"?invalid");
     const printer_driver_t *drv = i.ipp_usb ? printer_driver_find("generic-ipp-pwg") :
         cloud_profile_driver(&i, printer_driver_match_usb(i.vid,i.pid,i.device_id,i.product));
@@ -563,7 +586,7 @@ static void cloud_poll(void) {
     }
     char r[100]="null";
     if(result_id[0])snprintf(r,sizeof r,"{\"id\":\"%s\",\"state\":\"%s\"}",result_id,result_state);
-    int n=snprintf(body,CAP,"{\"cupsFallback\":true,\"version\":\"%s\",\"uptime\":%u,\"heap\":%u,\"rssi\":%d,\"otaValid\":%s,\"allowOta\":%s,\"allowProfile\":%s,\"printer\":{\"vid\":%u,\"pid\":%u,\"mfg\":\"%s\",\"mdl\":\"%s\",\"cmd\":\"%s\",\"driver\":\"%s\",\"identity\":\"%s\"},\"print\":\"%s\",\"scan\":\"%s\",\"diagnostics\":%s,\"result\":%s,\"scanner\":%s,\"boot\":\"%s\",\"usbGeneration\":%u,\"probe\":%s}",esp_app_get_description()->version,(unsigned)(esp_timer_get_time()/1000000),(unsigned)esp_get_free_heap_size(),wifi_rssi(),valid?"true":"false",enabled(2)?"true":"false",enabled(4)?"true":"false",i.vid,i.pid,m,d,c,drv?drv->id:"",hx,state(a.job.state),state(scan.state),diag,r,print_job_usb_scan_model()?"true":"false",boot_id,(unsigned)usb_generation,probe);
+    int n=snprintf(body,CAP,"{\"cupsFallback\":true,\"version\":\"%s\",\"uptime\":%u,\"heap\":%u,\"rssi\":%d,\"otaValid\":%s,\"allowOta\":%s,\"allowProfile\":%s,\"printer\":{\"vid\":%u,\"pid\":%u,\"mfg\":\"%s\",\"mdl\":\"%s\",\"cmd\":\"%s\",\"driver\":\"%s\",\"identity\":\"%s\"},\"print\":\"%s\",\"scan\":\"%s\",\"diagnostics\":%s,\"result\":%s,\"scanner\":%s,\"boot\":\"%s\",\"usbGeneration\":%u,\"probe\":%s}",esp_app_get_description()->version,(unsigned)(esp_timer_get_time()/1000000),(unsigned)esp_get_free_heap_size(),wifi_rssi(),valid?"true":"false",enabled(2)?"true":"false",enabled(4)?"true":"false",i.vid,i.pid,em,ed,ec,drv?drv->id:"",hx,state(a.job.state),state(scan.state),diag,r,print_job_usb_scan_model()?"true":"false",boot_id,(unsigned)usb_generation,probe);
     free(diag);
     diag=NULL;
     if(n<=0||n>=CAP||!enabled(0)||usb_generation!=usb_printer_generation())goto done;
@@ -656,20 +679,29 @@ static void poll_if_enabled(void) {
 #endif
 static void worker(void *arg) {
     (void)arg;
+    unsigned wait_s=30;
     for(;;) {
 #ifdef PRINTSERVER_QEMU_CLOUD_TEST
         if(!atomic_load(&mode))atomic_store(&online,false);
         else poll_if_enabled();
         vTaskDelay(pdMS_TO_TICKS(4000));  // Keep the server's real poll rate limit.
 #else
-        if(!atomic_load(&mode)||!wifi_connected())atomic_store(&online,false);
+        if(!atomic_load(&mode)||!wifi_connected()){atomic_store(&online,false);wait_s=30;}
 #ifndef PRINTSERVER_QEMU_SELFTEST
-        else if(time(NULL)>1735689600)poll_if_enabled();
+        else if(time(NULL)>1735689600) {
+            poll_if_enabled();
+            unsigned link=cloud_link;
+            if(link==LINK_OK)wait_s=30;
+            else if(link==LINK_UNREACHABLE||link==LINK_REJECTED)
+                wait_s=wait_s<60?60:wait_s<300?wait_s*2:300;
+            else wait_s=30;
+        }
 #else
         // Tests exercise local consent only; never contact the production service.
         (void)cloud_poll;
 #endif
-        vTaskDelay(pdMS_TO_TICKS(30000));
+        // Jitter avoids all devices retrying in lockstep after an outage.
+        vTaskDelay(pdMS_TO_TICKS((wait_s+(esp_random()%5u))*1000u));
 #endif
     }
 }

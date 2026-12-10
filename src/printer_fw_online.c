@@ -99,7 +99,7 @@ static const char *receive(const char *url,const char *etag,const char *authoriz
     *got=0; *unchanged=false;
     if(esp_timer_get_time()>=deadline || !progress(0,exact,arg)) return "download canceled or timed out";
     esp_http_client_config_t config={
-        .url=url,.timeout_ms=4000,.buffer_size=1024,.buffer_size_tx=512,.disable_auto_redirect=true,
+        .url=url,.timeout_ms=30000,.buffer_size=1024,.buffer_size_tx=512,.disable_auto_redirect=true,
         .keep_alive_enable=false,.crt_bundle_attach=esp_crt_bundle_attach,.event_handler=on_header,.user_data=headers,
     };
 #ifndef PRINTER_FW_ONLINE_HOST_TEST

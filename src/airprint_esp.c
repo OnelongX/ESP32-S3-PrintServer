@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +16,7 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
+#include "esp_pthread.h"
 #include "esp_timer.h"
 #include "brother_scan.h"
 #include "events.h"
@@ -392,6 +394,41 @@ static bool protected_scan_route(const char *method, const char *path)
     return false;
 }
 
+static bool web_dispatch(airprint_http_t *h, const char *method, const char *path)
+{
+    return management_http(h, method, path) || printer_target_http(h, method, path) || scan_target_http(h, method, path) ||
+           printer_fw_http(h, method, path) || usb_diag_http(h, method, path) ||
+           print_job_usb_status_http(h, method, path) ||
+           web_ota_http(h, method, path) || scan_service_http(h, method, path) ||
+           events_http(h, method, path) || webui_http(h, method, path);
+}
+
+// Which HTTP paths may write NVS or flash? They must not run on a PSRAM
+// connection stack: the ESP-IDF cache-disable assert requires an internal
+// stack for the duration of the flash operation.
+static bool http_touches_flash(const char *path)
+{
+    return !strncmp(path, "/api/settings/", 14) ||
+           !strncmp(path, "/api/printer-target", 18) ||
+           !strncmp(path, "/api/scan-target", 16) ||
+           !strncmp(path, "/api/printer-fw", 15) ||
+           !strcmp(path, "/api/cups-print");
+}
+
+typedef struct {
+    airprint_http_t *h;
+    const char *method;
+    const char *path;
+    bool handled;
+} internal_http_t;
+
+static void *internal_http_thread(void *arg)
+{
+    internal_http_t *job = arg;
+    job->handled = web_dispatch(job->h, job->method, job->path);
+    return NULL;
+}
+
 static bool web_http(airprint_http_t *h, const char *method, const char *path)
 {
     if (protected_scan_route(method, path) && !airprint_token_matches(LAN_TOKEN, airprint_http_auth_token(h))) {
@@ -400,11 +437,26 @@ static bool web_http(airprint_http_t *h, const char *method, const char *path)
                               "Unauthorized", 12);
         return true;
     }
-    return management_http(h, method, path) || printer_target_http(h, method, path) || scan_target_http(h, method, path) ||
-           printer_fw_http(h, method, path) || usb_diag_http(h, method, path) ||
-           print_job_usb_status_http(h, method, path) ||
-           web_ota_http(h, method, path) || scan_service_http(h, method, path) ||
-           events_http(h, method, path) || webui_http(h, method, path);
+    if (!http_touches_flash(path))
+        return web_dispatch(h, method, path);
+    esp_pthread_cfg_t cfg = esp_pthread_get_default_config();
+    cfg.stack_alloc_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    esp_pthread_set_cfg(&cfg);
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 12 * 1024);
+    internal_http_t job = {.h = h, .method = method, .path = path, .handled = false};
+    pthread_t th;
+    bool created = pthread_create(&th, &attr, internal_http_thread, &job) == 0;
+    pthread_attr_destroy(&attr);
+    if (!created) {
+        static const char busy[] = "{\"error\":\"busy\"}";
+        airprint_http_send_ex(h, "503 Service Unavailable", "application/json",
+                              "Cache-Control: no-store\r\n", busy, sizeof(busy) - 1);
+        return true;
+    }
+    pthread_join(th, NULL);
+    return job.handled;
 }
 
 static bool dev_http(void *ctx, airprint_http_t *h, const char *method, const char *path)

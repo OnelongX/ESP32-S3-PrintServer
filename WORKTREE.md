@@ -24,7 +24,7 @@ sessions were building/flashing the same checkout and board.
   - `dbd85d4` installer `-Clean -WhatIf`; control/status/abort host tests
   - `e47ed9e` cached local port status; 0.3.133
   - `bac287f` reverse bulk IN; 0.3.134
-  - `12b1f59` Windows GUI EXE with the installer embedded
+  - `12b1f59` Windows GUI EXE (later merged into the tray; GUI removed)
   - `74e3b2a` OnePrint tray client (auto-attach/queue/reconnect)
 - Canon package: `OnePrint-0.3.134-usbip-canon.espota` (signed and locally
   verified; acceptance deferred, see below). The earlier 0.3.130–0.3.133
@@ -107,16 +107,14 @@ sessions were building/flashing the same checkout and board.
     4 KB ring; the virtual bulk IN returns up to the client's buffer (an empty
     queue returns 0) and the local driver still gets its own copy. Host test
     covers two bytes and the empty reply. Needs real vendor-driver validation.
-15. **Windows GUI EXE** (`windows/OnePrintUsbip.cs`, `windows/build-gui.ps1`):
-    self-contained WinForms manager with `install-oneprint-usbip.ps1` embedded;
-    install/attach, test page, detach, clean preview/clean, printer settings and
-    elevated restart. Built with the system `csc`; `--selftest`/`--clean-whatif`
-    headless checks passed (`USBIP Diag`/`USBIP Fixed` listed, no removal).
-16. **OnePrint tray client** (`windows/OnePrintTray.cs`,
-    `windows/build-tray.ps1`): auto-attach and queue setup on start, tray status,
-    10 s reconnect, detach+pause, test page, settings (IP/autostart), log;
-    `--no-attach`/`--selftest`/`--status` headless modes. Built with csc; the
-    selftest and no-attach smoke test passed. Still uses usbip-win2.
+15. **OnePrint (single tray app)** (`windows/OnePrintTray.cs`,
+    `windows/build-tray.ps1`): the only Windows app. On start it attaches and
+    sets up the queue; tray status, 10 s reconnect, detach + pause, test page,
+    clean preview/clean, settings (IP/autostart), log window and elevated
+    restart. The former separate GUI panel was merged into this menu and
+    removed. Headless modes: `--no-attach`, `--selftest`, `--status`,
+    `--clean-whatif`. Built with csc; selftest, clean-whatif and no-attach
+    smoke tests passed. Still uses usbip-win2.
 
 ## Verified on hardware
 
@@ -205,8 +203,8 @@ git apply ..\oneprint-usbip-opt\usbip-all.patch
 ```
 
 The patch touches the USB/IP source, the host tests and Makefile, the Windows
-README, GUI and tray source, the device lock, the OTA verifier/release wrapper,
-the build script and the Windows host test runner. It does not include the
+README and tray source, the device lock, the OTA verifier/release wrapper, the
+build script and the Windows host test runner. It does not include the
 unrelated cloud/CA snapshot or the worktree version bump.
 
 ## Device lock

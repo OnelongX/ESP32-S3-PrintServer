@@ -56,46 +56,34 @@ What it does:
 - `-Clean` removes queues named `USBIP *` on USBPRINT ports (use `-WhatIf` to
   list only); it does not remove PnP nodes or a working `OnePrint USB/IP`.
 
-## GUI EXE
+## OnePrint (single app)
 
 Build on Windows with the system .NET Framework compiler (no ps2exe/Inno
 needed):
 
 ```powershell
-.\windows\build-gui.ps1
-```
-
-Then run `windows\dist\OnePrintUsbip.exe`. The EXE embeds
-`install-oneprint-usbip.ps1` and offers: device IP, install/attach,
-install + test page, detach, clean preview/clean (`USBIP *` queues), open
-printer settings and an elevated restart for queue creation/cleanup.
-usbip-win2 and the vendor printer driver are still required; the EXE is a
-OnePrint manager, not a driver installer.
-
-Headless checks (no window):
-
-```powershell
-windows\dist\OnePrintUsbip.exe --selftest
-windows\dist\OnePrintUsbip.exe --clean-whatif
-```
-
-## OnePrint Tray
-
-A dedicated virtual-USB-printer front-end (still backed by the signed
-usbip-win2 UDE driver, no CLI/PowerShell for the user):
-
-```powershell
 .\windows\build-tray.ps1
-windows\dist\OnePrintTray.exe
 ```
 
-On start it attaches the ESP32, reuses/creates the USBPRINT queue and shows a
-tray icon (green ready, orange connecting, blue paused, red error). The menu
-has reconnect, detach + pause auto-attach, test page, printers, settings
-(device IP, autostart), log and exit; a 10 s timer reconnects when the device
-drops. `--no-attach` starts in manual mode; `--selftest` and `--status` are
-headless checks. usbip-win2 and the vendor printer driver are still required;
-the EXE is unsigned.
+Run `windows\dist\OnePrintTray.exe`. It is the only OnePrint app: it embeds
+`install-oneprint-usbip.ps1` and starts as a tray client. On start it attaches
+the ESP32, reuses/creates the USBPRINT queue and shows a tray icon (green
+ready, orange connecting, blue paused, red error). The menu has reconnect,
+detach + pause auto-attach, test page, printers, clean preview/clean
+(`USBIP *` queues), settings (IP, autostart), a log window, elevated restart
+and exit; a 10 s timer reconnects when the device drops.
+
+Headless modes:
+
+```powershell
+windows\dist\OnePrintTray.exe --no-attach       # manual mode, no auto attach
+windows\dist\OnePrintTray.exe --selftest
+windows\dist\OnePrintTray.exe --status
+windows\dist\OnePrintTray.exe --clean-whatif    # list stale USBIP queues
+```
+
+usbip-win2 and the vendor printer driver are still required; the EXE is
+unsigned.
 
 ## Driver fallback
 

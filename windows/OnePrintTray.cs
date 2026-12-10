@@ -22,9 +22,15 @@ namespace OnePrintTray
         {
             if (args.Length > 0 && args[0] == "--selftest") return SelfTest();
             if (args.Length > 0 && args[0] == "--status") return StatusDump();
+            if (args.Length > 0 && args[0] == "--clean-whatif") return CleanWhatIf();
             bool created;
             mutex = new Mutex(true, "OnePrintTray", out created);
-            if (!created) { MessageBox.Show("OnePrint 托盘已在运行。", "OnePrint"); return 0; }
+            if (!created)
+            {
+                try { created = mutex.WaitOne(3000); }
+                catch (AbandonedMutexException) { created = true; }
+            }
+            if (!created) { MessageBox.Show("OnePrint 已在运行。", "OnePrint"); return 0; }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             bool autoAttach = !(args.Length > 0 && args[0] == "--no-attach");
@@ -102,6 +108,35 @@ namespace OnePrintTray
                 return p.HasExited ? p.ExitCode : 1;
             }
         }
+
+        private static int CleanWhatIf()
+        {
+            string log = Path.Combine(BaseDir(), "clean.txt");
+            string output;
+            int code = RunProcess(PowerShell(),
+                "-NoProfile -ExecutionPolicy Bypass -File \"" + EnsureScript() + "\" -Clean -WhatIf",
+                120000, out output);
+            File.WriteAllText(log, output, Encoding.UTF8);
+            return code;
+        }
+
+        internal static int RunProcess(string file, string args, int timeoutMs, out string output)
+        {
+            ProcessStartInfo psi = new ProcessStartInfo(file, args);
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            using (Process p = Process.Start(psi))
+            {
+                string o = p.StandardOutput.ReadToEnd();
+                string e = p.StandardError.ReadToEnd();
+                bool done = p.WaitForExit(timeoutMs);
+                if (!done) { try { p.Kill(); } catch { } }
+                output = o + e;
+                return done ? p.ExitCode : -1;
+            }
+        }
     }
 
     internal sealed class TrayApp : ApplicationContext
@@ -116,9 +151,12 @@ namespace OnePrintTray
         private readonly ToolStripMenuItem detachItem = new ToolStripMenuItem("断开并暂停");
         private readonly ToolStripMenuItem testItem = new ToolStripMenuItem("打印测试页");
         private readonly ToolStripMenuItem printersItem = new ToolStripMenuItem("打开打印机");
+        private readonly ToolStripMenuItem cleanPreviewItem = new ToolStripMenuItem("清理预览");
+        private readonly ToolStripMenuItem cleanItem = new ToolStripMenuItem("清理队列");
         private readonly ToolStripMenuItem settingsItem = new ToolStripMenuItem("设置...");
         private readonly ToolStripMenuItem autostartItem = new ToolStripMenuItem("开机启动");
         private readonly ToolStripMenuItem logItem = new ToolStripMenuItem("查看日志");
+        private readonly ToolStripMenuItem adminItem = new ToolStripMenuItem("以管理员重启");
         private readonly ToolStripMenuItem exitItem = new ToolStripMenuItem("退出");
         private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
         private readonly Form marshal = new Form();
@@ -193,10 +231,13 @@ namespace OnePrintTray
             statusItem.Text = "未连接";
             ToolStripSeparator sep1 = new ToolStripSeparator();
             ToolStripSeparator sep2 = new ToolStripSeparator();
+            ToolStripSeparator sep3 = new ToolStripSeparator();
             connectItem.Click += delegate { paused = false; ThreadPool.QueueUserWorkItem(delegate { Attach(); }); };
             detachItem.Click += delegate { Detach(); };
             testItem.Click += delegate { TestPage(); };
             printersItem.Click += delegate { OpenPrinters(); };
+            cleanPreviewItem.Click += delegate { RunClean(true); };
+            cleanItem.Click += delegate { RunClean(false); };
             settingsItem.Click += delegate { ShowSettings(); };
             autostartItem.CheckOnClick = true;
             autostartItem.Checked = autostart;
@@ -206,11 +247,13 @@ namespace OnePrintTray
                 SaveConfig();
                 ApplyAutostart();
             };
-            logItem.Click += delegate { try { Process.Start("notepad.exe", logPath); } catch { } };
+            logItem.Click += delegate { ShowLog(); };
+            adminItem.Click += delegate { RestartAdmin(); };
             exitItem.Click += delegate { Cleanup(); ExitThread(); };
             menu.Items.AddRange(new ToolStripItem[] {
                 statusItem, sep1, connectItem, detachItem, testItem, printersItem,
-                settingsItem, autostartItem, logItem, sep2, exitItem
+                sep2, cleanPreviewItem, cleanItem, settingsItem, autostartItem,
+                logItem, adminItem, sep3, exitItem
             });
         }
 
@@ -398,7 +441,7 @@ namespace OnePrintTray
 
         private int RunScript(string args, out string output)
         {
-            return RunProcess(Program.PowerShell(),
+            return Program.RunProcess(Program.PowerShell(),
                 "-NoProfile -ExecutionPolicy Bypass -File \"" + scriptPath + "\" " + args, 180000, out output);
         }
 
@@ -406,25 +449,56 @@ namespace OnePrintTray
         {
             string exe = Program.UsbipPath();
             if (exe == null) { output = "usbip.exe not found"; return -1; }
-            return RunProcess(exe, args, 60000, out output);
+            return Program.RunProcess(exe, args, 60000, out output);
         }
 
-        private static int RunProcess(string file, string args, int timeoutMs, out string output)
+        private void RunClean(bool preview)
         {
-            ProcessStartInfo psi = new ProcessStartInfo(file, args);
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-            psi.RedirectStandardOutput = true;
-            psi.RedirectStandardError = true;
-            using (Process p = Process.Start(psi))
+            ThreadPool.QueueUserWorkItem(delegate
             {
-                string o = p.StandardOutput.ReadToEnd();
-                string e = p.StandardError.ReadToEnd();
-                bool done = p.WaitForExit(timeoutMs);
-                if (!done) { try { p.Kill(); } catch { } }
-                output = o + e;
-                return done ? p.ExitCode : -1;
+                string output;
+                int code = RunScript(preview ? "-Clean -WhatIf" : "-Clean", out output);
+                Log("clean exit=" + code + Environment.NewLine + output);
+                Post(delegate
+                {
+                    ShowText(preview ? "清理预览" : "清理队列", output.Length > 0 ? output : "(无输出)");
+                    if (code != 0) SetState(State.Error, "清理失败（可能需要管理员）");
+                });
+            });
+        }
+
+        private void ShowLog()
+        {
+            string text = "(无日志)";
+            try
+            {
+                if (File.Exists(logPath)) text = File.ReadAllText(logPath);
             }
+            catch (Exception ex) { text = ex.Message; }
+            ShowText("OnePrint 日志", text);
+        }
+
+        private void ShowText(string title, string text)
+        {
+            using (TextViewForm form = new TextViewForm(title, text)) form.ShowDialog();
+        }
+
+        private void RestartAdmin()
+        {
+            string exe = Application.ExecutablePath;
+            string command = "Start-Sleep -Seconds 2; Start-Process -FilePath '" +
+                             exe.Replace("'", "''") + "' -Verb RunAs";
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo(Program.PowerShell(),
+                    "-NoProfile -Command \"" + command + "\"");
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                Process.Start(psi);
+            }
+            catch (Exception ex) { ShowText("管理员重启失败", ex.Message); return; }
+            Cleanup();
+            Environment.Exit(0);
         }
 
         private void Log(string text)
@@ -505,6 +579,32 @@ namespace OnePrintTray
 
             AcceptButton = ok;
             CancelButton = cancel;
+        }
+    }
+
+    internal sealed class TextViewForm : Form
+    {
+        public TextViewForm(string title, string text)
+        {
+            Text = title;
+            ClientSize = new Size(680, 460);
+            StartPosition = FormStartPosition.CenterScreen;
+            TextBox box = new TextBox();
+            box.Multiline = true;
+            box.ReadOnly = true;
+            box.ScrollBars = ScrollBars.Both;
+            box.WordWrap = false;
+            box.Font = new Font("Consolas", 9f);
+            box.SetBounds(8, 8, 664, 400);
+            box.Text = text;
+            Controls.Add(box);
+            Button close = new Button();
+            close.Text = "关闭";
+            close.SetBounds(582, 418, 90, 28);
+            close.Click += delegate { Close(); };
+            Controls.Add(close);
+            AcceptButton = close;
+            CancelButton = close;
         }
     }
 }

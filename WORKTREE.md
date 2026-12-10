@@ -77,10 +77,10 @@ sessions were building/flashing the same checkout and board.
    the focused patch excludes `CMakeLists.txt`, so bump the version when
    applying it to main).
 10. **Build version override** (`tools/build-n16r8.ps1 -Version`): rewrites
-    `PROJECT_VER` for one build and restores `CMakeLists.txt` in `finally`,
-    avoiding manual version edits across sessions. Verified with
-    `0.3.132-versiontest`; the CMake version returned to 0.3.131 and the
-    final bin/package both report 0.3.131.
+    `PROJECT_VER` for one build and restores the exact `CMakeLists.txt` bytes
+    (including the UTF-8 BOM) in `finally`, avoiding manual version edits
+    across sessions. Verified with `0.3.132-versiontest`; the CMake version
+    returned to 0.3.131 and the final bin/package both report 0.3.131.
 
 ## Verified on hardware
 

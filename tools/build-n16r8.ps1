@@ -18,13 +18,19 @@ $cmake = Join-Path $project 'CMakeLists.txt'
 $cmakeOriginal = $null
 try {
     if ($Version) {
-        # Override PROJECT_VER for this build only, then restore the file. This
-        # avoids editing the shared CMakeLists.txt for every version bump.
-        $cmakeOriginal = [IO.File]::ReadAllText($cmake)
-        $updated = [regex]::Replace($cmakeOriginal, '(?m)^set\(PROJECT_VER\s+"[^"]*"\)',
+        # Override PROJECT_VER for this build only, then restore the exact
+        # bytes (including a possible UTF-8 BOM) in `finally`.
+        $cmakeOriginal = [IO.File]::ReadAllBytes($cmake)
+        $bom = $cmakeOriginal.Length -ge 3 -and $cmakeOriginal[0] -eq 0xEF -and
+               $cmakeOriginal[1] -eq 0xBB -and $cmakeOriginal[2] -eq 0xBF
+        $offset = if ($bom) { 3 } else { 0 }
+        $text = [Text.Encoding]::UTF8.GetString($cmakeOriginal, $offset, $cmakeOriginal.Length - $offset)
+        $updated = [regex]::Replace($text, '(?m)^set\(PROJECT_VER\s+"[^"]*"\)',
                                     "set(PROJECT_VER `"$Version`")")
-        if ($updated -eq $cmakeOriginal) { throw "PROJECT_VER not found in $cmake" }
-        [IO.File]::WriteAllText($cmake, $updated, [Text.UTF8Encoding]::new($false))
+        if ($updated -eq $text) { throw "PROJECT_VER not found in $cmake" }
+        $bytes = [Text.Encoding]::UTF8.GetBytes($updated)
+        if ($bom) { $bytes = [byte[]](0xEF, 0xBB, 0xBF) + $bytes }
+        [IO.File]::WriteAllBytes($cmake, $bytes)
     }
     python tools/gen_local_config.py
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -41,6 +47,6 @@ try {
     python (Join-Path $env:IDF_PATH 'tools/idf.py') -B $build -DIDF_TARGET=esp32s3 -DCOMPONENTS=src "-DSDKCONFIG=$project/$build/sdkconfig" @extra build
     exit $LASTEXITCODE
 } finally {
-    if ($null -ne $cmakeOriginal) { [IO.File]::WriteAllText($cmake, $cmakeOriginal, [Text.UTF8Encoding]::new($false)) }
+    if ($null -ne $cmakeOriginal) { [IO.File]::WriteAllBytes($cmake, $cmakeOriginal) }
     Pop-Location
 }

@@ -697,14 +697,16 @@ static void proxy_worker(void *arg)
             if (done) s_proxy_last_out = xTaskGetTickCount();
         } else if (s_proxy_fd >= 0) {
             TickType_t idle = xTaskGetTickCount() - s_proxy_last_out;
-            // PCL/PJL jobs end with "@PJL EOJ"; close shortly after the last
-            // byte so the local 9100 job finishes and the USB gate returns.
-            // Streams without PJL (raw PCL/PS) keep the old idle fallback,
-            // widened so a slow multi-page render is not split into jobs.
+            // PCL/PJL jobs end with "@PJL EOJ"; PostScript ends with "%%EOF".
+            // Close shortly after the last byte so the local 9100 job finishes
+            // and the USB gate returns. Streams without either marker (raw
+            // PCL/PS) keep the old idle fallback, widened so a slow multi-page
+            // render is not split into jobs.
             if ((s_proxy_eoj.seen && idle >= pdMS_TO_TICKS(250)) ||
                 idle >= pdMS_TO_TICKS(5000)) {
                 ESP_LOGI(TAG, "proxy job end: %s",
-                         s_proxy_eoj.seen ? "PJL EOJ" : "idle timeout");
+                         s_proxy_eoj.seen ? (s_proxy_eoj.ps ? "PS EOF" : "PJL EOJ")
+                                          : "idle timeout");
                 proxy_close();
             }
         }

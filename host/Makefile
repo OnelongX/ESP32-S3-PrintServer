@@ -59,8 +59,10 @@ usbip_wire_host: usbip_wire_host.c ../src/usbip_wire.c ../src/usbip_wire.h
 usb_share_host: usb_share_host.c usb_share_test_hal.h ../src/usb_printer.c
 	$(CC) $(CFLAGS) -I. usb_share_host.c -o $@
 
+# This target compiles the whole server in proxy mode; the physical-export
+# helpers (claim/import/worker) are intentionally not exercised here.
 usbip_session_host: usbip_session_host.c usbip_test_hal.h ../src/usbip_server.c ../src/usbip_wire.c ../src/usbip_wire.h
-	$(CC) $(CFLAGS) -I. -I../src usbip_session_host.c ../src/usbip_wire.c -o $@
+	$(CC) $(CFLAGS) -Wno-unused-function -Wno-unused-variable -I. -I../src usbip_session_host.c ../src/usbip_wire.c -o $@
 
 mfc7360_shared_host: mfc7360_shared_host.c ../src/mfc7360_boundary.c ../src/mfc7360_share.c ../src/mfc7360_boundary.h ../src/mfc7360_share.h
 	$(CC) $(CFLAGS) -I../src $(filter %.c,$^) -o $@

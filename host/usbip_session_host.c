@@ -35,8 +35,8 @@ static int claim_fail_num = -1, release_fail_num = -1;
 static bool cancel_on_claim, stall_config, delay_config;
 static bool link_up = true, allowed = true, open, setup_active, power_off_fails;
 static TickType_t ticks;
-static bool local_shared, local_busy, cancel_handoff, local_waiting;
-static unsigned handoffs, returns, physical_detaches;
+static bool local_shared, local_waiting;
+static unsigned returns;
 static int dev_token;
 static usb_transfer_t *inflight[EP_SLOTS];
 static bool halted[EP_SLOTS];
@@ -46,22 +46,6 @@ static bool enum_exchange, stalled_recv, block_send, fail_large_alloc, fail_all_
 static unsigned write_waits, complete_during_send;
 static bool revoke_during_send;
 static bool cancel_after_import, cancel_on_events;
-// The production session no longer exposes this helper (the virtual-printer
-// proxy does not hand the device back). Keep the historical policy assertion
-// as a test-only shim so the rest of the session test still compiles.
-static bool local_handback_due(const session_t *s, TickType_t now)
-{
-    return s->imported && local_waiting && now - s->idle_at >= 2 * LOCAL_HANDBACK_MS;
-}
-static void expect_diag(const char *err, const char *denied)
-{
-    char json[256], field[64];
-    CHECK(usbip_status_json(NULL, json, sizeof(json)) > 0);
-    snprintf(field, sizeof(field), "\"lastError\":\"%s\"", err);
-    CHECK(strstr(json, field));
-    snprintf(field, sizeof(field), "\"lastDenied\":\"%s\"", denied);
-    CHECK(strstr(json, field));
-}
 
 static void expect_snapshot(const char *state, bool listening)
 {
@@ -88,18 +72,6 @@ static void vTaskDelay(TickType_t n) { ticks += n; }
 static bool usb_printer_share_active(void) { return local_shared; }
 static bool usb_printer_local_waiting(void) { return local_waiting; }
 static void usb_printer_share_end(void) { CHECK(local_shared && !claimed); local_shared = false; ++returns; }
-static void usb_printer_share_detached(void) { ++physical_detaches; }
-static bool usb_printer_share_begin(usb_job_stop_fn stop, void *ctx)
-{
-    CHECK(!local_shared && !claimed);
-    expect_snapshot("waiting", true);
-    if (cancel_handoff) { usbip_cancel(); return false; }
-    if (stop(ctx)) return false;
-    if (local_busy) { ticks += 100; local_busy = false; }
-    local_shared = true;
-    ++handoffs;
-    return true;
-}
 static bool wifi_connected(void) { return link_up; }
 static bool wifi_setup_active(void) { return setup_active; }
 static bool wifi_ipv4_on_link(uint32_t local, uint32_t peer) { return local != peer; }
@@ -315,8 +287,6 @@ static uint32_t word(size_t i)
     CHECK(i + 4 <= wr);
     return (uint32_t)output[i] << 24 | (uint32_t)output[i+1] << 16 | (uint32_t)output[i+2] << 8 | output[i+3];
 }
-static void expect_reply(size_t i, uint32_t cmd, uint32_t seq, int status, unsigned actual)
-{ CHECK(word(i) == cmd && word(i+4) == seq && word(i+20) == (uint32_t)status && word(i+24) == actual); }
 static void wire_input(size_t offset, uint16_t op)
 {
     memset(input, 0, sizeof(input));
@@ -324,16 +294,6 @@ static void wire_input(size_t offset, uint16_t op)
     input[2] = (uint8_t)(op >> 8); input[3] = (uint8_t)op;
     rd = wr = 0;
     input_len = offset;
-}
-static void request(session_t *s, uint32_t seq, unsigned ep, bool in, unsigned length, uint32_t flags)
-{
-    usbip_request_t r = {.command=USBIP_CMD_SUBMIT, .seq=seq, .ep=ep, .in=in, .length=length, .flags=flags};
-    CHECK(process_request(s, &r));
-}
-static void unlink_seq(session_t *s, unsigned seq, unsigned target)
-{
-    usbip_request_t r = {.command=USBIP_CMD_UNLINK, .seq=seq, .unlink_seq=target};
-    CHECK(process_request(s, &r));
 }
 
 int main(void)

@@ -158,10 +158,19 @@ int main(void)
         step = step % 17 + 1;
     }
     CHECK(eoj.seen);
+    CHECK(!eoj.ps); // the multi-page stream ended with PJL, not PostScript
     // Pages without EOJ must stay open for the 5 s idle fallback.
     static const char no_eoj[] = "@PJL JOB NAME=\"x\"\r\npage\r\n\x0c";
     usbip_eoj_reset(&eoj);
     CHECK(!usbip_eoj_feed(&eoj, (const uint8_t *)no_eoj, sizeof(no_eoj) - 1) && !eoj.seen);
+    // PostScript DSC trailer "%%EOF" (case sensitive, five bytes).
+    usbip_eoj_reset(&eoj);
+    CHECK(!usbip_eoj_feed(&eoj, (const uint8_t *)"%%EO", 4) && !eoj.seen);
+    CHECK(usbip_eoj_feed(&eoj, (const uint8_t *)"F\n", 2) && eoj.seen && eoj.ps);
+    usbip_eoj_reset(&eoj);
+    CHECK(!usbip_eoj_feed(&eoj, (const uint8_t *)"%%eof", 5) && !eoj.seen);
+    usbip_eoj_reset(&eoj);
+    CHECK(usbip_eoj_feed(&eoj, (const uint8_t *)"@PJL EOJ", 9) && eoj.seen && !eoj.ps);
 
     // Printer-only config: the printer may be interface 1 (Canon) or 0
     // (Brother); both must be exposed as interface 0 with two endpoints.
@@ -194,6 +203,6 @@ int main(void)
     CHECK(bn == 32 && c[11] == 0 && c[13] == 2 && c[14] == 7);
     CHECK(usbip_config_printer_only(c, sizeof(c), canon_like, sizeof(canon_like), 9) == 0);
     CHECK(usbip_config_printer_only(c, 16, canon_like, sizeof(canon_like), 1) == 0);
-    puts("USB/IP wire: discovery, descriptors, control, bounds, malformed frames, 1284 ID, multi-page PJL EOJ, printer-only config and replies passed");
+    puts("USB/IP wire: discovery, descriptors, control, bounds, malformed frames, 1284 ID, multi-page PJL EOJ/PS EOF, printer-only config and replies passed");
     return 0;
 }

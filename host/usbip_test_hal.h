@@ -9,10 +9,7 @@
 #define AF_INET 2
 #define MSG_DONTWAIT 1
 #define MSG_PEEK 4
-typedef bool (*usb_job_stop_fn)(void *ctx);
-static bool usb_printer_share_begin(usb_job_stop_fn stop, void *ctx);
 static void usb_printer_share_end(void);
-static void usb_printer_share_detached(void);
 static bool usb_printer_share_active(void);
 static bool usb_printer_local_waiting(void);
 #define SHUT_RDWR 2

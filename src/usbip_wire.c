@@ -132,6 +132,7 @@ unsigned usbip_printer_id_encode(uint8_t *out, unsigned capacity, const char *id
 }
 
 static const char kPjlEoj[] = "@PJL EOJ";
+static const char kPsEof[] = "%%EOF";
 
 void usbip_eoj_reset(usbip_eoj_t *e)
 {
@@ -143,14 +144,25 @@ bool usbip_eoj_feed(usbip_eoj_t *e, const uint8_t *data, size_t len)
     if (!e || !data) return false;
     for (size_t i = 0; i < len; ++i) {
         unsigned c = data[i];
-        if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
-        if (c == (unsigned char)kPjlEoj[e->match]) {
+        unsigned lower = c >= 'a' && c <= 'z' ? c - ('a' - 'A') : c;
+        if (lower == (unsigned char)kPjlEoj[e->match]) {
             if (++e->match == sizeof(kPjlEoj) - 1) {
                 e->seen = true;
+                e->ps = false;
                 e->match = 0;
             }
         } else {
-            e->match = c == (unsigned char)kPjlEoj[0] ? 1 : 0;
+            e->match = lower == (unsigned char)kPjlEoj[0] ? 1 : 0;
+        }
+        // PostScript's DSC trailer is case sensitive and only five bytes.
+        if (c == (unsigned char)kPsEof[e->ps_match]) {
+            if (++e->ps_match == sizeof(kPsEof) - 1) {
+                e->seen = true;
+                e->ps = true;
+                e->ps_match = 0;
+            }
+        } else {
+            e->ps_match = c == (unsigned char)kPsEof[0] ? 1 : 0;
         }
     }
     return e->seen;

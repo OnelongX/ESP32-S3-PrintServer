@@ -30,10 +30,14 @@ sessions were building/flashing the same checkout and board.
 - Canon package: `OnePrint-0.3.134-usbip-canon.espota` (signed and locally
   verified; acceptance deferred, see below). The earlier 0.3.130–0.3.133
   packages are superseded.
-- Patch for the main worktree: `usbip-all.patch`
-  (EOJ + interface + host tests + device lock + OTA verifier; verified with
-  `git apply --check` against `oneprint-main-integration`). `usbip-eoj.patch` is
-  the earlier first-step patch and is superseded by `usbip-all.patch`.
+- Patches:
+  - `usbip-all.patch`: delta from the shared snapshot `60b3c9f`; it applies to
+    the **dirty** main worktree (the baseline USB/IP changes are uncommitted
+    there), not to a clean `main`.
+  - `usbip-main.patch`: self-contained from `8aa6586`; verified in a clean
+    worktree (`git apply --check` + apply + both host tests passed).
+- Merge branch: `merge/usbip` at `28b81a0` (parent `8aa6586`; 19 files, the
+  same tree as `usbip-main.patch`).
 
 ## What changed
 
@@ -195,18 +199,32 @@ These cannot be fixed by a pure host simulation, so they were left unchanged:
 - Device ownership/version discipline: process, not firmware. The parallel
   session flashed 0.3.105/0.3.123 over the 0.3.130 build during acceptance.
 
-## Apply to the main worktree
+## Merge to main
+
+`usbip-main.patch` is self-contained from `8aa6586`. The old `usbip-all.patch`
+depends on the uncommitted baseline in the dirty main worktree, so it is not a
+clean-main patch.
+
+Verified on a clean `8aa6586` worktree:
+- `git apply --check` and apply: OK;
+- `tools/run-usbip-tests.ps1`: both host tests passed.
+
+The same tree is on `merge/usbip` (`28b81a0`, parent `8aa6586`). The main
+worktree currently has dirty files from the parallel session; commit or stash
+them first, then:
 
 ```powershell
 cd C:\Users\GYKJ\Desktop\esp32\oneprint-main-integration
-git apply ..\oneprint-usbip-opt\usbip-all.patch
-# then bump CMakeLists.txt PROJECT_VER if needed
+git status                 # commit/stash the parallel session's work
+git switch main
+git merge --ff-only merge/usbip   # or: git merge merge/usbip
+# bump CMakeLists.txt PROJECT_VER / rebuild
 ```
 
-The patch touches the USB/IP source, the host tests and Makefile, the Windows
-README and tray source, the device lock, the OTA verifier/release wrapper, the
-build script and the Windows host test runner. It does not include the
-unrelated cloud/CA snapshot or the worktree version bump.
+Do not merge the `usbip-opt` branch wholesale: it contains the shared
+`60b3c9f` snapshot. The patch touches the USB/IP source, host tests and
+Makefile, Windows README/tray source, device lock, OTA tools, build script and
+Windows host test runner; it does not include the unrelated cloud/CA snapshot.
 
 ## Device lock
 

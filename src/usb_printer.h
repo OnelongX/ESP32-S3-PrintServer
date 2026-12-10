@@ -106,6 +106,10 @@ void usb_printer_cancel(void);
 esp_err_t usb_printer_soft_reset(void);
 // Printer class GET_PORT_STATUS: bit 5 paper empty, bit 4 selected, bit 3 no error.
 esp_err_t usb_printer_port_status(uint8_t *status);
+// Cached status from the last successful local GET_PORT_STATUS; the USB/IP
+// proxy serves the virtual printer's status byte from this without issuing a
+// competing control transfer. False until the local driver has read one.
+bool usb_printer_cached_port_status(uint8_t *status);
 
 // --- scanner: the device's vendor-specific interface (interface 0 on the
 // MG2500, interface 1 on supported Brother models). A scan holds the

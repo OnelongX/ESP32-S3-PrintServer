@@ -106,9 +106,10 @@ IMPORT, backpressure and a 261 KB bulk OUT); the wire test covers framing, the
 
 ## Known limitations
 
-- Bulk IN is not forwarded and `GET_PORT_STATUS` is fixed at `0x18`; live
-  paper/ink/bidirectional status is not exposed. The queue "offline" seen
-  earlier was a stale registry bit, not this path.
+- Bulk IN is not forwarded; `GET_PORT_STATUS` serves the last cached port
+  status the local driver read (default `0x18`), so paper/error bits can lag
+  and the reverse channel is still one-way. The queue "offline" seen earlier
+  was a stale registry bit, not this path.
 - Canon MG2580S interface-1 binding is host-tested only; real acceptance was
   deferred because the parallel session repeatedly overwrote the 0.3.13x test
   build.

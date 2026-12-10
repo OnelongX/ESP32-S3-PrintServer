@@ -1,4 +1,4 @@
-﻿// USB printer class host driver (single device, no hub support).
+// USB printer class host driver (single device, no hub support).
 //
 // Tasks:
 //   usb_lib     - runs usb_host_lib_handle_events()
@@ -115,6 +115,8 @@ typedef struct {
     atomic_bool ipp_resp_logged;        // logs first IPP-over-USB HTTP status line per job
     char last_status[320];              // last logged status summary
     usb_printer_status_t status;        // parsed GetStatusResponse (under lock)
+    uint8_t port_status;                // last successful GET_PORT_STATUS
+    bool port_status_valid;             // port_status can be served to USB/IP
 } printer_t;
 
 static printer_t s_p;
@@ -841,6 +843,8 @@ static void open_device(uint8_t addr)
     atomic_store(&s_p.in_stopped, false);
     s_scan_capable = s_p.scan_claimed;
     s_p.connected = true;
+    s_p.port_status = 0x18;
+    s_p.port_status_valid = false;
     in_submit();
     if (s_p.conn_cb)
         s_p.conn_cb(true, &info);
@@ -1628,12 +1632,26 @@ esp_err_t usb_printer_refresh_device_id(void)
 
 esp_err_t usb_printer_port_status(uint8_t *status)
 {
+    if (!status) return ESP_ERR_INVALID_ARG;
     if (s_p.protocol == 4)
         return ESP_ERR_NOT_SUPPORTED;
     uint8_t req = USB_BM_REQUEST_TYPE_DIR_IN | USB_BM_REQUEST_TYPE_TYPE_CLASS | USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
     size_t got = 0;
     esp_err_t err = ctrl_request(req, PRN_REQ_GET_PORT_STATUS, 0, s_p.intf, 1, status, &got);
+    if (err == ESP_OK && got == 1) {
+        s_p.port_status = *status;
+        s_p.port_status_valid = true;
+    }
     return (err == ESP_OK && got != 1) ? ESP_FAIL : err;
+}
+
+// The USB/IP proxy serves the virtual printer's GET_PORT_STATUS from this
+// cache, so it never issues a competing control transfer on the local device.
+bool usb_printer_cached_port_status(uint8_t *status)
+{
+    if (!status || !s_p.connected || !s_p.port_status_valid) return false;
+    *status = s_p.port_status;
+    return true;
 }
 
 // ---------------------------------------------------------------------------

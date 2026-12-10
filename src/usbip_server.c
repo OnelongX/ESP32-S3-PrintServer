@@ -800,7 +800,11 @@ static bool proxy_request(session_t *s, const usbip_request_t *r)
             if (usb_printer_get_info(&info))
                 n = usbip_printer_id_encode(out, sizeof(out), info.device_id, want);
         } else if (r->in && (r->setup[0] & 0x60) == 0x20 && r->setup[1] == 1) {
-            out[0] = 0x18; // selected, no error, not paper-empty
+            // Serve the last status the local driver read; 0x18 (selected, no
+            // error) until it has one.
+            uint8_t st = 0x18;
+            (void)usb_printer_cached_port_status(&st);
+            out[0] = st;
             n = 1;
         }
         if (n > want) n = want;

@@ -135,6 +135,14 @@ static const usb_printer_info_t printer = {
     .device_id = "MFG:Canon;CMD:BJL,BJRaster3,BSCCe,IVEC,IVECPLI;MDL:MG2500 series;CLS:PRINTER;DES:Canon MG2500 series;VER:2.050;STA:10;",
 };
 static bool usb_printer_get_info(usb_printer_info_t *out) { *out = printer; return true; }
+static bool cached_port_valid;
+static uint8_t cached_port = 0x18;
+static bool usb_printer_cached_port_status(uint8_t *out)
+{
+    if (!out || !cached_port_valid) return false;
+    *out = cached_port;
+    return true;
+}
 static uint16_t fake_htons(uint16_t v) { return v; }
 static uint32_t fake_inet_addr(const char *s) { (void)s; return 0x0100007f; }
 static int fake_socket(int domain, int type, int protocol)
@@ -375,6 +383,17 @@ int main(void)
     CHECK(proxy_request(&ps, &port));
     CHECK(wr == 48 + 1 && word(4) == 107 && word(24) == 1);
     CHECK(output[48] == 0x18);
+
+    // The cached status is served when the local driver has read one.
+    cached_port = 0x20;
+    cached_port_valid = true;
+    wr = 0;
+    usbip_request_t paper = {.command = USBIP_CMD_SUBMIT, .seq = 109, .ep = 0, .in = true,
+                             .length = 1, .setup = {0xA1, 1, 0, 0, 0, 0, 1, 0}};
+    CHECK(proxy_request(&ps, &paper));
+    CHECK(wr == 48 + 1 && word(4) == 109 && output[48] == 0x20);
+    cached_port_valid = false;
+    cached_port = 0x18;
 
     // One usbprint test page is a single 261 KB bulk OUT URB; it must stream
     // through proxy_write instead of being rejected at 64 KiB.

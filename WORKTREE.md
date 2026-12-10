@@ -39,6 +39,18 @@ sessions were building/flashing the same checkout and board.
 - Merge branch: `merge/usbip` at `28b81a0` (parent `8aa6586`; 19 files, the
   same tree as `usbip-main.patch`).
 
+## Merged to main (2026-12-10)
+
+- `main` fast-forwarded to `28b81a0` (`merge/usbip`), then `262c328`
+  (job-gate/printer-fw dependencies + 0.3.135).
+- Verified on main: both host tests pass, firmware `0.3.135-usbip` builds,
+  signed `OnePrint-0.3.135-usbip.espota`, tray builds and `--selftest`/
+  `--clean-whatif` pass.
+- Parallel work is preserved on `wip/parallel-session` (`796bd47`); main does
+  not include its extra cloud/CUPS changes.
+- `_deploy-*` and `windows/dist/` remain untracked. Real-device validation
+  (Canon, tray auto-attach, reverse bulk IN) still pending.
+
 ## What changed
 
 1. **PJL/PS end-of-job detection** (`src/usbip_wire.c/.h`):

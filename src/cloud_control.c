@@ -59,13 +59,16 @@ enum { LINK_WAITING, LINK_OK, LINK_UNREACHABLE, LINK_REJECTED, LINK_LOCAL_ERROR 
 // Protected by settings_lock. Monotonic time, never persisted or sent to the cloud.
 static unsigned cloud_link;
 static int64_t cloud_last_success_us;
+static atomic_bool attempted;
 static void cloud_contact(unsigned link) {
     cloud_link=link;
+    if(link!=LINK_WAITING)atomic_store(&attempted,true);
     if(link==LINK_OK)cloud_last_success_us=esp_timer_get_time();
 }
 static void cloud_reset_contact(void) {
     cloud_link=LINK_WAITING;
     cloud_last_success_us=0;
+    atomic_store(&attempted,false);
 }
 static unsigned http_link(int status) {
     return !status||status>=500?LINK_UNREACHABLE:LINK_REJECTED;
@@ -77,8 +80,12 @@ static bool polling; // Protected by settings_lock.
 static atomic_bool started;
 static atomic_bool online;
 static atomic_bool cups_busy;
-static atomic_uint cups_generation;
-static atomic_uint cups_ready_until;
+// A readiness lease belongs to one attachment and the exact local driver
+// reported for it (NULL means the legacy unmatched path). settings_lock owns it.
+static unsigned cups_generation, cups_ready_until;
+static const printer_driver_t *cups_local_driver;
+static uint8_t cups_identity[32];
+static char cups_ticket[33];
 #define CUPS_UPLOAD_MAX (2 * 1024 * 1024)
 #define CUPS_RESULT_MAX (4 * 1024 * 1024)
 static TaskHandle_t worker_handle;
@@ -124,6 +131,12 @@ static void check_driver(const printer_driver_t *driver, const uint8_t id[32]) {
     leave_gate();
 }
 typedef struct { char id[37], state[16]; } receipt_t;
+// Keep the original receipt layout readable across firmware upgrades.
+typedef struct {
+    char id[37], reason[32];
+    uint32_t received, total;
+} ota_failure_t;
+static ota_failure_t ota_failure;
 static bool uuid(const char *s);
 static const char *const safe_states[]= {
     "idle","pending","held","processing","completed","canceled","aborted","waiting","scanning","done","failed"
@@ -339,9 +352,22 @@ static void result(const char *id,const char *s) {
     // Profile and download-failure receipts also survive a power interruption.
     if(!save("receipt",&receipt,sizeof receipt))ESP_LOGW("cloud", "receipt persistence failed");
 }
+static void ota_failed(const char *id, const char *reason, size_t received, size_t total) {
+    memset(&ota_failure,0,sizeof ota_failure);
+    snprintf(ota_failure.id,sizeof ota_failure.id,"%s",id);
+    snprintf(ota_failure.reason,sizeof ota_failure.reason,"%s",reason);
+    ota_failure.received=received;
+    ota_failure.total=total;
+    if(!save("ota_failure",&ota_failure,sizeof ota_failure))ESP_LOGW("cloud", "OTA diagnostic persistence failed");
+    result(id,"failed");
+}
 static esp_http_client_handle_t client(const char *url) {
     esp_http_client_config_t cfg= {
-        .url=url,.timeout_ms=4000,.buffer_size=1024,.buffer_size_tx=1024,.disable_auto_redirect=true,.crt_bundle_attach=esp_crt_bundle_attach
+        // A TLS handshake plus a 16 KiB diagnostic POST can exceed 4 s on a
+        // congested 2.4 GHz link even though the server's proxy allows 15 s.
+        // Keep the poll bounded but do not label a healthy link unreachable.
+        .url=url,.timeout_ms=15000,.buffer_size=1024,.buffer_size_tx=1024,.disable_auto_redirect=true,
+        .crt_bundle_attach=esp_crt_bundle_attach
     };
     return esp_http_client_init(&cfg);
 }
@@ -401,13 +427,26 @@ typedef struct {
     char id[37],version[32];
     size_t received;
     bool consent_held;
+    const char *failure;
 } transfer_t;
 static bool ota_read(void *v,void *b,size_t n,int64_t deadline) {
     transfer_t *t=v;
-    if(!exact(t->h,b,n,deadline,2))return false;
-    if(!t->received&&(n!=OTA_SIGNED_PREFIX||memcmp((uint8_t *)b+8,t->version,32)))return false;
-    t->received+=n;
-    return psa_hash_update(&t->hash,b,n)==PSA_SUCCESS;
+    bool first=!t->received;
+    size_t at=0;
+    while(at<n) {
+        if(!enabled(2)){t->failure="permission";return false;}
+        if(esp_timer_get_time()>=deadline){t->failure="deadline";return false;}
+        int k=esp_http_client_read(t->h,(char *)b+at,n-at);
+        if(k<=0){t->failure="download";return false;}
+        at+=k;
+        t->received+=k;
+    }
+    if(first&&(n!=OTA_SIGNED_PREFIX||memcmp((uint8_t *)b+8,t->version,32))) {
+        t->failure="signature_or_version";
+        return false;
+    }
+    if(psa_hash_update(&t->hash,b,n)!=PSA_SUCCESS){t->failure="package_digest";return false;}
+    return true;
 }
 typedef struct {
     char id[37],version[32];
@@ -421,37 +460,49 @@ static bool ota_finish(void *v) {
     };
     memcpy(p.id,t->id,sizeof p.id);
     memcpy(p.version,t->version,sizeof p.version);
+    t->failure="package_digest";
     if(!esp_http_client_is_complete_data_received(t->h)||psa_hash_finish(&t->hash,h,32,&n)!=PSA_SUCCESS||n!=32||memcmp(h,t->expected,32))return false;
     // Serialize the final consent check and boot-slot commit with local disable.
+    t->failure="settings_busy";
     if(xSemaphoreTake(settings_lock,0)!=pdTRUE)return false;
     t->consent_held=true;
-    return enabled(2)&&save("pending",&p,sizeof p);
+    if(!enabled(2)){t->failure="permission";return false;}
+    t->failure="persistence";
+    if(!save("pending",&p,sizeof p))return false;
+    t->failure=NULL;
+    return true;
 }
 static void ota(const char *id,const char *hash,unsigned n,const char *ver) {
     if(!enabled(2)||is_busy()||n<OTA_SIGNED_PREFIX+4096||n>OTA_SIGNED_PREFIX+4*1024*1024)return;
     transfer_t t= {
         .hash=PSA_HASH_OPERATION_INIT
     };
-    if(!unhex(hash,t.expected,32)){result(id,"failed");return;}
+    if(!unhex(hash,t.expected,32)){ota_failed(id,"package_digest",0,n);return;}
     memcpy(t.id,id,37);
     snprintf(t.version,sizeof t.version,"%s",ver);
     char url[180];
     snprintf(url,sizeof url,HOST "/ota/v1/esp32s3-n16r8/%s.espota",hash);
     t.h=client(url);
-    if(!t.h){result(id,"failed");return;}
-    const char *err="download";
-    if(esp_http_client_open(t.h,0)==ESP_OK&&esp_http_client_fetch_headers(t.h)==n&&!esp_http_client_is_chunked_response(t.h)&&esp_http_client_get_status_code(t.h)==200&&psa_crypto_init()==PSA_SUCCESS&&psa_hash_setup(&t.hash,PSA_ALG_SHA_256)==PSA_SUCCESS)err=web_ota_signed_stream(n,ota_read,ota_finish,&t);
+    if(!t.h){ota_failed(id,"memory",0,n);return;}
+    // Cloud transfers can cross slow links. Bound an idle read separately from
+    // the total install deadline enforced by web_ota_signed_stream. 15 s was
+    // too tight for a 2.2 MB package on a weak Wi-Fi/link; keep the total
+    // ten-minute deadline as the real upper bound.
+    esp_http_client_set_timeout_ms(t.h,45000);
+    const char *err="download", *failure="download";
+    if(esp_http_client_open(t.h,0)==ESP_OK&&esp_http_client_fetch_headers(t.h)==n&&!esp_http_client_is_chunked_response(t.h)&&esp_http_client_get_status_code(t.h)==200&&psa_crypto_init()==PSA_SUCCESS&&psa_hash_setup(&t.hash,PSA_ALG_SHA_256)==PSA_SUCCESS)err=web_ota_signed_stream(n,ota_read,ota_finish,&t,&failure);
     psa_hash_abort(&t.hash);
     esp_http_client_cleanup(t.h);
     if(!err) {
         esp_restart();
     }
     else if(strcmp(err,"busy")&&strcmp(err,"not_ready")) {
+        ESP_LOGW("cloud", "OTA failed: %s, received %u of %u bytes", err, (unsigned)t.received, n);
         pending_t empty= {
             0
         };
         save("pending",&empty,sizeof empty);
-        result(id,"failed");
+        ota_failed(id,t.failure?t.failure:failure,t.received,n);
     }
     if(t.consent_held)xSemaphoreGive(settings_lock);
 }
@@ -507,8 +558,8 @@ static void command(char *s) {
     }
 }
 static void cloud_poll(void) {
-    atomic_store(&online,false);
-    atomic_store(&cups_ready_until,0);
+    // Do not clear the online flag at the start of every poll: that makes a
+    // single slow poll look like an outage until the request finishes.
     char secret[65],auth[80];
     unsigned start_mode=atomic_load(&mode), link=LINK_LOCAL_ERROR;
     if(!(start_mode&1))return;
@@ -537,9 +588,7 @@ static void cloud_poll(void) {
     }
     hex(hx,h,32);
     if(!c[0]&&has_command_field(i.device_id))strcpy(c,"?invalid");
-    const printer_driver_t *drv = i.ipp_usb ? printer_driver_find("generic-ipp-pwg") :
-        cloud_profile_driver(&i, printer_driver_match_usb(i.vid,i.pid,i.device_id,i.product));
-    if(!i.vid)drv=NULL;
+    const printer_driver_t *drv = i.vid ? print_job_usb_driver() : NULL;
     check_driver(drv,h);
     char probe[100]="null";
     if(drv&&probe_cache.driver==drv&&!memcmp(h,probe_cache.identity,32))
@@ -561,9 +610,18 @@ static void cloud_poll(void) {
             memcpy(result_state,receipt.state,sizeof result_state);
         }
     }
+    if(result_id[0]&&!strcmp(result_state,"failed")&&!ota_failure.id[0])
+        load("ota_failure",&ota_failure,sizeof ota_failure);
+    char failure_header[96]="";
+    if(result_id[0]&&!strcmp(result_state,"failed")&&
+       !memcmp(ota_failure.id,result_id,sizeof result_id)&&
+       memchr(ota_failure.reason,0,sizeof ota_failure.reason)&&ota_failure.reason[0]&&
+       ota_failure.received<=ota_failure.total)
+        snprintf(failure_header,sizeof failure_header,"v1 %s %u %u",ota_failure.reason,
+                 (unsigned)ota_failure.received,(unsigned)ota_failure.total);
     char r[100]="null";
     if(result_id[0])snprintf(r,sizeof r,"{\"id\":\"%s\",\"state\":\"%s\"}",result_id,result_state);
-    int n=snprintf(body,CAP,"{\"cupsFallback\":true,\"version\":\"%s\",\"uptime\":%u,\"heap\":%u,\"rssi\":%d,\"otaValid\":%s,\"allowOta\":%s,\"allowProfile\":%s,\"printer\":{\"vid\":%u,\"pid\":%u,\"mfg\":\"%s\",\"mdl\":\"%s\",\"cmd\":\"%s\",\"driver\":\"%s\",\"identity\":\"%s\"},\"print\":\"%s\",\"scan\":\"%s\",\"diagnostics\":%s,\"result\":%s,\"scanner\":%s,\"boot\":\"%s\",\"usbGeneration\":%u,\"probe\":%s}",esp_app_get_description()->version,(unsigned)(esp_timer_get_time()/1000000),(unsigned)esp_get_free_heap_size(),wifi_rssi(),valid?"true":"false",enabled(2)?"true":"false",enabled(4)?"true":"false",i.vid,i.pid,m,d,c,drv?drv->id:"",hx,state(a.job.state),state(scan.state),diag,r,print_job_usb_scan_model()?"true":"false",boot_id,(unsigned)usb_generation,probe);
+    int n=snprintf(body,CAP,"{\"cupsFallback\":%s,\"version\":\"%s\",\"uptime\":%u,\"heap\":%u,\"rssi\":%d,\"otaValid\":%s,\"allowOta\":%s,\"allowProfile\":%s,\"printer\":{\"vid\":%u,\"pid\":%u,\"mfg\":\"%s\",\"mdl\":\"%s\",\"cmd\":\"%s\",\"driver\":\"%s\",\"identity\":\"%s\"},\"print\":\"%s\",\"scan\":\"%s\",\"diagnostics\":%s,\"result\":%s,\"scanner\":%s,\"boot\":\"%s\",\"usbGeneration\":%u,\"probe\":%s}",i.raw_stream?"true":"false",esp_app_get_description()->version,(unsigned)(esp_timer_get_time()/1000000),(unsigned)esp_get_free_heap_size(),wifi_rssi(),valid?"true":"false",enabled(2)?"true":"false",enabled(4)?"true":"false",i.vid,i.pid,m,d,c,drv?drv->id:"",hx,state(a.job.state),state(scan.state),diag,r,print_job_usb_scan_model()?"true":"false",boot_id,(unsigned)usb_generation,probe);
     free(diag);
     diag=NULL;
     if(n<=0||n>=CAP||!enabled(0)||usb_generation!=usb_printer_generation())goto done;
@@ -573,7 +631,9 @@ static void cloud_poll(void) {
         bool ok=false;
         link=LINK_UNREACHABLE;
         esp_http_client_set_method(cli,HTTP_METHOD_POST);
-        if(esp_http_client_set_header(cli,"Authorization",auth)==ESP_OK&&esp_http_client_set_header(cli,"Content-Type","application/json")==ESP_OK&&esp_http_client_open(cli,n)==ESP_OK&&enabled(0)&&esp_http_client_write(cli,body,n)==n) {
+        if(failure_header[0])esp_http_client_set_header(cli,"X-OnePrint-OTA-Failure",failure_header);
+        if(esp_http_client_set_header(cli,"Authorization",auth)==ESP_OK&&esp_http_client_set_header(cli,"Content-Type","application/json")==ESP_OK&&
+           esp_http_client_set_header(cli,"X-OnePrint-CUPS-Capability","mismatch-v1")==ESP_OK&&esp_http_client_open(cli,n)==ESP_OK&&enabled(0)&&esp_http_client_write(cli,body,n)==n) {
             int64_t len=esp_http_client_fetch_headers(cli);
             int status=len>=0?esp_http_client_get_status_code(cli):0;
             if(status!=200)link=http_link(status);
@@ -588,10 +648,19 @@ static void cloud_poll(void) {
         if(ok) {
             cloud_contact(LINK_OK);
             atomic_store(&online,true);
-            if(!strcmp(response,"cups-ready")&&usb_generation==usb_printer_generation()) {
-                atomic_store(&cups_generation,usb_generation);
-                atomic_store(&cups_ready_until,(unsigned)(esp_timer_get_time()/1000000)+65);
-            }
+            unsigned now=(unsigned)(esp_timer_get_time()/1000000);
+            if((drv ? !strcmp(response,"cups-ready-mismatch") : !strcmp(response,"cups-ready")) &&
+               i.raw_stream&&!i.ipp_usb&&usb_generation==usb_printer_generation()) {
+                if(cups_ready_until<=now||cups_generation!=usb_generation||cups_local_driver!=drv||memcmp(cups_identity,h,sizeof h)) {
+                    uint8_t nonce[16];
+                    esp_fill_random(nonce,sizeof nonce);
+                    hex(cups_ticket,nonce,sizeof nonce);
+                    memcpy(cups_identity,h,sizeof h);
+                }
+                cups_generation=usb_generation;
+                cups_local_driver=drv;
+                cups_ready_until=now+65;
+            } else cups_ready_until=0;
         }
         xSemaphoreGive(settings_lock);
         if(ok)link=LINK_OK;
@@ -608,6 +677,7 @@ static void cloud_poll(void) {
                 if(!save("receipt",&empty,sizeof empty))goto done;
                 result_id[0]=0;
                 result_state[0]=0;
+                memset(&ota_failure,0,sizeof ota_failure);
             }
             free(diag);
             diag=NULL;
@@ -625,7 +695,13 @@ contact:
     if(link!=LINK_OK) {
         xSemaphoreTake(settings_lock,portMAX_DELAY);
         if(atomic_load(&mode)==start_mode) {
-            atomic_store(&online,false);
+            // A single poll timeout must not flap a link that succeeded less
+            // than 90 s ago; keep the control session online and let the next
+            // poll repair it. Persistent failure still goes offline.
+            const int64_t now=esp_timer_get_time();
+            const bool recent=cloud_last_success_us&&now-cloud_last_success_us<90LL*1000000LL;
+            if(!recent)atomic_store(&online,false);
+            cups_ready_until=0;
             cloud_contact(link);
         }
         xSemaphoreGive(settings_lock);
@@ -716,10 +792,12 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
         if(m&&!wifi_connected())link="wifi_offline";
         else if(m&&time(NULL)<=1735689600)link="waiting_time";
 #endif
+        const char *cstatus=cloud_status()==CLOUD_ONLINE?"online":
+            cloud_status()==CLOUD_UNREACHABLE?"unreachable":"unknown";
         const long long age=m&&cloud_last_success_us?(esp_timer_get_time()-cloud_last_success_us)/1000000:-1;
-        snprintf(s,sizeof s,"{\"enabled\":%s,\"flags\":%u,\"online\":%s,\"autoRegistration\":true,\"autoManaged\":%s,\"registration\":\"%s\",\"deviceRef\":\"%s\",\"cloudLink\":\"%s\",\"lastCloudSuccessAgo\":%lld}",
+        snprintf(s,sizeof s,"{\"enabled\":%s,\"flags\":%u,\"online\":%s,\"autoRegistration\":true,\"autoManaged\":%s,\"registration\":\"%s\",\"deviceRef\":\"%s\",\"cloudLink\":\"%s\",\"cloudStatus\":\"%s\",\"lastCloudSuccessAgo\":%lld}",
                  m?"true":"false",m&7,(m&1)&&atomic_load(&online)?"true":"false",m&CLOUD_AUTO?"true":"false",
-                 !m?"off":r==REG_REVOKED?"revoked":r==REG_PENDING?"pending":(m&1)?"approved":"waiting",ref,link,age);
+                 !m?"off":r==REG_REVOKED?"revoked":r==REG_PENDING?"pending":(m&1)?"approved":"waiting",ref,link,cstatus,age);
         reply(h,"200 OK",s);
         return true;
     }
@@ -763,7 +841,7 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
             atomic_store(&mode,0); // Fail closed even if persistence fails.
             atomic_store(&registration,REG_NONE);
             cloud_reset_contact();
-            atomic_store(&cups_ready_until,0);
+            cups_ready_until=0;
             atomic_store(&online,false);
         }
         bool ok=save("config",&next,sizeof next);
@@ -858,7 +936,7 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
     }
     hex(enroll,hash,32);
     atomic_store(&online,false);
-    atomic_store(&cups_ready_until,0);
+    cups_ready_until=0;
     atomic_store(&registration,REG_NONE);
     cloud_reset_contact();
     atomic_store(&mode,f);
@@ -879,12 +957,14 @@ bool cloud_http(airprint_http_t *h,const char *method,const char *path,const cha
     return ret;
 }
 
+// Only the server can approve the reviewed generic-driver bypass. Locally
+// recheck the exact driver and attachment; do not turn it into a queue driver.
 static bool cups_ready(unsigned generation)
 {
-    return atomic_load(&started) && enabled(0) && !printer_target_is_net() &&
-        atomic_load(&cups_ready_until) > (unsigned)(esp_timer_get_time()/1000000) &&
-        atomic_load(&cups_generation) == generation && generation == usb_printer_generation() &&
-        usb_printer_get_info(&(usb_printer_info_t){0}) && !print_job_usb_driver();
+    return enabled(0) && !printer_target_is_net() &&
+        cups_ready_until > (unsigned)(esp_timer_get_time()/1000000) && cups_generation == generation &&
+        usb_printer_get_info(&(usb_printer_info_t){0}) && print_job_usb_driver() == cups_local_driver &&
+        generation == usb_printer_generation();
 }
 
 typedef struct {
@@ -940,13 +1020,20 @@ static esp_err_t cups_sink_begin(usb_job_stop_fn stop,void *ctx)
 #define cups_sink_end usb_printer_job_end
 #endif
 
-static const char *cups_send(airprint_http_t *h,unsigned generation,int64_t n,bool *sent)
+static bool cups_attachment(const printer_driver_t *local,const uint8_t expected[32])
 {
     usb_printer_info_t i;
-    uint8_t ih[32];
-    char m[96],d[96],cmd[96],printer[65],gen[12],auth[80],secret[65];
-    if(!usb_printer_get_info(&i)||i.ipp_usb||!identity(&i,m,d,cmd,ih)||!token(secret))return "cloud_unavailable";
-    hex(printer,ih,sizeof ih);
+    uint8_t hash[32];
+    char m[96],d[96],cmd[96];
+    return usb_printer_get_info(&i)&&i.raw_stream&&!i.ipp_usb&&identity(&i,m,d,cmd,hash)&&
+           (cmd[0]||!has_command_field(i.device_id))&&!memcmp(expected,hash,sizeof hash)&&print_job_usb_driver()==local;
+}
+
+static const char *cups_send(airprint_http_t *h,unsigned generation,const printer_driver_t *local,const uint8_t expected[32],int64_t n,bool *sent)
+{
+    char printer[65],gen[12],auth[80],secret[65];
+    if(!cups_attachment(local,expected)||!token(secret))return "no_reviewed_driver";
+    hex(printer,expected,32);
     snprintf(gen,sizeof gen,"%u",generation);
     snprintf(auth,sizeof auth,"Bearer %s",secret);
     erase(secret,sizeof secret);
@@ -957,7 +1044,7 @@ static const char *cups_send(airprint_http_t *h,unsigned generation,int64_t n,bo
     uint8_t *block=malloc(4096), *spool=NULL;
     bool owns_usb=false, wrote_usb=false;
     const char *error="conversion_failed",*stage="init";
-    if(!c||!block||cups_stopped(&job)||(!cmd[0]&&has_command_field(i.device_id)))goto cleanup;
+    if(!c||!block||cups_stopped(&job))goto cleanup;
     stage="connect";
     esp_http_client_set_method(c,HTTP_METHOD_POST);
     esp_http_client_set_timeout_ms(c,8000);
@@ -965,7 +1052,8 @@ static const char *cups_send(airprint_http_t *h,unsigned generation,int64_t n,bo
        esp_http_client_set_header(c,"Content-Type","application/pdf")!=ESP_OK||
        esp_http_client_set_header(c,"X-Printer-Identity",printer)!=ESP_OK||
        esp_http_client_set_header(c,"X-USB-Generation",gen)!=ESP_OK||
-       esp_http_client_set_header(c,"X-Device-Boot",boot_id)!=ESP_OK||esp_http_client_open(c,(int)n)!=ESP_OK)goto cleanup;
+       esp_http_client_set_header(c,"X-Device-Boot",boot_id)!=ESP_OK||
+       esp_http_client_set_header(c,"X-Local-Driver",local?local->id:"none")!=ESP_OK||esp_http_client_open(c,(int)n)!=ESP_OK)goto cleanup;
     stage="upload";
     for(int64_t left=n;left>0;) {
         if(cups_stopped(&job)){stage="upload stopped";goto cleanup;}
@@ -978,6 +1066,7 @@ static const char *cups_send(airprint_http_t *h,unsigned generation,int64_t n,bo
     esp_http_client_set_timeout_ms(c,55000);
     int64_t len=esp_http_client_fetch_headers(c);
     if(esp_http_client_get_status_code(c)==503) {error="converter_busy";goto cleanup;}
+    if(esp_http_client_get_status_code(c)==409) {error="no_reviewed_driver";goto cleanup;}
     if(len<100||len>CUPS_RESULT_MAX||len>sbuf_size()||esp_http_client_is_chunked_response(c)||esp_http_client_get_status_code(c)!=200||!uuid(job.id))goto cleanup;
     stage="digest header";
     uint8_t want[32],actual[32];
@@ -986,9 +1075,10 @@ static const char *cups_send(airprint_http_t *h,unsigned generation,int64_t n,bo
     // No USB write happens until the entire response validates.
     job.deadline=esp_timer_get_time()+95000000;
     error="usb_busy";
-    if(cups_stopped(&job)||print_job_usb_driver()||
+    if(cups_stopped(&job)||print_job_usb_driver()!=local||
        cups_sink_begin(cups_stopped,&job)!=ESP_OK)goto cleanup;
     owns_usb=true;
+    if(cups_stopped(&job)||!cups_attachment(local,expected))goto cleanup;
     stage="download";
     size_t cap;
     spool=sbuf_acquire(SBUF_PRINT,&cap);
@@ -1003,14 +1093,15 @@ static const char *cups_send(airprint_http_t *h,unsigned generation,int64_t n,bo
         if(got<=0)goto cleanup;
         at+=got;
     }
-    if(!esp_http_client_is_complete_data_received(c)||!digest(spool,(size_t)len,actual)||memcmp(actual,want,sizeof want))goto cleanup;
+    if(!esp_http_client_is_complete_data_received(c)||!digest(spool,(size_t)len,actual)||memcmp(actual,want,sizeof want)||
+       !cups_attachment(local,expected))goto cleanup;
     esp_http_client_cleanup(c);
     c=NULL;
     error="usb_unconfirmed";
     stage="USB";
     job.deadline=esp_timer_get_time()+90000000;
     size_t at=0;
-    while(at<(size_t)len&&!cups_stopped(&job)&&!print_job_usb_driver()) {
+    while(at<(size_t)len&&!cups_stopped(&job)) {
         size_t count=(size_t)len-at;if(count>4096)count=4096;
         wrote_usb=true;
         if(cups_sink_write(spool+at,count)!=ESP_OK)break;
@@ -1037,33 +1128,52 @@ bool cloud_cups_http(airprint_http_t *h,const char *method)
     } else if(!airprint_token_matches(LAN_TOKEN,airprint_http_auth_token(h))) {
         airprint_http_close_after_response(h);
         reply(h,"401 Unauthorized","{\"error\":\"denied\"}");
-    } else if(!strcmp(method,"GET")) {
-        airprint_http_close_after_response(h);
-        reply(h,"200 OK",cups_ready(gen)?"{\"ready\":true}":"{\"ready\":false}");
-    } else if(strcmp(method,"POST")) {
+    } else if(strcmp(method,"GET")&&strcmp(method,"POST")) {
         airprint_http_close_after_response(h);
         reply(h,"405 Method Not Allowed","{}");
-    } else if(!cups_ready(gen)) {
-        airprint_http_close_after_response(h);
-        reply(h,"409 Conflict","{\"error\":\"no_reviewed_driver\"}");
     } else {
+        const bool read=!strcmp(method,"GET");
+        const char *ticket=airprint_http_cups_ticket(h);
+        char lease[sizeof cups_ticket]="";
+        uint8_t identity_at_offer[32];
+        const printer_driver_t *local=NULL;
+        bool ready=false, reserved=false;
+        if(atomic_load(&started)&&xSemaphoreTake(settings_lock,0)==pdTRUE) {
+            ready=cups_ready(gen);
+            if(ready) {
+                local=cups_local_driver;
+                memcpy(lease,cups_ticket,sizeof lease);
+                memcpy(identity_at_offer,cups_identity,sizeof identity_at_offer);
+                if(!read&&((local||ticket[0])&&strcmp(ticket,lease)))ready=false;
+                if(!read&&ready&&!polling)reserved=!atomic_exchange(&cups_busy,true);
+            }
+            xSemaphoreGive(settings_lock);
+        }
+        if(read) {
+            airprint_http_close_after_response(h);
+            char json[160];
+            if(ready)snprintf(json,sizeof json,"{\"ready\":true,\"reason\":\"%s\",\"ticket\":\"%s\"}",local?"mismatch":"unmatched",lease);
+            reply(h,"200 OK",ready?json:"{\"ready\":false}");
+            return true;
+        }
+        if(!ready) {
+            airprint_http_close_after_response(h);
+            reply(h,"409 Conflict","{\"error\":\"no_reviewed_driver\"}");
+            return true;
+        }
+        if(!reserved) {
+            airprint_http_close_after_response(h);
+            reply(h,"503 Service Unavailable","{\"error\":\"converter_busy\"}");
+            return true;
+        }
         int64_t n=airprint_http_body_length(h);
         if(strcmp(airprint_http_content_type(h),"application/x-oneprint-cups-pdf")||n<8||n>CUPS_UPLOAD_MAX) {
+            atomic_store(&cups_busy,false);
             airprint_http_close_after_response(h);
             reply(h,"400 Bad Request","{\"error\":\"invalid_pdf\"}");
         } else {
-            bool reserved=false;
-            if(xSemaphoreTake(settings_lock,0)==pdTRUE) {
-                reserved=cups_ready(gen)&&!atomic_exchange(&cups_busy,true);
-                xSemaphoreGive(settings_lock);
-            }
-            if(!reserved) {
-                airprint_http_close_after_response(h);
-                reply(h,"503 Service Unavailable","{\"error\":\"converter_busy\"}");
-                return true;
-            }
             bool sent=false;
-            const char *error=cups_send(h,gen,n,&sent);
+            const char *error=cups_send(h,gen,local,identity_at_offer,n,&sent);
             atomic_store(&cups_busy,false);
             char json[64];
             snprintf(json,sizeof json,"{\"error\":\"%s\"}",error);
@@ -1072,4 +1182,21 @@ bool cloud_cups_http(airprint_http_t *h,const char *method)
         }
     }
     return true;
+}
+
+bool cloud_online(void)
+{
+    return atomic_load(&online);
+}
+
+bool cloud_enabled(void)
+{
+    return (atomic_load(&mode) & 1u) != 0;
+}
+
+cloud_status_t cloud_status(void)
+{
+    if (!cloud_enabled()) return CLOUD_UNKNOWN;
+    if (atomic_load(&online)) return CLOUD_ONLINE;
+    return atomic_load(&attempted) ? CLOUD_UNREACHABLE : CLOUD_UNKNOWN;
 }

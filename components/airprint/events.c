@@ -25,8 +25,10 @@
 #define HUB_STACK (256 * 1024)
 #endif
 
-#define MAX_SOURCES 6
-#define SNAPSHOT_SIZE 4096
+#define MAX_SOURCES 7
+#define SOURCE_SIZE 4096
+// Leave room for USB/IP without reducing the previous snapshot budget.
+#define SNAPSHOT_SIZE (SOURCE_SIZE + 256)
 #define TICK_MS 1000
 #define WAKE_MS 250             // how often a poke is noticed
 #define KEEPALIVE_S 15
@@ -120,10 +122,10 @@ static int build_snapshot(char *buf, size_t n)
 {
     size_t pos = 0;
     buf[pos++] = '{';
-    char *part = ALLOC(SNAPSHOT_SIZE);
+    char *part = ALLOC(SOURCE_SIZE);
     for (int i = 0; part && i < s_nsrc; i++) {
-        int k = s_src[i].fn(s_src[i].ctx, part, SNAPSHOT_SIZE);
-        if (k < 0 || k >= SNAPSHOT_SIZE)
+        int k = s_src[i].fn(s_src[i].ctx, part, SOURCE_SIZE);
+        if (k < 0 || k >= SOURCE_SIZE)
             continue;
         size_t need = strlen(s_src[i].key) + (size_t)k + 5;
         if (pos + need >= n - 2)

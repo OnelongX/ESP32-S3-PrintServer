@@ -8,6 +8,13 @@
 
 #define AF_INET 2
 #define MSG_DONTWAIT 1
+#define MSG_PEEK 4
+typedef bool (*usb_job_stop_fn)(void *ctx);
+static bool usb_printer_share_begin(usb_job_stop_fn stop, void *ctx);
+static void usb_printer_share_end(void);
+static void usb_printer_share_detached(void);
+static bool usb_printer_share_active(void);
+static bool usb_printer_local_waiting(void);
 #define SHUT_RDWR 2
 struct sockaddr_storage { uint16_t ss_family; uint16_t port; uint32_t addr; };
 struct sockaddr_in { uint16_t sin_family; uint16_t sin_port; struct { uint32_t s_addr; } sin_addr; };
@@ -18,6 +25,7 @@ static int fake_send(int fd, const void *data, size_t n, int flags);
 static int fake_recv(int fd, void *data, size_t n, int flags);
 static int fake_shutdown(int fd, int how);
 static bool wifi_connected(void);
+static bool wifi_setup_active(void);
 static bool wifi_ipv4_on_link(uint32_t local, uint32_t peer);
 static bool access_control_allows_usbip(const struct sockaddr_storage *peer,
                                         const struct sockaddr_storage *local);

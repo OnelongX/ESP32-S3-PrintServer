@@ -8,20 +8,29 @@ const family = /^(?:canon\s+)?(?:pixma\s+)?g(?:3010|3012|3110|3111|3410|3510|361
 
 // The first routes are deliberately conservative. A shared VID/PID alone is
 // never enough, and a contradictory command set is not an invitation to guess.
+// Only known raw generic encoders may be bypassed. Never bypass IPP-over-USB,
+// a model-specific encoder, a missing protocol, or conflicting protocol tokens.
+const genericRaw = new Set(['generic-pcl5e','generic-pclxl','generic-pclxl-color','generic-pclm','generic-spl2']);
 export function cupsRoute(report, refs) {
   const p = report?.printer, d = report?.diagnostics;
-  if (!p || !d?.claimed || p.driver || d.driver || !p.vid || !p.pid ||
+  if (!p || !d?.claimed || p.driver !== d.driver || !p.vid || !p.pid ||
       p.vid !== d.vid || p.pid !== d.pid || p.identity !== identityFor(p)) return null;
+  const local = p.driver;
+  if (local && (report.cupsMismatch !== true || !genericRaw.has(local))) return null;
+  const protocols = p.cmd.split(',').map(c => c.trim().toUpperCase());
   let id;
   if (p.vid === 0x04a9 && p.pid === 0x183b && /^(canon|canon inc\.)$/i.test(p.mfg) && family.test(p.mdl) &&
       (!p.cmd || p.cmd.split(',').some(c => c.trim().toUpperCase() === 'IVEC'))) id = 'canon-g3010-ivec';
   if (p.vid === 0x03f0 && p.pid === 0x222a && /^(hp|hewlett[- ]packard)$/i.test(p.mfg) &&
       /^(?:hp\s+)?laserjet\s+pro\s+mfp\s+m126a$/i.test(p.mdl) &&
       p.cmd.split(',').some(c => c.trim().toUpperCase() === 'PCLMS')) id = 'hp-laserjet-m125-m126';
+  if (local && !protocols.every(c => c === (id === 'canon-g3010-ivec' ? 'IVEC' : 'PCLMS'))) return null;
   const ref = refs?.[id];
   return id && ref?.signature === driverSpecs[id].signature && validHash(ref.ppdSha256) && validHash(ref.outputSha256)
-    ? {id, ppd: ref.ppdSha256} : null;
+    ? {id, ppd: ref.ppdSha256, local} : null;
 }
+
+export const sameCupsRoute = (a,b) => !!a && a.id === b.id && a.ppd === b.ppd && a.local === b.local;
 
 export async function readPdf(req) {
   const n = Number(req.headers['content-length']);

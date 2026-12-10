@@ -178,3 +178,22 @@ Windows `pio run -e esp32s3 -e qemu` 两个目标均 SUCCESS；没有刷写硬�
 仍有既有非 CAPT 诊断：IPP Everywhere 25/1（JPEG）；URF/PWG DIFFER；扫描清理 3 个会话分别报告 1/1/2 条违规，总计 4；`host/out/airprint.log` 与 `host/out/airprint-cancel.log` 各有一次 `ipp.c:189:5` 的 UBSAN 空指针参数诊断。本轮没有顺带改动这些路径，不能把完整套件退出 0 写成全面通过。
 
 `host/Makefile` 和 `tools/run_tests.sh` 与本轮开工前快照逐字节一致。生产源码、夹具和证据表的 Windows/容器 SHA256 一致；保留了原有未提交修改。
+
+## 2026-12-10 Host CAPT simulator and full fixture
+
+- Added `host/capt_sim.c`: one-job virtual CAPT printer driven through the
+  production `canon_capt.c` public callbacks. It writes the CAPT byte stream,
+  covers all four local variants and A4/Letter, and is tested by
+  `tools/test_capt_sim.py` with pinned bytes/FNV and CAPT packet parsing.
+- The host build now defines `CAPT_POLL_SLEEP_MS=0` only for `capt_alloc.o`;
+  the device default remains 100 ms. This makes the synthetic counter-stall
+  tests deterministic and fast without changing production timing. A bounded
+  zero-read guard prevents a pending synthetic read from hanging the fixture.
+- Current MinGW host result: `capt_host` **1940 checks, 0 failures**; baseline
+  811/0, regressions 29/0, faults 580/0, progress 504/0, replies 16/0.
+- `capt_sim` all variants A4/Letter match the pinned baselines; `test_capt_sim`
+  2/2 pass. `capt_reference_compare` remains 700 cases / 673 exact / 27 trailing
+  padding / 0 unexpected.
+- Still synthetic: no physical USB CAPT printer, CAPT ASIC timing, or paper
+  acceptance. QEMU continues to use `src/qemu_capt_peer.h`; the independent
+  decoder remains `tools/lbp3000_raster_verify.py`.

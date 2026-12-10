@@ -24,7 +24,7 @@ const report = (updates={}) => {
 };
 
 test('CUPS selection only for a reviewed, locally unmatched and consistent identity',()=>{
-  assert.deepEqual(cupsRoute(report(),refs),{id:driver,ppd:ref.ppdSha256});
+  assert.deepEqual(cupsRoute(report(),refs),{id:driver,ppd:ref.ppdSha256,local:''});
   for(const change of [{mfg:''},{mfg:'Other'},{mdl:''},{mdl:'G2010'},{cmd:'PCL'},{driver},{pid:0xffff}])
     assert.equal(cupsRoute(report(change),refs),null,JSON.stringify(change));
   assert.equal(cupsRoute(report(),{}),null);
@@ -32,6 +32,23 @@ test('CUPS selection only for a reviewed, locally unmatched and consistent ident
   assert.equal(cupsRoute(r,refs),null);
   assert.equal(looksLikePrint(driver,Buffer.from(fixedPdf(driver))),false);
   assert.equal(looksLikePrint(driver,fake),true); // minimal transport fixture, not real printer data
+});
+
+test('reviewed generic mismatch needs firmware capability, exact commands and an independent reference',()=>{
+  const wrong = {cmd:'IVEC',driver:'generic-pcl5e'};
+  const capable = (changes={}) => ({...report({...wrong,...changes}),cupsMismatch:true});
+  assert.equal(cupsRoute(report(wrong),refs),null);
+  assert.deepEqual(cupsRoute(capable(),refs),{id:driver,ppd:ref.ppdSha256,local:wrong.driver});
+  for(const change of [{cmd:''},{cmd:'IVEC,PCL'},{cmd:'IVEC,'},{cmd:'PCL'},{driver},{driver:'generic-ipp-pwg'},
+    {driver:'canon-capt-lbp3000'},{mfg:'Other'},{mdl:'G2010'},{pid:1}]) assert.equal(cupsRoute(capable(change),refs),null);
+  const split=capable();split.diagnostics.driver='generic-pclxl';
+  assert.equal(cupsRoute(split,refs),null);
+  assert.equal(cupsRoute(capable(),{}),null);
+  const hp = {vid:0x03f0,pid:0x222a,mfg:'HP',mdl:'LaserJet Pro MFP M126a',cmd:'PCLmS',driver:'generic-pclm'};
+  const hpId='hp-laserjet-m125-m126';
+  const hpRefs={[hpId]:{...ref,signature:driverSpecs[hpId].signature}};
+  assert.equal(cupsRoute(capable(hp),hpRefs)?.id,hpId);
+  assert.equal(cupsRoute(capable({...hp,cmd:'PCLmS,PCLXL'}),hpRefs),null);
 });
 
 test('enrolled fallback: bounded PDF, conversion, receipt, paper review and signed local promotion', async()=>{
@@ -52,7 +69,8 @@ test('enrolled fallback: bounded PDF, conversion, receipt, paper review and sign
   const action=(message)=>json('admin/action',admin,{id:'desk',...message});
   const adaptation=async()=> (await (await call('admin/devices',admin)).json()).devices.find(d=>d.id==='desk').adaptation;
   const list=async()=>await (await call('admin/cups',admin)).json();
-  const poll=async (r=report(),t=device)=>{clock+=3500;return await (await json('poll',t,r)).text();};
+  const poll=async (r=report(),t=device,cap)=>{clock+=3500;return await (await call('poll',t,'POST',JSON.stringify(r),
+    {'Content-Type':'application/json',...(cap?{'X-OnePrint-CUPS-Capability':cap}:{})})).text();};
   const r=report();
   const headers={'Content-Type':'application/pdf','X-Printer-Identity':r.printer.identity,'X-Device-Boot':boot,'X-USB-Generation':'3'};
   const convert=(opts={})=>call('cups',opts.token||device,'POST',opts.pdf??fixedPdf(driver),{...headers,...opts.headers});
@@ -125,6 +143,28 @@ test('enrolled fallback: bounded PDF, conversion, receipt, paper review and sign
     during=()=>poll({...r,allowProfile:false,usbGeneration:4});
     assert.equal((await convert()).status,502);
     assert.ok((await list()).jobs.some(j=>j.state==='conversion_failed'&&j.failure==='connection_changed'));
+    const wrong=report({cmd:'IVEC',driver:'generic-pcl5e'});
+    const request={headers:{'X-Printer-Identity':wrong.printer.identity,'X-Local-Driver':wrong.printer.driver}};
+    const capable=r=>poll({...r,allowProfile:false},device,'mismatch-v1');
+    during=null;
+    assert.equal(await poll(wrong),'none');
+    assert.equal((await convert(request)).status,409);
+    assert.equal(await capable({...wrong,cupsFallback:false}),'none');
+    assert.equal((await convert(request)).status,409);
+    assert.equal(await capable(wrong),'cups-ready-mismatch');
+    assert.equal((await adaptation()).fallback,'eligible_mismatch');
+    assert.equal((await adaptation()).level,'conflict');
+    assert.equal((await convert({headers:{'X-Printer-Identity':wrong.printer.identity}})).status,409);
+    assert.equal((await convert({headers:{...request.headers,'X-Local-Driver':'none'}})).status,409);
+    during=()=>capable(report({cmd:'IVEC',driver:'generic-pclxl'}));
+    assert.equal((await convert(request)).status,502); // Same attach generation, different selected driver.
+    assert.equal(await capable(wrong),'cups-ready-mismatch');
+    during=null;
+    const rescued=await convert(request);assert.equal(rescued.status,200);
+    assert.deepEqual(Buffer.from(await rescued.arrayBuffer()),fake);
+    assert.equal((await json('cups/receipt',device,{id:rescued.headers.get('x-job-id'),sent:true})).status,200);
+    assert.equal((await action({action:'confirm_cups_print',job:rescued.headers.get('x-job-id'),verdict:'passed'})).status,200);
+    assert.equal((await list()).candidates.find(c=>c.identity===wrong.printer.identity).physical,'passed');
     assert.equal((await action({action:'revoke'})).status,200);
     assert.equal((await convert()).status,404);
     assert.equal((await list()).jobs.length,0);

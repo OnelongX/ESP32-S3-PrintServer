@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <string.h>
 #include "usbip_wire.h"
 
@@ -9,12 +10,17 @@
 #include "usbip_server.h"
 #include <sys/time.h>
 #include <unistd.h>
+#include <arpa/inet.h>
 
 #include "access_control.h"
+#include "usb_printer.h"
+#include "nvs.h"
+#include <pthread.h>
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/stream_buffer.h"
 #include "lwip/sockets.h"
 #include "usb/usb_host.h"
 #include "wifi.h"
@@ -22,10 +28,19 @@
 
 #define SLOTS 8
 #define DMA_CHUNK 4096u
+#define MAX_PACKETS 127u // ESP32-S3 USB Host non-isochronous hardware limit
 #define NET_TIMEOUT_MS 6000
 #define CONTROL_TIMEOUT_MS 5000
 #define OUT_TIMEOUT_MS 45000
 #define ACL_INTERVAL_MS 2000
+// A mounted but idle computer is asked to release the device when local work
+// is waiting. Traffic resets the idle clock, so an active driver keeps it.
+// Local 9100/631/scan requests share the USB job gate with USB/IP. When a
+// remote session has been idle for this long and a local request is queued,
+// close the remote session and let the FIFO run the local job. The Windows
+// client re-attaches after the local job, so all three ingress paths remain
+// available without an operator toggling USB/IP.
+#define LOCAL_HANDBACK_MS 5000u
 #define EP_SLOTS 32
 #define NO_IFACE UINT8_MAX
 
@@ -34,13 +49,62 @@ enum { FREE, RESERVED, EXPORTED, CANCELED, MAINTENANCE };
 static atomic_int s_gate;
 static atomic_bool s_attached;
 
+// Read-only telemetry for HTTP/SSE. The gate remains the authority for USB
+// ownership; never inspect the USB task's private device/transfer fields here.
+enum { SERVICE_DISABLED, SERVICE_FAILED, SERVICE_LISTENING };
+enum { REPORT_IDLE, REPORT_IMPORTED, REPORT_CLEANUP, REPORT_REPLUG, REPORT_WAITING };
+static atomic_int s_service, s_report;
+static atomic_bool s_discovery;
+static atomic_bool s_enabled = true;
+static bool s_shared_lease;
+static unsigned s_attachment;
+typedef enum {
+    ERR_NONE, ERR_SOCKET, ERR_BIND, ERR_LISTEN, ERR_HOST, ERR_CLIENT, ERR_TASK,
+    ERR_DEVICE, ERR_CLAIM, ERR_BUS_ID, ERR_NO_DEVICE, ERR_BUSY, ERR_PROTOCOL, ERR_PORT_RESET,
+    ERR_HANDSHAKE, ERR_NET_READ, ERR_NET_WRITE, ERR_NET_STALL, ERR_CONTROL,
+    ERR_OUT, ERR_CANCEL, ERR_TRANSFER, ERR_HANDBACK, ERR_MEMORY, ERR_CLEANUP,
+} diagnostic_t;
+static const char *const diagnosis[] = {
+    [ERR_NONE] = "none", [ERR_SOCKET] = "socket", [ERR_BIND] = "bind", [ERR_LISTEN] = "listen",
+    [ERR_HOST] = "usb_host", [ERR_CLIENT] = "usb_client", [ERR_TASK] = "task",
+    [ERR_DEVICE] = "usb_device", [ERR_CLAIM] = "usb_claim", [ERR_BUS_ID] = "busid",
+    [ERR_NO_DEVICE] = "no_device", [ERR_BUSY] = "busy", [ERR_PROTOCOL] = "protocol",
+    [ERR_PORT_RESET] = "port_reset",
+    [ERR_HANDSHAKE] = "handshake_timeout", [ERR_NET_READ] = "tcp_read", [ERR_NET_WRITE] = "tcp_write",
+    [ERR_NET_STALL] = "tcp_write_timeout", [ERR_CONTROL] = "control_timeout", [ERR_OUT] = "out_timeout",
+    [ERR_CANCEL] = "cancel_failed", [ERR_TRANSFER] = "usb_transfer", [ERR_HANDBACK] = "local_handback",
+    [ERR_MEMORY] = "memory", [ERR_CLEANUP] = "cleanup",
+};
+enum { ALLOWED, DENY_SUBNET, DENY_RULE };
+static atomic_int s_error, s_denial;
+static void note(diagnostic_t reason) { atomic_store(&s_error, reason); }
+
 // Network loop and USB client callbacks run in the same task. The library
 // task pumps root-port events only; it never touches any session/buffer state.
 static usb_host_client_handle_t s_client;
 static usb_device_handle_t s_dev;
 static const usb_config_desc_t *s_cfg;
 static usbip_device_t s_meta;
+// The S3 HCD cannot claim the third interface of a Brother MFP (2+3+3
+// endpoints). Export only the first two interfaces; the remote host must not
+// see interface 2, otherwise Windows enumerates a configuration whose
+// endpoints cannot exist.
+static unsigned s_export_interfaces;
 static bool s_gone, s_fault;
+
+// Virtual printer proxy: Windows sees the cached printer descriptors, while
+// the physical device remains owned by the local usb_printer driver. Remote
+// printer bytes are fed to the local RAW 9100 queue, so local print/scan and
+// USB/IP print share the same USB job FIFO without any interface handoff.
+static uint8_t s_proxy_dev[32];
+static unsigned s_proxy_dev_len;
+static uint8_t s_proxy_cfg[256];
+static unsigned s_proxy_cfg_len;
+static int s_proxy_fd = -1;
+static atomic_ulong s_proxy_bytes, s_proxy_urbs;
+static StreamBufferHandle_t s_proxy_sb;
+static atomic_bool s_proxy_active;
+static TickType_t s_proxy_last_out;
 static uint8_t s_mps0, s_ifnum[USBIP_MAX_INTERFACES], s_alt[USBIP_MAX_INTERFACES];
 static uint8_t s_classes[USBIP_MAX_INTERFACES][4];
 static unsigned s_claimed;
@@ -50,7 +114,7 @@ typedef struct { uint16_t mps; uint8_t owner, type; } endpoint_t;
 static endpoint_t s_eps[EP_SLOTS];
 
 typedef enum { EMPTY, QUEUED, RUNNING, DONE } phase_t;
-typedef enum { NORMAL, SET_IFACE, SET_CONFIG, CLEAR_HALT } control_t;
+typedef enum { NORMAL, SET_IFACE, SET_CONFIG, CLEAR_HALT, PORT_RESET } control_t;
 typedef struct {
     usbip_request_t req;
     usb_transfer_t *dma;
@@ -61,15 +125,21 @@ typedef struct {
     phase_t phase;
     control_t control;
     uint8_t key, target, new_alt;
-    bool cancel;
+    bool cancel, large_dma;
 } urb_t;
 static urb_t s_urbs[SLOTS];
 static uint64_t s_order;
+static bool s_large_dma; // Only one enlarged internal DMA buffer at a time.
 
 typedef struct {
     int fd;
     struct sockaddr_storage peer, local;
     TickType_t acl_at;
+    TickType_t idle_at;         // last complete request or session start
+    TickType_t out_at;          // last USB/IP bulk OUT (print data)
+    TickType_t local_at;        // first observation of a waiting local job
+    bool imported;
+    bool local_waiting;
 } session_t;
 
 static unsigned ep_key(uint8_t addr)
@@ -165,6 +235,14 @@ static bool open_device(uint8_t addr)
             .vid = d->idVendor, .pid = d->idProduct, .release = d->bcdDevice, .cls = d->bDeviceClass,
             .subclass = d->bDeviceSubClass, .protocol = d->bDeviceProtocol, .config = s_cfg->bConfigurationValue,
             .configs = d->bNumConfigurations, .interfaces = s_cfg->bNumInterfaces};
+        s_proxy_dev_len = d->bLength < sizeof(s_proxy_dev) ? d->bLength : sizeof(s_proxy_dev);
+        memcpy(s_proxy_dev, d, s_proxy_dev_len);
+        // The proxy caches no string descriptors. Clear the indices so Windows
+        // does not wait for a string we would answer with a zero-length packet
+        // (usbprint otherwise retries string 3 during enumeration).
+        if (s_proxy_dev_len >= 18) s_proxy_dev[14] = s_proxy_dev[15] = s_proxy_dev[16] = 0;
+        s_proxy_cfg_len = s_cfg->wTotalLength < sizeof(s_proxy_cfg) ? s_cfg->wTotalLength : sizeof(s_proxy_cfg);
+        memcpy(s_proxy_cfg, s_cfg, s_proxy_cfg_len);
         s_mps0 = info.bMaxPacketSize0;
         memset(s_alt, 0, sizeof(s_alt));
         if (discover_interfaces() && map_endpoints()) {
@@ -540,20 +618,226 @@ static bool unlink_urb(session_t *s, const usbip_request_t *r)
     return reply(s, USBIP_RET_UNLINK, r->seq, 0, 0, NULL);
 }
 
+
+static bool proxy_request(session_t *s, const usbip_request_t *r);
+static void proxy_close(void)
+{
+    if (s_proxy_fd >= 0) {
+        shutdown(s_proxy_fd, SHUT_RDWR);
+        close(s_proxy_fd);
+        s_proxy_fd = -1;
+    }
+}
+
+static bool proxy_connect(void)
+{
+    if (s_proxy_fd >= 0) return true;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(9100)};
+    addr.sin_addr.s_addr = inet_addr("127.0.0.1");
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        ESP_LOGW(TAG, "proxy connect 127.0.0.1:9100 failed: %d", errno);
+        close(fd);
+        return false;
+    }
+    s_proxy_fd = fd;
+    ESP_LOGI(TAG, "proxy connected to local 9100");
+    return true;
+}
+
+// The USB/IP server must acknowledge OUT URBs quickly. A printer-aware local
+// queue can be busy for seconds, so a dedicated worker drains a PSRAM
+// stream buffer while the server only enqueues. This prevents Windows USB
+// print timeouts/reset-restarts when a local job is already running.
+static void proxy_worker(void *arg)
+{
+    (void)arg;
+    // Keep this buffer out of the worker stack. The task is created with a
+    // 4 KiB stack; a 4 KiB automatic frame overflows it on first entry.
+    static uint8_t buf[4096];
+    for (;;) {
+        size_t n = xStreamBufferReceive(s_proxy_sb, buf, sizeof(buf), pdMS_TO_TICKS(200));
+        if (n) {
+            size_t done = 0;
+            while (done < n) {
+                if (!proxy_connect()) {
+                    // The local 9100 listener may still be starting or a local
+                    // job may still be finishing. Retry the same bytes; never
+                    // re-queue them at the tail, which would reorder the job.
+                    if (!atomic_load(&s_proxy_active)) break;
+                    vTaskDelay(pdMS_TO_TICKS(100));
+                    continue;
+                }
+                int w = send(s_proxy_fd, buf + done, n - done, 0);
+                if (w <= 0) {
+                    proxy_close();
+                    continue;
+                }
+                done += (size_t)w;
+            }
+            if (done) s_proxy_last_out = xTaskGetTickCount();
+        } else if (s_proxy_fd >= 0 &&
+                   xTaskGetTickCount() - s_proxy_last_out >= pdMS_TO_TICKS(1500)) {
+            // No printer bytes for 1.5 s: close the local RAW job so the
+            // shared USB gate is returned to queued local work.
+            proxy_close();
+        }
+    }
+}
+
+static bool proxy_write(const uint8_t *data, size_t len)
+{
+    if (!s_proxy_sb || !len) return true;
+    TickType_t start = xTaskGetTickCount();
+    size_t done = 0;
+    while (done < len) {
+        // Queue everything before acknowledging the OUT URB. A partial send
+        // must not drop the tail of a print job; backpressure stalls this
+        // session only, never the local job, until the 512 KiB buffer drains.
+        done += xStreamBufferSend(s_proxy_sb, data + done, len - done, pdMS_TO_TICKS(250));
+        if (done == len) break;
+        if (!atomic_load(&s_proxy_active)) return false;
+        if (xTaskGetTickCount() - start >= pdMS_TO_TICKS(30000)) {
+            ESP_LOGW(TAG, "proxy queue stalled: %u of %u", (unsigned)done, (unsigned)len);
+            return false;
+        }
+    }
+    s_proxy_last_out = xTaskGetTickCount();
+    return true;
+}
+
+static void proxy_finish(void)
+{
+    atomic_store(&s_proxy_active, false);
+}
+
+// Copy only interface 0 (the printer) into the descriptor Windows sees.
+static unsigned proxy_config(uint8_t *out, unsigned cap)
+{
+    if (!s_proxy_cfg_len || cap < 9) return 0;
+    const uint8_t *p = s_proxy_cfg, *end = p + s_proxy_cfg_len;
+    unsigned n = 0, interfaces = 0;
+    bool include = false;
+    while (p + 2 <= end) {
+        unsigned len = p[0];
+        if (len < 2 || p + len > end) break;
+        if (p[1] == 2) {
+            memcpy(out, p, 9);
+            n = 9;
+            include = false;
+        } else if (p[1] == 4) {
+            include = interfaces == 0;
+            interfaces++;
+        }
+        if (include && p[1] != 2) {
+            if (n + len > cap) return 0;
+            memcpy(out + n, p, len);
+            n += len;
+        }
+        p += len;
+    }
+    if (n < 9) return 0;
+    out[2] = (uint8_t)n;
+    out[3] = (uint8_t)(n >> 8);
+    out[4] = 1;
+    return n;
+}
+
+static bool proxy_request(session_t *s, const usbip_request_t *r)
+{
+    if (r->command == USBIP_CMD_UNLINK)
+        return reply(s, USBIP_RET_UNLINK, r->seq, 0, 0, NULL);
+    if (r->command != USBIP_CMD_SUBMIT) return false;
+    if (r->rejection) return reply(s, USBIP_RET_SUBMIT, r->seq, r->rejection, 0, NULL);
+
+    if (r->ep == 0) {
+        uint8_t out[512];
+        unsigned n = 0, want = (unsigned)r->setup[6] | ((unsigned)r->setup[7] << 8);
+        ESP_LOGI(TAG, "proxy ctl %02x/%02x v=%u i=%u len=%u in=%d",
+                 r->setup[0], r->setup[1],
+                 (unsigned)(r->setup[2] | (r->setup[3] << 8)),
+                 (unsigned)(r->setup[4] | (r->setup[5] << 8)),
+                 want, r->in);
+        int status = 0;
+        if (!r->in && r->length) {
+            uint8_t tmp[64];
+            size_t left = r->length;
+            while (left) {
+                size_t take = left < sizeof(tmp) ? left : sizeof(tmp);
+                if (!read_exact(s, tmp, take, true, false)) return false;
+                left -= take;
+            }
+        }
+        if (r->in && (r->setup[0] & 0x60) == 0) {
+            if (r->setup[1] == 6 && r->setup[3] == 1 && s_proxy_dev_len) {
+                n = s_proxy_dev_len;
+                memcpy(out, s_proxy_dev, n);
+            } else if (r->setup[1] == 6 && r->setup[3] == 2) {
+                n = proxy_config(out, sizeof(out));
+            } else if (r->setup[1] == 8) {
+                out[0] = s_meta.config;
+                n = 1;
+            } else if (r->setup[1] == 0) {
+                out[0] = 0;
+                out[1] = 0;
+                n = 2;
+            }
+        } else if (r->in && (r->setup[0] & 0x60) == 0x20 && r->setup[1] == 0) {
+            usb_printer_info_t info;
+            if (usb_printer_get_info(&info))
+                n = usbip_printer_id_encode(out, sizeof(out), info.device_id, want);
+        } else if (r->in && (r->setup[0] & 0x60) == 0x20 && r->setup[1] == 1) {
+            out[0] = 0x18; // selected, no error, not paper-empty
+            n = 1;
+        }
+        if (n > want) n = want;
+        ESP_LOGI(TAG, "proxy ctl done len=%u status=%d", n, status);
+        return reply(s, USBIP_RET_SUBMIT, r->seq, status, n, n ? out : NULL);
+    }
+
+    if (!r->in) {
+        if (!r->length) return reply(s, USBIP_RET_SUBMIT, r->seq, 0, 0, NULL);
+        // Stream the URB straight into the proxy buffer. Windows usbprint
+        // submits the whole test page as one bulk OUT URB (hundreds of KiB);
+        // allocating it would exhaust PSRAM and reject the job.
+        uint8_t buf[1024];
+        size_t left = r->length;
+        bool ok = true;
+        while (left) {
+            size_t take = left < sizeof(buf) ? left : sizeof(buf);
+            if (!read_exact(s, buf, take, true, false)) return false;
+            if (ok && !proxy_write(buf, take)) ok = false;
+            left -= take;
+        }
+        atomic_fetch_add(&s_proxy_bytes, r->length);
+        atomic_fetch_add(&s_proxy_urbs, 1);
+        ESP_LOGI(TAG, "proxy OUT ep=%u len=%u ok=%d", r->ep, (unsigned)r->length, ok);
+        if (!ok) proxy_close();
+        return reply(s, USBIP_RET_SUBMIT, r->seq, ok ? 0 : -UIP_EIO, ok ? r->length : 0, NULL);
+    }
+    // Bulk IN: the virtual printer has no back-channel data of its own.
+    return reply(s, USBIP_RET_SUBMIT, r->seq, 0, 0, NULL);
+}
+
 static bool process_request(session_t *s, const usbip_request_t *r)
 {
+    if (s->imported) return proxy_request(s, r);
+    s->idle_at = xTaskGetTickCount();
+    if (r->ep && !r->in) s->out_at = s->idle_at; // print data keeps the remote session busy
+
     if (r->command == USBIP_CMD_UNLINK) return unlink_urb(s, r);
     urb_t *free_slot = NULL;
     for (unsigned i = 0; i < SLOTS; ++i) {
         urb_t *u = &s_urbs[i];
         if (u->phase == EMPTY) free_slot = u;
-        else if (u->req.seq == r->seq) return false;
+        else if (u->req.seq == r->seq) { note(ERR_PROTOCOL); return false; }
     }
     int status = r->rejection ? r->rejection : free_slot ? 0 : -UIP_EBUSY;
     uint8_t *data = NULL;
     if (!status && r->length) {
         data = heap_caps_malloc(r->length, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!data) status = -UIP_ENOMEM;
+        if (!data) { note(ERR_MEMORY); status = -UIP_ENOMEM; }
     }
     if (!r->in && r->length && !read_exact(s, data, r->length, true, false)) {
         heap_caps_free(data);
@@ -568,7 +852,7 @@ static bool process_request(session_t *s, const usbip_request_t *r)
 static bool release_claims(void)
 {
     bool ok = true;
-    for (unsigned i = 0; i < s_meta.interfaces; ++i) {
+    for (unsigned i = 0; i < s_export_interfaces; ++i) {
         if (!(s_claimed & (1u << i))) continue;
         if (usb_host_interface_release(s_client, s_dev, s_ifnum[i]) == ESP_OK)
             s_claimed &= ~(1u << i);
@@ -581,11 +865,22 @@ static bool release_claims(void)
 static bool claim_all(void)
 {
     memset(s_halted, 0, sizeof(s_halted));
-    for (unsigned i = 0; i < s_meta.interfaces; ++i) {
-        if (usb_host_interface_claim(s_client, s_dev, s_ifnum[i], 0) != ESP_OK) return false;
+    for (unsigned i = 0; i < s_export_interfaces; ++i) {
+        esp_err_t err = usb_host_interface_claim(s_client, s_dev, s_ifnum[i], 0);
+        if (err != ESP_OK) {
+            // The S3 HCD has eight channels. A multifunction device with three
+            // interfaces can exceed that (Brother MFC-7470D: 2+3+3 endpoints).
+            // Interface 2 is an auxiliary vendor function; printer interface 0
+            // and scanner interface 1 are the ones the host drivers use.
+            ESP_LOGW(TAG, "claim interface %u failed: %s (continuing)", s_ifnum[i],
+                     esp_err_to_name(err));
+            continue;
+        }
         s_claimed |= 1u << i;
     }
-    return true;
+    // The printer interface must be present; auxiliary interfaces may be
+    // skipped when the HCD is out of channels.
+    return (s_claimed & 1u) != 0;
 }
 
 static bool drain_usb(TickType_t wait)
@@ -610,11 +905,21 @@ static bool close_device(void)
     s_dev = NULL;
     s_gone = false;
     s_fault = false;
+    int expected = REPORT_REPLUG;
+    atomic_compare_exchange_strong(&s_report, &expected, REPORT_IDLE);
     return true;
+}
+
+static void return_local(void)
+{
+    if (!s_shared_lease) return;
+    s_shared_lease = false;
+    usb_printer_share_end();
 }
 
 static void end_session(void)
 {
+    atomic_store(&s_report, REPORT_CLEANUP);
     atomic_store(&s_attached, false);
     pump(0);
     if (!s_gone) {
@@ -631,7 +936,10 @@ static void end_session(void)
         while (!s_gone && xTaskGetTickCount() - start < pdMS_TO_TICKS(1200)) pump(1);
         if (s_gone && drain_usb(pdMS_TO_TICKS(1000))) close_device();
         vTaskDelay(pdMS_TO_TICKS(100));
-        if (usb_host_lib_set_root_port_power(true) != ESP_OK) ESP_LOGW(TAG, "root port restart failed");
+        if (usb_host_lib_set_root_port_power(true) != ESP_OK) {
+            note(ERR_CLEANUP);
+            ESP_LOGW(TAG, "root port restart failed");
+        }
     } else if (s_gone && drain_usb(pdMS_TO_TICKS(1000))) {
         close_device();
     }
@@ -639,9 +947,50 @@ static void end_session(void)
         // Quarantine rather than free a buffer the USB controller still owns.
         // A physical disconnect can finish cleanup; do not re-export meanwhile.
         s_fault = true;
+        note(ERR_CLEANUP);
         ESP_LOGW(TAG, "USB cleanup incomplete; reconnect USB if it does not recover");
     }
+    if (!s_dev) return_local();
+    atomic_store(&s_report, s_dev ? REPORT_REPLUG : REPORT_IDLE);
     atomic_store(&s_gate, FREE);
+}
+
+typedef struct { session_t *session; unsigned attachment; } handoff_t;
+
+static bool handoff_stopped(void *ctx)
+{
+    handoff_t *h = ctx;
+    pump(0);
+    if (s_gone || h->attachment != s_attachment || atomic_load(&s_gate) != RESERVED ||
+        !wifi_connected() || !peer_allowed(h->session)) return true;
+    uint8_t byte;
+    int n = recv(h->session->fd, &byte, 1, MSG_DONTWAIT | MSG_PEEK);
+    return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
+
+// Re-select the physical configuration after local alt-settings are released.
+// Endpoint allocation and the real device must both start at alternate zero.
+static bool initialize_import(handoff_t *h)
+{
+    urb_t *u = &s_urbs[0];
+    *u = (urb_t){.req = {.setup = {0, 9, s_meta.config}, .length = 0}};
+    if (prepare_control(u) < 0 || start_chunk(u) < 0) {
+        release_urb(u);
+        return false;
+    }
+    TickType_t start = xTaskGetTickCount();
+    while (u->phase == RUNNING) {
+        if (handoff_stopped(h)) return false;
+        if (xTaskGetTickCount() - start >= pdMS_TO_TICKS(CONTROL_TIMEOUT_MS)) {
+            note(ERR_CONTROL);
+            return false; // Teardown retires the DMA before freeing it.
+        }
+        pump(1);
+    }
+    bool ok = u->dma->status == USB_TRANSFER_STATUS_COMPLETED && control_effect(u);
+    if (!ok) note(ERR_TRANSFER);
+    release_urb(u);
+    return ok;
 }
 
 static void serve(session_t *s)
@@ -654,40 +1003,63 @@ static void serve(session_t *s)
         usbip_operation_reply(h, op, 0);
         usbip_put32(h + 8, ready ? 1 : 0);
         if (send_all(s, h, 12) && ready) {
-            usbip_device_encode(h, &s_meta);
-            if (send_all(s, h, USBIP_DEVICE_SIZE)) send_all(s, s_classes, s_meta.interfaces * 4u);
+            usbip_device_t visible=s_meta; visible.interfaces=0;
+            usbip_device_encode(h, &visible);
+            if (send_all(s, h, USBIP_DEVICE_SIZE)) send_all(s, s_classes, 0);
         }
         return;
     }
-    if (op != USBIP_REQ_IMPORT || !read_exact(s, h, USBIP_BUSID_SIZE, false, false)) return;
+    if (op != USBIP_REQ_IMPORT) { note(ERR_PROTOCOL); return; }
+    if (!read_exact(s, h, USBIP_BUSID_SIZE, false, false)) return;
     int expected = FREE;
-    bool owned = usbip_busid_matches(h) && atomic_load(&s_attached) && peer_allowed(s) &&
-                 atomic_compare_exchange_strong(&s_gate, &expected, RESERVED);
+    bool owned = false;
+    if (peer_allowed(s)) {
+        if (!usbip_busid_matches(h)) note(ERR_BUS_ID);
+        else if (!atomic_load(&s_attached)) note(ERR_NO_DEVICE);
+        else if (usb_printer_local_waiting()) note(ERR_BUSY);
+        else if (!(owned = atomic_compare_exchange_strong(&s_gate, &expected, RESERVED))) note(ERR_BUSY);
+    }
+    if (owned) atomic_store(&s_report, REPORT_WAITING);
+    // Virtual-printer proxy: do not claim or hand off the physical device.
+    // The local usb_printer driver keeps it; the remote host only sees cached
+    // descriptors, and its OUT stream is routed into the local 9100 queue.
+    bool ready = owned && s_dev && s_cfg && s_proxy_dev_len && s_proxy_cfg_len && peer_allowed(s);
     expected = RESERVED;
-    bool ready = owned && claim_all() && peer_allowed(s) &&
-                 atomic_compare_exchange_strong(&s_gate, &expected, EXPORTED);
+    if (ready)
+        ready = atomic_compare_exchange_strong(&s_gate, &expected, EXPORTED);
     usbip_operation_reply(h, op, ready ? 0 : 1);
     if (send_all(s, h, 8) && ready) {
-        usbip_device_encode(h, &s_meta);
-        if (send_all(s, h, USBIP_DEVICE_SIZE)) {
-            ESP_LOGI(TAG, "USB/IP client attached");
+        usbip_device_t visible = s_meta;
+        visible.interfaces = 0;
+        usbip_device_encode(h, &visible);
+        if (send_all(s, h, USBIP_DEVICE_SIZE) && send_all(s, s_classes, 0)) {
+            atomic_store(&s_report, REPORT_IMPORTED);
+            ESP_LOGI(TAG, "USB/IP virtual printer attached");
+            note(ERR_NONE);
+            atomic_store(&s_denial, ALLOWED);
             s->acl_at = xTaskGetTickCount();
+            s->idle_at = xTaskGetTickCount();
+            s->out_at = xTaskGetTickCount();
+            s->local_waiting = false;
+            xStreamBufferReset(s_proxy_sb);
+            s_proxy_last_out = xTaskGetTickCount();
+            atomic_store(&s_proxy_active, true);
+            s->imported = true;
             while (read_exact(s, h, USBIP_HEADER, true, true)) {
                 usbip_request_t r;
-                if (!usbip_request_decode(h, (1u << 16) | s_meta.devnum, &r) || !process_request(s, &r)) break;
+                if (!usbip_request_decode(h, (1u << 16) | s_meta.devnum, &r)) { note(ERR_PROTOCOL); break; }
+                if (!process_request(s, &r)) break;
             }
-            ESP_LOGI(TAG, "USB/IP client detached");
+            s->imported = false;
+            proxy_finish();
+            ESP_LOGI(TAG, "USB/IP virtual printer detached");
         }
     }
-    // Close TCP before waiting for USB cleanup, so the client reacts promptly.
     shutdown(s->fd, SHUT_RDWR);
+    proxy_finish();
     if (owned) {
-        // Before export, no client URBs have reached USB. A failed claim,
-        // changed ACL or cancellation only needs to release our interfaces.
-        // Keep the gate held throughout rollback. If the release itself
-        // fails, quarantine through the existing root-port teardown.
-        if (ready || !release_claims()) end_session();
-        else atomic_store(&s_gate, FREE);
+        atomic_store(&s_report, REPORT_IDLE);
+        atomic_store(&s_gate, FREE);
     }
 }
 
@@ -702,8 +1074,11 @@ static void client_task(void *arg)
     for (;;) {
         pump(0);
         if (s_gone && drain_usb(0)) {
-            if (close_device() && usb_host_device_addr_list_fill(sizeof(addresses), addresses, &count) == ESP_OK)
-                for (int i = 0; i < count && !s_dev; ++i) open_device(addresses[i]);
+            if (close_device()) {
+                return_local();
+                if (usb_host_device_addr_list_fill(sizeof(addresses), addresses, &count) == ESP_OK)
+                    for (int i = 0; i < count && !s_dev; ++i) open_device(addresses[i]);
+            }
         } else if (s_fault) {
             drain_usb(0);
         }
@@ -719,7 +1094,6 @@ static void client_task(void *arg)
         socklen_t peer_len = sizeof(s.peer), local_len = sizeof(s.local);
         s.fd = accept(listen_fd, (struct sockaddr *)&s.peer, &peer_len);
         if (s.fd < 0) continue;
-        const struct timeval timeout = {.tv_sec = 1};
         int one = 1;
         setsockopt(s.fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         setsockopt(s.fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
@@ -727,63 +1101,141 @@ static void client_task(void *arg)
         setsockopt(s.fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
         setsockopt(s.fd, IPPROTO_TCP, TCP_KEEPINTVL, &retry, sizeof(retry));
         setsockopt(s.fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof(probes));
-        if (setsockopt(s.fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0 &&
-            getsockname(s.fd, (struct sockaddr *)&s.local, &local_len) == 0) serve(&s);
+        if (getsockname(s.fd, (struct sockaddr *)&s.local, &local_len) == 0) serve(&s);
+        else note(ERR_SOCKET);
         close(s.fd);
     }
 }
 
-static void lib_task(void *arg)
-{
-    (void)arg;
-    for (;;) {
-        uint32_t flags = 0;
-        usb_host_lib_handle_events(portMAX_DELAY, &flags);
-        if (flags & USB_HOST_LIB_EVENT_FLAGS_NO_CLIENTS) usb_host_device_free_all();
-    }
-}
-
-esp_err_t usbip_start(void)
+static esp_err_t start_server(void)
 {
     int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (fd < 0) return ESP_FAIL;
+    if (fd < 0) { note(ERR_SOCKET); return ESP_FAIL; }
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     const struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(USBIP_PORT),
                                      .sin_addr.s_addr = htonl(INADDR_ANY)};
     esp_err_t err = ESP_FAIL;
-    if (bind(fd, (const struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 1) != 0) goto failed;
-    const usb_host_config_t cfg = {.intr_flags = ESP_INTR_FLAG_LEVEL1};
-    err = usb_host_install(&cfg);
-    if (err != ESP_OK) goto failed;
+    if (bind(fd, (const struct sockaddr *)&addr, sizeof(addr)) != 0) { note(ERR_BIND); goto failed; }
+    if (listen(fd, 1) != 0) { note(ERR_LISTEN); goto failed; }
     const usb_host_client_config_t client = {.max_num_event_msg = 5, .async = {.client_event_callback = event_cb}};
     err = usb_host_client_register(&client, &s_client);
-    if (err != ESP_OK) {
-        usb_host_uninstall();
-        goto failed;
-    }
-    if (xTaskCreate(lib_task, "usbip_lib", 4096, NULL, 6, NULL) != pdPASS) {
-        usb_host_client_deregister(s_client);
-        usb_host_uninstall();
-        err = ESP_ERR_NO_MEM;
-        goto failed;
-    }
+    if (err != ESP_OK) { note(ERR_CLIENT); goto failed; }
     if (xTaskCreate(client_task, "usbip", 6144, (void *)(intptr_t)fd, 5, NULL) != pdPASS) {
         usb_host_client_deregister(s_client);
+        note(ERR_TASK);
         err = ESP_ERR_NO_MEM;
         goto failed;
     }
-    ESP_LOGI(TAG, "experimental USB/IP on TCP %d (requires allowlist)", USBIP_PORT);
+    ESP_LOGI(TAG, "automatic USB/IP sharing on TCP %d", USBIP_PORT);
     return ESP_OK;
 failed:
     close(fd);
     return err;
 }
 
+static pthread_mutex_t s_preferences_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void usbip_preferences_init(void)
+{
+    pthread_mutex_lock(&s_preferences_lock);
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open("usbip", NVS_READONLY, &handle);
+    uint8_t enabled = 1;
+    if (err == ESP_OK) {
+        err = nvs_get_u8(handle, "enabled", &enabled);
+        nvs_close(handle);
+    }
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
+        enabled = 0;
+        ESP_LOGW(TAG, "USB/IP preference unavailable: %s", esp_err_to_name(err));
+    }
+    atomic_store(&s_enabled, enabled == 1);
+    pthread_mutex_unlock(&s_preferences_lock);
+}
+
+esp_err_t usbip_set_enabled(bool enabled)
+{
+    pthread_mutex_lock(&s_preferences_lock);
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open("usbip", NVS_READWRITE, &handle);
+    if (err == ESP_OK) {
+        err = nvs_set_u8(handle, "enabled", enabled);
+        if (err == ESP_OK) err = nvs_commit(handle);
+        nvs_close(handle);
+    }
+    if (err == ESP_OK) {
+        atomic_store(&s_enabled, enabled);
+        if (!enabled) usbip_cancel();
+    }
+    pthread_mutex_unlock(&s_preferences_lock);
+    return err;
+}
+
+esp_err_t usbip_start(void)
+{
+    if (!s_proxy_sb) {
+        s_proxy_sb = xStreamBufferCreateWithCaps(512 * 1024, 0, MALLOC_CAP_SPIRAM);
+        if (!s_proxy_sb) {
+            ESP_LOGE(TAG, "cannot allocate proxy stream buffer");
+            return ESP_ERR_NO_MEM;
+        }
+        if (xTaskCreate(proxy_worker, "usbip_proxy", 4096, NULL, 4, NULL) != pdPASS) {
+            vStreamBufferDelete(s_proxy_sb);
+            s_proxy_sb = NULL;
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    esp_err_t err = start_server();
+    atomic_store(&s_service, err == ESP_OK ? SERVICE_LISTENING : SERVICE_FAILED);
+    return err;
+}
+
+bool usbip_listening(void) { return atomic_load(&s_service) == SERVICE_LISTENING; }
+void usbip_discovery_registered(bool ok) { atomic_store(&s_discovery, ok); }
 #endif
+
+bool usbip_enabled(void) { return atomic_load(&s_enabled); }
+
+int usbip_status_json(void *ctx, char *buf, size_t n)
+{
+    (void)ctx;
+    int service = atomic_load(&s_service);
+    bool enabled = atomic_load(&s_enabled);
+    const char *state = service == SERVICE_FAILED ? "start_failed" : "disabled";
+    if (service == SERVICE_LISTENING && enabled) {
+        int gate = atomic_load(&s_gate);
+        int report = atomic_load(&s_report);
+        bool attached = atomic_load(&s_attached);
+        if (gate == MAINTENANCE) state = "maintenance";
+        else if (gate == CANCELED || report == REPORT_CLEANUP) state = "disconnecting";
+        else if (!wifi_connected() || wifi_setup_active()) state = "network_paused";
+        else if (report == REPORT_REPLUG) state = "replug";
+        else if (report == REPORT_WAITING && gate == RESERVED) state = "waiting";
+        else if (gate == FREE && usb_printer_share_active()) state = "restoring";
+        else if (gate == RESERVED || gate == EXPORTED) {
+            state = !attached ? "disconnecting" : report == REPORT_IMPORTED ? "attached" : "attaching";
+        } else state = attached ? "ready" : "wait_usb";
+    }
+    int deny = atomic_load(&s_denial);
+    int k = snprintf(buf, n, "{\"state\":\"%s\",\"listening\":%s,\"port\":%d,\"busid\":\"%s\","
+                     "\"enabled\":%s,\"automatic\":true,\"discovery\":%s,\"lastError\":\"%s\",\"lastDenied\":\"%s\","
+                     "\"proxyBytes\":%lu,\"proxyUrbs\":%lu}",
+                     state, service == SERVICE_LISTENING ? "true" : "false", USBIP_PORT, USBIP_BUSID,
+                     enabled ? "true" : "false",
+                     service == SERVICE_LISTENING && atomic_load(&s_discovery) ? "true" : "false",
+                     diagnosis[atomic_load(&s_error)], deny == DENY_SUBNET ? "subnet" : deny == DENY_RULE ? "allowlist" : "none",
+                     (unsigned long)atomic_load(&s_proxy_bytes), (unsigned long)atomic_load(&s_proxy_urbs));
+    return k < 0 || (size_t)k >= n ? -1 : k;
+}
 
 bool usbip_attached(void) { return atomic_load(&s_attached); }
 bool usbip_active(void)
+{
+    int state = atomic_load(&s_gate);
+    return state == EXPORTED || state == RESERVED || state == CANCELED || usb_printer_share_active();
+}
+bool usbip_exported(void)
 {
     int state = atomic_load(&s_gate);
     return state == EXPORTED || state == RESERVED || state == CANCELED;
@@ -800,3 +1252,11 @@ bool usbip_maintenance_begin(void)
     return atomic_compare_exchange_strong(&s_gate, &expected, MAINTENANCE);
 }
 void usbip_maintenance_end(void) { atomic_store(&s_gate, FREE); }
+
+
+
+
+
+
+
+

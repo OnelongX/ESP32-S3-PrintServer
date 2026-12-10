@@ -30,6 +30,7 @@
 #define CODE_LEN 8
 #define CODE_LIFETIME_US (120 * INT64_C(1000000))
 #define UPLOAD_LIMIT_US (90 * INT64_C(1000000))
+#define CLOUD_UPLOAD_LIMIT_US (10 * 60 * INT64_C(1000000))
 #define IMAGE_DESC_OFFSET (sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t))
 
 // The ESP32-S3 linker places this immediately after esp_app_desc_t. Require
@@ -164,24 +165,28 @@ static bool check_image(const uint8_t *p)
 typedef bool (*ota_reader_t)(void *, void *, size_t, int64_t);
 static const char *install(const esp_partition_t *part, size_t size, bool signed_pkg,
                            const uint8_t auth[OTA_SIGNED_PREFIX], int64_t deadline,
-                           ota_reader_t reader, bool (*finish)(void *), void *ctx)
+                           ota_reader_t reader, bool (*finish)(void *), void *ctx, const char **failure)
 {
     psa_hash_operation_t hash = PSA_HASH_OPERATION_INIT;
     esp_err_t err = ESP_ERR_NO_MEM;
     esp_ota_handle_t ota = 0;
     bool open = false;
     const char *message = "设备内存不足。";
+    const char *reason = "memory";
     uint8_t *buf = malloc(UPLOAD_SLICE);
     if (!buf) goto done;
     message = "上传超时或连接中断。";
     err = ESP_ERR_TIMEOUT;
+    reason = "download";
     if (!reader(ctx, buf, UPLOAD_SLICE, deadline)) goto done;
     message = "镜像不匹配。请选择本项目当前板型的 ESP32-S3 应用镜像，不要使用合并版或仿真版。";
     err = ESP_ERR_OTA_VALIDATE_FAILED;
+    reason = "image_profile";
     if (!check_image(buf) || (signed_pkg && memcmp(auth+8,
             buf+IMAGE_DESC_OFFSET+offsetof(esp_app_desc_t,version),32))) goto done;
     // Erase as we go, rather than stalling the connection while erasing 4 MiB.
     message = "无法写入备用 OTA 分区。";
+    reason = "flash_write";
     if (signed_pkg && psa_hash_setup(&hash,PSA_ALG_SHA_256)!=PSA_SUCCESS) {
         err=ESP_FAIL; goto done;
     }
@@ -193,6 +198,7 @@ static const char *install(const esp_partition_t *part, size_t size, bool signed
         if (pos && !reader(ctx, buf, n, deadline)) {
             message = "上传超时或连接中断。";
             err = ESP_ERR_TIMEOUT;
+            reason = "download";
             goto done;
         }
         // Verify the actual incoming content, independently of the bootloader's
@@ -201,6 +207,7 @@ static const char *install(const esp_partition_t *part, size_t size, bool signed
             size_t take=n<size-32-pos ? n : size-32-pos;
             if (psa_hash_update(&hash,buf,take)!=PSA_SUCCESS) { err=ESP_FAIL; goto done; }
         }
+        reason = "flash_write";
         err = esp_ota_write(ota, buf, n);
         if (err != ESP_OK) goto done;
         pos += n;
@@ -208,15 +215,17 @@ static const char *install(const esp_partition_t *part, size_t size, bool signed
     if (esp_timer_get_time() >= deadline) {
         message = "上传超时，请重新解锁后再试。";
         err = ESP_ERR_TIMEOUT;
+        reason = "deadline";
         goto done;
     }
     if (signed_pkg) {
         uint8_t digest[32]; size_t written=0;
         if (psa_hash_finish(&hash,digest,sizeof(digest),&written)!=PSA_SUCCESS || written!=32 ||
             memcmp(digest,auth+44,32)) {
-            err=ESP_ERR_OTA_VALIDATE_FAILED; message="镜像与签名摘要不一致，已拒绝。"; goto done;
+            err=ESP_ERR_OTA_VALIDATE_FAILED; reason="image_digest"; message="镜像与签名摘要不一致，已拒绝。"; goto done;
         }
     }
+    reason = "image_validation";
     err = esp_ota_end(ota);
     open = false;
     message = "镜像校验失败，当前固件未切换。";
@@ -231,12 +240,15 @@ static const char *install(const esp_partition_t *part, size_t size, bool signed
         goto done;
     }
     message = "无法设置新启动分区。";
+    reason = "finalize";
     if (finish && !finish(ctx)) { err = ESP_ERR_OTA_VALIDATE_FAILED; goto done; }
+    reason = "boot_partition";
     err = esp_ota_set_boot_partition(part);
     if (err != ESP_OK) goto done;
     free(buf);
     return NULL; // Gate remains held until reboot.
 done:
+    if (failure) *failure = reason;
     if (signed_pkg) psa_hash_abort(&hash);
     if (open) esp_ota_abort(ota);
     free(buf);
@@ -252,8 +264,9 @@ static bool local_read(void *ctx, void *buf, size_t len, int64_t deadline)
     return read_exact(ctx, buf, len, deadline);
 }
 
-const char *web_ota_signed_stream(size_t total, ota_reader_t reader, bool (*finish)(void *), void *ctx)
+const char *web_ota_signed_stream(size_t total, ota_reader_t reader, bool (*finish)(void *), void *ctx, const char **failure)
 {
+    if (failure) *failure = "not_ready";
     const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
     const esp_partition_t *run = esp_ota_get_running_partition();
     esp_ota_img_states_t state;
@@ -261,13 +274,16 @@ const char *web_ota_signed_stream(size_t total, ota_reader_t reader, bool (*fini
         total < OTA_SIGNED_PREFIX + UPLOAD_SLICE || total > part->size + OTA_SIGNED_PREFIX ||
         esp_ota_get_state_partition(run, &state) != ESP_OK || state != ESP_OTA_IMG_VALID)
         return "not_ready";
-    int64_t deadline = esp_timer_get_time() + UPLOAD_LIMIT_US;
+    int64_t deadline = esp_timer_get_time() + CLOUD_UPLOAD_LIMIT_US;
     uint8_t auth[OTA_SIGNED_PREFIX];
-    if (!reader(ctx, auth, sizeof auth, deadline) ||
-        !ota_signed_header(auth, total - sizeof auth, esp_app_get_description()->version)) return "signature_or_version";
+    if (failure) *failure = "download";
+    if (!reader(ctx, auth, sizeof auth, deadline)) return "signature_or_version";
+    if (failure) *failure = "signature_or_version";
+    if (!ota_signed_header(auth, total - sizeof auth, esp_app_get_description()->version)) return "signature_or_version";
+    if (failure) *failure = "busy";
     if (atomic_exchange(&s_busy, true)) return "busy";
     if (!s_enter()) { atomic_store(&s_busy, false); return "busy"; }
-    return install(part, total - sizeof auth, true, auth, deadline, reader, finish, ctx);
+    return install(part, total - sizeof auth, true, auth, deadline, reader, finish, ctx, failure);
 }
 
 // A physically issued, single-use code may authorize a local cloud enrollment.
@@ -331,7 +347,7 @@ static void update(airprint_http_t *h, bool signed_pkg)
         reply(h, "409 Conflict", "打印或扫描正在进行，请等待完成后重新解锁。");
         return;
     }
-    const char *error = install(part, (size_t)(total-prefix), signed_pkg, auth, deadline, local_read, NULL, h);
+    const char *error = install(part, (size_t)(total-prefix), signed_pkg, auth, deadline, local_read, NULL, h, NULL);
     if (error) { reply(h, "400 Bad Request", error); return; }
     reply(h, "202 Accepted", "固件校验通过，正在重启并检查新版。");
     vTaskDelay(pdMS_TO_TICKS(1100));

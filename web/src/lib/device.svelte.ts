@@ -1,4 +1,5 @@
 import { supplyName } from './zh';
+import { parseUsbIpStatus, type UsbIpStatus } from './usbip';
 
 // Live device state: the JSON snapshot the server pushes on GET /events
 // (components/airprint/events.c) whenever something changes.
@@ -101,6 +102,7 @@ export const device = $state({
   scan_target: null as ScanTargetState | null,
   network: null as BridgeNetworkState | null,
   access: null as AccessControlState | null,
+  usbip: null as UsbIpStatus | null,
 });
 
 type Listener = (prev: {
@@ -127,6 +129,7 @@ function apply(js: {
   scan_target?: ScanTargetState;
   network?: BridgeNetworkState;
   access?: AccessControlState;
+  usbip?: unknown;
 }) {
   const prev = { printer: device.printer, scan: device.scan, target: device.target, scan_target: device.scan_target };
   device.printer = js.printer ?? null;
@@ -135,6 +138,7 @@ function apply(js: {
   device.scan_target = js.scan_target ?? prev.scan_target;
   device.network = js.network ?? null;
   device.access = js.access ?? null;
+  device.usbip = parseUsbIpStatus(js.usbip);
   device.loaded = true;
   for (const fn of [...listeners]) fn(prev);
 }

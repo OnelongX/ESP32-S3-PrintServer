@@ -126,11 +126,18 @@ try {
     } else {
       absent = true;
       await page.getByText('暂未连接', {exact: true}).waitFor();
-      await file.setInputFiles({name: 'test.espota', mimeType: 'application/octet-stream', buffer: signed});
-      assert.equal(await page.locator('#code-field').isVisible(), false);
-      assert.ok(await go.isDisabled());
       absent = false;
       await page.getByText('设备在线', {exact: true}).waitFor();
+      const older = Buffer.from(signed);
+      older.write('0.3.30-queue', 8);
+      await file.setInputFiles({name: 'older.espota', mimeType: 'application/octet-stream', buffer: older});
+      await page.getByText(/目标版本 0\.3\.30-queue 不高于当前 0\.3\.31-queue/).waitFor();
+      assert.equal(await page.locator('#code-field').isVisible(), false);
+      assert.ok(await go.isDisabled());
+      assert.equal(uploads.length, 1);
+      await file.setInputFiles({name: 'test.espota', mimeType: 'application/octet-stream', buffer: signed});
+      await page.getByText('已选择签名包，可以上传到设备校验。').waitFor();
+      assert.equal(await page.locator('#code-field').isVisible(), false);
       await go.click();
       await page.getByText('新版已启动，等待设备确认…').waitFor();
       assert.deepEqual(uploads[1], ['/update/signed', signed]);

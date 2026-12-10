@@ -11,6 +11,7 @@ typedef int esp_err_t;
 #define ESP_ERR_TIMEOUT 2
 #define ESP_ERR_INVALID_STATE 3
 #define ESP_ERR_NO_MEM 4
+#define ESP_ERR_NOT_SUPPORTED 5
 #define ESP_PARTITION_TYPE_DATA 1
 #define MALLOC_CAP_SPIRAM 1
 #define MALLOC_CAP_8BIT 2

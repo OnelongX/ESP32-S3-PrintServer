@@ -50,6 +50,37 @@ def http(port, method, path, body=None, ctype='application/xml', host=None, extr
         conn.close()
 
 
+def check_web_connection_timeouts(web, air):
+    # A dormant browser connection must release its worker, while IPP keeps
+    # its existing polling window and an active web request may arrive slowly.
+    connections = [HTTPConnection('127.0.0.1', port, timeout=8) for port in (web, air)]
+    partial = socket.create_connection(('127.0.0.1', web), timeout=8)
+    try:
+        for conn in connections:
+            conn.request('GET', '/api/state')
+            response = conn.getresponse()
+            assert response.status == 200
+            response.read()
+            assert conn.sock is not None
+        partial.sendall(b'GET /api/state HTTP/1.1\r\nHost: localhost\r\n')
+        time.sleep(3.5)
+        assert connections[0].sock.recv(1) == b'', 'idle web worker retained'
+        connections[1].request('GET', '/api/state')
+        response = connections[1].getresponse()
+        assert response.status == 200
+        response.read()
+        partial.sendall(b'Connection: close\r\n\r\n')
+        response = HTTPResponse(partial)
+        response.begin()
+        assert response.status == 200, 'active request timeout shortened'
+        response.read()
+    finally:
+        partial.close()
+        for conn in connections:
+            conn.close()
+    print('PASS web idle release, IPP keep-alive and slow active web headers')
+
+
 def ipp_request(op, doc=None, path="/ipp/print", job_id=None, doc_format="image/urf"):
     def field(tag, name, data):
         return bytes([tag]) + struct.pack('!H', len(name)) + name + struct.pack('!H', len(data)) + data
@@ -1065,6 +1096,31 @@ def test_setup(portal, web, air, wait_for, access, mac_acl=False):
     assert http(lan_web, 'POST', '/resume', 'token=' + token, ctype)[0] == 404
     state = json.loads(http(lan_web, 'GET', '/api/state')[2])
     assert state['access'] == {'enabled': access != 'off', 'count': len(rule)}, state['access']
+    assert state['usbip'] == {'state': 'disabled', 'listening': False, 'port': 3240, 'busid': '1-1',
+                              'enabled': True, 'automatic': True, 'discovery': False, 'lastError': 'none', 'lastDenied': 'none'}, state['usbip']
+    # Exercise the real management/NVS path with synthetic transport disabled.
+    usbip_path = '/api/settings/usbip'
+    status, _, raw = http(lan_web, 'GET', usbip_path, host='qemu-bridge.local')
+    assert status == 200, status
+    prefs = json.loads(raw)
+    assert prefs['enabled'] and prefs['automatic'] and prefs['port'] == 3240
+    assert http(lan_web, 'GET', usbip_path, host='bad.example')[0] == 403
+    settings_type = 'application/x-espprint-settings'
+    assert http(lan_web, 'POST', usbip_path, urlencode(dict(token='bad', enabled='0')), settings_type, 'qemu-bridge.local')[0] == 400
+    for enabled in ('0', '1'):
+        code, _, saved = http(lan_web, 'POST', usbip_path, urlencode(dict(token=prefs['token'], enabled=enabled)), settings_type, 'qemu-bridge.local')
+        assert code == 200 and json.loads(saved)['enabled'] == (enabled == '1'), (code, saved)
+    print('PASS USB/IP management: default on, CSRF/Host, persistent preference writes, synthetic transport remains disabled')
+    stream = HTTPConnection('127.0.0.1', lan_web, timeout=5)
+    try:
+        stream.request('GET', '/events')
+        response = stream.getresponse()
+        assert response.status == 200 and response.getheader('Content-Type') == 'text/event-stream'
+        assert [response.readline() for _ in range(3)] == [b'retry: 2000\n', b'\n', b'event: state\n']
+        snapshot = response.readline()
+        assert snapshot.startswith(b'data: ') and json.loads(snapshot[6:])['usbip'] == state['usbip']
+    finally:
+        stream.close()
     if access == 'off':
         assert state['printer']['name'] == name
         status, attrs = ipp(air, 0x000b)
@@ -1101,6 +1157,8 @@ def test_admin_setup(portal, web, air, debug, wait_for):
     assert status()['enabled'] and not status()['authenticated']
     assert req('GET', admin, authority='bad.example')[0] == 403
     assert req('GET', net)[0] == 401
+    assert req('GET', '/api/settings/usbip')[0] == 401
+    assert req('POST', '/api/settings/usbip', 'enabled=0')[0] == 401
     assert req('GET', '/api/settings/access')[0] == 401
     assert req('GET', '/api/settings/cloud')[0] == 401
     assert req('GET', '/api/usb-diagnostics')[0] == 401
@@ -1136,10 +1194,21 @@ def test_admin_setup(portal, web, air, debug, wait_for):
     assert req('GET',net,cookie=cookie)[0] == 401
     time.sleep(3.1)
     cookie = login(replacement)
+    usbip = '/api/settings/usbip'
+    prefs = json.loads(req('GET', usbip, cookie=cookie)[2])
+    assert prefs['enabled'] and prefs['automatic'] and prefs['port'] == 3240
+    assert req('POST', usbip, urlencode(dict(token=prefs['token'], enabled='0')), cookie)[0] == 200
+    assert not json.loads(req('GET', usbip, cookie=cookie)[2])['enabled']
     assert http(debug, 'POST','/reboot')[0] == 200
     wait_for('QEMU_SELFTEST ipp ready', 90, occurrences=2)
     assert status()['enabled'] and not status(cookie)['authenticated']
-    assert status(login(replacement))['authenticated']
+    cookie = login(replacement)
+    assert status(cookie)['authenticated']
+    prefs = json.loads(req('GET', usbip, cookie=cookie)[2])
+    assert not prefs['enabled'] and prefs['automatic'], prefs
+    assert req('POST', usbip, urlencode(dict(token=prefs['token'], enabled='1')), cookie)[0] == 200
+    assert json.loads(req('GET', usbip, cookie=cookie)[2])['enabled']
+    print('PASS USB/IP settings: default enabled, administrator protection, explicit disable persists through reboot and re-enable')
     print('PASS LAN admin: explicit private setup, credential persistence, login throttling, logout, password change, reboot, management route protection and public print/scan discovery')
 
 
@@ -1374,6 +1443,18 @@ createServer((req,res)=>{{
     res.writeHead(200,{{'Content-Length':bytes.length,'Connection':'close','Content-Type':'application/octet-stream'}});
     return res.end(bytes.subarray(0,8192));
   }}
+  if(req.method==='GET' && sha && existsSync(join(dir,'slow-download'))) {{
+    const bytes=readFileSync(join(dir,'ota','esp32s3-n16r8',`${{sha}}.espota`));
+    res.writeHead(200,{{'Content-Length':bytes.length,'Connection':'close','Content-Type':'application/octet-stream'}});
+    let sent=0;
+    const started=Date.now();
+    const timer=setInterval(()=>{{
+      if(Date.now()-started>=95000){{clearInterval(timer);res.end(bytes.subarray(sent));}}
+      else {{res.write(bytes.subarray(sent,sent+1024));sent+=1024;}}
+    }},1000);
+    res.on('close',()=>clearInterval(timer));
+    return;
+  }}
   if(req.method==='POST' && req.url==='/api/v1/control/register' && existsSync(join(dir,'registration-offline'))) {{
     res.writeHead(503,{{'Content-Type':'application/json','Content-Length':2}});
     return res.end('{{}}');
@@ -1590,13 +1671,14 @@ def test_cloud_cups(web, log_text, folder, fixture):
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
                 code, _, data = http(web, 'GET', path, host=host)
-                if code == 200 and json.loads(data) == {'ready': value}:
-                    return
+                if code == 200 and json.loads(data)['ready'] is value:
+                    return json.loads(data)
                 time.sleep(0.2)
             raise AssertionError((code, data, value))
 
-        def submit():
-            return http(web, 'POST', path, payload, 'application/x-oneprint-cups-pdf', host)
+        def submit(ticket=None):
+            return http(web, 'POST', path, payload, 'application/x-oneprint-cups-pdf', host,
+                        extra_headers={'X-OnePrint-CUPS-Ticket': ticket} if ticket else None)
 
         def records():
             code, _, data = api('cups')
@@ -1675,6 +1757,23 @@ def test_cloud_cups(web, log_text, folder, fixture):
             status, _, body = http(web, 'GET', '/api/usb-printer')
             assert status == 200 and json.loads(body)['driver'] == 'canon-g3010-ivec', body
             assert submit()[0] == 409
+            assert http(web, 'POST', '/test/cups-mismatch')[0] == 204
+            mismatch = ready(True)
+            assert mismatch['reason'] == 'mismatch', mismatch
+            assert http(web, 'GET', '/api/usb-printer')[0] == 200
+            assert json.loads(http(web, 'GET', '/api/usb-printer')[2])['driver'] == 'generic-pcl5e'
+            assert submit()[0] == 409 and submit('0'*32)[0] == 409
+            status, _, body = submit(mismatch['ticket'])
+            assert status == 200 and json.loads(body) == {'sent': True}, (status, body)
+            assert log_text().count(marker) == 2
+            assert json.loads(http(web, 'GET', '/api/usb-printer')[2])['driver'] == 'generic-pcl5e'
+            assert http(web, 'POST', '/test/cups-samsung')[0] == 204
+            ready(False)
+            assert http(web, 'POST', '/test/cups-mismatch')[0] == 204
+            current = ready(True)
+            assert current['ticket'] != mismatch['ticket']
+            assert submit(mismatch['ticket'])[0] == 409 and log_text().count(marker) == 2
+            print('PASS reviewed mismatch: consent ticket, raw transport without replacing the local driver, same-model reconnect rejected')
             print('PASS CUPS fallback: reviewed identity, LAN ACL, PDF conversion transport, CRC, hot-swap rejection, receipt and signed local promotion')
 
         test_cloud_consent(web, log_text, exercise)
@@ -1749,19 +1848,26 @@ def test_cloud_ota(web, debug, log_text, folder, image, action, report, wait_for
         interrupt = folder / 'interrupt-download'
         interrupt.touch()
         try:
-            terminal(queue(), 'failed', version)
+            failed_id = queue()
+            terminal(failed_id, 'failed', version)
+            failed = next(t for t in wait_for_view(lambda v: True)['tasks'] if t['id'] == failed_id)
+            assert failed['failure'] == 'download', failed
+            assert 0 < failed['received'] < failed['total'], failed
             assert status() == original
         finally:
             interrupt.unlink()
         print('PASS cloud OTA guards: separate consent, stale/untrusted packages, interrupted download leaves old slot valid')
 
+    slow = folder / 'slow-download'
+    if not rollback:
+        slow.touch()
     started = len(log_text())
     task_id = queue()
     wait_for_view(lambda v: any(t['id'] == task_id and t['state'] == 'dispatched'
                                 for t in v['tasks']))
     # Do not open more guest connections while resetting OpenEth. Wait on
     # UART for the new boot to restore the LAN listeners, then check via HTTP.
-    deadline = time.monotonic() + 90
+    deadline = time.monotonic() + 210
     while 'QEMU_SELFTEST ipp ready' not in log_text()[started:]:
         if time.monotonic() >= deadline:
             raise AssertionError('Cloud OTA did not boot back to ready')
@@ -1778,9 +1884,10 @@ def test_cloud_ota(web, debug, log_text, folder, image, action, report, wait_for
         print(f'PASS cloud OTA rollback: pending {other} -> {slot}/valid with rolled_back receipt')
     else:
         terminal(task_id, 'installed', next_version)
+        slow.unlink()
         assert status() == candidate
         assert action(task) == 400  # No reinstall of the same numeric version.
-        print(f'PASS cloud OTA install: real release download, signed image, {slot} -> {other}/valid, installed receipt')
+        print(f'PASS cloud OTA install: download beyond 90 seconds, signed image, {slot} -> {other}/valid, installed receipt')
 
 
 def test_printer_queues(web, air, wait_for):
@@ -2271,6 +2378,7 @@ def main():
                     test_setup(portal, web, air, wait_for, args.access, args.mac_acl)
                 else:
                     wait_for('QEMU_SELFTEST ipp ready', 120)
+                check_web_connection_timeouts(web, air)
                 if args.cloud_auto:
                     test_cloud_auto(web, debug, log_text, dest)
                 elif args.cloud_cups_fixture:

@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { usbIpExclusive } from '../lib/usbip';
   import { onMount } from 'svelte';
-  import { cupsAvailable } from '../lib/cups';
+  import { fetchCupsOffer, type CupsOffer } from '../lib/cups';
   import PrinterQueues from '../components/PrinterQueues.svelte';
+  import UsbIpCard from '../components/UsbIpCard.svelte';
   import { displayError, jobName, jobUser, printerMessage, printerReason, supplyName, targetError } from '../lib/zh';
   import Printer from '@lucide/svelte/icons/printer';
   import Upload from '@lucide/svelte/icons/upload';
@@ -38,9 +40,10 @@
     connected: true; model: string; vid: number; pid: number; driver: string; scan: boolean;
   };
   let usb = $state<UsbStatus | null>(null);
-  let cupsReady = $state(false);
+  let cupsOffer = $state<CupsOffer | null>(null);
   const p = $derived(device.printer);
   const t = $derived(device.target);
+  const usbIpMode = $derived(device.online && usbIpExclusive(device.usbip));
   const active = $derived(p?.jobs.find((j) => j.id === p.active && (j.state === 'processing' || j.state === 'pending')));
   let input: HTMLInputElement;
 
@@ -56,6 +59,7 @@
   let fwInput = $state<HTMLInputElement>();
   let fwStatus = $state<PrinterFwStatus | null>(null);
   let fwBusy = $state(false);
+  let fwUploadError = $state('');
   let enrollmentId = $state('');
   let fwPid = $state(0);
   const fwAttached = $derived(!!fwStatus?.connected_vid);
@@ -108,11 +112,11 @@
         if (!res.ok) throw new Error();
         const value: UsbStatus = await res.json();
         if (!stopped) usb = value;
-        const ready = value.connected && !value.driver && await cupsAvailable(AbortSignal.timeout(2500)).catch(() => false);
-        if (!stopped) cupsReady = ready;
+        const offer = value.connected ? await fetchCupsOffer(AbortSignal.timeout(2500)).catch(() => null) : null;
+        if (!stopped) cupsOffer = offer;
       } catch {
         // Never keep displaying a match after losing the device connection.
-        if (!stopped) { usb = null; cupsReady = false; }
+        if (!stopped) { usb = null; cupsOffer = null; }
       } finally { usbPending = false; }
     };
     void pollFw();
@@ -135,6 +139,7 @@
     const scanIsUsb = (device.scan_target?.mode ?? 'usb') === 'usb';
     if (device.reconnecting) return { text: '正在重连', tone: 'warn' };
     if (!device.loaded) return { text: '正在连接…', tone: '' };
+    if (usbIpMode && !isNet) return { text: 'USB/IP 独占模式', tone: '' };
     if (!p) return { text: '无法读取设备状态', tone: 'err' };
     if (!p.connected) return { text: '未连接打印机', tone: 'warn' };
     if (p.reasons.some((r) => r.endsWith('-error'))) return { text: printerMessage(p.message), tone: 'err' };
@@ -330,14 +335,15 @@
     (e.target as HTMLInputElement).value = '';
     const pid = fwPickedPid || fwTargetPid;
     fwPickedPid = 0;
-    if (!file || !pid) return;
+    if (!file || !pid || fwBusy) return;
+    fwUploadError = '';
     fwRevision++;
     fwBusy = true;
     try {
       fwStatus = await uploadPrinterFw(file, pid);
-      toast(`已写入打印机固件槽「${fwStatus.name}」（${formatSize(fwStatus.size)}）`, 'ok');
+      toast('固件已保存，USB 下发进度见状态栏', 'ok');
     } catch (err) {
-      toast(`固件写入失败：${displayError(err, '请检查文件或设备状态')}`, 'error');
+      fwUploadError = displayError(err, '请检查文件或设备状态');
     } finally {
       fwBusy = false;
     }
@@ -411,20 +417,22 @@
     </div>
   </section>
 
-  {#if usb && device.online && t?.mode !== 'net'}
+  <UsbIpCard />
+
+  {#if usb && device.online && !usbIpMode && t?.mode !== 'net'}
     <section class="card card-pad">
       <div class="row wrap">
         <h2 class="grow">USB 自动识别</h2>
-        <span class="pill {usb.connected ? usb.driver || cupsReady ? 'ok' : 'warn' : ''}">
-          {usb.connected ? usb.driver ? '已匹配本地驱动' : cupsReady ? '可在线转换' : '已连接 · 未匹配驱动' : '等待连接'}
+        <span class="pill {usb.connected ? usb.driver || cupsOffer ? 'ok' : 'warn' : ''}">
+          {usb.connected ? cupsOffer?.reason === 'mismatch' ? '本地驱动错配 · 可在线转换' : cupsOffer ? '可在线转换' : usb.driver ? '已匹配本地驱动' : '已连接 · 未匹配驱动' : '等待连接'}
         </span>
       </div>
       {#if usb.connected}
         <p>{usb.model || 'USB 打印机'} · {usb.vid.toString(16).padStart(4, '0')}:{usb.pid.toString(16).padStart(4, '0')}</p>
-        {#if usb.driver}
+        {#if cupsOffer}
+          <p class="muted small">{cupsOffer.reason === 'mismatch' ? '本地驱动与已核对的打印协议不符。' : ''}从工作台上传文件，确认后由服务器临时转换。扫描：{usb.scan ? '可用' : '未匹配扫描驱动'}。</p>
+        {:else if usb.driver}
           <p class="muted small">打印：{driverLabel(usb.driver)} · 扫描：{usb.scan ? '可用' : '未匹配扫描驱动'}</p>
-        {:else if cupsReady}
-          <p class="muted small">直接上传并打印，确认后由服务器临时转换。扫描：{usb.scan ? '可用' : '未匹配扫描驱动'}。</p>
         {:else}
           <p class="muted small">当前无可用的本地或在线转换驱动。配置好的电脑驱动仍可尝试 RAW 9100。扫描：{usb.scan ? '可用' : '未匹配扫描驱动'}。</p>
         {/if}
@@ -565,7 +573,7 @@
         适用于自带网口或老 Wi-Fi、监听 RAW 9100 端口的打印机；开启后即可通过 iPhone AirPrint、Android 系统打印或本工作台无线打印（网络打印与 USB 扫描 / 网络扫描互不冲突，可同时使用）。
       </p>
     {:else}
-      <p class="muted small">默认自动识别插入开发板 USB OTG 接口的打印机与扫描仪；无需任何额外配置。</p>
+      <p class="muted small">{usbIpMode ? '当前 USB 由虚拟 USB 独占，不能提供本地 AirPrint。可改用独立的网络打印机。' : '默认自动识别插入开发板 USB OTG 接口的打印机与扫描仪；无需任何额外配置。'}</p>
       {#if dirty || t?.mode === 'net'}
         <div class="row wrap">
           <button type="button" class="btn primary" onclick={saveTarget} disabled={savingTarget}>
@@ -580,7 +588,7 @@
     {/if}
   </section>
 
-  {#if hp1020Attached}
+  {#if hp1020Attached && !usbIpMode}
     <section class="card card-pad tips" aria-labelledby="windows-raw-setup">
       <h2 id="windows-raw-setup">Windows 打印设置（RAW 9100）</h2>
       <p class="small">当前 USB 打印机：<strong>HP LaserJet 1020</strong>。9100 只透传电脑生成的打印数据，不使用网页打印的内置编码器。</p>
@@ -589,7 +597,7 @@
         <li>选择 RAW、端口 9100，关闭 SNMP 状态查询。若当前固件关闭了 RAW 9100，此方式不可用。</li>
         <li>在「打印机属性 → 高级 → 驱动程序」选择 HP LaserJet 1020 专用驱动，不选通用 PCL / PS 驱动，再打印一张 Windows 测试页。</li>
       </ol>
-      <p class="small"><a href="https://support.hp.com/us-en/drivers/hp-laserjet-1020-printer-series/model/439428" target="_blank" rel="noreferrer">HP 官方驱动下载</a> · 请在 HP 页面选择对应的 Windows 版本。</p>
+      <p class="small"><a href="https://support.hp.com/cn-zh/drivers/hp-laserjet-1020-printer-series/439428" target="_blank" rel="noreferrer">惠普中国官方驱动下载</a> · 请在 HP 页面选择对应的 Windows 版本。</p>
       <p class="muted small">网页能打但电脑出白纸时，先核对 Windows 队列驱动。冷启动固件不等于 Windows 驱动；若已用专用驱动仍出白纸，请核对端口和设备日志。</p>
     </section>
   {/if}
@@ -598,10 +606,21 @@
     <section class="card card-pad target">
       <div class="row wrap">
         <h2 class="grow">冷启动打印机固件槽（HP 1018 / 1020）</h2>
-        <span class="pill {fwStatus.eligible ? 'ok' : ''}">{!fwStatus.supported ? '不可用' : fwStatus.busy ? '设备正忙' : fwStatus.stored ? `已缓存 · ${formatSize(fwStatus.size)}` : '未上传'}</span>
+        <span class="pill {fwStatus.eligible && !usbIpMode ? 'ok' : ''}">{usbIpMode || !fwStatus.supported ? '不可用' : fwStatus.busy ? '设备正忙' : fwStatus.stored ? `已缓存 · ${formatSize(fwStatus.size)}` : '未上传'}</span>
       </div>
-      {#if !fwStatus.supported}
-        <p class="small err" role="status">冷启动固件分区不可用：此设备缺少 prn_fw 分区，或分区容量不足。</p>
+      {#if usbIpMode}
+        <p class="small" role="status">此版本将 USB 交给虚拟 USB，工作台无法向打印机下发冷启动固件。如需使用工作台打印，请安装常规 OnePrint 固件。</p>
+      {:else if !fwStatus.supported}
+        <p class="small err" role="status">
+          {#if fwStatus.partition_size === 0}
+            此设备缺少 prn_fw 分区。
+          {:else if fwStatus.partition_size !== undefined}
+            prn_fw 分区只有 {formatSize(fwStatus.partition_size)}，需要至少 512 KiB。
+          {:else}
+            此设备缺少 prn_fw 分区，或分区容量不足。
+          {/if}
+          网页 OTA 只更新程序。需要通过串口写入含 prn_fw 的分区表。
+        </p>
         <button type="button" class="btn ghost" onclick={refreshFw} disabled={fwBusy}>刷新固件状态</button>
       {:else}
         {#if fwStatus.busy}
@@ -610,6 +629,9 @@
         <p class="small" role="status">USB 下发：{printerFwDeliveryLabel(fwStatus)}</p>
         {#if fwStatus.last_upload === 'failed'}
           <p class="small err" role="status">最近下发未成功：{printerFwMessage(fwStatus.last_error)}</p>
+        {/if}
+        {#if fwStatus.last_upload === 'sent_unconfirmed'}
+          <p class="small err">若长时间未就绪，请关闭打印机电源后重新开启，等待自动下发。</p>
         {/if}
         {#if fwStatus.stored}
           <p class="small">
@@ -649,7 +671,7 @@
           {/if}
           {#if fwStatus.download_enabled}
             <p class="small" role="status">
-              在线匹配：{fwStatus.download_state === 'downloading' ? '正在下载并校验' : fwStatus.download_state === 'cached' ? '已缓存，等待 USB 下发' : fwStatus.download_state === 'failed' ? `失败：${printerFwMessage(fwStatus.download_error || '')}` : '已开启，仅为获授权的型号下载'}。
+              在线匹配：{fwStatus.download_state === 'downloading' ? '正在下载并校验' : fwStatus.download_state === 'cached' ? '已获取固件，USB 进度见上方' : fwStatus.download_state === 'failed' ? `失败：${printerFwMessage(fwStatus.download_error || '')}` : fwStatus.download_waiting ? printerFwMessage(fwStatus.download_waiting) : '已开启。获取登记码后，需由 OnePrint 管理员授权当前型号'}。
             </p>
           {:else}
             <p class="muted small">在线匹配默认关闭。开启后只请求 OnePrint 官方签名清单；已有本地缓存不受影响。</p>
@@ -678,6 +700,7 @@
             <button type="button" class="btn ghost" onclick={clearFw} disabled={fwBusy || fwStatus.busy}>清除固件槽</button>
           {/if}
         </div>
+        {#if fwUploadError}<p class="small err" role="alert">固件写入失败：{fwUploadError}</p>{/if}
         <input bind:this={fwInput} type="file" accept=".dl,application/octet-stream" hidden onchange={onFwFile} />
       {/if}
     </section>
@@ -696,14 +719,16 @@
     </section>
   {/if}
 
-  <section class="card card-pad tips">
-    <h2>其他打印方式</h2>
-    <p class="muted small">
-      iPhone、iPad 和 Mac 可通过 AirPrint 打印，Android 可通过系统「默认打印服务（Mopria）」打印；
-      若手头打印机只带老式网口/无 AirPrint，可直接在上方切换为「网络打印机（TCP 9100）」转发。
-      短按打印桥扫描按键可扫描一页，双击打印测试页，长按可取消作业。
-    </p>
-  </section>
+  {#if !usbIpMode}
+    <section class="card card-pad tips">
+      <h2>其他打印方式</h2>
+      <p class="muted small">
+        iPhone、iPad 和 Mac 可通过 AirPrint 打印，Android 可通过系统「默认打印服务（Mopria）」打印；
+        若手头打印机只带老式网口/无 AirPrint，可直接在上方切换为「网络打印机（TCP 9100）」转发。
+        短按打印桥扫描按键可扫描一页，双击打印测试页，长按可取消作业。
+      </p>
+    </section>
+  {/if}
 </div>
 
 <style>

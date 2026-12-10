@@ -337,7 +337,7 @@ bool access_control_allows(const struct sockaddr_storage *peer, const struct soc
 
 bool access_control_allows_usbip(const struct sockaddr_storage *peer, const struct sockaddr_storage *local)
 {
-    return access_allows(peer, local, ACCESS_PRINT | ACCESS_SCAN, true);
+    return access_allows(peer, local, ACCESS_PRINT | ACCESS_SCAN, false);
 }
 
 bool access_control_http(void *ctx, airprint_http_t *h, const char *method, const char *path, bool ipp)

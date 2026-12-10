@@ -19,6 +19,7 @@ typedef struct {
     char serial[48];
     char device_id[384];        // IEEE 1284 Device ID, e.g. "MFG:Canon;CMD:...;MDL:MG2500 series;..."
     bool bidirectional;         // has a bulk IN endpoint
+    bool raw_stream;            // USB printer-class protocol 1 or 2
     bool ipp_usb;               // USB class 7/1/4 (IPP-over-USB)
 } usb_printer_info_t;
 
@@ -35,10 +36,26 @@ typedef void (*usb_printer_conn_cb_t)(bool connected, const usb_printer_info_t *
 
 esp_err_t usb_printer_start(usb_printer_conn_cb_t cb);
 bool usb_printer_connected(void);
+// USB/IP joins the same FIFO as print/scan. The local client task drains and
+// releases interfaces before acknowledging the handoff, and restores them
+// before releasing the FIFO after the imported session ends.
+bool usb_printer_share_begin(usb_job_stop_fn stop, void *ctx);
+void usb_printer_share_end(void);
+void usb_printer_share_detached(void);
+bool usb_printer_share_active(void);
+// A local 9100/631 job is waiting for the USB/IP session to hand USB back.
+// Overrides the idle timer so the handback can start immediately.
+void usb_printer_local_want(bool on);
+bool usb_printer_wait_connected(uint32_t ms);
+// True while at least one local print/scan request is queued behind USB
+// ownership. Used by USB/IP to return an idle mounted device to local work.
+bool usb_printer_local_waiting(void);
 bool usb_printer_get_info(usb_printer_info_t *out);
 uint32_t usb_printer_generation(void);
 #ifdef PRINTSERVER_QEMU_CLOUD_TEST
-void usb_printer_qemu_cups_fixture(bool canon);
+typedef enum { QEMU_CUPS_SAMSUNG, QEMU_CUPS_CANON, QEMU_CUPS_MISMATCH } qemu_cups_usb_t;
+void usb_printer_qemu_cups_fixture(qemu_cups_usb_t mode);
+bool usb_printer_qemu_cups_mismatch(void);
 #endif
 #ifdef PRINTSERVER_QEMU_G3810
 // Synthetic enumeration state; QEMU lacks an OTG host controller.

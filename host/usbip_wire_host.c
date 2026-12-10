@@ -49,6 +49,10 @@ int main(void)
     CHECK(r.in && r.length == 18 && r.seq == 7 && r.flags == USBIP_SHORT_NOT_OK && !r.ep);
     CHECK(!memcmp(r.setup, "\x80\x06\x00\x01\x00\x00\x12\x00", 8));
     h[46] = 17;
+    // A transfer buffer larger than wLength is legal (usbprint submits 1024
+    // bytes for a 4-byte GET_DEVICE_ID probe); a smaller one is not.
+    CHECK(usbip_request_decode(h, devid, &r) && !r.rejection);
+    h[46] = 19;
     CHECK(usbip_request_decode(h, devid, &r) && r.rejection == -UIP_EINVAL);
     h[46] = 18;
     h[15] = 0;
@@ -61,10 +65,21 @@ int main(void)
     usbip_put32(h + 16, 5);
     usbip_put32(h + 24, USBIP_MAX_PAYLOAD);
     CHECK(usbip_request_decode(h, devid, &r) && !r.rejection && r.in && r.ep == 5);
-    usbip_put32(h + 24, USBIP_MAX_PAYLOAD + 1);
+    usbip_put32(h + 24, 261187);           // one usbprint test-page URB
+    CHECK(usbip_request_decode(h, devid, &r) && r.length == 261187);
+    usbip_put32(h + 24, USBIP_MAX_BULK);
+    CHECK(usbip_request_decode(h, devid, &r) && !r.rejection && r.length == USBIP_MAX_BULK);
+    usbip_put32(h + 24, USBIP_MAX_BULK + 1);
     CHECK(!usbip_request_decode(h, devid, &r));
     usbip_put32(h + 24, UINT32_MAX);
     CHECK(!usbip_request_decode(h, devid, &r));
+    // Control transfers keep the smaller 64 KiB bound.
+    usbip_put32(h + 16, 0);
+    h[46] = 0;
+    h[47] = 0;
+    usbip_put32(h + 24, USBIP_MAX_PAYLOAD + 1);
+    CHECK(!usbip_request_decode(h, devid, &r));
+    usbip_put32(h + 16, 5);
     usbip_put32(h + 24, 8);
     usbip_put32(h + 32, 1);
     CHECK(!usbip_request_decode(h, devid, &r));
@@ -80,6 +95,10 @@ int main(void)
     h[7] = 8;
     h[23] = 7;
     CHECK(usbip_request_decode(h, devid, &r) && r.command == USBIP_CMD_UNLINK && r.seq == 8 && r.unlink_seq == 7);
+    // A cancelled bulk URB is still a valid UNLINK.
+    h[19] = 1;
+    CHECK(usbip_request_decode(h, devid, &r) && r.command == USBIP_CMD_UNLINK && r.ep == 1);
+    h[19] = 0;
     h[3] = 0xff;
     CHECK(!usbip_request_decode(h, devid, &r));
 
@@ -90,6 +109,21 @@ int main(void)
     usbip_transfer_reply(h, USBIP_RET_UNLINK, 8, -UIP_ECONNRESET, 0);
     CHECK(field(h) == 4 && field(h + 4) == 8 && field(h + 20) == 0xffffff98);
     for (int i = 24; i < USBIP_HEADER; ++i) CHECK(!h[i]);
-    puts("USB/IP wire: discovery, descriptors, control, bounds, malformed frames and replies passed");
+
+    // USB Printer Class 1.1 GET_DEVICE_ID: two-byte total length first.
+    static const char id[] =
+        "MFG:Brother;CMD:PJL,PCL,PCLXL;MDL:MFC-7470D;CLS:PRINTER;CID:Brother Laser Type1;";
+    uint8_t e[128];
+    CHECK(strlen(id) == 80);
+    CHECK(usbip_printer_id_encode(e, sizeof(e), id, 4) == 4);
+    CHECK(!memcmp(e, "\x00\x50MF", 4));
+    CHECK(usbip_printer_id_encode(e, sizeof(e), id, 1009) == 82);
+    CHECK(e[0] == 0 && e[1] == 80 && !memcmp(e + 2, id, 80));
+    CHECK(usbip_printer_id_encode(e, sizeof(e), id, 0) == 0);
+    CHECK(usbip_printer_id_encode(e, sizeof(e), id, 1) == 1 && e[0] == 0);
+    CHECK(usbip_printer_id_encode(e, sizeof(e), "", 100) == 0);
+    CHECK(usbip_printer_id_encode(e, 8, "ABCDEFGHIJ", 100) == 8);
+    CHECK(e[0] == 0 && e[1] == 6 && !memcmp(e + 2, "ABCDEF", 6));
+    puts("USB/IP wire: discovery, descriptors, control, bounds, malformed frames, 1284 ID and replies passed");
     return 0;
 }

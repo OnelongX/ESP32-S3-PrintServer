@@ -1,7 +1,7 @@
-cmake_minimum_required(VERSION 3.16.0)
+﻿cmake_minimum_required(VERSION 3.16.0)
 # explicit version: ESP-IDF otherwise runs `git describe`, which fails in a
 # repository without commits
-set(PROJECT_VER "0.3.48-lan-admin")
+set(PROJECT_VER "0.3.113-usbip-stream")
 list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/src")
 list(REMOVE_DUPLICATES EXTRA_COMPONENT_DIRS)
 option(PRINTSERVER_QEMU_ADMIN_TEST "Enable private setup AP in QEMU admin regression" OFF)
@@ -14,7 +14,7 @@ if(PRINTSERVER_QEMU_CLOUD_TEST AND (NOT PRINTSERVER_QEMU_SELFTEST OR NOT PRINTSE
 endif()
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(usb_host_probe)
-option(PRINTSERVER_USBIP "Build with experimental USB/IP mode enabled" OFF)
+option(PRINTSERVER_USBIP "Legacy USB/IP build alias (normal firmware includes automatic sharing)" OFF)
 if(PRINTSERVER_USBIP AND PRINTSERVER_QEMU_SELFTEST)
     message(FATAL_ERROR "USB/IP requires physical USB Host hardware")
 endif()

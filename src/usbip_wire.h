@@ -18,6 +18,9 @@
 #define USBIP_MAX_INTERFACES 8
 #define USBIP_BUSID "1-1"
 #define USBIP_MAX_PAYLOAD (64u * 1024u)
+// Bulk transfers are streamed, so a single OUT URB may be much larger than the
+// control buffer; usbprint submits the whole Windows test page in one URB.
+#define USBIP_MAX_BULK (16u * 1024u * 1024u)
 #define USBIP_MAX_CONTROL 4096u
 #define USBIP_SHORT_NOT_OK 1u
 #define USBIP_ZERO_PACKET 0x40u
@@ -51,3 +54,10 @@ void usbip_device_encode(uint8_t out[USBIP_DEVICE_SIZE], const usbip_device_t *d
 // SUBMIT has length bytes of payload even if the request must be rejected.
 bool usbip_request_decode(const uint8_t in[USBIP_HEADER], uint32_t devid, usbip_request_t *out);
 void usbip_transfer_reply(uint8_t out[USBIP_HEADER], uint32_t cmd, uint32_t seq, int status, uint32_t actual);
+
+// Build the USB Printer Class 1.1 GET_DEVICE_ID reply: a two-byte big-endian
+// IEEE 1284 string length followed by the string itself. USBPRINT reads that
+// prefix to derive its hardware ID, then appends a NUL; a bare string makes the
+// port USBPRINT\UnknownPrinter. Returns the number of bytes to transfer, never
+// more than max_length or capacity.
+unsigned usbip_printer_id_encode(uint8_t *out, unsigned capacity, const char *id, unsigned max_length);

@@ -15,6 +15,7 @@ param(
     [switch]$SkipBuild,
     [switch]$SkipTray,
     [switch]$SkipSign,
+    [switch]$SkipWeb,
     [switch]$SkipQemu
 )
 
@@ -162,6 +163,16 @@ if (-not $SkipTray) {
         }
     }
 } else { Skip 'Windows tray build' 'skipped by flag' }
+
+if (-not $SkipWeb) {
+    Run 'web unit tests' {
+        Push-Location (Join-Path $root 'web')
+        try {
+            & npm.cmd run test
+            if ($LASTEXITCODE -ne 0) { throw "web unit tests exited $LASTEXITCODE" }
+        } finally { Pop-Location }
+    }
+} else { Skip 'web unit tests' 'skipped by flag' }
 
 if (-not $SkipSign) {
     Run 'OTA sign + verify (USB/IP)' {

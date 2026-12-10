@@ -1,4 +1,4 @@
-﻿import {createHash} from 'node:crypto';
+import {createHash} from 'node:crypto';
 import {request} from 'node:http';
 import {driverSpecs, identityFor, validHash} from './driver-check.js';
 
@@ -6,21 +6,42 @@ export const cupsInputMax = 2 * 1024 * 1024;
 export const cupsOutputMax = 4 * 1024 * 1024;
 const family = /^(?:canon\s+)?(?:pixma\s+)?g(?:3010|3012|3110|3111|3410|3510|3610|3810|3910|3915)(?:\s+series)?$/i;
 
-// The first routes are deliberately conservative. A shared VID/PID alone is
-// never enough, and a contradictory command set is not an invitation to guess.
+// Reviewed conversion routes. Adding a family is one table entry plus its
+// reference signature on the server; the device needs no firmware change.
+// A shared VID/PID alone is never enough, and a contradictory command set is
+// not an invitation to guess.
+export const conversionRoutes = [
+  {
+    id: 'canon-g3010-ivec',
+    vid: 0x04a9, pid: 0x183b,
+    mfg: /^(canon|canon inc\.)$/i,
+    mdl: family,
+    cmd: ['IVEC'],
+    cmdOptional: true,
+  },
+  {
+    id: 'hp-laserjet-m125-m126',
+    vid: 0x03f0, pid: 0x222a,
+    mfg: /^(hp|hewlett[- ]packard)$/i,
+    mdl: /^(?:hp\s+)?laserjet\s+pro\s+mfp\s+m126a$/i,
+    cmd: ['PCLMS'],
+    cmdOptional: false,
+  },
+];
+
+const hasCmd = (cmd, tokens) => (cmd || '').split(',').some(c => tokens.includes(c.trim().toUpperCase()));
+
 export function cupsRoute(report, refs) {
   const p = report?.printer, d = report?.diagnostics;
   if (!p || !d?.claimed || p.driver || d.driver || !p.vid || !p.pid ||
       p.vid !== d.vid || p.pid !== d.pid || p.identity !== identityFor(p)) return null;
-  let id;
-  if (p.vid === 0x04a9 && p.pid === 0x183b && /^(canon|canon inc\.)$/i.test(p.mfg) && family.test(p.mdl) &&
-      (!p.cmd || p.cmd.split(',').some(c => c.trim().toUpperCase() === 'IVEC'))) id = 'canon-g3010-ivec';
-  if (p.vid === 0x03f0 && p.pid === 0x222a && /^(hp|hewlett[- ]packard)$/i.test(p.mfg) &&
-      /^(?:hp\s+)?laserjet\s+pro\s+mfp\s+m126a$/i.test(p.mdl) &&
-      p.cmd.split(',').some(c => c.trim().toUpperCase() === 'PCLMS')) id = 'hp-laserjet-m125-m126';
-  const ref = refs?.[id];
-  return id && ref?.signature === driverSpecs[id].signature && validHash(ref.ppdSha256) && validHash(ref.outputSha256)
-    ? {id, ppd: ref.ppdSha256} : null;
+  const rule = conversionRoutes.find(r => r.vid === p.vid && r.pid === p.pid &&
+    r.mfg.test(p.mfg) && r.mdl.test(p.mdl) &&
+    (r.cmdOptional ? !p.cmd || hasCmd(p.cmd, r.cmd) : hasCmd(p.cmd, r.cmd)));
+  const spec = rule && driverSpecs[rule.id];
+  const ref = rule && refs?.[rule.id];
+  return spec && ref?.signature === spec.signature && validHash(ref.ppdSha256) && validHash(ref.outputSha256)
+    ? {id: rule.id, ppd: ref.ppdSha256} : null;
 }
 
 export async function readPdf(req) {

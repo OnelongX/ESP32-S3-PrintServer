@@ -48,7 +48,17 @@ body .. body+64：ECDSA P-256 / SHA-256 签名（覆盖 [0, body)）
 
 1. 收到新机型（售后/实测），记录 `vid:pid`、IEEE-1284 `MFG/MDL/CMD`；
 2. 在目录里加一条，指向已验证的驱动 id；
-3. 重新签名、发布新版本；
+3. 用 `tools/sign_printer_catalog.py` 重新签名并发布新版本：
+
+   ```bash
+   python3 tools/sign_printer_catalog.py \
+     --entry '04a9:176d:canon-mg2500::MG2500 series:' \
+     --entry '0:0:generic-ps:Acme:Laser 9:' \
+     --version 3 --key adapter-key.pem --out catalog.bin
+   ```
+
+   工具会校验私钥与 `src/adapter_public_key.inc` 锚点一致，输出
+   `OPC1 + 签名`；`--self-test` 校验格式与条目规则；
 4. 设备下次 poll 收到 `catalog` 行后自动更新，插入打印机即按目录匹配。
 
 ## 限制

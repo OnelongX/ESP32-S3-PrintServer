@@ -30,6 +30,7 @@
 #include "airprint_esp.h"
 #include "debug.h"
 #include "local_config.h"
+#include "log_capture.h"
 #include "management.h"
 #include "oled.h"
 #include "print_job.h"
@@ -441,6 +442,8 @@ void app_main(void)
     bool debug = strcmp(MODE, "debug") == 0;
     if (debug)
         debug_log_start(64 * 1024);
+    else
+        log_capture_start(8 * 1024);
     ESP_ERROR_CHECK(status_led_init());
     status_led_set(LED_CONNECTING);
     oled_start(HOSTNAME);

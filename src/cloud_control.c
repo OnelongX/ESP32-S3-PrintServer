@@ -2,6 +2,7 @@
 #include "web_ota.h"
 #include "ota_signature.h"
 #include "catalog.h"
+#include "log_capture.h"
 #include "usb_diag.h"
 #include "print_job.h"
 #include "airprint_esp.h"
@@ -454,6 +455,64 @@ static void catalog_fetch(const char *vers,const char *hash,const char *sizes) {
     catalog_version=v;
     portEXIT_CRITICAL(&lock);
 }
+// On-demand diagnostics: the poll already carries the state summary; this
+// adds the normal-mode log tail (and the full USB diagnostic ring) when the
+// cloud asks. Rate limited, never blocks a job, no retry.
+static void diag_upload(const char *id) {
+    static int64_t last;
+    int64_t now=esp_timer_get_time();
+    if(!enabled(0)||is_busy()||now-last<10LL*1000000)return;
+    last=now;
+    char secret[65],auth[80];
+    if(!token(secret))return;
+    snprintf(auth,sizeof auth,"Bearer %s",secret);
+    erase(secret,sizeof secret);
+    char log[2049];
+    size_t ln=log_capture_snapshot(log,sizeof log);
+    char *esc=malloc(ln*6+1), *diag=usb_diag_json();
+    if(!esc||!diag) {
+        free(esc);
+        free(diag);
+        erase(auth,sizeof auth);
+        return;
+    }
+    json_escape(esc,ln*6+1,log);
+    usb_printer_info_t i= {
+        0
+    };
+    usb_printer_get_info(&i);
+    char m[96]="",d[96]="",c[96]="",hx[65]="";
+    uint8_t h[32]= {
+        0
+    };
+    if(identity(&i,m,d,c,h))hex(hx,h,32);
+    airprint_activity_t a;
+    airprint_get_activity(&a);
+    scan_info_t scan;
+    scan_service_get_info(&scan);
+    size_t cap=4096+strlen(esc)+strlen(diag)+ln;
+    char *body=malloc(cap);
+    size_t used=0;
+    if(body) {
+        int n=snprintf(body,cap,"{\"id\":\"%s\",\"version\":\"%s\",\"uptime\":%u,\"heap\":%u,\"rssi\":%d,\"reset\":%d,\"boot\":\"%s\",\"printer\":{\"vid\":%u,\"pid\":%u,\"mfg\":\"%s\",\"mdl\":\"%s\",\"cmd\":\"%s\",\"identity\":\"%s\"},\"print\":\"%s\",\"scan\":\"%s\",\"diagnostics\":%s,\"log\":\"%s\"}",id,esp_app_get_description()->version,(unsigned)(now/1000000),(unsigned)esp_get_free_heap_size(),wifi_rssi(),(int)esp_reset_reason(),boot_id,i.vid,i.pid,m,d,c,hx,state(a.job.state),state(scan.state),diag,esc);
+        if(n>0&&(size_t)n<cap)used=(size_t)n;
+    }
+    free(esc);
+    free(diag);
+    if(used) {
+        esp_http_client_handle_t cli=client(HOST "/api/v1/control/diagnostics");
+        if(cli) {
+            esp_http_client_set_method(cli,HTTP_METHOD_POST);
+            if(esp_http_client_set_header(cli,"Authorization",auth)==ESP_OK&&
+               esp_http_client_set_header(cli,"Content-Type","application/json")==ESP_OK&&
+               esp_http_client_open(cli,(int)used)==ESP_OK&&esp_http_client_write(cli,body,(int)used)==(int)used)
+                esp_http_client_fetch_headers(cli);
+            esp_http_client_cleanup(cli);
+        }
+    }
+    free(body);
+    erase(auth,sizeof auth);
+}
 // Send no printer/host metadata until an administrator approves this credential.
 static bool register_cloud(unsigned start_mode) {
     char secret[65],auth[80];
@@ -613,6 +672,11 @@ static void command(char *s) {
         char *size=strtok_r(NULL," ",&ctx);
         if(!id||!arg||!size||strtok_r(NULL," ",&ctx))return;
         catalog_fetch(id,arg,size);
+        return;
+    }
+    if(!strcmp(type,"diag")) {
+        if(!id||!uuid(id)||!strcmp(id,result_id)||strtok_r(NULL," ",&ctx))return;
+        diag_upload(id);
         return;
     }
     if(!id||!arg||!uuid(id)||!strcmp(id,result_id))return;

@@ -18,6 +18,7 @@ sessions were building/flashing the same checkout and board.
   - `12dcc0f` string 0 descriptor; any-endpoint UNLINK and ACL revoke tests
   - `1d99799` proxy IMPORT handshake test (no claim, gate returned)
   - `7d4968c` multi-page PJL EOJ and proxy_write backpressure simulations
+  - `5f144da` PS %%EOF, warning-free host build, OTA release wrapper
 - Canon package: `OnePrint-0.3.130-usbip-canon.espota` (signed and locally
   verified; acceptance deferred, see below).
 - Patch for the main worktree: `usbip-all.patch`
@@ -27,13 +28,14 @@ sessions were building/flashing the same checkout and board.
 
 ## What changed
 
-1. **PJL end-of-job detection** (`src/usbip_wire.c/.h`):
-   `usbip_eoj_feed()` streaming detector for `@PJL EOJ`, case-insensitive,
-   split-chunk safe. Host tests cover a false `@PJL JOB`, cross-chunk match,
-   lowercase and reset.
+1. **PJL/PS end-of-job detection** (`src/usbip_wire.c/.h`):
+   `usbip_eoj_feed()` streaming detector for `@PJL EOJ` (case-insensitive) and
+   PostScript `%%EOF` (case-sensitive), split-chunk safe. Host tests cover a
+   false `@PJL JOB`, cross-chunk match, lowercase, reset, a multi-page stream
+   with form feeds and the PS trailer.
 2. **Job close** (`src/usbip_server.c`): the proxy closes the local 9100 job
-   250 ms after the last byte once `@PJL EOJ` was seen, with a 5 s idle
-   fallback for streams without PJL (raw PCL/PS). The old behavior was a blind
+   250 ms after the last byte once either marker was seen, with a 5 s idle
+   fallback for streams without a marker (raw PCL). The old behavior was a blind
    1.5 s idle close, which could split a slow multi-page job and always held
    the local job for 1.5 s.
 3. **Printer interface selection** (`src/usbip_wire.c/.h`,
@@ -62,7 +64,14 @@ sessions were building/flashing the same checkout and board.
    form-feed pages + one EOJ, fed in odd chunks), and `proxy_write` backpressure
    (a full buffer never reports success; the 30 s budget or cancellation bounds
    the wait).
-7. Version in this worktree: `0.3.130-usbip-canon` (the focused patch excludes
+7. **PS EOF and clean host build**: `usbip_eoj_feed` also detects PostScript
+   `%%EOF`; the proxy logs `PS EOF` vs `PJL EOJ`. The host session test now
+   builds with zero warnings; the production export helpers that proxy mode
+   does not exercise are suppressed per target in `host/Makefile`.
+8. **OTA release wrapper** (`tools/ota-release.ps1`): signs, runs the local
+   verifier and only uploads with `-Upload`; `sign_ota.ps1` self-checks the
+   76-byte `ESPSIGN1` header before writing the package.
+9. Version in this worktree: `0.3.130-usbip-canon` (the focused patch excludes
    `CMakeLists.txt`, so bump the version when applying it to main).
 
 ## Verified on hardware
@@ -91,9 +100,10 @@ sessions were building/flashing the same checkout and board.
   version field and P-256 signature were verified locally before upload.
 - Host tests: `host/usbip_session_host` (proxy regression: Canon interface 1,
   GET_DEVICE_ID prefix, string 0, any-endpoint UNLINK, ACL revoke, IMPORT,
-  backpressure, 261 KB OUT) and `host/usbip_wire_host` (multi-page PJL EOJ)
-  both pass with gcc; the session test replaces the stale export-design
-  `main`. This round was simulated only: no flash, OTA or board access.
+  backpressure, 261 KB OUT) and `host/usbip_wire_host` (multi-page PJL EOJ,
+  PS EOF) both pass with gcc, zero warnings; the session test replaces the
+  stale export-design `main`. This round was simulated only: no flash, OTA or
+  board access.
 
 ## Signed OTA verification
 
@@ -101,8 +111,12 @@ sessions were building/flashing the same checkout and board.
   `cryptography`) checks magic, stated image size, image SHA-256, the header/
   image version fields and the P-256 signature. ESPSIGN1 stores the raw r||s
   signature; the tool converts it to DER for `cryptography`.
-- `tools/sign_ota.ps1` writes the `ESPSIGN1` package; `tools/signed_ota.py`
-  uploads once and waits for the health confirmation.
+- `tools/sign_ota.ps1` writes the `ESPSIGN1` package and self-checks the
+  76-byte header; `tools/signed_ota.py` uploads once and waits for the health
+  confirmation.
+- `tools/ota-release.ps1 -Image ... -Out ... [-Python ...] [-Upload]` signs,
+  runs the local verifier and only then optionally uploads; the default is
+  sign+verify only.
 - Local verify then device accept is the reliable two-step check; a device-only
   403 can also mean the device is no longer on a lower version.
 
@@ -120,6 +134,21 @@ sessions were building/flashing the same checkout and board.
   (or the app-only serial image) with no concurrent esptool, verify Canon idle
   + scanner true, then attach/print/scan.
 
+## Remaining (hardware/Windows only)
+
+These cannot be fixed by a pure host simulation, so they were left unchanged:
+- Canon MG2580S real-hardware acceptance: needs a stable device window and the
+  0.3.130 package; the parallel session overwrote it twice.
+- Bulk IN / dynamic GET_PORT_STATUS: needs the local driver's live status and a
+  reverse-channel queue. The current fixed `0x18`/no-data answers are safe; the
+  queue "offline" symptom was a stale registry bit, not this path.
+- `s_gate = EXPORTED` proxy semantics: it serializes one USB/IP client; a
+  change needs real attach/list/local-job testing, not just host simulation.
+- Windows installer queue cleanup (`-Clean`): live queue/admin operations;
+  deleting queues is not safely testable from host simulation.
+- Device ownership/version discipline: process, not firmware. The parallel
+  session flashed 0.3.105/0.3.123 over the 0.3.130 build during acceptance.
+
 ## Apply to the main worktree
 
 ```powershell
@@ -128,9 +157,9 @@ git apply ..\oneprint-usbip-opt\usbip-all.patch
 # then bump CMakeLists.txt PROJECT_VER if needed
 ```
 
-The patch only touches the USB/IP source, the host tests, the Windows README,
-the device lock and the OTA verifier. It does not include the unrelated
-cloud/CA snapshot or the worktree version bump.
+The patch touches the USB/IP source, the host tests and Makefile, the Windows
+README, the device lock, the OTA verifier and the OTA release wrapper. It does
+not include the unrelated cloud/CA snapshot or the worktree version bump.
 
 ## Device lock
 

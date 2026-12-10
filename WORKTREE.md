@@ -25,6 +25,7 @@ sessions were building/flashing the same checkout and board.
   - `e47ed9e` cached local port status; 0.3.133
   - `bac287f` reverse bulk IN; 0.3.134
   - `12b1f59` Windows GUI EXE with the installer embedded
+  - `74e3b2a` OnePrint tray client (auto-attach/queue/reconnect)
 - Canon package: `OnePrint-0.3.134-usbip-canon.espota` (signed and locally
   verified; acceptance deferred, see below). The earlier 0.3.130–0.3.133
   packages are superseded.

@@ -87,6 +87,11 @@ sessions were building/flashing the same checkout and board.
 11. **Windows host test runner** (`tools/run-usbip-tests.ps1`): builds and runs
     both USB/IP host tests with gcc, no hardware; it produced the final
     warning-free 0.3.132 host check.
+12. **Installer clean + control coverage**: `install-oneprint-usbip.ps1 -Clean
+    [-WhatIf]` lists/removes queues named `USBIP *` on USBPRINT ports (dry-run
+    listed `USBIP Diag`/`USBIP Fixed`); the host test adds
+    SET_CONFIGURATION/SOFT_RESET/GET_PORT_STATUS and an aborted OUT returning
+    EIO without streaming the tail.
 
 ## Verified on hardware
 
@@ -159,8 +164,9 @@ These cannot be fixed by a pure host simulation, so they were left unchanged:
   queue "offline" symptom was a stale registry bit, not this path.
 - `s_gate = EXPORTED` proxy semantics: it serializes one USB/IP client; a
   change needs real attach/list/local-job testing, not just host simulation.
-- Windows installer queue cleanup (`-Clean`): live queue/admin operations;
-  deleting queues is not safely testable from host simulation.
+- Installer PnP-node cleanup: `-Clean` removes `USBIP *` queues (the `-WhatIf`
+  dry run was tested), but removing stale USBPRINT PnP nodes needs admin/device
+  and is not implemented.
 - Device ownership/version discipline: process, not firmware. The parallel
   session flashed 0.3.105/0.3.123 over the 0.3.130 build during acceptance.
 

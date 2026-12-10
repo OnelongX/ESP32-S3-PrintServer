@@ -43,12 +43,22 @@
 .PARAMETER Recreate
     Remove an existing queue with QueueName first (elevated).
 
+.PARAMETER Clean
+    Remove queues named "USBIP *" on USBPRINT ports and exit; combine with
+    -WhatIf to list them without changing anything.
+
+.PARAMETER WhatIf
+    With -Clean, print the queues that would be removed.
+
 .EXAMPLE
     .\install-oneprint-usbip.ps1 -Device 192.168.3.151 -TestPage
+
+.EXAMPLE
+    .\install-oneprint-usbip.ps1 -Clean -WhatIf
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)][string]$Device,
+    [string]$Device,
     [string]$BusId = '1-1',
     [string]$Usbip,
     [string]$QueueName = 'OnePrint USB/IP',
@@ -56,6 +66,8 @@ param(
     [switch]$TestPage,
     [switch]$Detach,
     [switch]$Recreate,
+    [switch]$Clean,
+    [switch]$WhatIf,
     [int]$WaitSeconds = 30
 )
 
@@ -175,6 +187,22 @@ function Clear-WorkOffline([string]$Name) {
         }
     }
 }
+
+# --- clean ----------------------------------------------------------------
+if ($Clean) {
+    $stale = @(Get-Queues | Where-Object {
+        $_.Name -match '^USBIP(\s|$)' -and $_.Port -match '^USB\d+$'
+    })
+    if (-not $stale) { Write-Host 'No stale USBIP queues found.'; return }
+    foreach ($q in $stale) {
+        if ($WhatIf) { Write-Host "Would remove queue '$($q.Name)' on $($q.Port)"; continue }
+        if (-not (Test-Admin)) { throw 'Cleaning queues requires an elevated PowerShell.' }
+        Remove-Printer -Name $q.Name -ErrorAction Stop
+        Write-Host "Removed queue '$($q.Name)' on $($q.Port)"
+    }
+    return
+}
+if (-not $Device) { throw 'Specify -Device, or use -Clean.' }
 
 # --- attach ---------------------------------------------------------------
 $exe = Find-Usbip

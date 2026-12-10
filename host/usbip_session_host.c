@@ -353,6 +353,29 @@ int main(void)
     CHECK(proxy_request(&ps, &un));
     CHECK(wr == 48 && word(0) == USBIP_RET_UNLINK && word(4) == 103);
 
+    // Standard control OUT: SET_CONFIGURATION is acknowledged without touching
+    // the physical printer (the proxy does not own it).
+    usbip_request_t setcfg = {.command = USBIP_CMD_SUBMIT, .seq = 105, .ep = 0, .in = false,
+                              .length = 0, .setup = {0x00, 9, 1, 0, 0, 0, 0, 0}};
+    wr = 0;
+    CHECK(proxy_request(&ps, &setcfg));
+    CHECK(wr == 48 && word(4) == 105 && word(20) == 0 && word(24) == 0);
+
+    // Printer-class SOFT_RESET (0x21/0) is acknowledged, not forwarded.
+    usbip_request_t soft = {.command = USBIP_CMD_SUBMIT, .seq = 106, .ep = 0, .in = false,
+                            .length = 0, .setup = {0x21, 0, 0, 0, 0, 0, 0, 0}};
+    wr = 0;
+    CHECK(proxy_request(&ps, &soft));
+    CHECK(wr == 48 && word(4) == 106 && word(20) == 0 && word(24) == 0);
+
+    // GET_PORT_STATUS returns the stable "selected, no error" byte.
+    usbip_request_t port = {.command = USBIP_CMD_SUBMIT, .seq = 107, .ep = 0, .in = true,
+                            .length = 1, .setup = {0xA1, 1, 0, 0, 0, 0, 1, 0}};
+    wr = 0;
+    CHECK(proxy_request(&ps, &port));
+    CHECK(wr == 48 + 1 && word(4) == 107 && word(24) == 1);
+    CHECK(output[48] == 0x18);
+
     // One usbprint test page is a single 261 KB bulk OUT URB; it must stream
     // through proxy_write instead of being rejected at 64 KiB.
     memset(input, 0x41, 261187);
@@ -366,6 +389,21 @@ int main(void)
     CHECK(streamed_len == 261187);
     CHECK(!memcmp(streamed, input, 16) &&
           !memcmp(streamed + 261187 - 16, input + 261187 - 16, 16));
+
+    // An aborted proxy job reports EIO without streaming the tail.
+    stream_limit = 0;
+    atomic_store(&s_proxy_active, false);
+    memset(input, 0x43, 1024);
+    input_len = 1024;
+    rd = wr = 0;
+    streamed_len = 0;
+    usbip_request_t aborted = {.command = USBIP_CMD_SUBMIT, .seq = 108, .ep = 1, .in = false,
+                               .length = 1024};
+    CHECK(proxy_request(&ps, &aborted));
+    CHECK(wr == 48 && word(4) == 108 && word(20) == (uint32_t)-UIP_EIO && word(24) == 0);
+    CHECK(!streamed_len);
+    stream_limit = (size_t)-1;
+    atomic_store(&s_proxy_active, true);
 
     // proxy_write backpressure: a full stream buffer must not report success;
     // the 30 s budget bounds the block, and cancellation stops it earlier.
@@ -435,6 +473,6 @@ int main(void)
     CHECK(!memcmp(output + 8 + 256, "1-1", 4));
     CHECK(atomic_load(&s_gate) == FREE);
 
-    puts("USB/IP proxy: Canon interface-1 descriptor, 1284 prefix, string 0, any-endpoint UNLINK, ACL revoke, IMPORT, backpressure and 261 KB bulk OUT passed (fake USB)");
+    puts("USB/IP proxy: Canon interface-1 descriptor, 1284 prefix, string 0, control/status, any-endpoint UNLINK, ACL revoke, abort EIO, IMPORT, backpressure and 261 KB bulk OUT passed (fake USB)");
     return 0;
 }

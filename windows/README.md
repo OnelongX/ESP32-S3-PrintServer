@@ -40,6 +40,8 @@ stale work-offline flag cleared; attach/detect/test-page work unelevated:
 .\install-oneprint-usbip.ps1 -Device 192.168.3.151
 .\install-oneprint-usbip.ps1 -Device 192.168.3.151 -TestPage
 .\install-oneprint-usbip.ps1 -Device 192.168.3.151 -Detach
+.\install-oneprint-usbip.ps1 -Clean -WhatIf   # list stale USBIP queues
+.\install-oneprint-usbip.ps1 -Clean           # remove them (elevated)
 ```
 
 What it does:
@@ -50,7 +52,9 @@ What it does:
 - reuses the queue on that port or creates `OnePrint USB/IP` with the driver
   Windows selected (falls back to the inbox Microsoft PCL6 class driver);
 - clears a stale work-offline flag via `Win32_Printer.WorkOffline`;
-- optionally prints the Windows test page and detaches.
+- optionally prints the Windows test page and detaches;
+- `-Clean` removes queues named `USBIP *` on USBPRINT ports (use `-WhatIf` to
+  list only); it does not remove PnP nodes or a working `OnePrint USB/IP`.
 
 ## Driver fallback
 
@@ -74,9 +78,9 @@ On Windows, with gcc in PATH:
 
 It builds and runs `host/usbip_wire_host` and `host/usbip_session_host` with no
 board access. The session test covers the proxy path (Canon interface 1,
-GET_DEVICE_ID prefix, string 0, UNLINK, ACL revoke, IMPORT, backpressure and a
-261 KB bulk OUT); the wire test covers framing, the 1284 prefix, printer-only
-config, multi-page PJL EOJ and the PS `%%EOF` gate.
+GET_DEVICE_ID prefix, string 0, control/status, UNLINK, ACL revoke, abort EIO,
+IMPORT, backpressure and a 261 KB bulk OUT); the wire test covers framing, the
+1284 prefix, printer-only config, multi-page PJL EOJ and the PS `%%EOF` gate.
 
 ## Verified on hardware (2026-12-10)
 
@@ -113,8 +117,8 @@ config, multi-page PJL EOJ and the PS `%%EOF` gate.
 - A raw PCL stream without `@PJL EOJ` still uses the 5 s idle fallback.
   `%%EOF` is honored only after `%!PS` to avoid closing on a chance match in
   binary data.
-- The installer reuses/creates the connected USBPRINT queue but does not
-  remove old queues or PnP nodes.
+- The installer removes stale `USBIP *` queues only with `-Clean`; it does not
+  remove PnP nodes or a working `OnePrint USB/IP` queue.
 
 ## Common failure modes
 

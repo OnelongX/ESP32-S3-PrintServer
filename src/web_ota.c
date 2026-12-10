@@ -9,6 +9,7 @@
 #endif
 
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,9 +17,11 @@
 
 #include "esp_app_desc.h"
 #include "esp_app_format.h"
+#include "esp_heap_caps.h"
 #include "esp_image_format.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
+#include "esp_pthread.h"
 #include "esp_random.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -350,7 +353,7 @@ static void update_page(airprint_http_t *h)
         ota_page_start, (size_t)(ota_page_end - ota_page_start));
 }
 
-bool web_ota_http(airprint_http_t *h, const char *method, const char *path)
+static bool web_ota_dispatch(airprint_http_t *h, const char *method, const char *path)
 {
     if (!s_enter) return false;
     if (!strcmp(method, "GET") && !strcmp(path, "/update/status")) {
@@ -366,4 +369,41 @@ bool web_ota_http(airprint_http_t *h, const char *method, const char *path)
         return true;
     }
     return false;
+}
+
+// OTA status/upload touches flash (esp_ota_*). Run the endpoint body on an
+// internal stack so a PSRAM connection thread never freezes the cache while
+// running on its own external-RAM stack.
+typedef struct {
+    airprint_http_t *h;
+    const char *method;
+    const char *path;
+    bool handled;
+} ota_dispatch_t;
+
+static void *ota_dispatch_thread(void *arg)
+{
+    ota_dispatch_t *d = arg;
+    d->handled = web_ota_dispatch(d->h, d->method, d->path);
+    return NULL;
+}
+
+bool web_ota_http(airprint_http_t *h, const char *method, const char *path)
+{
+    if (!s_enter) return false;
+    if (strcmp(path, "/update/status") && strcmp(path, "/update") && strcmp(path, "/update/signed"))
+        return false;
+    esp_pthread_cfg_t cfg = esp_pthread_get_default_config();
+    cfg.stack_alloc_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    esp_pthread_set_cfg(&cfg);
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 8 * 1024);
+    ota_dispatch_t d = {.h = h, .method = method, .path = path, .handled = false};
+    pthread_t th;
+    bool created = pthread_create(&th, &attr, ota_dispatch_thread, &d) == 0;
+    pthread_attr_destroy(&attr);
+    if (!created) return false;
+    pthread_join(th, NULL);
+    return d.handled;
 }

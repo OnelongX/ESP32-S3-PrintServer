@@ -112,8 +112,8 @@ Run 'static resource budgets' {
         throw 'CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY is not enabled'
     }
     $always = [int]([regex]::Match($sdk, 'CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=(\d+)').Groups[1].Value)
-    if ($always -gt 2048) {
-        throw "SPIRAM_MALLOC_ALWAYSINTERNAL=$always > 2048 (starves internal RAM)"
+    if ($always -lt 16384) {
+        throw "SPIRAM_MALLOC_ALWAYSINTERNAL=$always < 16384 (flash-touching tasks would get PSRAM stacks)"
     }
     Write-Host "  OUT DMA $($outSize * $outCount) B, scan stack $scanStack B, hub $hubStack B, conn $connStack B, always-internal $always"
 }

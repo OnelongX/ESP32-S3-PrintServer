@@ -22,6 +22,7 @@
 #include "driver/gpio.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_pthread.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
@@ -383,6 +384,12 @@ static bool cloud_busy(void)
 static void network_task(void *arg)
 {
     bool debug = (bool)(intptr_t)arg;
+    // Default pthread stacks (listener, events, scan, firmware tasks) internal:
+    // they may touch flash. The airprint listener overrides this to PSRAM for
+    // its 16 KB connection threads, which are pure network/data workers.
+    esp_pthread_cfg_t pcfg = esp_pthread_get_default_config();
+    pcfg.stack_alloc_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    esp_pthread_set_cfg(&pcfg);
     if (wifi_start() == ESP_OK) {
         s_settings_hooks.access_setup_only = s_usbip_mode;
         management_init(&s_settings_hooks);

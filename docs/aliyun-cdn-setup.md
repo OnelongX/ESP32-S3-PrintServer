@@ -132,3 +132,53 @@ CLI 参数以控制台实际指引为准；配置完成后用第四节的 `curl`
 - 证书必须公共 CA 签发（ESP-IDF 证书链）；
 - OTA 超时 60 秒，弱网可另改固件放宽；
 - 源站只存 `.espota` 和目录文件，控制 API 仍留在新加坡服务器。
+
+## 方案 1：主域走 CDN（零证书采购、零固件改动）
+
+现有 `oneprint.cloud` 用的是 Let's Encrypt 证书（覆盖 `oneprint.cloud`、`www.oneprint.cloud`），
+直接把 CDN 架在这个域名上即可，**不用买证书、不用改固件**。
+
+### 前提
+
+- `oneprint.cloud` 的 DNS 能在阿里云改解析；
+- 服务器上的证书与私钥：`/etc/letsencrypt/live/oneprint.cloud/fullchain.pem`、`privkey.pem`。
+
+### 步骤
+
+1. **添加 CDN 域名**
+   - 阿里云 CDN → 域名管理 → 添加域名；
+   - 加速域名：`oneprint.cloud`；
+   - 业务类型：全站加速（或下载加速）；
+   - 源站类型：源站域名/IP，填新加坡服务器；
+   - 回源 Host：`oneprint.cloud`，端口 443。
+
+2. **上传现有证书**
+   - HTTPS 配置 → 证书来源「自定义」；
+   - 证书内容：`fullchain.pem`；私钥：`privkey.pem`；
+   - 开启强制 HTTPS 跳转。
+
+3. **缓存规则**
+
+   | 路径 | 缓存 | 忽略参数 |
+   |---|---|---|
+   | `/ota/v1/*` | 365 天 | 是 |
+   | `/catalog/v1/*` | 365 天 | 是 |
+   | `/api/*`、`/update/*` | 不缓存 | — |
+   | 其他 | 不缓存 | — |
+
+4. **切 DNS**
+   - CDN 会分配一个 `*.cdn.aliyuncs.com` 的 CNAME；
+   - 把 `oneprint.cloud` 的解析改成这个 CNAME（阿里云 DNS 可一键）；
+   - 切换前先确认源站接受 Host 头为 `oneprint.cloud` 的回源请求。
+
+5. **验证**
+   - 设备 `/api/state`、`/update/status` 正常；
+   - `curl -I https://oneprint.cloud/ota/v1/esp32s3-n16r8/<sha>.espota` 第一次 MISS、第二次 HIT；
+   - 设备 OTA 仍成功（URL 不变，`OTA_HOST` 默认等于 `HOST`）。
+
+### 注意
+
+- **Let's Encrypt 续期**：每 90 天续期后要同步更新 CDN 证书；可在续期脚本里调阿里云 CDN 证书 API，或手动上传；
+- 回源流量会走 CDN → 新加坡，源站带宽压力下降；
+- poll/诊断等 POST 不缓存，延迟多几十毫秒；
+- 以后想把大文件完全离源站，再升级到 OSS + `ota.` 子域（方案 2/3 的证书）。

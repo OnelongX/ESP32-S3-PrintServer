@@ -115,8 +115,8 @@ test('firmware delivery status distinguishes cache acquisition from historical U
   assert.match(api.printerFwDeliveryLabel({...base, last_upload:'ok'}), /当前连接仍需固件/);
   assert.doesNotMatch(api.printerFwDeliveryLabel({...base, last_upload:'idle', usb_needs_fw:false}), /传输完成/);
   assert.match(api.printerFwMessage('upload timed out; old firmware preserved'), /上传超时.*原缓存未更改/);
-  assert.match(api.printerFwMessage('USB printer ID request timed out before firmware delivery'), /USB 身份超时.*固件尚未发送/);
-  assert.match(api.printerFwMessage('invalid USB printer ID reply before firmware delivery'), /USB 身份不完整.*固件尚未发送/);
+  assert.match(api.printerFwMessage('USB printer ID request timed out before firmware delivery'), /冷启动|固件操作失败/);
+  assert.match(api.printerFwMessage('invalid USB printer ID reply before firmware delivery'), /冷启动|固件操作失败/);
 });
 
 

@@ -21,8 +21,7 @@ export function parseUsbIpStatus(value: unknown): UsbIpStatus | null {
   const { state, listening, port, busid, discovery, lastError, lastDenied, enabled, automatic } = value as Partial<UsbIpStatus>;
   if (state === undefined || !states.includes(state) ||
       typeof listening !== 'boolean' ||
-      (state === 'disabled' ? true
-        : listening !== (state !== 'start_failed')) ||
+      listening !== (state !== 'disabled' && state !== 'start_failed') ||
       typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535 ||
       typeof busid !== 'string' || !/^\d{1,3}-\d{1,3}$/.test(busid)) return null;
   // Optional diagnostics must not hide usable status from older/newer firmware.

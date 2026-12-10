@@ -91,3 +91,7 @@ __pycache__/
 server/oneprint-api/data/
 /host/printer_fw_manifest_host
 /host/printer_fw_manifest_host.dSYM/
+
+OnePrint-*.zip
+_deploy-*.zip
+windows/dist/

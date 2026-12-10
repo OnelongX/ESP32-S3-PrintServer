@@ -59,3 +59,33 @@ Transfer    = 成功，w=2480 h=3507 dpi=300，耗时 17.96 秒
 - ESP32 本地扫描：Canon MG2580S 仍需 USB 抓包/示波器级排查 `0x07` bulk OUT，
   对客户不要承诺该机型的本地扫描；
 - 其他机型（Brother MFC-7470D）本地扫描已验证可用。
+
+## 五、2026-12-11 复测：read_image 阶段 bulk IN 出错
+
+再次在 ESP32 本地扫描（0.3.154，Canon MG2580S，空墨盒在位）：
+
+```
+/scan/status:
+  state=failed
+  error=I/O error
+  phase=read_image
+  usb_ep=136（0x88）
+  lines=341
+  bytes=14,943
+  elapsed=7.0
+  reconnect_usb=true
+  scanner=false
+
+/api/usb-diagnostics:
+  scan_failed  a=-1  b=136  label=read_image
+  reconnect    a=136
+  transfer     a=136  b=1
+```
+
+- `a=-1` = `PIXMA_EIO`；
+- `b=136` = 0x88，扫描仪 bulk IN 端点；
+- `transfer b=1` = `USB_TRANSFER_STATUS_ERROR`。
+
+结论：`StartJob`、`ModeShift`、参数下发、`StartScan` 都已成功，失败发生在
+`0x88` bulk IN 读图传输本身，属于 **USB Host 层错误**，不是扫描仪命令/协议错误。
+Canon MG2580S 本地扫描仍不可靠；PC 直连扫描可用。

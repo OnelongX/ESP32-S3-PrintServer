@@ -105,6 +105,11 @@ sessions were building/flashing the same checkout and board.
     4 KB ring; the virtual bulk IN returns up to the client's buffer (an empty
     queue returns 0) and the local driver still gets its own copy. Host test
     covers two bytes and the empty reply. Needs real vendor-driver validation.
+15. **Windows GUI EXE** (`windows/OnePrintUsbip.cs`, `windows/build-gui.ps1`):
+    self-contained WinForms manager with `install-oneprint-usbip.ps1` embedded;
+    install/attach, test page, detach, clean preview/clean, printer settings and
+    elevated restart. Built with the system `csc`; `--selftest`/`--clean-whatif`
+    headless checks passed (`USBIP Diag`/`USBIP Fixed` listed, no removal).
 
 ## Verified on hardware
 
@@ -193,9 +198,9 @@ git apply ..\oneprint-usbip-opt\usbip-all.patch
 ```
 
 The patch touches the USB/IP source, the host tests and Makefile, the Windows
-README, the device lock, the OTA verifier/release wrapper, the build script and
-the Windows host test runner. It does not include the unrelated cloud/CA
-snapshot or the worktree version bump.
+README and GUI source, the device lock, the OTA verifier/release wrapper, the
+build script and the Windows host test runner. It does not include the
+unrelated cloud/CA snapshot or the worktree version bump.
 
 ## Device lock
 

@@ -56,6 +56,29 @@ What it does:
 - `-Clean` removes queues named `USBIP *` on USBPRINT ports (use `-WhatIf` to
   list only); it does not remove PnP nodes or a working `OnePrint USB/IP`.
 
+## GUI EXE
+
+Build on Windows with the system .NET Framework compiler (no ps2exe/Inno
+needed):
+
+```powershell
+.\windows\build-gui.ps1
+```
+
+Then run `windows\dist\OnePrintUsbip.exe`. The EXE embeds
+`install-oneprint-usbip.ps1` and offers: device IP, install/attach,
+install + test page, detach, clean preview/clean (`USBIP *` queues), open
+printer settings and an elevated restart for queue creation/cleanup.
+usbip-win2 and the vendor printer driver are still required; the EXE is a
+OnePrint manager, not a driver installer.
+
+Headless checks (no window):
+
+```powershell
+windows\dist\OnePrintUsbip.exe --selftest
+windows\dist\OnePrintUsbip.exe --clean-whatif
+```
+
 ## Driver fallback
 
 If the vendor driver is not installed, install the inbox PCL6 class driver and

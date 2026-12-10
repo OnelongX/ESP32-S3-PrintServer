@@ -396,9 +396,30 @@ namespace OnePrintTray
             }
         }
 
+        private bool IsCanonPrinter()
+        {
+            try
+            {
+                using (System.Net.WebClient wc = new System.Net.WebClient())
+                {
+                    wc.Encoding = Encoding.UTF8;
+                    string json = wc.DownloadString("http://" + device + "/api/state");
+                    return json.IndexOf("Canon MG25", StringComparison.OrdinalIgnoreCase) >= 0
+                        || json.IndexOf("MG2500", StringComparison.OrdinalIgnoreCase) >= 0
+                        || json.IndexOf("MG2580", StringComparison.OrdinalIgnoreCase) >= 0;
+                }
+            }
+            catch { return false; }
+        }
+
         private void Attach()
         {
             if (busy || paused) return;
+            if (IsCanonPrinter())
+            {
+                Post(delegate { SetState(State.Paused, "Canon MG25xx 不支持 USB/IP 挂载（会蓝屏），请直连 PC"); });
+                return;
+            }
             busy = true;
             Post(delegate { SetState(State.Attaching, "正在连接..."); });
             string output;

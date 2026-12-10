@@ -1,5 +1,7 @@
 # 阿里云 OSS + CDN 配置手册（固件下载加速）
 
+> 上线前请对照 `docs/aliyun-cdn-checklist.md`。
+
 目标：
 
 ```

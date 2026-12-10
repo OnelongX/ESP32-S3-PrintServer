@@ -337,7 +337,9 @@ bool access_control_allows(const struct sockaddr_storage *peer, const struct soc
 
 bool access_control_allows_usbip(const struct sockaddr_storage *peer, const struct sockaddr_storage *local)
 {
-    return access_allows(peer, local, ACCESS_PRINT | ACCESS_SCAN, true);
+    // USB/IP follows the same policy as local printing: when the ACL is
+    // disabled, an on-link peer is allowed; when enabled, only matching rules.
+    return access_allows(peer, local, ACCESS_PRINT | ACCESS_SCAN, false);
 }
 
 bool access_control_http(void *ctx, airprint_http_t *h, const char *method, const char *path, bool ipp)

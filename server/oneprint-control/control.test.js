@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign, verify } from 'node:crypto';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { control, validReport } from './server.js';
+import { catalogBlob, control, validReport } from './server.js';
 const hash = x => createHash('sha256').update(x).digest('hex');
 const admin='a'.repeat(64), device='b'.repeat(64), other='c'.repeat(64);
 const pair=generateKeyPairSync('ec',{namedCurve:'prime256v1'});
@@ -147,4 +147,56 @@ test('automatic registration is private, approval-gated, idempotent and revocabl
     assert.equal((await register(other)).status,202);
     assert.deepEqual((await view()).pending,[{id:otherId,seen:time,fresh:true}]);
   }finally{await new Promise(r=>app.close(r));}
+});
+
+test('a published catalog is signed, downloadable once per version, and diagnostics round-trip',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'oneprint-control-'));
+  let time=1800000000000;
+  const app=control({allowLegacyAdmin:true,dbPath:join(dir,'db'),adminHash:hash(admin),dataDir:dir,profileKey:async()=>pair.publicKey,now:()=>time});
+  await new Promise(r=>app.listen(0,'127.0.0.1',r));
+  const base=`http://127.0.0.1:${app.address().port}`;
+  const call=(p,t,b)=>fetch(base+'/api/v1/control/'+p,{headers:{Authorization:`Bearer ${t}`,...(b?{'Content-Type':'application/json'}:{})},method:b?'POST':'GET',body:b?JSON.stringify(b):undefined});
+  const action=b=>call('admin/action',admin,b);
+  const poll=async(r=report())=>{time+=30000;const res=await call('poll',device,r);assert.equal(res.status,200);return res.text();};
+  try{
+    assert.equal((await action({action:'enroll',id:'desk',enrollment:hash(device)})).status,200);
+    assert.equal(await poll(),'none');
+
+    const payload=catalogBlob(2,[
+      {vid:0x04a9,pid:0x176d,driver:'canon-mg2500',mdl:'MG2500 series'},
+      {vid:0,pid:0,driver:'generic-ps',mfg:'Acme',mdl:'Laser 9'},
+    ]);
+    const signed=Buffer.concat([payload,sig(payload)]);
+    assert.equal((await action({action:'publish_catalog',id:'catalog',wire:signed.toString('hex')})).status,200);
+    assert.equal((await action({action:'publish_catalog',id:'catalog',wire:'00'})).status,400);
+    assert.equal((await action({action:'publish_catalog',id:'catalog',wire:Buffer.concat([payload,sig(Buffer.from('x'))]).toString('hex')})).status,400);
+
+    const command=await poll();
+    assert.match(command,/^catalog 2 [a-f0-9]{64} \d+$/);
+    const [,version,sha,size]=command.split(' ');
+    const res=await fetch(`${base}/catalog/v1/printer/${sha}.bin`);
+    assert.equal(res.status,200);
+    const blob=Buffer.from(await res.arrayBuffer());
+    assert.equal(blob.length,Number(size));
+    assert.equal(blob.subarray(0,4).toString(),'OPC1');
+    assert.equal(blob.readUInt32LE(4),2);
+    assert.equal(blob.readUInt32LE(12),blob.length-64);
+    assert.ok(verify('sha256',blob.subarray(0,blob.length-64),{key:pair.publicKey,dsaEncoding:'ieee-p1363'},blob.subarray(blob.length-64)));
+    assert.equal((await fetch(`${base}/catalog/v1/printer/${'0'.repeat(64)}.bin`)).status,404);
+
+    assert.equal(await poll({...report(),catalog:2}),'none');
+    assert.equal(await poll(),`catalog 2 ${sha} ${size}`);
+
+    assert.equal((await action({action:'diagnostics',id:'desk'})).status,200);
+    assert.equal((await action({action:'diagnostics',id:'desk'})).status,409);
+    const diag=await poll({...report(),catalog:2});
+    assert.match(diag,/^diag [0-9a-f-]{36}$/);
+    const id=diag.split(' ')[1];
+    const upload=await call('diagnostics',device,{id,version:'0.3.155',log:'boot ok'});
+    assert.equal(upload.status,200);
+    assert.equal((await call('diagnostics',device,{id:'0'.repeat(36),log:'x'})).status,400);
+    assert.equal(await poll({...report(),catalog:2}),'none');
+    const view=await (await call('admin/devices',admin)).json();
+    assert.equal(view.tasks.find(t=>t.id===id).state,'completed');
+  }finally{await new Promise(r=>app.close(r));await rm(dir,{recursive:true,force:true});}
 });

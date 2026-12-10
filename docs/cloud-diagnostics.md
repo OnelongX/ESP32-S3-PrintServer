@@ -39,7 +39,15 @@
 - 日志只保留最近约 2 KB（转义后仍小于请求体上限），不含 USB 描述符原文、
   序列号、文档内容或密钥。
 
-## 云端接口
+## 云端接口（已实现于 `server/oneprint-control`）
+
+- 管理员动作 `diagnostics`（`{action:"diagnostics",id:"<device>"}`）创建 `diag` 任务；
+- poll 返回 `diag <uuid>`；
+- 设备 `POST /api/v1/control/diagnostics`，服务端按 `id` 存 `diagnostic` 表并把任务
+  置为 `completed`；
+- 目录下发见 `docs/cloud-printer-catalog.md`。
+
+## 原始接口约定（服务端实现前）
 
 1. 在 `/api/v1/control/poll` 的响应里返回一行 `diag <uuid>`；
 2. 设备向 `POST /api/v1/control/diagnostics` 上传 JSON（`Bearer` 认证，

@@ -28,7 +28,18 @@ body .. body+64：ECDSA P-256 / SHA-256 签名（覆盖 [0, body)）
   `cloud_profile_driver()` 在 profile 不适用时查目录；
 - poll 上报新增 `"catalog":<version>`，云端可确认设备已更新。
 
-## 云端接口
+## 云端接口（已实现于 `server/oneprint-control`）
+
+- 管理员动作 `publish_catalog`：上传已签名的 `OPC1` blob（hex，字段 `wire`），
+  服务端校验结构、`OPC1` 魔数、条目边界和 ECDSA 签名后落盘并记录版本；
+  私钥不进入服务端；
+- 设备下载：`GET /catalog/v1/printer/<sha256>.bin`（公开，精确 `Content-Length`）；
+- poll 响应：`catalog <version> <sha256> <size>`，设备上报 `"catalog":<version>`
+  后不再重复下发；
+- 诊断：管理员动作 `diagnostics` 生成 `diag <uuid>` 任务，设备上传到
+  `POST /api/v1/control/diagnostics`。
+
+## 原始接口约定（服务端实现前）
 
 1. **下发**：在 `/api/v1/control/poll` 的响应里返回一行
 

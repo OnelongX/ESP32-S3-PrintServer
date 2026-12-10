@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkOta, trustAnchor, newer } from '../oneprint-api/publish.js';
@@ -37,6 +37,25 @@ async function body(req,max=16384) {
   const chunks=[]; let len=0; for await(const c of req){len+=c.length;if(len>n)throw Error('too large');chunks.push(c);} if(len!==n)throw Error('short body');
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
+// OPC1: magic, version, count, body length, entries, then the 64-byte
+// ECDSA P-256 signature over the body. The firmware parser rejects anything
+// that does not match this byte-for-byte.
+export function catalogBlob(version, entries) {
+  const head=Buffer.alloc(16);
+  head.write('OPC1',0,'ascii');
+  head.writeUInt32LE(version,4);
+  head.writeUInt32LE(entries.length,8);
+  const parts=[];let len=16;
+  for(const e of entries){
+    const d=Buffer.from(e.driver,'ascii'),m=Buffer.from(e.mfg||'','ascii'),md=Buffer.from(e.mdl||'','ascii'),c=Buffer.from(e.cmd||'','ascii');
+    const h=Buffer.alloc(8);
+    h.writeUInt16LE(e.vid,0);h.writeUInt16LE(e.pid,2);
+    h[4]=d.length;h[5]=m.length;h[6]=md.length;h[7]=c.length;
+    parts.push(h,d,m,md,c);len+=8+d.length+m.length+md.length+c.length;
+  }
+  head.writeUInt32LE(len,12);
+  return Buffer.concat([head,...parts]);
+}
 export function control({dbPath, adminHash, dataDir, adminOrigin='https://oneprint.cloud', allowLegacyAdmin=false, otaKey=()=>trustAnchor('ota'), profileKey=()=>trustAnchor('adapter'), now=()=>Date.now(), validateOta=checkOta, references=()=>readReferences(process.env.CONTROL_CUPS_REFERENCE), convert=workerClient(process.env.CONTROL_CUPS_SOCKET)}) {
   const db=new DatabaseSync(dbPath); db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=3000;
     CREATE TABLE IF NOT EXISTS device(id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, revoked INTEGER DEFAULT 0, seen INTEGER DEFAULT 0, report TEXT);
@@ -48,6 +67,8 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
     CREATE TABLE IF NOT EXISTS cups_profile(identity TEXT PRIMARY KEY, wire TEXT NOT NULL, revision INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS audit(at INTEGER, action TEXT, device TEXT, task TEXT);
     CREATE TABLE IF NOT EXISTS cups_job_failure(job TEXT PRIMARY KEY, reason TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS catalog(version INTEGER PRIMARY KEY, sha256 TEXT NOT NULL, size INTEGER NOT NULL, created INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS diagnostic(id TEXT PRIMARY KEY, device TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL);
     CREATE TRIGGER IF NOT EXISTS cups_job_remove_failure AFTER DELETE ON cups_job BEGIN
       DELETE FROM cups_job_failure WHERE job=OLD.id;
     END;
@@ -119,6 +140,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         const p=JSON.parse(t.payload);
         if(t.kind==='ota'&&r.allowOta&&r.otaValid&&newer(p.version,r.version))command=`ota ${t.id} ${p.sha256} ${p.size} ${p.version}`;
         if(t.kind==='profile'&&r.allowProfile&&r.printer.identity===p.identity)command=`profile ${t.id} ${p.wire}`;
+        if(t.kind==='diag')command=`diag ${t.id}`;
         if(command!=='none'&&t.state==='queued'){db.prepare("UPDATE task SET state='dispatched' WHERE id=?").run(t.id);audit('dispatched',d.id,t.id);}
       }
       // Non-executable, pre-signed, paper-verified model rule; retain the
@@ -132,6 +154,12 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
           command=`profile ${id} ${p.wire}`;
         }
       }
+      // A published catalog older than the device's report goes out once the
+      // device confirms the new version, so a lost download retries.
+      if(command==='none'){
+        const c=db.prepare('SELECT version,sha256,size FROM catalog ORDER BY version DESC LIMIT 1').get();
+        if(c&&r.catalog!==c.version)command=`catalog ${c.version} ${c.sha256} ${c.size}`;
+      }
       if(command==='none'&&convert&&r.cupsFallback&&r.boot&&r.usbGeneration!==undefined&&cupsRoute(r,references()))command='cups-ready';
       return {status:200,command};
     });
@@ -141,6 +169,16 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
     try {
       const url=req.url, method=req.method;
       if(method==='GET'&&['/control/','/control/app.js','/control/style.css'].includes(url)) {const file=url.endsWith('/')?'index.html':url.split('/').at(-1);return reply(res,200,readFileSync(new URL(file,import.meta.url)),file.endsWith('.html')?'text/html; charset=utf-8':file.endsWith('.js')?'text/javascript; charset=utf-8':'text/css; charset=utf-8');}
+      const art=/^\/catalog\/v1\/printer\/([a-f0-9]{64})\.bin$/.exec(url);
+      if(art){
+        if(method!=='GET')return reply(res,405,{});
+        const row=db.prepare('SELECT size FROM catalog WHERE sha256=?').get(art[1]);
+        if(!row)return reply(res,404,{});
+        let data;
+        try{data=readFileSync(join(dataDir,'catalog',art[1]+'.bin'));}catch{return reply(res,404,{});}
+        if(data.length!==row.size)return reply(res,500,{});
+        return reply(res,200,data,'application/octet-stream');
+      }
       const token=/^Bearer ([a-f0-9]{64})$/.exec(req.headers.authorization||'')?.[1];
       const digest=token&&req.headersDistinct.authorization?.length===1?hash(token):null;
       const adminPath=url.startsWith('/api/v1/control/admin/');
@@ -232,6 +270,20 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
           if(!res.destroyed&&!res.headersSent)return reply(res,502,{error:'conversion_failed'});
         } finally {res.off('close',stop);converting=false;}
         return;
+      }
+      if(url==='/api/v1/control/diagnostics'&&method==='POST'){
+        const d=db.prepare('SELECT * FROM device WHERE token_hash=? AND revoked=0').get(digest);
+        if(!d)return reply(res,404,{});
+        const raw=await body(req,65536);
+        if(!raw||typeof raw.id!=='string'||!taskId.test(raw.id))return reply(res,400,{});
+        const t=db.prepare("SELECT state FROM task WHERE id=? AND device=? AND kind='diag'").get(raw.id,d.id);
+        if(!t)return reply(res,404,{});
+        const data=JSON.stringify(raw);
+        if(data.length>60000)return reply(res,413,{});
+        db.prepare('INSERT OR REPLACE INTO diagnostic VALUES(?,?,?,?)').run(raw.id,d.id,data,now());
+        db.prepare("UPDATE task SET state='completed' WHERE id=? AND state IN ('queued','dispatched')").run(raw.id);
+        audit('diagnostics',d.id,raw.id);
+        return reply(res,200,{ok:true});
       }
       if(!adminPath)return reply(res,403,{});
       if(!authorized())return;
@@ -358,6 +410,37 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
           audit('revoke',a.id);return true;
         });
         if(!revoked)return reply(res,404,{});
+      }else if(a.action==='publish_catalog'){
+        // The private key stays offline: the operator uploads an already
+        // signed OPC1 blob, this server only validates and serves it.
+        if(typeof a.wire!=='string'||!/^[a-f0-9]+$/.test(a.wire)||a.wire.length%2)return reply(res,400,{});
+        const blob=Buffer.from(a.wire,'hex');
+        if(blob.length<80||blob.length>20000||blob.subarray(0,4).toString()!=='OPC1')return reply(res,400,{});
+        const version=blob.readUInt32LE(4),count=blob.readUInt32LE(8),body=blob.readUInt32LE(12);
+        if(!version||!count||count>128||body<16||body+64!==blob.length)return reply(res,400,{});
+        let at=16;
+        for(let i=0;i<count;i++){
+          if(at+8>body)return reply(res,400,{});
+          const il=blob[at+4],ml=blob[at+5],dl=blob[at+6],cl=blob[at+7];
+          if(!il||il>40||ml>40||dl>40||cl>40)return reply(res,400,{});
+          at+=8+il+ml+dl+cl;
+          if(at>body)return reply(res,400,{});
+        }
+        if(at!==body)return reply(res,400,{});
+        const {verify}=await import('node:crypto');
+        if(!verify('sha256',blob.subarray(0,body),{key:await profileKey(),dsaEncoding:'ieee-p1363'},blob.subarray(body)))return reply(res,400,{});
+        const sha256=createHash('sha256').update(blob).digest('hex');
+        mkdirSync(join(dataDir,'catalog'),{recursive:true});
+        writeFileSync(join(dataDir,'catalog',sha256+'.bin'),blob);
+        db.prepare('INSERT INTO catalog(version,sha256,size,created) VALUES(?,?,?,?) ON CONFLICT(version) DO UPDATE SET sha256=excluded.sha256,size=excluded.size,created=excluded.created').run(version,sha256,blob.length,now());
+        audit('catalog_published','','');
+      }else if(a.action==='diagnostics'){
+        if(!db.prepare('SELECT 1 FROM device WHERE id=? AND revoked=0').get(a.id))return reply(res,404,{});
+        transaction(expire);
+        if(db.prepare("SELECT 1 FROM task WHERE device=? AND kind='diag' AND state IN ('queued','dispatched') LIMIT 1").get(a.id))return reply(res,409,{});
+        const id=randomUUID();
+        db.prepare('INSERT INTO task VALUES(?,?,?,?,?,?,?)').run(id,a.id,'diag','{}','queued',now()+3600000,now());
+        audit('diag',a.id,id);
       }else{
         const d=db.prepare('SELECT * FROM device WHERE id=? AND revoked=0').get(a.id);if(!d||!d.report)return reply(res,404,{});
         const r=JSON.parse(d.report);let p,kind;

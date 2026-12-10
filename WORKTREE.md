@@ -11,10 +11,11 @@ sessions were building/flashing the same checkout and board.
   - `3d20990` PJL EOJ job boundary + device lock
   - `72b5f20` worktree / verification notes
   - `4341d6b` expose the printer-class interface when it is not interface 0
+  - `1296eba` local ESPSIGN1 verifier + 0.3.116 OTA test
 - Patch for the main worktree: `usbip-all.patch`
-  (combined EOJ + interface changes; verified with `git apply --check` against
-  `oneprint-main-integration`). `usbip-eoj.patch` is the earlier first-step
-  patch and is superseded by `usbip-all.patch`.
+  (EOJ + interface + host tests + device lock + OTA verifier; verified with
+  `git apply --check` against `oneprint-main-integration`). `usbip-eoj.patch` is
+  the earlier first-step patch and is superseded by `usbip-all.patch`.
 
 ## What changed
 
@@ -38,7 +39,7 @@ sessions were building/flashing the same checkout and board.
 4. **Device lock** (`tools/device-lock.ps1`): cross-worktree lock at
    `<Desktop>\esp32\.device-lock`; `run` holds the lock while a command runs and
    refuses when another esptool/serial/COM6 process is active.
-5. Version in this worktree: `0.3.115-usbip-if` (the focused patch excludes
+5. Version in this worktree: `0.3.116-ota-test` (the focused patch excludes
    `CMakeLists.txt`, so bump the version when applying it to main).
 
 ## Verified on hardware
@@ -60,6 +61,22 @@ sessions were building/flashing the same checkout and board.
 - Canon real-hardware acceptance is still pending: the host test proves the
   descriptor rewrite, but a Canon printer swap is needed to see usbprint bind
   interface 1 on real hardware.
+- Signed OTA chain: `0.3.113` (`ota_0`) → `0.3.116-ota-test`, HTTP 202,
+  confirmed `ota_1 valid`. The earlier 0.3.110 403 was a version race: the
+  parallel session flashed 0.3.112 while the 0.3.110 package was uploading, so
+  the target was no longer newer. The 0.3.116 package's header, image digest,
+  version field and P-256 signature were verified locally before upload.
+
+## Signed OTA verification
+
+- `tools/verify_ota.py <package.espota> <ota_public_key.inc>` (IDF Python with
+  `cryptography`) checks magic, stated image size, image SHA-256, the header/
+  image version fields and the P-256 signature. ESPSIGN1 stores the raw r||s
+  signature; the tool converts it to DER for `cryptography`.
+- `tools/sign_ota.ps1` writes the `ESPSIGN1` package; `tools/signed_ota.py`
+  uploads once and waits for the health confirmation.
+- Local verify then device accept is the reliable two-step check; a device-only
+  403 can also mean the device is no longer on a lower version.
 
 ## Apply to the main worktree
 
@@ -69,15 +86,15 @@ git apply ..\oneprint-usbip-opt\usbip-all.patch
 # then bump CMakeLists.txt PROJECT_VER if needed
 ```
 
-The patch only touches the USB/IP source, the host test, the Windows README and
-the new device lock. It does not include the unrelated cloud/CA snapshot or the
-worktree version bump.
+The patch only touches the USB/IP source, the host test, the Windows README,
+the device lock and the OTA verifier. It does not include the unrelated
+cloud/CA snapshot or the worktree version bump.
 
 ## Device lock
 
 ```powershell
 .\tools\device-lock.ps1 status
-.\tools\device-lock.ps1 run -Purpose "flash 0.3.115-usbip-if" -Command {
+.\tools\device-lock.ps1 run -Purpose "flash 0.3.116-ota-test" -Command {
     & esptool --port COM6 --baud 460800 write-flash 0x20000 build-usbip\usb_host_probe.bin
 }
 ```

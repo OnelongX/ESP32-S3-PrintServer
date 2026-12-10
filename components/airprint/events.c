@@ -24,6 +24,11 @@
 #define LOGW(fmt, ...) fprintf(stderr, "W events: " fmt "\n", ##__VA_ARGS__)
 #define HUB_STACK (256 * 1024)
 #endif
+#ifdef ESP_PLATFORM
+// The hub is created from a non-pthread task, so its stack is internal; it
+// must fit the largest free block observed at boot (about 15 KB).
+_Static_assert(HUB_STACK <= 12 * 1024, "events hub stack exceeds the internal block budget");
+#endif
 
 #define MAX_SOURCES 6
 #define SNAPSHOT_SIZE 4096

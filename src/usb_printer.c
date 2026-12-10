@@ -48,6 +48,14 @@ static const char *TAG = "usb_printer";
 #define SCAN_IN_SIZE USB_SCAN_MAX_READ
 #define SCAN_MAX_BULK_PACKETS 127   // ESP32-S3 host controller limit per transfer
 
+// These buffers come from internal DMA-capable RAM. The S3 has ~210 KB of
+// internal heap on this board; exceeding this budget starves the scan and
+// HTTP/IPP worker threads (they could not even allocate a TCB).
+_Static_assert(OUT_XFER_SIZE * OUT_XFER_COUNT <= 8 * 1024,
+               "USB print OUT DMA buffers exceed 8 KB");
+_Static_assert(OUT_XFER_SIZE * OUT_XFER_COUNT + SCAN_OUT_SIZE + SCAN_IN_SIZE <= 24 * 1024,
+               "USB DMA buffers exceed the 24 KB internal budget");
+
 #define USB_CLASS_PRINTER 0x07
 #define USB_CLASS_VENDOR 0xff
 #define PRN_REQ_GET_DEVICE_ID 0

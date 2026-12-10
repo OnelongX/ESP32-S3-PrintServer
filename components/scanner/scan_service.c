@@ -37,6 +37,10 @@
 #define IN_CORE_DUMP
 #endif
 
+// The kept-scan path (JPEG store + Brother open) used more than 12 KB and
+// overflowed the worker stack on hardware. Never shrink this below 20 KB.
+_Static_assert(THREAD_STACK >= 20 * 1024, "scan worker stack must hold the kept scan path");
+
 #define QUALITY 85
 #define LAST_DPI 150            // kept scans without a dpi
 #define BUTTON_DPI 150          // the device's button: an A4 page at 150 dpi

@@ -50,6 +50,12 @@
 #define CONN_STACK_SIZE (512 * 1024)    // host build runs with sanitizers
 #define LISTEN_STACK_SIZE (256 * 1024)
 #endif
+#ifdef ESP_PLATFORM
+// Connection stacks are allocated from PSRAM (esp_pthread_set_cfg in the
+// listen thread); never let them fall back into fragmented internal RAM.
+_Static_assert(CONN_STACK_SIZE >= 16 * 1024, "HTTP/IPP connection stack too small");
+_Static_assert(LISTEN_STACK_SIZE >= 4 * 1024, "listener stack too small");
+#endif
 #define IDLE_TIMEOUT_S 15
 #define MAX_JOBS 10
 #define MULTIPLE_OP_TIMEOUT_S 60

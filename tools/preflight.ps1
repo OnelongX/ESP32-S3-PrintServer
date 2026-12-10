@@ -1,0 +1,206 @@
+# OnePrint preflight: run before every commit and every flash.
+#
+# It checks the resource budgets that caused the 0.3.144-0.3.151 failures,
+# runs the host USB/IP tests, builds both firmware variants, builds the tray
+# app, signs the USB/IP OTA package and verifies it. The QEMU self test runs
+# when a qemu-system-xtensa binary and bash are available.
+#
+# Usage:  pwsh tools/preflight.ps1
+#         pwsh tools/preflight.ps1 -SkipHost -SkipTray
+#
+# Exit code 0 only when every enabled step passes.
+[CmdletBinding()]
+param(
+    [switch]$SkipHost,
+    [switch]$SkipBuild,
+    [switch]$SkipTray,
+    [switch]$SkipSign,
+    [switch]$SkipQemu
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$ps = Join-Path $PSHOME 'powershell.exe'
+$script:failed = 0
+$script:skipped = 0
+$results = [System.Collections.Generic.List[string]]::new()
+
+function Pass([string]$name) {
+    $script:results.Add("PASS  $name")
+    Write-Host "PASS  $name" -ForegroundColor Green
+}
+function Fail([string]$name, [string]$detail) {
+    $script:failed++
+    $script:results.Add("FAIL  $name -- $detail")
+    Write-Host "FAIL  $name -- $detail" -ForegroundColor Red
+}
+function Skip([string]$name, [string]$why) {
+    $script:skipped++
+    $script:results.Add("SKIP  $name -- $why")
+    Write-Host "SKIP  $name -- $why" -ForegroundColor Yellow
+}
+function Run([string]$name, [scriptblock]$body) {
+    Write-Host "`n== $name" -ForegroundColor Cyan
+    try {
+        & $body
+        Pass $name
+    } catch {
+        Fail $name $_.Exception.Message
+    }
+}
+
+function Read-Utf8([string]$path) {
+    if (-not (Test-Path $path)) { throw "missing $path" }
+    return [IO.File]::ReadAllText($path)
+}
+
+function Bin-Version([string]$bin) {
+    if (-not (Test-Path $bin)) { throw "missing $bin" }
+    $bytes = [IO.File]::ReadAllBytes($bin)
+    return [Text.Encoding]::ASCII.GetString($bytes, 48, 32).Trim([char]0)
+}
+
+function Find-IdfPython {
+    $candidates = @(
+        $env:IDF_PYTHON,
+        (Join-Path $root '..\idf-tools\python_env\idf6.1_py3.13_env\Scripts\python.exe'),
+        (Get-Command python -ErrorAction SilentlyContinue).Source
+    ) | Where-Object { $_ -and (Test-Path $_) }
+    if (-not $candidates) { throw 'IDF python not found; set IDF_PYTHON' }
+    return $candidates[0]
+}
+
+Write-Host "OnePrint preflight at $root" -ForegroundColor Cyan
+Write-Host "git: $(& git -C $root rev-parse --short HEAD 2>$null) $(& git -C $root status --porcelain | Measure-Object -Line | Select-Object -ExpandProperty Lines) dirty files"
+
+# ---------------------------------------------------------------------------
+# Static resource budgets. These mirror the compile-time assertions, but give
+# a readable failure before spending a minute in the compiler.
+# ---------------------------------------------------------------------------
+Run 'static resource budgets' {
+    $usb = Read-Utf8 (Join-Path $root 'src/usb_printer.c')
+    $scan = Read-Utf8 (Join-Path $root 'components/scanner/scan_service.c')
+    $events = Read-Utf8 (Join-Path $root 'components/airprint/events.c')
+    $air = Read-Utf8 (Join-Path $root 'components/airprint/airprint.c')
+    $sdk = Read-Utf8 (Join-Path $root 'sdkconfig')
+
+    $outSize = [int]([regex]::Match($usb, 'OUT_XFER_SIZE\s+(\d+)').Groups[1].Value)
+    $outCount = [int]([regex]::Match($usb, 'OUT_XFER_COUNT\s+(\d+)').Groups[1].Value)
+    if ($outSize * $outCount -gt 8 * 1024) {
+        throw "USB OUT DMA buffers: $outSize x $outCount > 8 KB"
+    }
+
+    $scanStack = [int]([regex]::Match($scan, 'THREAD_STACK\s+\((\d+)\s*\*\s*1024\)').Groups[1].Value) * 1024
+    if ($scanStack -lt 20 * 1024) {
+        throw "scan THREAD_STACK $scanStack < 20 KB (kept scan overflows)"
+    }
+
+    $hubStack = [int]([regex]::Match($events, 'HUB_STACK\s+\((\d+)\s*\*\s*1024\)').Groups[1].Value) * 1024
+    if ($hubStack -gt 12 * 1024) {
+        throw "events HUB_STACK $hubStack > 12 KB (does not fit the internal block)"
+    }
+
+    $connStack = [int]([regex]::Match($air, 'CONN_STACK_SIZE\s+\((\d+)\s*\*\s*1024\)').Groups[1].Value) * 1024
+    if ($connStack -lt 16 * 1024) {
+        throw "CONN_STACK_SIZE $connStack < 16 KB"
+    }
+    if ($air -notmatch 'esp_pthread_set_cfg' -or $air -notmatch 'MALLOC_CAP_SPIRAM') {
+        throw 'airprint listen thread does not route connection stacks to PSRAM'
+    }
+
+    if ($sdk -notmatch 'CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y') {
+        throw 'CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY is not enabled'
+    }
+    $always = [int]([regex]::Match($sdk, 'CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=(\d+)').Groups[1].Value)
+    if ($always -gt 2048) {
+        throw "SPIRAM_MALLOC_ALWAYSINTERNAL=$always > 2048 (starves internal RAM)"
+    }
+    Write-Host "  OUT DMA $($outSize * $outCount) B, scan stack $scanStack B, hub $hubStack B, conn $connStack B, always-internal $always"
+}
+
+# ---------------------------------------------------------------------------
+# Host tests (USB/IP wire + proxy).
+# ---------------------------------------------------------------------------
+if (-not $SkipHost) {
+    Run 'host USB/IP tests' {
+        & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'run-usbip-tests.ps1')
+        if ($LASTEXITCODE -ne 0) { throw "run-usbip-tests.ps1 exited $LASTEXITCODE" }
+    }
+} else { Skip 'host USB/IP tests' 'skipped by flag' }
+
+# ---------------------------------------------------------------------------
+# Firmware builds (normal and USB/IP). The compile-time assertions in the
+# source are checked by both builds.
+# ---------------------------------------------------------------------------
+$normalBin = Join-Path $root 'build/usb_host_probe.bin'
+$usbipBin = Join-Path $root 'build-usbip/usb_host_probe.bin'
+if (-not $SkipBuild) {
+    Run 'firmware build (normal)' {
+        & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build-n16r8.ps1')
+        if ($LASTEXITCODE -ne 0) { throw "normal build exited $LASTEXITCODE" }
+        $v = Bin-Version $normalBin
+        Write-Host "  version $v"
+    }
+    Run 'firmware build (USB/IP)' {
+        & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build-n16r8.ps1') -UsbIp
+        if ($LASTEXITCODE -ne 0) { throw "USB/IP build exited $LASTEXITCODE" }
+        $v = Bin-Version $usbipBin
+        Write-Host "  version $v"
+    }
+} else { Skip 'firmware builds' 'skipped by flag' }
+
+if (-not $SkipTray) {
+    Run 'Windows tray build' {
+        & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'windows/build-tray.ps1')
+        if ($LASTEXITCODE -ne 0) { throw "tray build exited $LASTEXITCODE" }
+        if (-not (Test-Path (Join-Path $root 'windows/dist/OnePrintTray.exe'))) {
+            throw 'windows/dist/OnePrintTray.exe missing'
+        }
+    }
+} else { Skip 'Windows tray build' 'skipped by flag' }
+
+if (-not $SkipSign) {
+    Run 'OTA sign + verify (USB/IP)' {
+        if (-not (Test-Path $usbipBin)) { throw "missing $usbipBin (run the USB/IP build)" }
+        $ver = Bin-Version $usbipBin
+        $out = Join-Path $root "OnePrint-$ver.espota"
+        Remove-Item $out -Force -ErrorAction SilentlyContinue
+        $python = Find-IdfPython
+        & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'ota-release.ps1') `
+            -Image $usbipBin -Out $out -Python $python
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $out)) { throw "OTA sign failed" }
+        Write-Host "  package $out"
+    }
+} else { Skip 'OTA sign + verify' 'skipped by flag' }
+
+# ---------------------------------------------------------------------------
+# Optional QEMU self test (needs bash and a matching qemu-system-xtensa).
+# ---------------------------------------------------------------------------
+$qemu = $env:QEMU_XTENSA
+if (-not $qemu) {
+    $c = Get-Command qemu-system-xtensa -ErrorAction SilentlyContinue
+    if ($c) { $qemu = $c.Source }
+}
+$bash = (Get-Command bash -ErrorAction SilentlyContinue).Source
+if ($SkipQemu) {
+    Skip 'QEMU self test' 'skipped by flag'
+} elseif (-not $qemu -or -not $bash) {
+    Skip 'QEMU self test' 'qemu-system-xtensa or bash not found (run on the Linux/macOS host)'
+} else {
+    Run 'QEMU self test' {
+        $env:QEMU_XTENSA = $qemu
+        & $bash (Join-Path $PSScriptRoot 'qemu_selftest.sh')
+        if ($LASTEXITCODE -ne 0) { throw "qemu_selftest.sh exited $LASTEXITCODE" }
+    }
+}
+
+# ---------------------------------------------------------------------------
+Write-Host "`n================ summary ================" -ForegroundColor Cyan
+$results | ForEach-Object { Write-Host $_ }
+Write-Host ("$($results.Count - $script:failed - $script:skipped) passed, $script:failed failed, $script:skipped skipped")
+if ($script:failed -gt 0) {
+    Write-Host 'PREFLIGHT FAILED' -ForegroundColor Red
+    exit 1
+}
+Write-Host 'PREFLIGHT PASSED -- still verify the specific hardware path before claiming acceptance.' -ForegroundColor Green
+exit 0

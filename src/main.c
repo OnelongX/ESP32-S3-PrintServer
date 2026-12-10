@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "driver/gpio.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
@@ -399,6 +400,13 @@ static void network_task(void *arg)
         if (!web_ok)
             ESP_LOGE(TAG, "AirPrint failed to start");
         s_services_up = raw_ok && web_ok && usbip_ok;
+        // Harness budget: the scan/IPP worker threads need a contiguous
+        // internal block (or PSRAM stacks). Record this on every boot.
+        ESP_LOGI(TAG, "heap: internal free %u largest %u min %u, psram free %u",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
         if (debug)
             s_debug_server_up = debug_server_start(device_busy) == ESP_OK;
     } else {

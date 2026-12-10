@@ -133,6 +133,7 @@ unsigned usbip_printer_id_encode(uint8_t *out, unsigned capacity, const char *id
 
 static const char kPjlEoj[] = "@PJL EOJ";
 static const char kPsEof[] = "%%EOF";
+static const char kPsMagic[] = "%!PS";
 
 void usbip_eoj_reset(usbip_eoj_t *e)
 {
@@ -154,15 +155,32 @@ bool usbip_eoj_feed(usbip_eoj_t *e, const uint8_t *data, size_t len)
         } else {
             e->match = lower == (unsigned char)kPjlEoj[0] ? 1 : 0;
         }
-        // PostScript's DSC trailer is case sensitive and only five bytes.
-        if (c == (unsigned char)kPsEof[e->ps_match]) {
-            if (++e->ps_match == sizeof(kPsEof) - 1) {
-                e->seen = true;
-                e->ps = true;
-                e->ps_match = 0;
+        // PostScript's DSC trailer is case sensitive and only five bytes. It
+        // is only meaningful after a %!PS magic: a PCL or binary stream may
+        // contain "%%EOF" by chance, and must not be closed early.
+        if (e->ps_state == 0) {
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                // tolerate leading whitespace before the magic
+            } else if (c == (unsigned char)kPsMagic[0]) {
+                e->ps_state = 1;
+                e->ps_head = 1;
+            } else {
+                e->ps_state = 2;
             }
-        } else {
-            e->ps_match = c == (unsigned char)kPsEof[0] ? 1 : 0;
+        } else if (e->ps_state == 1 && e->ps_head < sizeof(kPsMagic) - 1) {
+            if (c == (unsigned char)kPsMagic[e->ps_head]) ++e->ps_head;
+            else e->ps_state = 2;
+        }
+        if (e->ps_state == 1 && e->ps_head >= sizeof(kPsMagic) - 1) {
+            if (c == (unsigned char)kPsEof[e->ps_match]) {
+                if (++e->ps_match == sizeof(kPsEof) - 1) {
+                    e->seen = true;
+                    e->ps = true;
+                    e->ps_match = 0;
+                }
+            } else {
+                e->ps_match = c == (unsigned char)kPsEof[0] ? 1 : 0;
+            }
         }
     }
     return e->seen;

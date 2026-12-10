@@ -69,6 +69,8 @@ unsigned usbip_printer_id_encode(uint8_t *out, unsigned capacity, const char *id
 typedef struct {
     uint8_t match;    // prefix of "@PJL EOJ" matched so far
     uint8_t ps_match; // prefix of "%%EOF" matched so far
+    uint8_t ps_state; // 0 = stream head, 1 = %!PS seen, 2 = not PostScript
+    uint8_t ps_head;  // bytes of "%!PS" matched so far
     bool seen;        // a complete marker was seen in this stream
     bool ps;          // the marker was PostScript %%EOF, not PJL
 } usbip_eoj_t;

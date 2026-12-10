@@ -163,12 +163,20 @@ int main(void)
     static const char no_eoj[] = "@PJL JOB NAME=\"x\"\r\npage\r\n\x0c";
     usbip_eoj_reset(&eoj);
     CHECK(!usbip_eoj_feed(&eoj, (const uint8_t *)no_eoj, sizeof(no_eoj) - 1) && !eoj.seen);
-    // PostScript DSC trailer "%%EOF" (case sensitive, five bytes).
+    // PostScript DSC trailer "%%EOF" is only honored after a %!PS magic; a
+    // binary/PCL stream that happens to contain it must stay open.
     usbip_eoj_reset(&eoj);
-    CHECK(!usbip_eoj_feed(&eoj, (const uint8_t *)"%%EO", 4) && !eoj.seen);
+    CHECK(!usbip_eoj_feed(&eoj, (const uint8_t *)"%%EOF", 5) && !eoj.seen);
+    usbip_eoj_reset(&eoj);
+    CHECK(!usbip_eoj_feed(&eoj, (const uint8_t *)"\x1b@%%EOF", 7) && !eoj.seen);
+    usbip_eoj_reset(&eoj);
+    CHECK(!usbip_eoj_feed(&eoj, (const uint8_t *)"%!PS\n%%EO", 9) && !eoj.seen);
     CHECK(usbip_eoj_feed(&eoj, (const uint8_t *)"F\n", 2) && eoj.seen && eoj.ps);
     usbip_eoj_reset(&eoj);
-    CHECK(!usbip_eoj_feed(&eoj, (const uint8_t *)"%%eof", 5) && !eoj.seen);
+    CHECK(!usbip_eoj_feed(&eoj, (const uint8_t *)"%!PS\n%%eof", 9) && !eoj.seen);
+    usbip_eoj_reset(&eoj);
+    CHECK(!usbip_eoj_feed(&eoj, (const uint8_t *)"\r\n%!PS\n%%EO", 11) && !eoj.seen);
+    CHECK(usbip_eoj_feed(&eoj, (const uint8_t *)"F", 1) && eoj.seen && eoj.ps);
     usbip_eoj_reset(&eoj);
     CHECK(usbip_eoj_feed(&eoj, (const uint8_t *)"@PJL EOJ", 9) && eoj.seen && !eoj.ps);
 

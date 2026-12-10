@@ -64,21 +64,57 @@ Add-Printer -Name 'OnePrint USB/IP' -DriverName 'Microsoft PCL6 Class Driver' -P
 
 The MFC-7470D advertises `CMD:PJL,PCL,PCLXL`, so PCL6 output is accepted.
 
+## Host tests
+
+On Windows, with gcc in PATH:
+
+```powershell
+.\tools\run-usbip-tests.ps1
+```
+
+It builds and runs `host/usbip_wire_host` and `host/usbip_session_host` with no
+board access. The session test covers the proxy path (Canon interface 1,
+GET_DEVICE_ID prefix, string 0, UNLINK, ACL revoke, IMPORT, backpressure and a
+261 KB bulk OUT); the wire test covers framing, the 1284 prefix, printer-only
+config, multi-page PJL EOJ and the PS `%%EOF` gate.
+
 ## Verified on hardware (2026-12-10)
 
-- Firmware `0.3.114-usbip-eoj` in `ota_0`, `valid`.
+- Firmware `0.3.115-usbip-if` (Brother on interface 0) and the signed OTA chain
+  `0.3.113` → `0.3.116-ota-test` were verified on hardware.
 - Windows test page to the auto-created queue:
   `proxy OUT ep=1 len=261170 ok=1`, `proxy OUT ep=1 len=45 ok=1`,
   `proxy job end: PJL EOJ`, `raw9100: job sent to USB`; the USB/IP session
   stayed attached.
 - Job boundary: the proxy closes the local 9100 job on `@PJL EOJ` (250 ms
-  after the last byte) with a 5 s fallback for streams without PJL, instead of
-  guessing from a 1.5 s idle timer. The end-of-job detector is host-tested for
-  split chunks, case and a false `@PJL JOB` match.
+  after the last byte) or PostScript `%%EOF` (after a `%!PS` magic), with a 5 s
+  fallback for streams without a marker. The detector is host-tested for
+  split chunks, case, a false `@PJL JOB` match, multi-page form feeds and a
+  `%%EOF`-looking binary stream.
+- Host-only 0.3.132 coverage (fake USB, no board): Canon interface 1 → 0
+  rewrite, string 0 LANGID, any-endpoint UNLINK, ACL revoke, IMPORT, 261 KB
+  streamed OUT and `proxy_write` backpressure; both host binaries build
+  warning-free. This is not Canon hardware acceptance.
 - Local TCP 9100 still accepts a PJL query (`raw9100: job sent to USB`), the
   web/API and 631 listeners stay up, and the scanner remains present.
 - A usbip-win2 `attach` CLI process stays in the foreground while the session
   is mounted; end it (or use `--once`) before `usbip detach` if detach stalls.
+
+## Known limitations
+
+- Bulk IN is not forwarded and `GET_PORT_STATUS` is fixed at `0x18`; live
+  paper/ink/bidirectional status is not exposed. The queue "offline" seen
+  earlier was a stale registry bit, not this path.
+- Canon MG2580S interface-1 binding is host-tested only; real acceptance was
+  deferred because the parallel session repeatedly overwrote the 0.3.13x test
+  build.
+- One USB/IP client at a time; TCP 3240 is plaintext and restricted by the LAN
+  ACL, not by administrator authentication.
+- A raw PCL stream without `@PJL EOJ` still uses the 5 s idle fallback.
+  `%%EOF` is honored only after `%!PS` to avoid closing on a chance match in
+  binary data.
+- The installer reuses/creates the connected USBPRINT queue but does not
+  remove old queues or PnP nodes.
 
 ## Common failure modes
 

@@ -1,0 +1,59 @@
+# 云端打印机目录（OPC1）
+
+设备从云端拉取一份**签名的打印机目录**，把“USB 身份 → 驱动”的映射放在云端维护。
+新增机型只需在云端加一条记录并重新签名，**不用发固件**。
+
+## 目录格式（`OPC1`，小端）
+
+```
+0    "OPC1"
+4    u32 version        必须 >= 1，且严格递增
+8    u32 count          1..128
+12   u32 body           被签名的字节数（16 + 条目）
+16   条目：
+       u16 vid, u16 pid          0:0 表示只按型号匹配
+       u8  id_len, mfg_len, mdl_len, cmd_len
+       id[id_len] mfg[mfg_len] mdl[mdl_len] cmd[cmd_len]
+body .. body+64：ECDSA P-256 / SHA-256 签名（覆盖 [0, body)）
+```
+
+- `id` 是 `printer_driver_find()` 认识的驱动 id（如 `generic-ps`、`canon-mg2500`）；
+- 空的 mfg/mdl/cmd 表示“任意”；非空必须与设备 IEEE-1284 字段一致（去空白、忽略大小写）；
+- 命中第一条即返回；签名用设备内置的 `adapter_public_key.inc` 验证。
+
+已实现：
+
+- `components/printers/catalog.{c,h}`：纯解析/匹配，host 测试 `host/catalog_host`；
+- `src/cloud_control.c`：NVS 存储、下载、SHA-256 + 签名校验、版本单调、双缓冲切换，
+  `cloud_profile_driver()` 在 profile 不适用时查目录；
+- poll 上报新增 `"catalog":<version>`，云端可确认设备已更新。
+
+## 云端接口
+
+1. **下发**：在 `/api/v1/control/poll` 的响应里返回一行
+
+   ```
+   catalog <version> <sha256-hex> <size>
+   ```
+
+   设备收到后 `GET /catalog/v1/printer/<sha256-hex>.bin` 下载并校验。
+
+2. **文件**：`oneprint.cloud` 提供 `GET /catalog/v1/printer/<sha256>.bin`，
+   返回 `OPC1` 二进制（`Content-Length` 必须精确，不能 chunked）。
+
+3. **签名**：用与驱动 profile（`OPP1`）相同的发布密钥签名 `[0, body)`；
+   设备端不信任未签名或版本不递增的目录。
+
+## 运营流程
+
+1. 收到新机型（售后/实测），记录 `vid:pid`、IEEE-1284 `MFG/MDL/CMD`；
+2. 在目录里加一条，指向已验证的驱动 id；
+3. 重新签名、发布新版本；
+4. 设备下次 poll 收到 `catalog` 行后自动更新，插入打印机即按目录匹配。
+
+## 限制
+
+- 目录只决定“用哪个已有编码器”，不证明该机型真的能打印；
+  新协议族仍需固件里的编码器；
+- 目录大小上限 128 条、单字段 40 字节；
+- 云端服务端不在本仓库，接口以本文档为准。

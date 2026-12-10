@@ -5,7 +5,7 @@ CFLAGS += -ffp-contract=off
 BJL = ../components/canon_bjl/canon_bjl.c ../components/canon_bjl/testpage.c ../components/canon_bjl/bjl_render.c
 AIRPRINT = ../components/airprint/airprint.c ../components/airprint/ipp.c ../components/airprint/raster.c \
            ../components/airprint/events.c ../components/airprint/printer_driver.c ../components/airprint/printer_target.c
-PRINTERS = ../components/printers/printers.c ../components/printers/canon_pixma.c ../components/printers/canon_g3010.c ../components/printers/canon_capt.c ../components/printers/brother_7360.c ../components/printers/brother_7470d.c ../components/printers/generic_pcl5e.c ../components/printers/generic_pclxl.c ../components/printers/generic_ps.c ../components/printers/generic_pclm.c ../components/printers/hp_m125_m126.c ../components/printers/generic_ipp_pwg.c ../components/printers/epson_escpr.c ../components/printers/generic_spl2.c ../components/printers/jbig1_enc.c ../components/printers/hp_zjstream.c ../components/printers/hp_xqx.c ../components/printers/thermal_escpos.c ../components/printers/thermal_tspl.c ../components/printers/thermal_zpl.c
+PRINTERS = ../components/printers/printers.c ../components/printers/canon_pixma.c ../components/printers/canon_g3010.c ../components/printers/canon_capt.c ../components/printers/brother_7360.c ../components/printers/brother_7470d.c ../components/printers/generic_pcl5e.c ../components/printers/generic_pclxl.c ../components/printers/generic_ps.c ../components/printers/generic_pclm.c ../components/printers/hp_m125_m126.c ../components/printers/generic_ipp_pwg.c ../components/printers/epson_escpr.c ../components/printers/generic_spl2.c ../components/printers/jbig1_enc.c ../components/printers/hp_zjstream.c ../components/printers/hp_xqx.c ../components/printers/thermal_escpos.c ../components/printers/thermal_tspl.c ../components/printers/thermal_zpl.c ../components/printers/catalog.c
 JPEG_ENC = ../components/scanner/jpeg_enc.c
 WEBUI = ../components/webui/webui.c ../components/webui/web_assets.c
 SCAN_CORE = ../components/scanner/pixma_scan.c $(JPEG_ENC) ../components/scanner/fake_scanner.c
@@ -15,7 +15,7 @@ INC = -I../components/canon_bjl/include -I../components/airprint/include -I../co
       -I../components/scanner/include -I../components/scanner -I../components/webui/include \
       -I../components/oled/include
 
-all: ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host capt_host capt_sim bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host
+all: ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host catalog_host capt_host capt_sim bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host
 
 bjl_host: bjl_host.c $(BJL) $(PRINTERS) $(JPEG_ENC) ../components/airprint/printer_driver.c ../components/canon_bjl/include/*.h \
           ../components/airprint/include/printer_driver.h
@@ -23,6 +23,9 @@ bjl_host: bjl_host.c $(BJL) $(PRINTERS) $(JPEG_ENC) ../components/airprint/print
 
 # Redirect allocations only in this test object, not production or other drivers.
 # Compiler renaming also works with Apple ld, unlike GNU --wrap.
+catalog_host: catalog_host.c ../components/printers/catalog.c ../components/printers/catalog.h
+	$(CC) $(CFLAGS) $(INC) catalog_host.c ../components/printers/catalog.c -o $@
+
 capt_alloc.o: ../components/printers/canon_capt.c ../components/airprint/include/printer_driver.h
 	$(CC) $(CFLAGS) $(INC) -DCAPT_POLL_SLEEP_MS=0 -Dmalloc=capt_test_malloc -Dcalloc=capt_test_calloc -Dfree=capt_test_free -c $< -o $@
 
@@ -102,4 +105,4 @@ status_led_host: status_led_host.c ../src/led_state.h
 	$(CC) $(CFLAGS) -I../src status_led_host.c -o $@
 
 clean:
-	rm -rf ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host capt_host capt_sim capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host out *.prn *.png *.raw
+	rm -rf ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host catalog_host capt_host capt_sim capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host out *.prn *.png *.raw

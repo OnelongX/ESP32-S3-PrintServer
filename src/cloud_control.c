@@ -1,6 +1,7 @@
 #include "cloud_control.h"
 #include "web_ota.h"
 #include "ota_signature.h"
+#include "catalog.h"
 #include "usb_diag.h"
 #include "print_job.h"
 #include "airprint_esp.h"
@@ -92,6 +93,13 @@ static bool (*is_busy)(void), (*enter_gate)(void);
 static void (*leave_gate)(void);
 static portMUX_TYPE lock=portMUX_INITIALIZER_UNLOCKED;
 static uint8_t profile[PROFILE_SIZE];
+// Cloud printer catalog: two immutable buffers so a download never changes the
+// bytes a concurrent matcher is reading; the old buffer is kept until the next
+// download reuses it. PSRAM only, absent when the cloud is off.
+static uint8_t *catalog_buf[2];
+static unsigned catalog_len[2];
+static unsigned catalog_active;
+static uint32_t catalog_version;
 static char result_id[37], result_state[16];
 static char boot_id[33];
 static void hex(char *out,const uint8_t *in,size_t n);
@@ -269,7 +277,7 @@ static bool identity(const usb_printer_info_t *i,char m[96],char d[96],char c[96
 static uint32_t le(const uint8_t *p) {
     return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;
 }
-static bool verify_profile(const uint8_t *p) {
+static bool verify_signature(const uint8_t *body,size_t n,const uint8_t *sig) {
     static const uint8_t pub[]= {
 #ifdef PRINTSERVER_QEMU_CLOUD_TEST
 #include "qemu_signing_key.inc"
@@ -277,7 +285,7 @@ static bool verify_profile(const uint8_t *p) {
 #include "adapter_public_key.inc"
 #endif
     };
-    if(memcmp(p,"OPP1",4)||!le(p+4)||le(p+8)>2||psa_crypto_init()!=PSA_SUCCESS)return false;
+    if(!body||!sig||psa_crypto_init()!=PSA_SUCCESS)return false;
     psa_key_attributes_t a=PSA_KEY_ATTRIBUTES_INIT;
     psa_set_key_type(&a,PSA_KEY_TYPE_ECC_PUBLIC_KEY(PSA_ECC_FAMILY_SECP_R1));
     psa_set_key_bits(&a,256);
@@ -288,9 +296,13 @@ static bool verify_profile(const uint8_t *p) {
     psa_reset_key_attributes(&a);
     if(rc!=PSA_SUCCESS)return false;
     uint8_t h[32];
-    bool ok=digest(p,44,h)&&psa_verify_hash(key,PSA_ALG_ECDSA(PSA_ALG_SHA_256),h,32,p+44,64)==PSA_SUCCESS;
+    bool ok=digest(body,n,h)&&psa_verify_hash(key,PSA_ALG_ECDSA(PSA_ALG_SHA_256),h,32,sig,64)==PSA_SUCCESS;
     psa_destroy_key(key);
     return ok;
+}
+static bool verify_profile(const uint8_t *p) {
+    if(memcmp(p,"OPP1",4)||!le(p+4)||le(p+8)>2)return false;
+    return verify_signature(p,44,p+44);
 }
 // "Missing CMD" is distinct from an invalid, duplicate or empty CMD field.
 static bool has_command_field(const char *id)
@@ -318,6 +330,18 @@ static bool profile_target(const usb_printer_info_t *i,const printer_driver_t *b
     if(has_command_field(i->device_id))return false;
     return printer_usb_scan_model(NULL,i->vid,i->pid,i->device_id,i->product)!=NULL;
 }
+static const printer_driver_t *catalog_driver(const usb_printer_info_t *i) {
+    portENTER_CRITICAL(&lock);
+    unsigned a=catalog_active;
+    const uint8_t *b=catalog_buf[a];
+    size_t n=catalog_len[a];
+    portEXIT_CRITICAL(&lock);
+    printer_catalog_t cat;
+    if(!b||!n||!printer_catalog_parse(b,n,&cat))return NULL;
+    char id[PRINTER_CATALOG_MAX_ID+1];
+    if(!printer_catalog_match(&cat,i->vid,i->pid,i->device_id,i->product,id,sizeof id))return NULL;
+    return printer_driver_find(id);
+}
 const printer_driver_t *cloud_profile_driver(const usb_printer_info_t *i,const printer_driver_t *base) {
     if(!i)return base;
     uint8_t p[PROFILE_SIZE];
@@ -325,9 +349,12 @@ const printer_driver_t *cloud_profile_driver(const usb_printer_info_t *i,const p
     memcpy(p,profile,sizeof p);
     portEXIT_CRITICAL(&lock);
     const uint32_t selector=le(p+8);
-    if(!le(p+4)||!selector||!profile_target(i,base,p))return base;
-    const printer_driver_t *drv=printer_driver_find(selector==2?"canon-g3010-ivec":"samsung-ml191x-252x");
-    return drv?drv:base;
+    if(le(p+4)&&selector&&profile_target(i,base,p)) {
+        const printer_driver_t *drv=printer_driver_find(selector==2?"canon-g3010-ivec":"samsung-ml191x-252x");
+        if(drv)return drv;
+    }
+    const printer_driver_t *cat=catalog_driver(i);
+    return cat?cat:base;
 }
 static bool enabled(unsigned bit) {
     return (atomic_load(&mode)&(1|bit))==(1|bit);
@@ -363,6 +390,69 @@ static esp_http_client_handle_t client(const char *url) {
         .url=url,.timeout_ms=4000,.buffer_size=1024,.buffer_size_tx=1024,.disable_auto_redirect=true,.crt_bundle_attach=esp_crt_bundle_attach
     };
     return esp_http_client_init(&cfg);
+}
+// The catalog is a signed `OPC1` blob: version, identity entries and an ECDSA
+// P-256 signature. Only a strictly newer, correctly signed blob replaces the
+// stored one. A download never blocks printing or scanning.
+static bool catalog_load(void) {
+    if(!catalog_buf[0])return false;
+    nvs_handle_t h;
+    if(nvs_open(NS,NVS_READONLY,&h)!=ESP_OK)return false;
+    size_t len=PRINTER_CATALOG_MAX_SIZE;
+    bool ok=nvs_get_blob(h,"catalog",catalog_buf[0],&len)==ESP_OK;
+    nvs_close(h);
+    printer_catalog_t cat;
+    if(!ok||!printer_catalog_parse(catalog_buf[0],len,&cat))return false;
+    catalog_len[0]=(unsigned)len;
+    catalog_version=cat.version;
+    catalog_active=0;
+    return true;
+}
+static void catalog_fetch(const char *vers,const char *hash,const char *sizes) {
+    if(!catalog_buf[0]||!catalog_buf[1])return;
+    size_t vl=strlen(vers),hl=strlen(hash),sl=strlen(sizes);
+    if(vl<1||vl>10||hl!=64||sl<1||sl>7)return;
+    for(size_t i=0;i<vl;i++)if(vers[i]<'0'||vers[i]>'9')return;
+    for(size_t i=0;i<sl;i++)if(sizes[i]<'0'||sizes[i]>'9')return;
+    unsigned long v=strtoul(vers,NULL,10),n=strtoul(sizes,NULL,10);
+    if(v<=catalog_version||n<PRINTER_CATALOG_HEADER+PRINTER_CATALOG_SIGNATURE||n>PRINTER_CATALOG_MAX_SIZE)return;
+    uint8_t want[32];
+    if(!unhex(hash,want,32))return;
+    int slot=1-(int)catalog_active;
+    char url[200];
+    snprintf(url,sizeof url,HOST "/catalog/v1/printer/%s.bin",hash);
+    esp_http_client_handle_t c=client(url);
+    if(!c)return;
+    bool ok=false;
+    esp_http_client_set_method(c,HTTP_METHOD_GET);
+    if(esp_http_client_open(c,0)==ESP_OK&&esp_http_client_fetch_headers(c)==(int64_t)n&&
+       esp_http_client_get_status_code(c)==200&&!esp_http_client_is_chunked_response(c)) {
+        size_t at=0;
+        while(at<(size_t)n) {
+            int got=esp_http_client_read(c,(char*)catalog_buf[slot]+at,((size_t)n-at)>4096?4096:((size_t)n-at));
+            if(got<=0)break;
+            at+=(size_t)got;
+        }
+        ok=at==(size_t)n&&esp_http_client_is_complete_data_received(c);
+    }
+    esp_http_client_cleanup(c);
+    if(!ok)return;
+    uint8_t got[32];
+    printer_catalog_t cat;
+    if(!digest(catalog_buf[slot],n,got)||memcmp(got,want,32)||
+       !verify_signature(catalog_buf[slot],n-PRINTER_CATALOG_SIGNATURE,catalog_buf[slot]+n-PRINTER_CATALOG_SIGNATURE)||
+       !printer_catalog_parse(catalog_buf[slot],n,&cat)||cat.version!=v)return;
+    nvs_handle_t h;
+    if(nvs_open(NS,NVS_READWRITE,&h)==ESP_OK) {
+        nvs_set_blob(h,"catalog",catalog_buf[slot],n);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    portENTER_CRITICAL(&lock);
+    catalog_len[slot]=(unsigned)n;
+    catalog_active=(unsigned)slot;
+    catalog_version=v;
+    portEXIT_CRITICAL(&lock);
 }
 // Send no printer/host metadata until an administrator approves this credential.
 static bool register_cloud(unsigned start_mode) {
@@ -518,7 +608,14 @@ static bool uuid(const char *s) {
 }
 static void command(char *s) {
     char *ctx=NULL,*type=strtok_r(s," ",&ctx),*id=strtok_r(NULL," ",&ctx),*arg=strtok_r(NULL," ",&ctx);
-    if(!type||!id||!arg||!uuid(id)||!strcmp(id,result_id))return;
+    if(!type)return;
+    if(!strcmp(type,"catalog")) {
+        char *size=strtok_r(NULL," ",&ctx);
+        if(!id||!arg||!size||strtok_r(NULL," ",&ctx))return;
+        catalog_fetch(id,arg,size);
+        return;
+    }
+    if(!id||!arg||!uuid(id)||!strcmp(id,result_id))return;
     if(!strcmp(type,"profile")&&!strtok_r(NULL," ",&ctx))apply(id,arg);
     else if(!strcmp(type,"ota")) {
         char *size=strtok_r(NULL," ",&ctx),*ver=strtok_r(NULL," ",&ctx);
@@ -586,7 +683,7 @@ static void cloud_poll(void) {
     }
     char r[100]="null";
     if(result_id[0])snprintf(r,sizeof r,"{\"id\":\"%s\",\"state\":\"%s\"}",result_id,result_state);
-    int n=snprintf(body,CAP,"{\"cupsFallback\":true,\"version\":\"%s\",\"uptime\":%u,\"heap\":%u,\"rssi\":%d,\"otaValid\":%s,\"allowOta\":%s,\"allowProfile\":%s,\"printer\":{\"vid\":%u,\"pid\":%u,\"mfg\":\"%s\",\"mdl\":\"%s\",\"cmd\":\"%s\",\"driver\":\"%s\",\"identity\":\"%s\"},\"print\":\"%s\",\"scan\":\"%s\",\"diagnostics\":%s,\"result\":%s,\"scanner\":%s,\"boot\":\"%s\",\"usbGeneration\":%u,\"probe\":%s}",esp_app_get_description()->version,(unsigned)(esp_timer_get_time()/1000000),(unsigned)esp_get_free_heap_size(),wifi_rssi(),valid?"true":"false",enabled(2)?"true":"false",enabled(4)?"true":"false",i.vid,i.pid,em,ed,ec,drv?drv->id:"",hx,state(a.job.state),state(scan.state),diag,r,print_job_usb_scan_model()?"true":"false",boot_id,(unsigned)usb_generation,probe);
+    int n=snprintf(body,CAP,"{\"cupsFallback\":true,\"version\":\"%s\",\"uptime\":%u,\"heap\":%u,\"rssi\":%d,\"otaValid\":%s,\"allowOta\":%s,\"allowProfile\":%s,\"printer\":{\"vid\":%u,\"pid\":%u,\"mfg\":\"%s\",\"mdl\":\"%s\",\"cmd\":\"%s\",\"driver\":\"%s\",\"identity\":\"%s\"},\"print\":\"%s\",\"scan\":\"%s\",\"diagnostics\":%s,\"result\":%s,\"scanner\":%s,\"boot\":\"%s\",\"usbGeneration\":%u,\"catalog\":%u,\"probe\":%s}",esp_app_get_description()->version,(unsigned)(esp_timer_get_time()/1000000),(unsigned)esp_get_free_heap_size(),wifi_rssi(),valid?"true":"false",enabled(2)?"true":"false",enabled(4)?"true":"false",i.vid,i.pid,em,ed,ec,drv?drv->id:"",hx,state(a.job.state),state(scan.state),diag,r,print_job_usb_scan_model()?"true":"false",boot_id,(unsigned)usb_generation,(unsigned)catalog_version,probe);
     free(diag);
     diag=NULL;
     if(n<=0||n>=CAP||!enabled(0)||usb_generation!=usb_printer_generation())goto done;
@@ -715,6 +812,11 @@ void cloud_start(bool (*busy)(void),bool (*enter)(void),void (*leave)(void)) {
     settings_lock=xSemaphoreCreateMutex();
     if(!settings_lock)return;
     load_config();
+    for(int k=0;k<2;k++)if(!catalog_buf[k]) {
+        catalog_buf[k]=heap_caps_malloc(PRINTER_CATALOG_MAX_SIZE,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+        if(!catalog_buf[k])catalog_buf[k]=malloc(PRINTER_CATALOG_MAX_SIZE);
+    }
+    catalog_load();
     atomic_store(&mode,config.mode);
     uint8_t p[PROFILE_SIZE];
     if(load("profile",p,sizeof p)&&verify_profile(p)) {

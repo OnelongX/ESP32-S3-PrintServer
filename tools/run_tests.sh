@@ -17,6 +17,7 @@ OUT=$(cd $OUT && pwd)
 
 echo "== host unit tests"
 make -C host -s
+host/catalog_host
 host/bjl_host selftest
 for driver in canon-g3010-ivec hp-laserjet-m125-m126; do
     host/bjl_host driver-probe "$driver" "$OUT/$driver.prn"

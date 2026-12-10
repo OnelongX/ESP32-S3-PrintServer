@@ -26,6 +26,7 @@ sessions were building/flashing the same checkout and board.
   - `bac287f` reverse bulk IN; 0.3.134
   - `12b1f59` Windows GUI EXE (later merged into the tray; GUI removed)
   - `74e3b2a` OnePrint tray client (auto-attach/queue/reconnect)
+  - `f8b5d5b` single OnePrint tray app (GUI merged/removed)
 - Canon package: `OnePrint-0.3.134-usbip-canon.espota` (signed and locally
   verified; acceptance deferred, see below). The earlier 0.3.130–0.3.133
   packages are superseded.

@@ -1335,6 +1335,11 @@ static esp_err_t start_server(void)
         goto failed;
     }
     ESP_LOGI(TAG, "automatic USB/IP sharing on TCP %d", USBIP_PORT);
+    access_config_t ac;
+    access_control_get(&ac);
+    if (!ac.enabled)
+        ESP_LOGW(TAG, "USB/IP on TCP %d is plaintext and the access allowlist is disabled; use only on a trusted LAN",
+                 USBIP_PORT);
     return ESP_OK;
 failed:
     close(fd);

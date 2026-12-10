@@ -1094,6 +1094,11 @@ bool cloud_cups_http(airprint_http_t *h,const char *method)
                 reply(h,"503 Service Unavailable","{\"error\":\"converter_busy\"}");
                 return true;
             }
+            static bool warned_no_token;
+            if(!LAN_TOKEN[0]&&!warned_no_token) {
+                warned_no_token=true;
+                ESP_LOGW("cloud", "CUPS/cloud print accepted without a LAN token; set LAN_TOKEN or an ACL on shared LANs");
+            }
             bool sent=false;
             const char *error=cups_send(h,gen,n,&sent);
             atomic_store(&cups_busy,false);

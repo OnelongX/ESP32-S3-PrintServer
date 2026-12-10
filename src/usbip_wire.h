@@ -61,3 +61,15 @@ void usbip_transfer_reply(uint8_t out[USBIP_HEADER], uint32_t cmd, uint32_t seq,
 // port USBPRINT\UnknownPrinter. Returns the number of bytes to transfer, never
 // more than max_length or capacity.
 unsigned usbip_printer_id_encode(uint8_t *out, unsigned capacity, const char *id, unsigned max_length);
+
+// Streaming detector for the PJL end-of-job marker "@PJL EOJ" (case
+// insensitive). The proxy uses it to close the local 9100 job at the real end
+// of a Windows PCL/PJL job instead of guessing from an idle timeout.
+typedef struct {
+    uint8_t match; // prefix of "@PJL EOJ" matched so far
+    bool seen;     // a complete marker was seen in this stream
+} usbip_eoj_t;
+
+void usbip_eoj_reset(usbip_eoj_t *e);
+// True once a marker has been seen (including a marker ending in this chunk).
+bool usbip_eoj_feed(usbip_eoj_t *e, const uint8_t *data, size_t len);

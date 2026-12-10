@@ -130,3 +130,28 @@ unsigned usbip_printer_id_encode(uint8_t *out, unsigned capacity, const char *id
     // A control IN must never return more than its wLength.
     return total < max_length ? total : max_length;
 }
+
+static const char kPjlEoj[] = "@PJL EOJ";
+
+void usbip_eoj_reset(usbip_eoj_t *e)
+{
+    if (e) *e = (usbip_eoj_t){0};
+}
+
+bool usbip_eoj_feed(usbip_eoj_t *e, const uint8_t *data, size_t len)
+{
+    if (!e || !data) return false;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned c = data[i];
+        if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+        if (c == (unsigned char)kPjlEoj[e->match]) {
+            if (++e->match == sizeof(kPjlEoj) - 1) {
+                e->seen = true;
+                e->match = 0;
+            }
+        } else {
+            e->match = c == (unsigned char)kPjlEoj[0] ? 1 : 0;
+        }
+    }
+    return e->seen;
+}

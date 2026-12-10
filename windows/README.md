@@ -66,10 +66,15 @@ The MFC-7470D advertises `CMD:PJL,PCL,PCLXL`, so PCL6 output is accepted.
 
 ## Verified on hardware (2026-12-10)
 
-- Firmware `0.3.113-usbip-stream` in `ota_0`, `valid`.
+- Firmware `0.3.114-usbip-eoj` in `ota_0`, `valid`.
 - Windows test page to the auto-created queue:
-  `proxy OUT ep=1 len=261114 ok=1`, `proxy OUT ep=1 len=45 ok=1`,
-  `raw9100: job sent to USB`; the USB/IP session stayed attached.
+  `proxy OUT ep=1 len=261170 ok=1`, `proxy OUT ep=1 len=45 ok=1`,
+  `proxy job end: PJL EOJ`, `raw9100: job sent to USB`; the USB/IP session
+  stayed attached.
+- Job boundary: the proxy closes the local 9100 job on `@PJL EOJ` (250 ms
+  after the last byte) with a 5 s fallback for streams without PJL, instead of
+  guessing from a 1.5 s idle timer. The end-of-job detector is host-tested for
+  split chunks, case and a false `@PJL JOB` match.
 - Local TCP 9100 still accepts a PJL query (`raw9100: job sent to USB`), the
   web/API and 631 listeners stay up, and the scanner remains present.
 - A usbip-win2 `attach` CLI process stays in the foreground while the session

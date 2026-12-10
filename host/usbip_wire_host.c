@@ -124,6 +124,19 @@ int main(void)
     CHECK(usbip_printer_id_encode(e, sizeof(e), "", 100) == 0);
     CHECK(usbip_printer_id_encode(e, 8, "ABCDEFGHIJ", 100) == 8);
     CHECK(e[0] == 0 && e[1] == 6 && !memcmp(e + 2, "ABCDEF", 6));
-    puts("USB/IP wire: discovery, descriptors, control, bounds, malformed frames, 1284 ID and replies passed");
+
+    // PJL end-of-job detector: chunk boundaries, case, and a false JOB match.
+    usbip_eoj_t eoj;
+    usbip_eoj_reset(&eoj);
+    CHECK(!usbip_eoj_feed(&eoj, (const uint8_t *)"@PJL JOB\n", 9) && !eoj.seen);
+    CHECK(!usbip_eoj_feed(&eoj, (const uint8_t *)"@PJL EO", 7) && !eoj.seen);
+    CHECK(usbip_eoj_feed(&eoj, (const uint8_t *)"J\r\n", 3) && eoj.seen);
+    usbip_eoj_reset(&eoj);
+    static const char lower_eoj[] = "xx@pjL eOjyy";
+    CHECK(usbip_eoj_feed(&eoj, (const uint8_t *)lower_eoj, strlen(lower_eoj)) && eoj.seen);
+    usbip_eoj_reset(&eoj);
+    CHECK(!usbip_eoj_feed(&eoj, (const uint8_t *)"@PJL EO", 7));
+    CHECK(!usbip_eoj_feed(&eoj, (const uint8_t *)"X", 1) && !eoj.seen);
+    puts("USB/IP wire: discovery, descriptors, control, bounds, malformed frames, 1284 ID, PJL EOJ and replies passed");
     return 0;
 }

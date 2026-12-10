@@ -105,6 +105,7 @@ static atomic_ulong s_proxy_bytes, s_proxy_urbs;
 static StreamBufferHandle_t s_proxy_sb;
 static atomic_bool s_proxy_active;
 static TickType_t s_proxy_last_out;
+static usbip_eoj_t s_proxy_eoj; // worker-only: end of the current PJL job
 static uint8_t s_mps0, s_ifnum[USBIP_MAX_INTERFACES], s_alt[USBIP_MAX_INTERFACES];
 static uint8_t s_classes[USBIP_MAX_INTERFACES][4];
 static unsigned s_claimed;
@@ -642,6 +643,7 @@ static bool proxy_connect(void)
         return false;
     }
     s_proxy_fd = fd;
+    usbip_eoj_reset(&s_proxy_eoj);
     ESP_LOGI(TAG, "proxy connected to local 9100");
     return true;
 }
@@ -659,6 +661,7 @@ static void proxy_worker(void *arg)
     for (;;) {
         size_t n = xStreamBufferReceive(s_proxy_sb, buf, sizeof(buf), pdMS_TO_TICKS(200));
         if (n) {
+            usbip_eoj_feed(&s_proxy_eoj, buf, n);
             size_t done = 0;
             while (done < n) {
                 if (!proxy_connect()) {
@@ -677,11 +680,18 @@ static void proxy_worker(void *arg)
                 done += (size_t)w;
             }
             if (done) s_proxy_last_out = xTaskGetTickCount();
-        } else if (s_proxy_fd >= 0 &&
-                   xTaskGetTickCount() - s_proxy_last_out >= pdMS_TO_TICKS(1500)) {
-            // No printer bytes for 1.5 s: close the local RAW job so the
-            // shared USB gate is returned to queued local work.
-            proxy_close();
+        } else if (s_proxy_fd >= 0) {
+            TickType_t idle = xTaskGetTickCount() - s_proxy_last_out;
+            // PCL/PJL jobs end with "@PJL EOJ"; close shortly after the last
+            // byte so the local 9100 job finishes and the USB gate returns.
+            // Streams without PJL (raw PCL/PS) keep the old idle fallback,
+            // widened so a slow multi-page render is not split into jobs.
+            if ((s_proxy_eoj.seen && idle >= pdMS_TO_TICKS(250)) ||
+                idle >= pdMS_TO_TICKS(5000)) {
+                ESP_LOGI(TAG, "proxy job end: %s",
+                         s_proxy_eoj.seen ? "PJL EOJ" : "idle timeout");
+                proxy_close();
+            }
         }
     }
 }

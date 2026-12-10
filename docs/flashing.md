@@ -1,4 +1,4 @@
-# OnePrint 0.3.153 刷机教程（官方工具）
+# OnePrint 0.3.154 刷机教程（官方工具）
 
 本文用 Espressif 官方工具刷入 OnePrint 固件。三种方式任选一种：
 
@@ -45,9 +45,9 @@ ESP32-S3 通常能自动复位进入下载模式。如果提示 `Failed to conne
 
 | 文件 | 大小 | 地址 | 用途 |
 |---|---|---|---|
-| `firmware/OnePrint-0.3.153-full.bin` | 16 MB | `0x0` | 首次安装/救砖/恢复，**会清 NVS** |
-| `firmware/OnePrint-0.3.153.app.bin` | ~2.2 MB | `0x20000` | 串口只更新 app，保留 NVS |
-| `ota/OnePrint-0.3.153.espota` | ~2.2 MB | OTA | 网页/命令行 OTA，保留 NVS |
+| `firmware/OnePrint-0.3.154-full.bin` | 16 MB | `0x0` | 首次安装/救砖/恢复，**会清 NVS** |
+| `firmware/OnePrint-0.3.154.app.bin` | ~2.2 MB | `0x20000` | 串口只更新 app，保留 NVS |
+| `ota/OnePrint-0.3.154.espota` | ~2.2 MB | OTA | 网页/命令行 OTA，保留 NVS |
 
 > **NVS** 里是 Wi-Fi、管理密码、云端 token、USB/IP ACL 等配置。full 会覆盖成 0xFF，刷完要重新配网。
 
@@ -70,13 +70,13 @@ ESP32-S3 通常能自动复位进入下载模式。如果提示 `Failed to conne
 
 | 行 | 文件 | 地址 |
 |---|---|---|
-| 1 | `OnePrint-0.3.153-full.bin` | `0x0` |
+| 1 | `OnePrint-0.3.154-full.bin` | `0x0` |
 
   或只更新 app：
 
 | 行 | 文件 | 地址 |
 |---|---|---|
-| 1 | `OnePrint-0.3.153.app.bin` | `0x20000` |
+| 1 | `OnePrint-0.3.154.app.bin` | `0x20000` |
 
   也可以分别烧录四个文件（与 full 等价）：
 
@@ -119,7 +119,7 @@ python -m esptool version
 ```bash
 python -m esptool --chip esp32s3 -p COM6 -b 460800 write-flash \
   --flash-mode dio --flash-freq 80m --flash-size 16MB \
-  0x0 OnePrint-0.3.153-full.bin
+  0x0 OnePrint-0.3.154-full.bin
 ```
 
 ### 只烧 app（保留 NVS）
@@ -127,7 +127,7 @@ python -m esptool --chip esp32s3 -p COM6 -b 460800 write-flash \
 ```bash
 python -m esptool --chip esp32s3 -p COM6 -b 460800 write-flash \
   --flash-mode dio --flash-freq 80m --flash-size 16MB \
-  0x20000 OnePrint-0.3.153.app.bin
+  0x20000 OnePrint-0.3.154.app.bin
 ```
 
 ### 分别烧四个文件
@@ -181,33 +181,33 @@ idf.py -p COM6 monitor
 http://<设备IP>/api/state
 ```
 
-应看到 `printer`、`scan.scanner=true`、`usbip` 状态，以及固件版本 `0.3.153`。
+应看到 `printer`、`scan.scanner=true`、`usbip` 状态，以及固件版本 `0.3.154`。
 
 ---
 
 ## 6. OTA 升级（不需要 USB 线）
 
-OTA 使用签名包 `ota/OnePrint-0.3.153.espota`，保留 NVS/配置。
+OTA 使用签名包 `ota/OnePrint-0.3.154.espota`，保留 NVS/配置。
 
 ### 网页升级
 
 1. 浏览器打开设备页面；
 2. 进入 **固件更新/OTA**；
-3. 选择 `OnePrint-0.3.153.espota` 上传；
+3. 选择 `OnePrint-0.3.154.espota` 上传；
 4. 设备校验签名和版本（必须比当前版本新），写入备用 OTA 分区；
 5. 重启后确认；确认失败会自动回滚。
 
 ### 命令行升级
 
 ```bash
-python tools/signed_ota.py <设备IP> ota/OnePrint-0.3.153.espota
+python tools/signed_ota.py <设备IP> ota/OnePrint-0.3.154.espota
 ```
 
 - 设备启用了 LAN token 时追加 `--token <token>`；
 - 脚本只 POST 一次，不会自动重试；
-- 升级后设备会切换 OTA 分区并重启，确认成功后版本变为 `0.3.153`。
+- 升级后设备会切换 OTA 分区并重启，确认成功后版本变为 `0.3.154`。
 
-> OTA 要求包版本**严格大于**当前版本。当前 `0.3.152` 可直接升 `0.3.153`；同版本不能重复安装。
+> OTA 要求包版本**严格大于**当前版本。当前 `0.3.152` 可直接升 `0.3.154`；同版本不能重复安装。
 
 ---
 
@@ -233,7 +233,7 @@ python tools/signed_ota.py <设备IP> ota/OnePrint-0.3.153.espota
 
 ### OTA 失败
 
-- 版本必须更新（`0.3.153` > 当前版本）；
+- 版本必须更新（`0.3.154` > 当前版本）；
 - `.espota` 必须由对应私钥签名，设备公钥不匹配会被拒绝；
 - 设备需联网且 OTA 授权已通过；
 - 看 `/update/status` 的返回码与原因。

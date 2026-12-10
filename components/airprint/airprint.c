@@ -53,6 +53,7 @@
 #ifdef ESP_PLATFORM
 // Connection stacks are allocated from PSRAM (esp_pthread_set_cfg in the
 // listen thread); never let them fall back into fragmented internal RAM.
+
 _Static_assert(CONN_STACK_SIZE >= 16 * 1024, "HTTP/IPP connection stack too small");
 _Static_assert(LISTEN_STACK_SIZE >= 4 * 1024, "listener stack too small");
 #endif
@@ -2136,8 +2137,10 @@ static int open_listen_socket(int port)
 static void *listen_thread(void *arg)
 {
 #ifdef ESP_PLATFORM
-    // Connection threads need a 16 KB stack. Internal RAM is fragmented, so
-    // inherit a PSRAM stack allocation for every pthread created from here.
+    // Connection stacks need 16 KB; internal RAM is fragmented, so inherit a
+    // PSRAM stack allocation for every pthread created from here. Flash-touching
+    // handlers must not run flash operations directly from this stack.
+
     esp_pthread_cfg_t pcfg = esp_pthread_get_default_config();
     pcfg.stack_alloc_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
     esp_pthread_set_cfg(&pcfg);

@@ -145,6 +145,9 @@ esp_err_t usb_printer_scanner_control(uint8_t bmRequestType, uint8_t bRequest, u
                                       uint16_t wIndex, uint8_t *data, uint16_t len, size_t *actual);
 void usb_printer_proxy_endpoints(uint8_t *printer_out, uint8_t *printer_in,
                                  uint8_t *scanner_out, uint8_t *scanner_in, uint8_t *scanner_intr);
+// Read a physical string descriptor (GET_DESCRIPTOR type 3) for the virtual
+// device's cached descriptor indices. No scan session is required.
+esp_err_t usb_printer_get_string(uint8_t index, uint16_t langid, uint8_t *out, size_t cap, size_t *len);
 // Quarantine an open scanner session whose bulk response boundary is unknown.
 void usb_scanner_mark_unsynced(void);
 void usb_scanner_end(void);

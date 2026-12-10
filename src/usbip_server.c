@@ -117,6 +117,7 @@ static uint8_t s_scan_if = 0xff;
 static bool s_scan_export;
 static bool s_scan_claim;
 static TickType_t s_scan_last;
+static uint8_t *s_scan_in_buf;   // 8 KB PSRAM for one scanner bulk IN reply
 static void proxy_scan_end(void);
 static unsigned s_claimed;
 static bool s_halted[EP_SLOTS];
@@ -260,10 +261,10 @@ static bool open_device(uint8_t addr)
             .configs = d->bNumConfigurations, .interfaces = s_cfg->bNumInterfaces};
         s_proxy_dev_len = d->bLength < sizeof(s_proxy_dev) ? d->bLength : sizeof(s_proxy_dev);
         memcpy(s_proxy_dev, d, s_proxy_dev_len);
-        // The proxy caches no string descriptors. Clear the indices so Windows
-        // does not wait for a string we would answer with a zero-length packet
-        // (usbprint otherwise retries string 3 during enumeration).
-        if (s_proxy_dev_len >= 18) s_proxy_dev[14] = s_proxy_dev[15] = s_proxy_dev[16] = 0;
+        // Keep the physical string indices and forward GET_DESCRIPTOR string
+        // requests to the device. Several vendor scanner WIA minidrivers need
+        // the product/serial strings to register their STI device; the old
+        // "clear all indices" behavior left PnP Image bound but WIA empty.
         s_proxy_cfg_len = s_cfg->wTotalLength < sizeof(s_proxy_cfg) ? s_cfg->wTotalLength : sizeof(s_proxy_cfg);
         memcpy(s_proxy_cfg, s_cfg, s_proxy_cfg_len);
         s_mps0 = info.bMaxPacketSize0;
@@ -815,6 +816,8 @@ static bool proxy_scan_begin(session_t *s)
     }
     s_scan_claim = true;
     s_scan_last = xTaskGetTickCount();
+    if (!s_scan_in_buf)
+        s_scan_in_buf = heap_caps_malloc(USB_SCAN_MAX_READ, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     ESP_LOGI(TAG, "scanner session acquired for USB/IP");
     return true;
 }
@@ -824,6 +827,8 @@ static void proxy_scan_end(void)
     if (!s_scan_claim) return;
     s_scan_claim = false;
     usb_scanner_end();
+    heap_caps_free(s_scan_in_buf);
+    s_scan_in_buf = NULL;
     ESP_LOGI(TAG, "scanner session released");
 }
 
@@ -868,15 +873,16 @@ static bool proxy_request(session_t *s, const usbip_request_t *r)
                 memcpy(out, s_proxy_dev, n);
             } else if (r->setup[1] == 6 && r->setup[3] == 2) {
                 n = proxy_config(out, sizeof(out));
-            } else if (r->setup[1] == 6 && r->setup[3] == 3 && r->setup[2] == 0) {
-                // String 0 is the LANGID table (en-US). All string indices in
-                // the virtual device descriptor are cleared, so this is the
-                // only string Windows may ask for.
-                out[0] = 4;
-                out[1] = 3;
-                out[2] = 0x09;
-                out[3] = 0x04;
-                n = 4;
+            } else if (r->setup[1] == 6 && r->setup[3] == 3) {
+                // Forward the physical string descriptor (0 = LANGID,
+                // 1 = manufacturer, 2 = product, 3 = serial). Some vendor
+                // scanner WIA minidrivers need the product/serial strings to
+                // register their STI device.
+                size_t got = 0;
+                if (usb_printer_get_string(r->setup[2], (uint16_t)wIndex, out, sizeof(out), &got) == ESP_OK)
+                    n = (unsigned)got;
+                else
+                    status = -UIP_EIO;
             } else if (r->setup[1] == 8) {
                 out[0] = s_meta.config;
                 n = 1;
@@ -940,17 +946,19 @@ static bool proxy_request(session_t *s, const usbip_request_t *r)
             return reply(s, USBIP_RET_SUBMIT, r->seq, ok ? 0 : -UIP_EIO, ok ? r->length : 0, NULL);
         }
         if (scanner_in) {
-            uint8_t buf[512];
-            size_t cap = r->length < sizeof(buf) ? r->length : sizeof(buf);
-            int got = usb_scanner_read(buf, cap, 2000);
+            size_t cap = r->length < USB_SCAN_MAX_READ ? r->length : USB_SCAN_MAX_READ;
+            if (!s_scan_in_buf) return reply(s, USBIP_RET_SUBMIT, r->seq, -UIP_EIO, 0, NULL);
+            int got = usb_scanner_read(s_scan_in_buf, cap, 2000);
+            ESP_LOGI(TAG, "scanner IN ep=%u len=%u got=%d", r->ep, (unsigned)cap, got);
             if (got < 0) return reply(s, USBIP_RET_SUBMIT, r->seq, -UIP_EIO, 0, NULL);
-            return reply(s, USBIP_RET_SUBMIT, r->seq, 0, (unsigned)got, got ? buf : NULL);
+            return reply(s, USBIP_RET_SUBMIT, r->seq, 0, (unsigned)got, got ? s_scan_in_buf : NULL);
         }
-        uint8_t buf[64];
-        size_t cap = r->length < sizeof(buf) ? r->length : sizeof(buf);
-        int got = usb_scanner_read_interrupt(buf, cap, 500);
+        uint8_t ibuf[64];
+        size_t icap = r->length < sizeof(ibuf) ? r->length : sizeof(ibuf);
+        int got = usb_scanner_read_interrupt(ibuf, icap, 500);
+        ESP_LOGI(TAG, "scanner INTR ep=%u got=%d", r->ep, got);
         if (got < 0) return reply(s, USBIP_RET_SUBMIT, r->seq, -UIP_EIO, 0, NULL);
-        return reply(s, USBIP_RET_SUBMIT, r->seq, 0, (unsigned)got, got ? buf : NULL);
+        return reply(s, USBIP_RET_SUBMIT, r->seq, 0, (unsigned)got, got ? ibuf : NULL);
     }
 
     if (!r->in) {

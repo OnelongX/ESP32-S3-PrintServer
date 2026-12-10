@@ -210,6 +210,28 @@ static void usb_printer_proxy_endpoints(uint8_t *printer_out, uint8_t *printer_i
     if (scanner_in) *scanner_in = 0x88;
     if (scanner_intr) *scanner_intr = 0x89;
 }
+static esp_err_t usb_printer_get_string(uint8_t index, uint16_t langid, uint8_t *out, size_t cap, size_t *len)
+{
+    (void)langid;
+    static const uint8_t lang[] = {4, 3, 0x09, 0x04};
+    if (!out || cap < 4) return ESP_FAIL;
+    if (index == 0) {
+        memcpy(out, lang, sizeof(lang));
+        if (len) *len = sizeof(lang);
+        return ESP_OK;
+    }
+    const char *s = index == 1 ? "Brother" : index == 2 ? "MFC-7470D" : "E69809K4J657251";
+    size_t n = strlen(s), d = 2 + 2 * n;
+    if (cap < d) return ESP_FAIL;
+    out[0] = (uint8_t)d;
+    out[1] = 3;
+    for (size_t i = 0; i < n; i++) {
+        out[2 + 2 * i] = (uint8_t)s[i];
+        out[3 + 2 * i] = 0;
+    }
+    if (len) *len = d;
+    return ESP_OK;
+}
 static uint16_t fake_htons(uint16_t v) { return v; }
 static uint32_t fake_inet_addr(const char *s) { (void)s; return 0x0100007f; }
 static int fake_socket(int domain, int type, int protocol)

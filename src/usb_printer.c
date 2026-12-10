@@ -1969,6 +1969,16 @@ void usb_printer_proxy_endpoints(uint8_t *printer_out, uint8_t *printer_in,
     if (scanner_intr) *scanner_intr = s_p.scan_ep_intr;
 }
 
+esp_err_t usb_printer_get_string(uint8_t index, uint16_t langid, uint8_t *out, size_t cap, size_t *len)
+{
+    if (!out || cap < 4) return ESP_ERR_INVALID_ARG;
+    size_t got = 0;
+    uint16_t want = cap < 255 ? (uint16_t)cap : 255;
+    esp_err_t err = ctrl_request(0x80, 6, (uint16_t)(0x0300 | index), langid, want, out, &got);
+    if (len) *len = got;
+    return err;
+}
+
 void usb_scanner_mark_unsynced(void)
 {
     if (!s_p.scan_active || s_p.gone)

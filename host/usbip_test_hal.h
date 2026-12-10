@@ -90,6 +90,7 @@ static bool usb_printer_get_info(usb_printer_info_t *out);
 // Scanner passthrough boundary used by the production proxy; the host test
 // defines these after including usbip_server.c.
 typedef bool (*usb_job_stop_fn)(void *ctx);
+#define USB_SCAN_MAX_READ (127 * 64)
 static esp_err_t usb_scanner_begin_wait(usb_job_stop_fn stop, void *ctx);
 static void usb_scanner_end(void);
 static int usb_scanner_write(const uint8_t *data, size_t len, uint32_t timeout_ms);
@@ -99,6 +100,7 @@ static esp_err_t usb_printer_scanner_control(uint8_t bmRequestType, uint8_t bReq
                                              uint16_t wIndex, uint8_t *data, uint16_t len, size_t *actual);
 static void usb_printer_proxy_endpoints(uint8_t *printer_out, uint8_t *printer_in,
                                         uint8_t *scanner_out, uint8_t *scanner_in, uint8_t *scanner_intr);
+static esp_err_t usb_printer_get_string(uint8_t index, uint16_t langid, uint8_t *out, size_t cap, size_t *len);
 static bool usb_printer_cached_port_status(uint8_t *status);
 static size_t usb_printer_usbip_rx_take(uint8_t *dst, size_t cap);
 enum { USB_SPEED_FULL, USB_HOST_CLIENT_EVENT_NEW_DEV, USB_HOST_CLIENT_EVENT_DEV_GONE };

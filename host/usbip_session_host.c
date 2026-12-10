@@ -178,13 +178,18 @@ static int fake_connect(int fd, const void *addr, int len)
 static int fake_close(int fd) { (void)fd; return 0; }
 static uint8_t streamed[300 * 1024];
 static size_t streamed_len;
+static size_t stream_limit = (size_t)-1;
 static size_t fake_stream_send(StreamBufferHandle_t sb, const void *data, size_t len, TickType_t wait)
 {
     CHECK(sb == (StreamBufferHandle_t)1 && wait == pdMS_TO_TICKS(250));
-    CHECK(streamed_len + len <= sizeof(streamed));
-    memcpy(streamed + streamed_len, data, len);
-    streamed_len += len;
-    return len;
+    size_t room = streamed_len < stream_limit ? stream_limit - streamed_len : 0;
+    size_t take = len < room ? len : room;
+    CHECK(streamed_len + take <= sizeof(streamed));
+    if (take) memcpy(streamed + streamed_len, data, take);
+    streamed_len += take;
+    // A short send models a full stream buffer and blocks for the timeout.
+    if (take < len) ticks += wait;
+    return take;
 }
 static size_t fake_stream_receive(StreamBufferHandle_t sb, void *data, size_t len, TickType_t wait)
 {
@@ -402,6 +407,34 @@ int main(void)
     CHECK(!memcmp(streamed, input, 16) &&
           !memcmp(streamed + 261187 - 16, input + 261187 - 16, 16));
 
+    // proxy_write backpressure: a full stream buffer must not report success;
+    // the 30 s budget bounds the block, and cancellation stops it earlier.
+    uint8_t chunk[1024];
+    memset(chunk, 0x5A, sizeof(chunk));
+    s_proxy_sb = (StreamBufferHandle_t)1;
+    atomic_store(&s_proxy_active, true);
+    stream_limit = sizeof(chunk);
+    streamed_len = 0;
+    ticks = 0;
+    CHECK(proxy_write(chunk, sizeof(chunk)));
+    CHECK(streamed_len == sizeof(chunk));
+    stream_limit = 0;
+    streamed_len = 0;
+    ticks = 0;
+    CHECK(!proxy_write(chunk, sizeof(chunk)));
+    CHECK(streamed_len == 0 && ticks >= 30000);
+    atomic_store(&s_proxy_active, false);
+    ticks = 0;
+    CHECK(!proxy_write(chunk, sizeof(chunk)));
+    CHECK(ticks < 30000);
+    atomic_store(&s_proxy_active, true);
+    stream_limit = (size_t)-1;
+    memset(input, 0x42, 1024);
+    input_len = 1024;
+    rd = wr = 0;
+    streamed_len = 0;
+    ticks = 0;
+
     // ACL refresh: a revoked peer makes the next OUT fail before any data.
     allowed = false;
     ticks += 2001; // > ACL_INTERVAL_MS (2000)
@@ -442,6 +475,6 @@ int main(void)
     CHECK(!memcmp(output + 8 + 256, "1-1", 4));
     CHECK(atomic_load(&s_gate) == FREE);
 
-    puts("USB/IP proxy: Canon interface-1 descriptor, 1284 prefix, string 0, any-endpoint UNLINK, ACL revoke, IMPORT and 261 KB bulk OUT passed (fake USB)");
+    puts("USB/IP proxy: Canon interface-1 descriptor, 1284 prefix, string 0, any-endpoint UNLINK, ACL revoke, IMPORT, backpressure and 261 KB bulk OUT passed (fake USB)");
     return 0;
 }

@@ -138,6 +138,31 @@ int main(void)
     CHECK(!usbip_eoj_feed(&eoj, (const uint8_t *)"@PJL EO", 7));
     CHECK(!usbip_eoj_feed(&eoj, (const uint8_t *)"X", 1) && !eoj.seen);
 
+    // Multi-page PJL stream: page form feeds are not end-of-job; only the one
+    // @PJL EOJ at the end closes it. Feed in odd-sized chunks.
+    static const char pages[] =
+        "@PJL JOB NAME=\"multi\"\r\n"
+        "page one\r\n\x0c"
+        "page two\r\n\x0c"
+        "page three\r\n\x0c"
+        "@PJL EOJ\r\n";
+    usbip_eoj_reset(&eoj);
+    size_t total = sizeof(pages) - 1, off = 0, step = 1;
+    while (off < total) {
+        size_t take = step < total - off ? step : total - off;
+        (void)usbip_eoj_feed(&eoj, (const uint8_t *)pages + off, take);
+        // The final "@PJL EOJ\r\n" is the last 10 bytes; before it no
+        // end-of-job may be reported.
+        if (off + take < total - 10) CHECK(!eoj.seen);
+        off += take;
+        step = step % 17 + 1;
+    }
+    CHECK(eoj.seen);
+    // Pages without EOJ must stay open for the 5 s idle fallback.
+    static const char no_eoj[] = "@PJL JOB NAME=\"x\"\r\npage\r\n\x0c";
+    usbip_eoj_reset(&eoj);
+    CHECK(!usbip_eoj_feed(&eoj, (const uint8_t *)no_eoj, sizeof(no_eoj) - 1) && !eoj.seen);
+
     // Printer-only config: the printer may be interface 1 (Canon) or 0
     // (Brother); both must be exposed as interface 0 with two endpoints.
     static const uint8_t canon_like[] = {
@@ -169,6 +194,6 @@ int main(void)
     CHECK(bn == 32 && c[11] == 0 && c[13] == 2 && c[14] == 7);
     CHECK(usbip_config_printer_only(c, sizeof(c), canon_like, sizeof(canon_like), 9) == 0);
     CHECK(usbip_config_printer_only(c, 16, canon_like, sizeof(canon_like), 1) == 0);
-    puts("USB/IP wire: discovery, descriptors, control, bounds, malformed frames, 1284 ID, PJL EOJ, printer-only config and replies passed");
+    puts("USB/IP wire: discovery, descriptors, control, bounds, malformed frames, 1284 ID, multi-page PJL EOJ, printer-only config and replies passed");
     return 0;
 }

@@ -38,3 +38,11 @@ void usb_job_gate_give(usb_job_gate_t *g)
     g->owned = false;
     taskEXIT_CRITICAL(&g->lock);
 }
+
+unsigned usb_job_gate_waiting(usb_job_gate_t *g)
+{
+    taskENTER_CRITICAL(&g->lock);
+    unsigned count = g->count;
+    taskEXIT_CRITICAL(&g->lock);
+    return count;
+}

@@ -39,6 +39,7 @@
 #include "shared_buf.h"
 #include "status_led.h"
 #include "usb_printer.h"
+#include "usbip_server.h"
 #include "webui.h"
 #include "usb_diag.h"
 #include "web_ota.h"
@@ -973,6 +974,7 @@ esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_j
     events_add_source("scan_target", scan_target_status_json, NULL);
     events_add_source("network", network_status_json, NULL);
     events_add_source("access", access_control_status_json, NULL);
+    events_add_source("usbip", usbip_status_json, NULL);
     if (airprint_start(&s_cfg) != 0 || events_start() != 0)
         return ESP_FAIL;
     esp_err_t err = start_mdns(hostname);

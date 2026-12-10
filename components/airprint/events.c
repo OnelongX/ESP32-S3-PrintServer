@@ -30,7 +30,7 @@
 _Static_assert(HUB_STACK <= 12 * 1024, "events hub stack exceeds the internal block budget");
 #endif
 
-#define MAX_SOURCES 6
+#define MAX_SOURCES 7
 #define SNAPSHOT_SIZE 4096
 #define TICK_MS 1000
 #define WAKE_MS 250             // how often a poke is noticed

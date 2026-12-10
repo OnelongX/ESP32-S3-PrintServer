@@ -1,6 +1,7 @@
 #include "management.h"
 #include "cloud_control.h"
 #include "admin_auth.h"
+#include "usbip_server.h"
 
 #include <arpa/inet.h>
 #include <stdatomic.h>
@@ -15,6 +16,7 @@
 #include "printer_queues.h"
 
 #define NETWORK_PATH "/api/settings/network"
+#define USBIP_PATH "/api/settings/usbip"
 #define ACCESS_PATH "/api/settings/access"
 #define SETTINGS_TYPE "application/x-espprint-settings"
 #define JSON_HEADERS "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
@@ -219,11 +221,36 @@ static bool local_authority(airprint_http_t *h)
 // Signed OTA and physical recovery retain their independent authorization.
 // Public queue selection, printer/scan capabilities, and document submission
 // remain available under the separate print/scan access policy.
+static void get_usbip(airprint_http_t *h)
+{
+    char body[160];
+    snprintf(body, sizeof(body), "{\"token\":\"%s\",\"enabled\":%s,\"automatic\":true,\"port\":3240}",
+             s_csrf, usbip_enabled() ? "true" : "false");
+    json(h, "200 OK", body);
+}
+
+static void save_usbip(airprint_http_t *h, const char *body, size_t len)
+{
+    char enabled[2];
+    const wifi_setup_field_t fields[] = {{"enabled", enabled, sizeof(enabled)}};
+    if (!wifi_setup_parse_fields(body, len, 160, s_csrf, fields, 1) ||
+        (strcmp(enabled, "0") && strcmp(enabled, "1"))) {
+        json(h, "400 Bad Request", "{\"error\":\"invalid_request\"}");
+        return;
+    }
+    if (usbip_set_enabled(enabled[0] == '1') != ESP_OK) {
+        json(h, "500 Internal Server Error", "{\"error\":\"save_failed\"}");
+        return;
+    }
+    events_poke();
+    get_usbip(h);
+}
+
 static bool admin_route(const char *method, const char *path)
 {
     bool read = !strcmp(method, "GET") || !strcmp(method, "HEAD");
     size_t n = strcspn(path, "?#");
-    if (!strcmp(path, NETWORK_PATH) || !strcmp(path, ACCESS_PATH) ||
+    if (!strcmp(path, NETWORK_PATH) || !strcmp(path, USBIP_PATH) || !strcmp(path, ACCESS_PATH) ||
         !strcmp(path, "/api/settings/cloud") || !strcmp(path, "/api/usb-diagnostics")) return true;
     if (read) return false;
     return !strcmp(path, "/api/settings/printer-queues") ||
@@ -321,9 +348,10 @@ bool management_http(airprint_http_t *h, const char *method, const char *path)
     }
     bool cups = !strcmp(path, "/api/cups-print");
     bool cloud = !strcmp(path, "/api/settings/cloud");
+    bool usbip = !strcmp(path, USBIP_PATH);
     bool network = !strcmp(path, NETWORK_PATH);
     bool queues = !strcmp(path, "/api/settings/printer-queues");
-    if (!s_hooks || (!cups && !cloud && !network && !queues && strcmp(path, ACCESS_PATH))) return false;
+    if (!s_hooks || (!cups && !cloud && !usbip && !network && !queues && strcmp(path, ACCESS_PATH))) return false;
     // Keep Host/CSRF and USB/IP setup restrictions even with administrator login.
     if (!local_authority(h)) {
         airprint_http_close_after_response(h);
@@ -333,11 +361,12 @@ bool management_http(airprint_http_t *h, const char *method, const char *path)
     if (cups) return cloud_cups_http(h, method);
     if (cloud) return cloud_http(h, method, path, s_csrf);
     if (!strcmp(method, "GET")) {
-        if (network) get_network(h);
+        if (usbip) get_usbip(h);
+        else if (network) get_network(h);
         else if (queues) printer_queues_list(h, admin_state() == ADMIN_OPEN || admin_session_valid(airprint_http_admin_session(h)) ? s_csrf : "");
         else get_access(h);
     } else if (!strcmp(method, "POST")) {
-        if (!network && !queues && strcmp(path, ACCESS_PATH) && s_hooks->access_setup_only) {
+        if (!network && !queues && !usbip && strcmp(path, ACCESS_PATH) && s_hooks->access_setup_only) {
             // In USB/IP mode, the LAN management page offers no administrator
             // authentication. ACL changes are the USB/IP gate itself and remain
             // available with the Host/CSRF checks; other settings require the
@@ -348,7 +377,7 @@ bool management_http(airprint_http_t *h, const char *method, const char *path)
         }
         int64_t len = airprint_http_body_length(h);
         if (strcmp(airprint_http_content_type(h), SETTINGS_TYPE) || len <= 0 ||
-            len > (network ? WIFI_SETUP_FORM_MAX : queues ? PRINTER_QUEUE_FORM_MAX : ACCESS_FORM_MAX)) {
+            len > (usbip ? 160 : network ? WIFI_SETUP_FORM_MAX : queues ? PRINTER_QUEUE_FORM_MAX : ACCESS_FORM_MAX)) {
             airprint_http_close_after_response(h);
             json(h, "400 Bad Request", "{\"error\":\"invalid_request\"}");
             return true;
@@ -362,7 +391,8 @@ bool management_http(airprint_http_t *h, const char *method, const char *path)
         if (airprint_http_read_body(h, body, (size_t)len) != len) {
             airprint_http_close_after_response(h);
             json(h, "400 Bad Request", "{\"error\":\"invalid_request\"}");
-        } else if (network) save_network(h, body, (size_t)len);
+        } else if (usbip) save_usbip(h, body, (size_t)len);
+        else if (network) save_network(h, body, (size_t)len);
         else if (queues) {
             const char *error = printer_queues_update(h, body, (size_t)len, s_csrf);
             if (error) {

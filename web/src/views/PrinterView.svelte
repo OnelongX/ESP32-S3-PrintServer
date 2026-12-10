@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { cupsAvailable } from '../lib/cups';
   import PrinterQueues from '../components/PrinterQueues.svelte';
+  import UsbIpCard from '../components/UsbIpCard.svelte';
   import { displayError, jobName, jobUser, printerMessage, printerReason, supplyName, targetError } from '../lib/zh';
   import Printer from '@lucide/svelte/icons/printer';
   import Upload from '@lucide/svelte/icons/upload';
@@ -410,6 +411,8 @@
       <input bind:this={input} type="file" accept="application/pdf,image/*" hidden onchange={upload} />
     </div>
   </section>
+
+  <UsbIpCard />
 
   {#if usb && device.online && t?.mode !== 'net'}
     <section class="card card-pad">

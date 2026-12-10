@@ -400,6 +400,7 @@ static void network_task(void *arg)
         bool raw_ok = strcmp(MODE, "dev") == 0 || raw9100_start(NULL) == ESP_OK;
         bool usbip_ok = !s_usbip_mode;
         if (s_usbip_mode) {
+            usbip_preferences_init();
             usbip_scanner_export_enable(true);
             usbip_ok = usbip_start() == ESP_OK;
         }

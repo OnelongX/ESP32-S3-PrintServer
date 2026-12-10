@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import CloudSupport from '../components/CloudSupport.svelte';
+  import UsbIpSettings from '../components/UsbIpSettings.svelte';
   import { device } from '../lib/device.svelte';
 
   type Network = { token: string; mode: 'dhcp' | 'static'; name: string; hostname: string; ip: string; mask: string; gateway: string; dns: string; defaultHostname: string };
@@ -287,6 +288,7 @@
       {#if accessNote}<p role={accessError ? 'alert' : 'status'}>{accessNote}</p>{/if}
       <small class="muted">白名单只限制打印和扫描。MAC 可被冒用，不是管理鉴权。{admin?.enabled ? '管理操作需管理员登录。' : '当前未启用管理员保护，仅限可信网络使用。'}</small>
     </section>
+    <UsbIpSettings csrf={network.token} />
     <CloudSupport csrf={network.token} />
     {/if}
   {/if}

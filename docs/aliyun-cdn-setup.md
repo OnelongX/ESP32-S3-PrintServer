@@ -182,3 +182,68 @@ CLI 参数以控制台实际指引为准；配置完成后用第四节的 `curl`
 - 回源流量会走 CDN → 新加坡，源站带宽压力下降；
 - poll/诊断等 POST 不缓存，延迟多几十毫秒；
 - 以后想把大文件完全离源站，再升级到 OSS + `ota.` 子域（方案 2/3 的证书）。
+## 自动同步：Let's Encrypt 续期后推送证书到 CDN
+
+脚本：`tools/aliyun-cdn-cert.sh`（在源站服务器上跑，不要在本地 Windows 跑）。
+
+### 一次性准备
+
+1. 阿里云 RAM 创建一个专用用户，只授权 CDN 证书接口：
+
+   ```json
+   {
+     "Version": "1",
+     "Statement": [
+       { "Effect": "Allow", "Action": ["cdn:SetCdnDomainSSLCertificate"], "Resource": "*" }
+     ]
+   }
+   ```
+
+2. 服务器安装并配置 aliyun CLI：
+
+   ```bash
+   curl -fsSL https://aliyuncli.alicdn.com/aliyun-cli-linux-latest-amd64.tgz | tar xz
+   sudo mv aliyun /usr/local/bin/
+   aliyun configure --mode AK   # 填 RAM 用户的 AK/SK，只存在本机
+   ```
+
+3. 手动跑一次验证：
+
+   ```bash
+   sudo DOMAIN=oneprint.cloud bash tools/aliyun-cdn-cert.sh
+   ```
+
+   控制台确认 CDN 证书已更新，`curl -I` 无证书告警。
+
+### 挂到 certbot 续期钩子
+
+```bash
+sudo install -m 755 tools/aliyun-cdn-cert.sh /usr/local/bin/aliyun-cdn-cert.sh
+sudo mkdir -p /etc/letsencrypt/renewal-hooks/deploy
+sudo tee /etc/letsencrypt/renewal-hooks/deploy/aliyun-cdn.sh >/dev/null <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+DOMAIN=oneprint.cloud CDN_DOMAIN=oneprint.cloud /usr/local/bin/aliyun-cdn-cert.sh
+EOF
+sudo chmod 755 /etc/letsencrypt/renewal-hooks/deploy/aliyun-cdn.sh
+```
+
+之后 `certbot renew` 成功续期时会自动推送新证书到 CDN。
+
+### 验证
+
+```bash
+# 证书有效期
+openssl s_client -connect oneprint.cloud:443 -servername oneprint.cloud </dev/null 2>/dev/null \
+  | openssl x509 -noout -dates -subject
+
+# 强制续期一次，确认钩子执行（会消耗一次 LE 配额，谨慎）
+sudo certbot renew --force-renewal --dry-run
+```
+
+### 注意
+
+- 脚本会把私钥作为命令行参数传给 aliyun CLI，进程列表里会短暂可见；只在单租户源站上使用；
+- `privkey.pem` 权限必须是 `600`，脚本会检查；
+- RAM 用户只给 `cdn:SetCdnDomainSSLCertificate`，不要用主账号 AK；
+- 如果 CDN 证书更新失败，续期本身仍成功，但 CDN 会继续用旧证书；看 certbot 日志和 CDN 控制台。

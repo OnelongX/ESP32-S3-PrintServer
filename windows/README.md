@@ -159,3 +159,27 @@ the PS `%%EOF` gate.
 | Session drops on the first print page | bulk OUT URB > firmware transfer cap |
 | Queue shows `Work Offline` | the UDE port was detached; re-attach and clear it |
 | Queue on the wrong `USBnnn` | use the installer's connected-port detection |
+
+## AirUSB discovery
+
+The firmware advertises the USB/IP listener as `_usbip._tcp` (and the optional
+`_oneprint-usbip._tcp`) with TXT `model=OnePrint,v=1,busid=1-1`.
+
+The tray discovers it with a small built-in mDNS client (`AirUsb.cs`):
+
+1. multicast query on `224.0.0.251:5353` for both service types;
+2. unicast QU query straight to the configured device IP on 5353, so a PC
+   firewall that drops multicast still resolves the device;
+3. parses PTR/SRV/TXT/A, takes `busid` from TXT, then attaches with
+   `install-oneprint-usbip.ps1 -Device <ip> -BusId <busid>`.
+
+Right-click -> "重新发现 AirUSB" re-runs discovery. The CLI prints the result
+into `%LOCALAPPDATA%\OnePrint\discover.txt`:
+
+```
+OnePrintTray.exe --discover
+```
+
+If discovery stays empty, allow the tray through Windows Firewall for UDP 5353
+inbound, and confirm the PC and the device are on the same L2 network
+(no AP isolation / VLAN separation).

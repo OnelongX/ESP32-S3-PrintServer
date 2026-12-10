@@ -826,6 +826,13 @@ static void proxy_scan_end(void)
 {
     if (!s_scan_claim) return;
     s_scan_claim = false;
+    // Close the physical Brother session as well. The vendor driver's own
+    // session was opened through this proxy; freeing our transfer/claim alone
+    // leaves the scanner in PC-scanning/busy state until a cable replug.
+    if (usb_scanner_is_brother()) {
+        uint8_t reply[5];
+        usb_scanner_brother_session(2, reply);
+    }
     usb_scanner_end();
     heap_caps_free(s_scan_in_buf);
     s_scan_in_buf = NULL;
@@ -904,11 +911,11 @@ static bool proxy_request(session_t *s, const usbip_request_t *r)
             n = 1;
         }
         if (scanner_ctl) {
-            // A Brother WIA driver polls a status request (bRequest 3) about
-            // once a second while idle. Claiming the physical scanner for that
-            // poll starves the local web/phone scan forever. Treat only the
-            // session commands (wValue 2) and OUT controls as a real scan
-            // session; forward idle status polls under a transient claim.
+            // A Brother WIA/TWAIN driver polls a status request (bRequest 3)
+            // about once a second while idle. Forward it under a transient
+            // claim so the USB/IP session is serialized with the local scan
+            // gate: forwarding it unclaimed lets the 1 Hz control transfer
+            // interleave with the local scan's bulk geometry and breaks it.
             bool session = (wValue == 2) || !r->in;
             if (!proxy_scan_begin(s)) {
                 status = -UIP_EIO;

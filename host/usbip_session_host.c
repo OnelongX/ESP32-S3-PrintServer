@@ -161,6 +161,9 @@ static bool scan_claimed;
 static bool scan_busy;
 static unsigned scanner_control_calls, scanner_write_calls, scanner_read_calls;
 static uint8_t scanner_last_control;
+static bool usb_scanner_is_brother(void) { return false; }
+static int usb_scanner_brother_session(uint8_t request, uint8_t reply[5]) { (void)request; (void)reply; return 5; }
+
 static esp_err_t usb_scanner_begin_wait(usb_job_stop_fn stop, void *ctx)
 {
     (void)stop, (void)ctx;

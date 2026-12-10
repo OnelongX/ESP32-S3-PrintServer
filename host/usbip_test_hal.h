@@ -92,6 +92,8 @@ static bool usb_printer_get_info(usb_printer_info_t *out);
 typedef bool (*usb_job_stop_fn)(void *ctx);
 #define USB_SCAN_MAX_READ (127 * 64)
 static esp_err_t usb_scanner_begin_wait(usb_job_stop_fn stop, void *ctx);
+static bool usb_scanner_is_brother(void);
+static int usb_scanner_brother_session(uint8_t request, uint8_t reply[5]);
 static void usb_scanner_end(void);
 static int usb_scanner_write(const uint8_t *data, size_t len, uint32_t timeout_ms);
 static int usb_scanner_read(uint8_t *buf, size_t len, uint32_t timeout_ms);

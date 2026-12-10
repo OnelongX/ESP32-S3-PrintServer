@@ -66,7 +66,7 @@ sessions were building/flashing the same checkout and board.
     allowed with Host/CSRF (0.3.142), rule 192.168.3.125.
   - Local 9100 ACL blocked the loopback proxy; loopback is exempt (0.3.143).
 - Canon MG2580S pending (user will swap the USB cable); then tag
-  `v0.3.152-harness` (0.3.135 failed acceptance). No tag yet.
+  `v0.3.152-usbip` (0.3.135 failed acceptance). No tag yet.
 
 ## 0.3.152 phone/web/USB/IP acceptance (2026-12-10)
 
@@ -85,7 +85,7 @@ sessions were building/flashing the same checkout and board.
 - Residual risk: the first boot after flashing 0.3.152 produced one core
   dump/reboot (~4 s); the second boot was stable. Keep it under review.
 - Canon MG2580S still pending; tag not created. Proposed tag
-  `v0.3.152-harness` (not `v0.3.135-usbip`; 0.3.135 failed).
+  `v0.3.152-usbip` (not `v0.3.135-usbip`; 0.3.135 failed).
 
 ## What changed
 

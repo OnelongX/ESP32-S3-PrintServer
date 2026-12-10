@@ -21,7 +21,7 @@ export function parseUsbIpStatus(value: unknown): UsbIpStatus | null {
   const { state, listening, port, busid, discovery, lastError, lastDenied, enabled, automatic } = value as Partial<UsbIpStatus>;
   if (state === undefined || !states.includes(state) ||
       typeof listening !== 'boolean' ||
-      (state === 'disabled' ? listening && !(automatic === true && enabled === false)
+      (state === 'disabled' ? true
         : listening !== (state !== 'start_failed')) ||
       typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535 ||
       typeof busid !== 'string' || !/^\d{1,3}-\d{1,3}$/.test(busid)) return null;

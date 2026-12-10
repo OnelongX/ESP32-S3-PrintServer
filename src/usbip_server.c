@@ -1301,6 +1301,10 @@ static void client_task(void *arg)
         socklen_t peer_len = sizeof(s.peer), local_len = sizeof(s.local);
         s.fd = accept(listen_fd, (struct sockaddr *)&s.peer, &peer_len);
         if (s.fd < 0) continue;
+        if (!usbip_enabled()) {
+            close(s.fd);
+            continue;
+        }
         int one = 1;
         setsockopt(s.fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         setsockopt(s.fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
@@ -1387,7 +1391,12 @@ esp_err_t usbip_set_enabled(bool enabled)
     }
     if (err == ESP_OK) {
         atomic_store(&s_enabled, enabled);
-        if (!enabled) usbip_cancel();
+        if (!enabled) {
+            usbip_cancel();
+        } else if (!usbip_listening()) {
+            esp_err_t start = usbip_start();
+            if (start != ESP_OK) err = start;
+        }
     }
     pthread_mutex_unlock(&s_preferences_lock);
     return err;
@@ -1395,6 +1404,11 @@ esp_err_t usbip_set_enabled(bool enabled)
 
 esp_err_t usbip_start(void)
 {
+    if (!usbip_enabled()) {
+        atomic_store(&s_service, SERVICE_DISABLED);
+        return ESP_OK;
+    }
+    if (usbip_listening()) return ESP_OK;
     if (!s_proxy_sb) {
         s_proxy_sb = xStreamBufferCreateWithCaps(512 * 1024, 0, MALLOC_CAP_SPIRAM);
         if (!s_proxy_sb) {

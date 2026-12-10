@@ -17,6 +17,7 @@ param(
     [int]$Dpi = 200
 )
 $ErrorActionPreference = 'Stop'
+Start-Transcript -Path (Join-Path $env:TEMP 'oneprint-wia-test.log') -Append | Out-Null
 $dm = New-Object -ComObject WIA.DeviceManager
 $all = @($dm.DeviceInfos)
 if (-not $all.Count) { throw 'no WIA devices found' }

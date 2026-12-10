@@ -35,6 +35,10 @@ if (-not $DryRun -and -not $isAdmin) {
     exit
 }
 
+if (-not $DryRun) {
+    try { Start-Transcript -Path (Join-Path $env:TEMP 'oneprint-wia-fix.log') -Append | Out-Null } catch {}
+}
+
 if (-not $InstanceId) {
     $dev = Get-PnpDevice -Class Image -ErrorAction SilentlyContinue |
         Where-Object { $_.InstanceId -like 'USB\VID_04F9&PID_0271&MI_01\*' } |

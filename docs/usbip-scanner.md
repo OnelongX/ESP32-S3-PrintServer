@@ -1,15 +1,25 @@
 # USB/IP scanner passthrough (C) — design and test plan
 
-Status: design for implementation. The 0.3.152 virtual USB device is printer-only;
-Windows cannot see or use the physical scanner through USB/IP.
+Status: implemented in the 0.3.152 USB/IP builds. The virtual configuration now
+exports printer interface 0 plus scanner interface 1, Windows enumerates the
+`MI_01` Imaging node and binds the vendor driver, and the local web/phone scan
+keeps working while USB/IP is idle (idle `c0/03` status polls use a transient
+claim). Verified on Brother MFC-7470D: local scan 279–280 KB JPEG while the
+scanner is attached, and the USB/IP card shows the live state.
 
-## Why it does not work today
+Known limit (2026-12-10): the Brother WIA minidriver enumerates the scanner item
+with **no properties** and `Transfer` fails for BMP/JPEG/PNG/default before it
+issues any scan URBs; the Brother TWAIN DS opens its native dialog but needs a
+user-confirmed Scan. The USB transport is therefore not proven bad at the scan
+step. See "Windows side" for the exact tools.
 
-- `proxy_config()` calls `usbip_config_printer_only()`: the configuration
-  descriptor sent to Windows contains only the printer-class interface.
-- The USB/IP import reports `visible.interfaces = 0`.
-- `proxy_request()` routes **every** non-EP0 OUT URB to `proxy_write()` (local
-  TCP 9100), every non-EP0 IN URB to the printer back-channel, and answers all
+## Why it needed changes (historical)
+
+- `proxy_config()` previously called `usbip_config_printer_only()`: the
+  configuration descriptor sent to Windows contained only the printer interface.
+- The USB/IP import used `visible.interfaces = 0`.
+- `proxy_request()` routed **every** non-EP0 OUT URB to `proxy_write()` (local
+  TCP 9100), every non-EP0 IN URB to the printer back-channel, and answered all
   non-printer EP0 requests with an empty success. A scanner control/bulk URB
   would therefore be printed or dropped, not sent to the scanner.
 
@@ -89,11 +99,17 @@ long-lived scanner idle if it would block local printing.
   vendor scanner driver can bind: Canon MG2500 series scanner driver
   (CanoScan/IJ Scan Utility or WIA) or Brother MFC-7470D scanner driver.
 - The Windows driver must be installed; the USB/IP UDE device must be attached
-  and enumerated as the same model. A driver that keys off the USB serial
-  string may refuse because the proxy clears string indices; test and, if
-  needed, keep the physical strings or supply cached ones.
+  and enumerated as the same model. The proxy now keeps and forwards the
+  physical USB strings/serial (that is what made the Brother WIA enumeration
+  succeed); do not clear them again.
+- 2026-12-10 Brother MFC-7470D: WIA `DeviceInfos` lists the scanner, but the
+  WIA item exposes no properties and `Transfer` fails for BMP/JPEG/PNG/default
+  before any scan URB reaches the device. NAPS2 lists TWAIN
+  `TW-Brother MFC-7470D` and opens the native Brother dialog; a TWAIN scan needs
+  a user-confirmed Scan in that dialog. Use `tools/test-wia-scan.ps1` for the
+  WIA matrix and NAPS2 for TWAIN.
 - Acceptance app: the vendor scanner utility, Windows Fax and Scan/WIA, or
-  NAPS2 in WIA mode. The web/eSCL path remains the fallback.
+  NAPS2 in WIA/TWAIN mode. The web/eSCL path remains the fallback.
 
 ## Test matrix (harness)
 

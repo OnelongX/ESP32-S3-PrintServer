@@ -499,7 +499,7 @@ int main(void)
     CHECK(!scan_claimed);
 
     usbip_request_t scan_ctl = {.command = USBIP_CMD_SUBMIT, .seq = 200, .ep = 0, .in = true,
-                                .length = 8, .setup = {0xC0, 1, 0, 0, 0x00, 0, 8, 0}};
+                                .length = 8, .setup = {0xC0, 1, 2, 0, 0x00, 0, 8, 0}};
     wr = 0;
     CHECK(proxy_request(&ps, &scan_ctl));
     CHECK(scan_claimed);
@@ -530,7 +530,7 @@ int main(void)
     CHECK(!scan_claimed);
     scan_busy = true;
     usbip_request_t scan_busy_req = {.command = USBIP_CMD_SUBMIT, .seq = 204, .ep = 0, .in = true,
-                                     .length = 8, .setup = {0xC0, 1, 0, 0, 0x00, 0, 8, 0}};
+                                     .length = 8, .setup = {0xC0, 1, 2, 0, 0x00, 0, 8, 0}};
     wr = 0;
     CHECK(proxy_request(&ps, &scan_busy_req));
     CHECK(wr == 48 && word(4) == 204 && word(20) == (uint32_t)-UIP_EIO);

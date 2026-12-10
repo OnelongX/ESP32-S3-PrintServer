@@ -904,6 +904,12 @@ static bool proxy_request(session_t *s, const usbip_request_t *r)
             n = 1;
         }
         if (scanner_ctl) {
+            // A Brother WIA driver polls a status request (bRequest 3) about
+            // once a second while idle. Claiming the physical scanner for that
+            // poll starves the local web/phone scan forever. Treat only the
+            // session commands (wValue 2) and OUT controls as a real scan
+            // session; forward idle status polls under a transient claim.
+            bool session = (wValue == 2) || !r->in;
             if (!proxy_scan_begin(s)) {
                 status = -UIP_EIO;
             } else {
@@ -913,6 +919,7 @@ static bool proxy_request(session_t *s, const usbip_request_t *r)
                                                             (uint16_t)(r->in ? want : ctl_len), &got);
                 if (err == ESP_OK) n = (unsigned)got;
                 else status = -UIP_EIO;
+                if (!session) proxy_scan_end();
             }
         }
         if (n > want) n = want;

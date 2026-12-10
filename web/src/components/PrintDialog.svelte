@@ -1,6 +1,5 @@
 <script lang="ts">
-  import { usbIpExclusive } from '../lib/usbip';
-  import { fetchCupsOffer, cupsMaxSheets, renderCupsPdf, sendCupsPdf, type CupsOffer } from '../lib/cups';
+  import { cupsAvailable, cupsMaxSheets, renderCupsPdf, sendCupsPdf } from '../lib/cups';
   import { displayError } from '../lib/zh';
   import { onDestroy, onMount } from 'svelte';
   import { fetchPrintQueues, type PrintQueues } from '../lib/target';
@@ -61,16 +60,11 @@
   let queueId = $state(0);
   let loadingQueues = $state(true);
   let queueError = $state('');
-  let cupsOffer = $state<CupsOffer | null>(null);
-  let cupsConsent = $state('');
+  let cupsReady = $state(false);
+  let cupsConsent = $state(false);
   let cupsSending = $state(false);
-  let cupsChecked = $state(false);
-  // If an offer disappears, do not silently fall through to a known wrong driver.
-  let sawMismatch = $state(false);
+  const cups = $derived(cupsReady && queueId === 0 && device.target?.mode !== 'net' && !queues?.queues.some(q => q.mode === 'usb'));
   const queue = $derived(queues?.queues.find((q) => q.id === queueId));
-  const usbSelected = $derived(queueId ? queue?.mode === 'usb' : device.target?.mode !== 'net');
-  const cups = $derived(usbSelected && device.target?.mode !== 'net' ? cupsOffer : null);
-  const consentKey = $derived(cups ? `${queueId}:${cups.ticket ?? 'legacy'}` : '');
   onMount(() => {
     const request = new AbortController();
     fetchPrintQueues(request.signal).then((value) => {
@@ -85,13 +79,10 @@
       if (pending || closed || phase !== 'setup') return;
       pending = true;
       try {
-        const offer = await fetchCupsOffer(AbortSignal.any([request.signal, AbortSignal.timeout(2500)]));
-        if (!closed && phase === 'setup') {
-          cupsOffer = offer;
-          if (offer?.reason === 'mismatch') sawMismatch = true;
-        }
-      } catch { if (!closed && phase === 'setup') cupsOffer = null; }
-      finally { if (!closed) cupsChecked = true; pending = false; }
+        const ready = await cupsAvailable(AbortSignal.any([request.signal, AbortSignal.timeout(2500)]));
+        if (!closed) cupsReady = ready;
+      } catch { if (!closed) cupsReady = false; }
+      finally { pending = false; }
     };
     void checkCups();
     const timer = setInterval(checkCups, 3000);
@@ -100,11 +91,11 @@
 
   $effect(() => {
     if (cups) paper = 'a4';
-    if (cupsConsent !== consentKey) cupsConsent = '';
+    else cupsConsent = false;
   });
 
   $effect(() => {
-    if (!queue || cups) return;
+    if (!queue) return;
     if (!queue.color) gray = true;
     if (!(queue.papers & (paper === 'a4' ? 1 : 2))) paper = queue.papers & 1 ? 'a4' : 'letter';
     if (!(dpi === 300 ? queue.dpi300 : queue.dpi600)) dpi = queue.dpi600 ? 600 : 300;
@@ -131,18 +122,16 @@
     if (queueError) return queueError;
     if (!Number.isInteger(copies) || copies < 1 || copies > 99) return '请输入有效份数。';
     if (p?.active) return '打印桥正在处理其他打印作业。';
-    if (queueId && !queue) return '所选打印机不再可用。';
-    if (usbSelected && usbIpExclusive(device.usbip))
-      return 'USB 已由虚拟 USB 独占，请在挂载的电脑上打印，或选择独立的网络打印机。';
-    if (usbSelected && device.scan?.reconnect_usb) return '请拔插打印机的 USB 线后重试。';
-    if (usbSelected && !cupsChecked) return '正在检查可用驱动…';
+    if (queueId) {
+      if (!queue) return '所选打印机不再可用。';
+      if (queue.mode === 'usb' && device.scan?.reconnect_usb) return '请拔插打印机的 USB 线后重试。';
+      return '';
+    }
     if (cups) {
-      if (cupsConsent !== consentKey) return '请确认本次作业可以在线转换。';
+      if (!cupsConsent) return '请确认本次作业可以在线转换。';
       if ((selected?.length ?? 0) * copies > cupsMaxSheets) return '在线转换每次最多 8 页（含份数）。';
       return '';
     }
-    if (usbSelected && sawMismatch) return '当前在线驱动不可用。为避免使用错误驱动，请刷新连接后重试。';
-    if (queue) return '';
     if (!p?.connected) return queues?.queues.length ? '默认打印机不可用，请选择其他目标。' : '打印桥未连接打印机。';
     if (device.target?.mode !== 'net' && device.scan?.reconnect_usb) return '请拔插打印机的 USB 线后重试。';
     if (device.target?.mode === 'net' && p.state === 'processing') return '默认打印机正在处理其他作业。';
@@ -197,8 +186,7 @@
   async function print() {
     if (!src || !selected?.length || blocker) return;
     const destination = queueId;
-    const offer = cups;
-    cupsSending = !!offer;
+    cupsSending = cups;
     const selectedQueue = queue;
     const o: PrintOptions = { paper, fit, orientation, pages: selected, copies, gray, dpi };
     abort = new AbortController();
@@ -219,9 +207,9 @@
       phase = 'send';
       frac = 0;
       detail = selectedQueue ? `正在发送给「${selectedQueue.name}」` : '正在发送给打印机';
-      if (offer) {
+      if (cupsSending) {
         detail = '后台正在转换，随后等待 USB 打印队列';
-        await sendCupsPdf(doc, signal, offer);
+        await sendCupsPdf(doc, signal);
         toast(`「${name}」已发送至 USB 打印机，请确认出纸。`, 'ok');
         if (!closed) onclose();
         return;
@@ -326,8 +314,8 @@
         {/if}
         {#if cups}
           <label class="field small">
-            <span><input type="checkbox" checked={cupsConsent === consentKey} onchange={(e) => (cupsConsent = e.currentTarget.checked ? consentKey : '')} /> 允许本次作业的页面通过加密连接在服务器临时转换</span>
-            <span class="muted">{cups.reason === 'mismatch' ? '检测到本地驱动错配，将改用已审核的在线驱动。' : '本地未匹配，已找到在线驱动。'}仅发送所选页面，不上传原文件或文件名。仅支持 A4。</span>
+            <span><input type="checkbox" bind:checked={cupsConsent} /> 允许本次作业的页面通过加密连接在服务器临时转换</span>
+            <span class="muted">本地未匹配，已找到在线驱动。仅发送所选页面，不上传原文件或文件名。仅支持 A4。</span>
           </label>
         {/if}
         <div class="field">
@@ -348,8 +336,8 @@
         <div class="field">
           <span class="label">纸张</span>
           <div class="seg">
-            <button class:on={paper === 'a4'} disabled={!cups && !!queue && !(queue.papers & 1)} onclick={() => (paper = 'a4')}>A4</button>
-            <button class:on={paper === 'letter'} disabled={!!cups || (!!queue && !(queue.papers & 2))} onclick={() => (paper = 'letter')}>美式信纸</button>
+            <button class:on={paper === 'a4'} disabled={!!queue && !(queue.papers & 1)} onclick={() => (paper = 'a4')}>A4</button>
+            <button class:on={paper === 'letter'} disabled={cups || (!!queue && !(queue.papers & 2))} onclick={() => (paper = 'letter')}>美式信纸</button>
           </div>
         </div>
         <div class="field">
@@ -371,7 +359,7 @@
         <div class="field">
           <span class="label">色彩</span>
           <div class="seg">
-            <button class:on={!gray} disabled={!cups && !!queue && !queue.color} onclick={() => (gray = false)}>彩色</button>
+            <button class:on={!gray} disabled={!!queue && !queue.color} onclick={() => (gray = false)}>彩色</button>
             <button class:on={gray} onclick={() => (gray = true)}>黑白</button>
           </div>
         </div>

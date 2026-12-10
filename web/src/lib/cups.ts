@@ -14,19 +14,9 @@ function tokenHeaders(): Record<string, string> {
   return {};
 }
 
-export type CupsOffer = { reason: 'unmatched' | 'mismatch'; ticket?: string };
-
-export function parseCupsOffer(value: unknown): CupsOffer | null {
-  if (!value || typeof value !== 'object' || !('ready' in value) || value.ready !== true) return null;
-  if (!('reason' in value) && !('ticket' in value)) return { reason: 'unmatched' }; // old firmware
-  if (!('ticket' in value) || typeof value.ticket !== 'string' || !('reason' in value)) return null;
-  if (!/^[a-f0-9]{32}$/.test(value.ticket) || (value.reason !== 'unmatched' && value.reason !== 'mismatch')) return null;
-  return { reason: value.reason, ticket: value.ticket };
-}
-
-export async function fetchCupsOffer(signal: AbortSignal): Promise<CupsOffer | null> {
+export async function cupsAvailable(signal: AbortSignal): Promise<boolean> {
   const r = await fetch(url, { signal, cache: 'no-store', headers: tokenHeaders() });
-  return r.ok ? parseCupsOffer(await r.json()) : null;
+  return r.ok && (await r.json()).ready === true;
 }
 
 // Render only the selected pages, at the previewed scale. Do not send the
@@ -78,10 +68,8 @@ const errors: Record<string, string> = {
   conversion_failed: '后台转换未完成，请稍后再试。',
 };
 
-export async function sendCupsPdf(pdf: Blob, signal: AbortSignal, offer: CupsOffer): Promise<void> {
-  const headers = { ...tokenHeaders(), 'Content-Type': 'application/x-oneprint-cups-pdf',
-    ...(offer.ticket ? { 'X-OnePrint-CUPS-Ticket': offer.ticket } : {}) };
-  const r = await fetch(url, { method: 'POST', headers,
+export async function sendCupsPdf(pdf: Blob, signal: AbortSignal): Promise<void> {
+  const r = await fetch(url, { method: 'POST', headers: { ...tokenHeaders(), 'Content-Type': 'application/x-oneprint-cups-pdf' },
     body: pdf, signal, cache: 'no-store' });
   const result = await r.json().catch(() => ({}));
   if (!r.ok || result.sent !== true) throw new Error(errors[result.error] || '作业结果未确认，请先检查是否出纸。');

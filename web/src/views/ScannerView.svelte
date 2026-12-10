@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { usbIpExclusive } from '../lib/usbip';
   import { onMount } from 'svelte';
   import { displayError, scanError, scanPhase, targetError } from '../lib/zh';
   import ScanLine from '@lucide/svelte/icons/scan-line';
@@ -94,7 +93,6 @@
   const st = $derived(device.scan);
   const stTgt = $derived(device.scan_target);
   const scanMode = $derived<'usb' | 'net'>(stTgt?.mode ?? 'usb');
-  const usbIpMode = $derived(device.online && usbIpExclusive(device.usbip));
   const printMode = $derived<'usb' | 'net'>(device.target?.mode ?? 'usb');
   const waiting = $derived(st?.state === 'waiting');
   const scanning = $derived(st?.state === 'scanning' || scanUi.streaming);
@@ -333,7 +331,7 @@
         <button
           class="btn primary big"
           onclick={scan}
-          disabled={starting || !device.online || !st?.scanner || (scanMode === 'usb' && (usbIpMode || st.reconnect_usb))}
+          disabled={starting || !device.online || !st?.scanner || (scanMode === 'usb' && st.reconnect_usb)}
         >
           {#if starting}<LoaderCircle size={18} class="spin" />{:else}<ScanLine size={18} />{/if} 开始扫描
         </button>
@@ -348,8 +346,6 @@
       {:else if !st?.scanner}
         <p class="err small">尚未配置可用的网络扫描仪，请在下方填写 IP 并保存。</p>
       {/if}
-    {:else if usbIpMode}
-      <p class="muted small">USB 已由虚拟 USB 独占。请在挂载的电脑上用原厂驱动扫描，或在下方配置独立的网络扫描目标。<a href="#/printer">查看 USB/IP 状态</a></p>
     {:else if st?.reconnect_usb}
       <p class="err small">USB 传输未完成。请拔插扫描仪/打印机的 USB 线，再开始下一次作业。</p>
     {:else if device.loaded && !st?.scanner}
@@ -357,7 +353,7 @@
     {:else if sameUsbBusy && !scanning}
       <p class="muted small">同一台 USB 设备正在打印。现在可以提交扫描，设备空闲后会自动开始。</p>
     {/if}
-    {#if st?.button && (!usbIpMode || scanMode === 'net')}
+    {#if st?.button}
       <p class="muted small hint">
         短按打印桥上的扫描按键也可扫描（{st.button.paper === 'letter' ? '美式信纸' : 'A4'}，{st.button.dpi} dpi）。
         已打开的工作台会接收扫描件。
@@ -476,7 +472,7 @@
         通过标准 Mopria AirScan HTTP eSCL（端口 80/8080 等）连接局域网一体机或网络扫描仪；与 USB 打印或网络打印互不冲突，可并行使用。
       </p>
     {:else}
-      <p class="muted small">{usbIpMode ? '虚拟 USB 模式不提供本地 USB 扫描；请选择网络扫描，或使用电脑端原厂驱动。' : '默认读取插入开发板 USB OTG 接口的扫描仪；即使当前打印机设为「网络打印」，USB 扫描仍可同时使用。'}</p>
+      <p class="muted small">默认读取插入开发板 USB OTG 接口的扫描仪；即使当前打印机设为「网络打印」，USB 扫描仍可同时使用。</p>
       {#if dirty || stTgt?.mode === 'net'}
         <div class="row wrap">
           <button type="button" class="btn primary" onclick={saveScanTarget} disabled={savingTarget}>

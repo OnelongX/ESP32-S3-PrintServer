@@ -7,7 +7,6 @@
 #include <strings.h>
 #include "printer_fw_policy.h"
 #include "printer_fw_online.h"
-#include "printer_fw_manifest.h"
 #include <time.h>
 #ifdef PRINTER_FW_HOST_TEST
 #include "printer_fw_test_platform.h"
@@ -86,7 +85,6 @@ static const char *s_download_state="idle", *s_download_error="";
 static size_t s_download_received;
 static void maybe_download(const usb_printer_info_t *,uint32_t);
 static void maybe_probe(const usb_printer_info_t *,uint32_t);
-static bool cold_online_id(const char *id);
 static atomic_int s_owner;
 static portMUX_TYPE s_status_mux = portMUX_INITIALIZER_UNLOCKED;
 static char s_last_upload[24] = "idle";
@@ -362,11 +360,7 @@ static void fw_upload_task(void *arg)
     }
     set_upload_state_for(gen,"queued", "");
     err=usb_printer_firmware_begin(15000);
-    if (err!=ESP_OK) {
-        set_upload_state_for(gen,"failed",err==ESP_ERR_NOT_SUPPORTED ?
-            "USB interface does not support raw firmware delivery" : "firmware USB queue unavailable or timed out");
-        goto done;
-    }
+    if (err!=ESP_OK) { set_upload_state_for(gen,"failed","firmware USB queue unavailable or timed out"); goto done; }
     begun=true;
     // Raw-job acquisition may block. Never trust the pre-acquisition identity.
     if (!attachment_matches(gen,hdr.vid,hdr.pid) || !usb_printer_get_info(&info) ||
@@ -374,18 +368,10 @@ static void fw_upload_task(void *arg)
         err=ESP_ERR_INVALID_STATE; goto transfer_done;
     }
     // An unreadable ID is not evidence that the current device is cold.
-    err=usb_printer_refresh_device_id();
-    if (err!=ESP_OK) {
-        ESP_LOGW(TAG,"USB printer ID read before firmware delivery: %s",esp_err_to_name(err));
-        const char *detail = err==ESP_ERR_TIMEOUT ? "USB printer ID request timed out before firmware delivery" :
-            err==ESP_ERR_INVALID_SIZE ? "invalid USB printer ID reply before firmware delivery" :
-            "cannot confirm USB printer ID before firmware delivery";
-        set_upload_state_for(gen,"failed",detail);
-        goto release;
-    }
-    if (!attachment_matches(gen,hdr.vid,hdr.pid) || !usb_printer_get_info(&info)) {
+    if (usb_printer_refresh_device_id()!=ESP_OK || !attachment_matches(gen,hdr.vid,hdr.pid) ||
+        !usb_printer_get_info(&info)) {
         err=ESP_ERR_INVALID_STATE;
-        set_upload_state_for(gen,"failed","USB attachment changed before firmware delivery");
+        set_upload_state_for(gen,"failed","cannot confirm USB printer ID before firmware delivery");
         goto release;
     }
     if (!printer_fw_needs_upload(info.vid,info.pid,info.device_id)) goto transfer_done;
@@ -549,8 +535,7 @@ static void build_status_json(char *buf,size_t n)
 #define STR(s) (p=events_json_str(buf,p,n,(s)))
     PUT("{\"supported\":%s,\"stored\":%s,\"busy\":%s,\"vid\":%u,\"pid\":%u,\"name\":",slot_available(part)?"true":"false",stored?"true":"false",locked?"false":"true",stored?hdr.vid:0,stored?hdr.pid:0);
     STR(stored?hdr.name:"");
-    PUT(",\"dual_slot\":%s,\"partition_size\":%lu",slot_available(part)?"true":"false",
-        part?(unsigned long)part->size:0ul);
+    PUT(",\"dual_slot\":%s",slot_available(part)?"true":"false");
     PUT(",\"size\":%lu,\"crc32\":\"%08lx\",\"eligible\":%s,\"model\":",stored?(unsigned long)hdr.length:0ul,stored?(unsigned long)hdr.crc32:0ul,stored && !reason?"true":"false");
     STR(profile?profile->model:"");
     PUT(",\"blocked_reason\":"); STR(reason?reason:"");
@@ -564,13 +549,6 @@ static void build_status_json(char *buf,size_t n)
         atomic_load(&s_download_enabled)?"true":"false",(unsigned)download_received,wait>0?(unsigned)((wait+999999)/1000000):0);
     STR(download_state);
     PUT(",\"download_error\":");STR(download_error);
-    bool matching_cache=stored && !reason && attached && hdr.vid==info.vid && hdr.pid==info.pid;
-    if (needs && locked && !matching_cache && !strcmp(download_state,"idle") && atomic_load(&s_download_enabled)) {
-        const char *waiting = !wifi_connected() ? "waiting for Wi-Fi" :
-            time(NULL)<PFW_MIN_NETWORK_TIME ? "network time not synchronized" :
-            !cold_online_id(info.device_id) ? "USB printer ID unavailable for online matching" : "";
-        PUT(",\"download_waiting\":");STR(waiting);
-    }
     }
     PUT("}");
 #undef PUT
@@ -660,7 +638,7 @@ static void maybe_download(const usb_printer_info_t *info,uint32_t gen)
     const esp_partition_t *part=find_slot();
     // Cache/USB probing is local. No network until Wi-Fi time and explicit consent are ready.
     if (!p || !cold_online_id(info->device_id) || !slot_available(part) || !online_allowed() || system_busy() ||
-        time(NULL)<PFW_MIN_NETWORK_TIME || !claim(PFW_FLASH)) return;
+        time(NULL)<1735689600 || !claim(PFW_FLASH)) return;
     int64_t now=esp_timer_get_time();
     unsigned model=p->pid==0x4117?0:1;
     online_job_t job={.gen=gen,.pid=p->pid};
@@ -844,10 +822,6 @@ static void handle_post(airprint_http_t *h,const char *path)
         post_error(h,"408 Request Timeout","{\"error\":\"upload timed out; old firmware preserved\"}"); return;
     }
     const char *reason=hash_ok?printer_fw_payload_error(0x03f0,pid,got,digest):"SHA-256 computation failed";
-    if (err==ESP_OK && got==(size_t)total && hash_ok && reason) {
-        free(data);
-        post_error(h,"400 Bad Request","{\"error\":\"firmware SHA-256 not reviewed for selected model; old firmware preserved\"}"); return;
-    }
     if (err!=ESP_OK || got!=(size_t)total || reason) {
         free(data);
         post_error(h,"400 Bad Request","{\"error\":\"incomplete or unreviewed firmware for selected model; old firmware preserved\"}"); return;

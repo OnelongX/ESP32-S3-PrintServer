@@ -24,7 +24,6 @@
 #include "esp_netif_net_stack.h"
 #include "esp_system.h"
 #include "events.h"
-#include "usbip_server.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -558,10 +557,9 @@ static bool http_handler(void *ctx, airprint_http_t *h, const char *method, cons
     }
 #endif
 #ifdef PRINTSERVER_QEMU_CLOUD_TEST
-    if (!strcmp(method,"POST") && (!strcmp(path,"/test/cups-canon")||!strcmp(path,"/test/cups-samsung")||!strcmp(path,"/test/cups-mismatch"))) {
+    if (!strcmp(method,"POST") && (!strcmp(path,"/test/cups-canon")||!strcmp(path,"/test/cups-samsung"))) {
         usb_diag_event(UD_DETACH,0,0);
-        usb_printer_qemu_cups_fixture(!strcmp(path,"/test/cups-mismatch")?QEMU_CUPS_MISMATCH:
-                                      !strcmp(path,"/test/cups-canon")?QEMU_CUPS_CANON:QEMU_CUPS_SAMSUNG);
+        usb_printer_qemu_cups_fixture(!strcmp(path,"/test/cups-canon"));
         usb_printer_info_t info;
         if(usb_printer_get_info(&info))print_job_set_printer(&info);
         airprint_http_send(h,"204 No Content","text/plain","",0);
@@ -723,7 +721,6 @@ static void verify_mac6(esp_netif_t *netif)
 static void provision_over_ethernet(esp_netif_t *netif)
 {
     ESP_ERROR_CHECK(nvs_flash_init());
-    usbip_preferences_init();
     ESP_ERROR_CHECK(access_control_init());
 #ifdef PRINTSERVER_QEMU_CLOUD_TEST
     // After OTA or rollback, resume the provisioned Ethernet fixture from NVS.
@@ -742,7 +739,7 @@ static void provision_over_ethernet(esp_netif_t *netif)
     access_control_get(&acl_snapshot);
     ESP_ERROR_CHECK(!acl_snapshot.enabled && acl_snapshot.count == 0 &&
                     access_control_allows(NULL, NULL, ACCESS_PRINT | ACCESS_SCAN) &&
-                    access_control_allows_usbip(NULL, NULL) ? ESP_OK : ESP_FAIL);
+                    !access_control_allows_usbip(NULL, NULL) ? ESP_OK : ESP_FAIL);
     // Exercise the real netif APIs on QEMU Ethernet; the physical STA
     // association and SoftAP radio are not emulated.
     const wifi_setup_network_t fixed = {.static_ip=1, .ip="192.168.4.50", .mask="255.255.255.0",
@@ -832,9 +829,9 @@ static void provision_over_ethernet(esp_netif_t *netif)
                 ESP_ERROR_CHECK(access_control_allows(&peer, NULL, ACCESS_SCAN) ==
                                 (!acl->enabled || (d->permissions & ACCESS_SCAN)) ? ESP_OK : ESP_FAIL);
                 ESP_ERROR_CHECK(access_control_allows_usbip(&peer, NULL) ==
-                                (!acl->enabled || d->permissions == (ACCESS_PRINT | ACCESS_SCAN)) ? ESP_OK : ESP_FAIL);
+                                (acl->enabled && d->permissions == (ACCESS_PRINT | ACCESS_SCAN)) ? ESP_OK : ESP_FAIL);
             }
-            ESP_LOGI(TAG, "QEMU_SETUP native USB/IP ACL requires both permissions when enabled");
+            ESP_LOGI(TAG, "QEMU_SETUP native USB/IP ACL requires enabled print and scan permissions");
             ESP_ERROR_CHECK(wifi_ipv4_apply(netif, &stored.network, "qemu"));
             if (stored.network.static_ip) {
                 verify_static(netif, &stored.network);
@@ -1073,7 +1070,6 @@ void app_main(void)
     s_queue_usb = drv;
 #endif
     printer_queues_init(cfg.uuid, queue_usb, NULL, true);
-    events_add_source("usbip", usbip_status_json, NULL);
     events_add_source("printer", airprint_status_json, NULL);
     events_add_source("scan", scan_service_status_json, NULL);
     events_add_source("target", printer_target_status_json, NULL);

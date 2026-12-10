@@ -53,10 +53,8 @@
   });
 
   function print() {
-    // Open the print dialog before unmounting the viewer: the other order can
-    // leave the app with no visible dialog until the next route change.
-    openPrint(file);
     onclose();
+    openPrint(file);
   }
 
   async function toWork() {

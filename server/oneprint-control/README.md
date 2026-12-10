@@ -18,8 +18,6 @@ Paste the returned signature into the same workbench and authorize. No physical 
 
 Physical fallback remains: hold BOOT roughly four seconds while idle, then use the one-time code shown on UART. The code is shared with local OTA and consumed once. Optionally grant signed OTA and profile permission independently. The device generates a random 256-bit bearer in NVS; only its SHA-256 enrollment ID is displayed, which the operator registers. To rotate, select **换发设备登记码**; the one-use signature must include the rotation bit (scope 9/11/13/15). After authorizing, open the cloud console, enter the original device name and new code, and select **使用新码替换同名设备的登记**. This invalidates the previous server credential, clears the old diagnostic snapshot, cancels queued tasks and marks dispatched tasks unconfirmed. Until that server step is completed, an old credential copied elsewhere would still authenticate against the old registration. Do not choose a short custom code. Existing HP firmware entitlement tokens are independent. Local off stops subsequent polls and downloads; approved cached profiles remain available offline. Revocation removes the current report and stops future polls/tasks; a previously downloaded accepted image/profile is not remotely erased. A task already dispatched cannot be reliably canceled; only queued tasks are cancelable by their exact task UUID. Revoking a dispatched task marks its result unconfirmed, not canceled. Local disable is serialized with final profile/OTA commit; if that commit has already started, retry after it finishes. Telemetry never includes print/scan content or a raw log stream. The separate workbench converter accepts only an explicitly approved job. IEEE ID fields MFG/MDL/CMD are extracted, not the complete ID or serial field. Use the workbench only via a trusted LAN/VPN. Local authorization uses a signed grant or the physical fallback; no general administrator auth exists for legacy settings.
 
-From 0.3.50, outbound cloud installation allows ten minutes for download and sequential flash writes, with a bounded HTTP idle timeout. The current candidate raises that idle timeout to 45 seconds and the Nginx `/ota/v1/` read timeout to 60 seconds because a 2.2 MB package can cross a slow link; the ten-minute total remains the real limit. A failed task reports an allowlisted reason and received/total package byte counts through `X-OnePrint-OTA-Failure`, while retaining the legacy strict JSON receipt. A separate NVS record binds details to the receipt UUID without changing the old receipt layout. The service stores details only for a valid failed OTA transition from its enrolled device and matching package size. Duplicate terminal receipts preserve the first result. The console displays Chinese failure details, or explicitly indicates that older firmware supplied none. Existing historical failures cannot acquire details retrospectively.
-
 The device polls the fixed HTTPS host every 30 seconds when idle and network time is available. It skips cloud access in USB/IP, dev and debug modes. The dashboard is a snapshot, not continuous real-time logging; prolonged print jobs may look offline. OTA uses the same hardware profile, version ordering, signed digest, alternate partition and confirmation as LAN OTA, plus exact package SHA-256. Boot result is persisted before boot slot selection; only the running confirmed target version counts as installed. Unconfirmed/older versions are not called successful. Queued tasks expire after one hour; a dispatched or rebooting task past that deadline becomes unconfirmed without further delivery. A subsequent valid receipt from its enrolled device may resolve the unconfirmed state. A receipt cannot complete a queued or canceled task, and duplicate terminal receipts are idempotent. Task transitions, report and audit are committed in one SQLite transaction. Device receipts are persisted in NVS and cleared after a successful cloud response. Old reports are cleared after seven days and terminal tasks after 30 days on an administrator refresh; do not assume an offline device rolled back. Test a single device first.
 
 ## Local tests
@@ -148,24 +146,17 @@ physical printer succeeded. Both filters were run in a bounded non-root Linux co
 
 ## Optional CUPS job conversion and promotion to local configuration
 
-Local USB auto-match does not require the cloud. For enrolled bridges the workbench
-can offer reviewed CUPS conversion automatically, either when a claimed USB printer
-has no matching local driver or when there is strong evidence of a generic-driver
-mismatch. The user authorizes sending the selected pages for each job; the browser
-rebuilds an A4 PDF without the original file, name, attachments or unselected pages.
-Network queues, RAW 9100, AirPrint and scan never use this converter. Unreviewed USB
-identities are inventoried, not guessed.
-
-The mismatch path requires firmware with `mismatch-v1` capability, a raw USB print
-interface, matching device and diagnostic evidence, an exact reviewed model family,
-and a reviewed CUPS reference for the reported protocol. Initial routes are Canon
-G3010/G3810 family `04a9:183b` with explicit `IVEC` and HP LaserJet Pro MFP M126a
-`03f0:222a` with explicit `PCLMS`. It does not bypass IPP-over-USB or a model-specific
-encoder, or proceed with missing or mixed command evidence. The previous unmatched
-route (including reviewed Canon devices with missing `CMD`) remains compatible.
-The fallback sends one job; it does not replace the local driver or auto-retry. A
-family with no reviewed CUPS driver still needs compatibility work; a new printer
-protocol cannot be installed as a model rule.
+Local USB auto-match does not require the cloud. If an enrolled bridge reports an
+unmatched, claimed USB identity and a matching, reviewed CUPS driver exists, the
+workbench offers conversion automatically. The user authorizes sending the selected
+pages in that print dialog; the browser rebuilds an A4 PDF without the original file,
+name, attachments, or unselected pages. This is workbench-only; RAW 9100, AirPrint and
+scan never use the converter. Unreviewed USB identities are inventoried, not guessed.
+The first actionable fallback is Canon G3010-family `04a9:183b` with a consistent
+Canon manufacturer and model and missing `CMD`; explicitly conflicting commands
+are rejected. The reviewed HP M126a route requires explicit `PCLMS` and is only
+used if there is no selected local driver. A family with no CUPS driver still needs
+compatibility work; a new printer protocol cannot be installed as a model rule.
 
 Run a separate instance of the reviewed CUPS image, using its socket-only entrypoint.
 Create a private **dedicated directory** on the Linux server, owned by uid/gid 1000
@@ -193,10 +184,8 @@ PPD digest and has no printer network access. It uses temporary storage only; ke
 dumps or request-body logging. The job/input bounds are 8 A4 pages in the UI,
 2 MiB API bodies, 4 MiB raw output, one conversion in progress, 45 s filter runtime.
 
-The bridge checks the response's length/digest and the captured USB identity, driver
-and attach generation before writing, and uses the shared USB job gate. The workbench
-submits a short-lived offer ticket; a reconnect, driver change or withdrawn offer
-requires a fresh selection and approval. It never retries a possibly sent
+The bridge checks the response's length/digest and the captured USB attach generation
+before writing, and uses the shared USB job gate. It never retries a possibly sent
 job automatically. SQLite stores USB model evidence, converter ID, timestamp, outcomes
 and associated device ID, **not** document contents, output bytes, file name or serial
 number. Up to 2,000 jobs / 1,000 identities are retained; the admin listing prunes
@@ -246,7 +235,7 @@ python tools/qemu_bridge_smoke.py /path/to/qemu-system-xtensa \
 ```
 
 The QEMU variant uses prior CUPS-generated bytes at the isolated worker boundary.
-It checks LAN ACLs, digest failure, reconnect, raw CRC, receipts, profile apply,
-and the mismatch route with missing, incorrect and stale offer tickets. It does
-not run the Linux CUPS container, exercise electrical USB, or confirm output on paper. Test the worker image with a synthetic PDF and the same PPD reference first,
+It checks LAN ACLs, digest failure, reconnect, raw CRC, receipts and profile apply;
+it does not run the Linux CUPS container, exercise electrical USB, or confirm output
+on paper. Test the worker image with a synthetic PDF and the same PPD reference first,
 then a single opted-in physical device before rollout.

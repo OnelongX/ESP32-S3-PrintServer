@@ -9,8 +9,7 @@ static esp_partition_t slot = {sizeof flash};
 static usb_printer_info_t device;
 static bool connected, busy, alloc_fail, read_fail, spawn_fail, corrupt_after_header, wait_begin_succeeds;
 static unsigned wait_begin_calls, end_calls, header_writes, probe_calls, probe_ready_after;
-static bool partition_missing, canceled_during_probe, ota_pending, preprobe_loaded;
-static esp_err_t preprobe_error;
+static bool partition_missing, canceled_during_probe, ota_pending, preprobe_fails, preprobe_loaded;
 static void (*probe_hook)(void);
 static size_t last_write_offset;
 static int64_t timer_step=1;
@@ -61,7 +60,7 @@ static int usb_printer_firmware_begin(uint32_t n) { (void)n;wait_begin_calls++;C
 static bool usb_printer_job_ready(void) { return connected && !canceled_during_probe; }
 static int usb_printer_refresh_device_id(void) {
  if (!usb_bytes) {
-  if (preprobe_error!=ESP_OK) return preprobe_error;
+  if (preprobe_fails) return ESP_FAIL;
   snprintf(device.device_id,sizeof device.device_id,"MFG:HP;MDL:LaserJet %s;%s",
            device.pid==0x2b17?"1020":"1018",preprobe_loaded?"FWVER:1;":"");
   return ESP_OK;
@@ -118,9 +117,7 @@ static int psa_hash_finish(psa_hash_operation_t *c,unsigned char *out,size_t cap
 }
 
 static void reset(void) {
- usb_maintenance=net_maintenance=gate_fail=net_gate_fail=partition_missing=canceled_during_probe=ota_pending=preprobe_loaded=false;
- preprobe_error=ESP_OK;
- slot.size=sizeof flash;
+ usb_maintenance=net_maintenance=gate_fail=net_gate_fail=partition_missing=canceled_during_probe=ota_pending=preprobe_fails=preprobe_loaded=false;
  wifi_online=opt_in=false;downloads=0;download_hook=NULL;setting_type="application/x-espprint-settings";
  memset(s_download_next,0,sizeof s_download_next);printer_fw_online_init();
  probe_calls=probe_ready_after=0;probe_hook=NULL;
@@ -177,24 +174,6 @@ static void policy_tests(void) {
  CHECK(!printer_fw_decode_device_id(id,sizeof id,reply,sizeof reply-1));
  id[8]=0;CHECK(!printer_fw_decode_device_id(id,sizeof id,reply,sizeof reply));
  id[1]=1;CHECK(!printer_fw_decode_device_id(id,sizeof id,reply,sizeof reply));
- uint8_t long_id[600];
- const char *prefix="MFG:HP;MDL:LaserJet 1020;NOTE:";
- size_t pos=2;memcpy(long_id+pos,prefix,strlen(prefix));pos+=strlen(prefix);
- memset(long_id+pos,'x',450);pos+=450;
- const char *suffix=";FWVER:1.0;CMD:ZJS;";
- memcpy(long_id+pos,suffix,strlen(suffix));pos+=strlen(suffix);
- long_id[0]=(uint8_t)(pos>>8);long_id[1]=(uint8_t)pos;
- char long_reply[384];
- CHECK(printer_fw_decode_hp_device_id(long_id,pos,long_reply,sizeof long_reply));
- CHECK(strstr(long_reply,"MDL:LaserJet 1020;")!=NULL);
- CHECK(strstr(long_reply,"FWVER:1.0;")!=NULL);
- CHECK(!printer_fw_needs_upload(0x03f0,0x2b17,long_reply));
- CHECK(!printer_fw_decode_hp_device_id(long_id,pos-1,long_reply,sizeof long_reply));
- long_id[80]=0;CHECK(!printer_fw_decode_hp_device_id(long_id,pos,long_reply,sizeof long_reply));long_id[80]='x';
- memcpy(long_id+pos-strlen(suffix),";FWVER:   ;CMD:ZJS;",strlen(suffix));
- CHECK(printer_fw_decode_hp_device_id(long_id,pos,long_reply,sizeof long_reply));
- CHECK(printer_fw_needs_upload(0x03f0,0x2b17,long_reply));
-
 }
 static void digest_tests(void) {
  static const uint8_t expected[32]={0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad};
@@ -209,7 +188,7 @@ static void http_tests(void) {
   CHECK(!strcmp(h.status,"400 Bad Request"));CHECK(erase_calls==0);CHECK(!memcmp(previous,flash,sizeof flash));CHECK(atomic_load(&s_owner)==PFW_IDLE);
  }
  reset();seed(0);memcpy(previous,flash,sizeof flash);airprint_http_t h=post("/api/printer-fw?pid=4117&name=sihp1018.dl");
- CHECK(!strcmp(h.status,"400 Bad Request"));CHECK(strstr(h.response,"SHA-256 not reviewed"));CHECK(erase_calls==0);CHECK(!memcmp(previous,flash,sizeof flash));CHECK(worker==NULL);
+ CHECK(!strcmp(h.status,"400 Bad Request"));CHECK(erase_calls==0);CHECK(!memcmp(previous,flash,sizeof flash));CHECK(worker==NULL);
  for(unsigned mode=0;mode<6;mode++){
   reset();seed(0);memcpy(previous,flash,sizeof flash);
   if(mode==0)alloc_fail=true;else if(mode==1)read_fail=true;else if(mode>=2 && mode<=4)digest_mode=mode;else timer_step=PFW_UPLOAD_TIMEOUT_US;
@@ -303,7 +282,7 @@ static void coldboot_wait_and_readiness_tests(void) {
  CHECK(printer_fw_needs_upload(0x03f0,0x4117,"XFWVER:1.0;"));
  CHECK(printer_fw_needs_upload(0x03f0,0x4117,"MDL:contains FWVER:1.0;FWVER:  ;"));
  CHECK(!printer_fw_needs_upload(0x03f0,0x4117," MFG:HP; fwver:1.0;"));
- reset();digest_mode=1;seed(0x4117);attach();preprobe_error=ESP_FAIL;
+ reset();digest_mode=1;seed(0x4117);attach();preprobe_fails=true;
  printer_fw_poll();run_worker();CHECK(!usb_bytes && !printer_fw_ready_for_jobs());
  reset();digest_mode=1;seed(0x4117);attach();preprobe_loaded=true;
  printer_fw_poll();run_worker();CHECK(!usb_bytes && printer_fw_ready_for_jobs());
@@ -317,30 +296,13 @@ static void hp1020_coldboot_test(void) {
  CHECK(!printer_fw_ready_for_jobs());
  printer_fw_poll();CHECK(!worker && !usb_bytes); // A 1018 cache cannot serve the 1020.
 
- reset();digest_mode=1;fixture_digest_pid=0x2b17;attach();device.pid=0x2b17;
+ reset();digest_mode=1;fixture_digest_pid=0x2b17;seed(0x2b17);attach();device.pid=0x2b17;
  strcpy(device.device_id,"MFG:HP;MDL:LaserJet 1020;FWVER: ;");
  CHECK(!printer_fw_ready_for_jobs());
  strcpy(device.device_id,cold);
- // Exercise the HTTP upload before the supervisor sends the cached bytes.
- airprint_http_t upload={.body=body,.length=126151};
- CHECK(printer_fw_http(&upload,"POST","/api/printer-fw?pid=2b17&name=sihp1020.dl"));
- CHECK(!strcmp(upload.status,"200 OK") && strstr(upload.response,"\"eligible\":true"));
- CHECK(!worker && !usb_bytes && !printer_fw_ready_for_jobs());
- // Cache acceptance is separate from the mandatory, read-only USB preflight.
- preprobe_error=ESP_ERR_TIMEOUT;
- printer_fw_poll();run_worker();
- CHECK(!usb_bytes && !s_write_attempted && !printer_fw_ready_for_jobs());
- CHECK(!strcmp(s_last_upload,"failed") && strstr(s_last_error,"request timed out"));
- now+=PFW_RETRY_US;
- preprobe_error=ESP_ERR_INVALID_SIZE;
- printer_fw_poll();run_worker();
- CHECK(!usb_bytes && !s_write_attempted && !printer_fw_ready_for_jobs());
- CHECK(!strcmp(s_last_upload,"failed") && strstr(s_last_error,"invalid USB printer ID reply"));
- now+=PFW_RETRY_US;
- preprobe_error=ESP_OK;
  probe_ready_after=2;
  printer_fw_poll();CHECK(!printer_fw_ready_for_jobs());run_worker();
- CHECK(usb_bytes==126151 && probe_calls==2 && end_calls==3);
+ CHECK(usb_bytes==126151 && probe_calls==2 && end_calls==1);
  CHECK(!strcmp(s_last_upload,"ready") && printer_fw_ready_for_jobs());
  printer_fw_on_disconnect();connected=false;
  CHECK(!printer_fw_ready_for_jobs());
@@ -385,9 +347,6 @@ static void cache_only_tests(void) {
  reset();attach();strcpy(device.device_id,"MFG:HP;MDL:LaserJet 1018;");wifi_online=opt_in=true;printer_fw_online_init();digest_mode=1;seed(0x4117);printer_fw_poll();CHECK(worker&&!downloads);
  reset();attach();strcpy(device.device_id,"MFG:HP;MDL:LaserJet 1018;");wifi_online=opt_in=true;printer_fw_online_init();download_hook=detach_reattach;printer_fw_poll();CHECK(downloads==1&&!erase_calls);printer_fw_poll();CHECK(downloads==1);
  reset();attach();strcpy(device.device_id,"MFG:HP;MDL:LaserJet 1018;");wifi_online=opt_in=ota_pending=true;printer_fw_online_init();printer_fw_poll();CHECK(!downloads);
- reset();attach();wifi_online=opt_in=true;printer_fw_online_init();printer_fw_poll();CHECK(!downloads);
- h=request("GET");CHECK(strstr(h.response,"USB printer ID unavailable for online matching"));
- wifi_online=false;h=request("GET");CHECK(strstr(h.response,"waiting for Wi-Fi"));
  reset();printer_fw_start();CHECK(worker==fw_supervisor);
  reset();spawn_fail=true;printer_fw_start();CHECK(!strcmp(s_last_upload,"failed"));CHECK(!worker);
 }
@@ -470,12 +429,7 @@ static void replacement_tests(void) {
  reset();seed(0);digest_mode=1;read_hook=attach;
  h=post("/api/printer-fw?pid=4117");CHECK(!strcmp(h.status,"409 Conflict"));CHECK(!erase_calls);
  reset();partition_missing=true;h=request("GET");CHECK(strstr(h.response,"\"supported\":false"));
- CHECK(strstr(h.response,"\"partition_size\":0"));
  CHECK(!strcmp(post("/api/printer-fw?pid=4117").status,"503 Service Unavailable"));
- reset();slot.size=PFW_BANK_SIZE;h=request("GET");
- CHECK(strstr(h.response,"\"supported\":false") && strstr(h.response,"\"partition_size\":262144"));
- CHECK(!strcmp(post("/api/printer-fw?pid=4117").status,"503 Service Unavailable"));
- CHECK(!erase_calls);
 }
 static void reviewed_file_test(const char *path,const char *pid_text) {
  reset();char query[80];snprintf(query,sizeof query,"/api/printer-fw?pid=%s",pid_text);uint16_t pid;

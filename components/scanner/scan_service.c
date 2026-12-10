@@ -110,12 +110,6 @@ static IN_CORE_DUMP struct {
     uint32_t boot;
 } S;
 
-// One long-lived scan task. Creating a thread per scan intermittently failed
-// with EAGAIN after the network/USB tasks had fragmented the internal heap,
-// leaving the UI in "cannot start the scan thread" until a reboot.
-static bool s_worker_started, s_job_pending, s_worker_stop;
-static pthread_t s_worker;
-
 static int64_t now_us(void)
 {
     struct timespec ts;
@@ -253,7 +247,7 @@ static void scan_phase(void *ctx, const char *name)
     pthread_mutex_unlock(&s_lock);
 }
 
-static void scan_run(void)
+static void *scan_thread(void *arg)
 {
     if (s_cfg->state)
         s_cfg->state(s_cfg->ctx, true);
@@ -328,38 +322,7 @@ static void scan_run(void)
     S.running = false;
     pthread_cond_broadcast(&s_cond);
     pthread_mutex_unlock(&s_lock);
-}
-
-static void *scan_worker(void *arg)
-{
-    (void)arg;
-    for (;;) {
-        pthread_mutex_lock(&s_lock);
-        while (!s_job_pending && !s_worker_stop)
-            pthread_cond_wait(&s_cond, &s_lock);
-        if (s_worker_stop) {
-            pthread_mutex_unlock(&s_lock);
-            break;
-        }
-        s_job_pending = false;
-        pthread_mutex_unlock(&s_lock);
-        scan_run();
-    }
     return NULL;
-}
-
-static bool start_worker(void)
-{
-    if (s_worker_started) return true;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, THREAD_STACK);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    int r = pthread_create(&s_worker, &attr, scan_worker, NULL);
-    pthread_attr_destroy(&attr);
-    if (r == 0) s_worker_started = true;
-    else LOGW("cannot create the persistent scan task: %d", r);
-    return r == 0;
 }
 
 // Starts a scan. Returns 0, or fills `why` and returns an HTTP status.
@@ -457,7 +420,14 @@ static int start_scan(scan_mode_t mode, const scan_area_t *a, const char *source
     S.enc_us = 0;
     S.running = S.producing = true;
 
-    if (!start_worker()) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, THREAD_STACK);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t th;
+    int r = pthread_create(&th, &attr, scan_thread, NULL);
+    pthread_attr_destroy(&attr);
+    if (r != 0) {
         s_cfg->close(s_cfg->ctx);
         sbuf_release(SBUF_SCAN, 0);
         S.running = S.producing = S.consumer = false;
@@ -469,8 +439,6 @@ static int start_scan(scan_mode_t mode, const scan_area_t *a, const char *source
         pthread_mutex_unlock(&s_lock);
         return 500;
     }
-    s_job_pending = true;
-    pthread_cond_broadcast(&s_cond);
     if (escl_id) escl_started(escl_id);
     if (out_id) memcpy(out_id, S.id, sizeof(S.id));
     pthread_mutex_unlock(&s_lock);
@@ -1229,9 +1197,6 @@ void scan_service_init(const scan_config_t *cfg)
 #else
     S.boot = (uint32_t)time(NULL) ^ (uint32_t)now_us() ^ ((uint32_t)getpid() << 16);
 #endif
-    // Create the worker once, while boot-time internal RAM is still contiguous.
-    // A per-scan pthread_create can fail with EAGAIN after Wi-Fi/USB activity.
-    start_worker();
 }
 
 bool scan_service_active(void)

@@ -115,7 +115,6 @@ const char *airprint_http_host(airprint_http_t *h);
 const char *airprint_http_if_none_match(airprint_http_t *h);
 // The request's token from X-Print-Token or Authorization: Bearer ("" if none).
 const char *airprint_http_auth_token(airprint_http_t *h);
-const char *airprint_http_cups_ticket(airprint_http_t *h);
 const char *airprint_http_admin_session(airprint_http_t *h);
 // Constant-time comparison against expected token (true when expected is empty).
 bool airprint_token_matches(const char *expected, const char *actual);

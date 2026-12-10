@@ -20,12 +20,9 @@ static const char *TAG = "led";
 static rmt_channel_handle_t s_chan;
 static rmt_encoder_handle_t s_enc;
 static _Atomic led_state_t s_state = LED_OFF;
-static _Atomic status_usb_t s_usb = STATUS_USB_NONE;
 static atomic_bool s_identify;
 static atomic_uint s_last_error_s;
 static TaskHandle_t s_task;
-
-#define LED_TICK_MS 20
 
 static void led_write(uint8_t r, uint8_t g, uint8_t b)
 {
@@ -39,25 +36,29 @@ static void led_write(uint8_t r, uint8_t g, uint8_t b)
 
 static void led_task(void *arg)
 {
-    uint64_t identify_start = 0, identify_until = 0;
+    bool phase = true;
+    unsigned identify_phases = 0;
+    led_state_t last = LED_OFF;
     for (;;) {
         led_state_t st = s_state;
-        uint64_t now_ms = (uint64_t)esp_timer_get_time() / 1000;
-        bool idle = led_state_idle(st);
-        if (atomic_exchange(&s_identify, false) && idle) {
-            identify_start = now_ms;
-            identify_until = now_ms + 900;
+        bool requested = atomic_exchange(&s_identify, false);
+        if (st != LED_READY && st != LED_WAITING)
+            identify_phases = 0;
+        else if (requested)
+            identify_phases = 10;
+        if (identify_phases) {
+            st = LED_IDENTIFY;
+            --identify_phases;
         }
-        if (!idle && identify_until)
-            identify_until = 0; // work/OTA/error always wins over Identify
-        if (identify_until && now_ms >= identify_until)
-            identify_until = 0;
-        led_output_t out = led_output_at(st, s_usb, now_ms, identify_start, identify_until);
-        if (out.on)
-            led_write(out.r, out.g, out.b);
+        if (st != last) phase = true;
+        last = st;
+        led_pattern_t pat = led_pattern(st);
+        if (phase || !pat.half_period_ms)
+            led_write(pat.r, pat.g, pat.b);
         else
             led_write(0, 0, 0);
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(LED_TICK_MS));
+        phase = !phase;
+        ulTaskNotifyTake(pdTRUE, pat.half_period_ms ? pdMS_TO_TICKS(pat.half_period_ms) : portMAX_DELAY);
     }
 }
 
@@ -97,15 +98,6 @@ void status_led_set(led_state_t state)
     if (s_state == state)
         return;
     s_state = state;
-    if (s_task)
-        xTaskNotifyGive(s_task);
-}
-
-void status_led_set_usb(status_usb_t usb)
-{
-    if (s_usb == usb)
-        return;
-    s_usb = usb;
     if (s_task)
         xTaskNotifyGive(s_task);
 }

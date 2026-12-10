@@ -66,7 +66,7 @@ For a USB printer, power it on and plug it into the bridge?s USB Host port. The 
 | **Windows with vendor driver** | Add a Standard TCP/IP port using the bridge IP, **RAW / 9100**, SNMP status disabled; select the printer's actual driver |
 | **Scanner** | Open **Web Scan** (`/#/scanner`); start with flatbed, A4, 150 dpi. Supported Canon scanners also offer AirScan/eSCL; Brother USB scanners do not |
 
-**Optional CUPS fallback:** An enrolled bridge automatically offers online conversion in the workbench when a reviewed CUPS driver matches a USB printer with no local driver, or when the reported USB identity and command set prove that a selected generic driver is unsuitable. You approve sending the selected A4 pages for each job. The fallback does not replace the local driver; a separate signed review process covers eligible local rules. See the [CUPS deployment and validation notes](server/oneprint-control/README.md#optional-cups-job-conversion-and-promotion-to-local-configuration). AirPrint, RAW 9100 and scanning do not use this fallback.
+**Optional CUPS fallback:** When the USB printer has no built-in match, an enrolled bridge automatically offers online conversion in the workbench if a reviewed CUPS driver matches. You approve sending the selected pages for that job. An operator can promote a paper-verified match to an existing local encoder via a signed rule. See the [CUPS deployment and validation notes](server/oneprint-control/README.md#optional-cups-job-conversion-and-promotion-to-local-configuration). AirPrint, RAW 9100 and scanning do not use this fallback.
 
 **A successful app print through port 9100 does not prove that the built-in AirPrint driver supports the printer.** RAW clients may supply their own model-specific encoding. HTTP/IPP acceptance also does not by itself mean paper was printed.
 
@@ -100,20 +100,18 @@ For a USB printer, power it on and plug it into the bridge?s USB Host port. The 
 
 ## USB print and scan queue
 
-In normal mode, USB RAW, IPP and web/eSCL scans share a bounded FIFO (three waiters, up to 90 seconds). Waiting requests must retain their client connections; this is not durable or multi-document spooling. Only one unfinished IPP job and one submitted scan request are accepted. USB/IP imports join this FIFO and wait for local jobs to finish before acquiring USB. The computer retains USB ownership for its mounted session. Local jobs can wait up to 90 seconds and resume after it detaches; an idle mount with queued local work is returned after 30 seconds without USB requests.
+In normal mode, USB RAW, IPP and web/eSCL scans share a bounded FIFO (three waiters, up to 90 seconds). Waiting requests must retain their client connections; this is not durable or multi-document spooling. Only one unfinished IPP job and one submitted scan request are accepted. USB/IP vendor-driver requests use exclusive USB ownership instead of this job queue.
 
-## Virtual USB (USB/IP)
+## Experimental virtual USB (USB/IP)
 
-Normal hardware firmware includes USB/IP on TCP 3240, enabled by default. The workbench **Device settings → Virtual USB automatic switching** switch persists across reboot. Imports wait in the shared print/scan FIFO. After the computer detaches, OnePrint automatically restores local AirPrint, RAW 9100 and scanning. A mounted computer retains ownership, including between vendor-driver requests. Local jobs wait at most 90 seconds, with up to three waiters. If local work is queued and the computer sends no USB request for 30 seconds, the bridge ends the export and returns USB to the local queue; active driver traffic keeps the mount. Windows requires a USB/IP client and the printer's vendor driver.
-
-Clients must be on the station IPv4 subnet. The print/scan allowlist is optional and editable in the LAN workbench. When enabled, the same matching rule must grant both print and scan. The workbench shows the port, address, waiting, mounted and recovery states. The optional discovery helper (`python tools/oneprint_usbip.py`) finds bridges by name. See [the USB/IP guide](docs/usbip.zh-CN.md) for client setup and validation limits.
+Set `USBIP=1` and `MODE=normal` in the local build configuration and rebuild to export a directly attached USB printer over TCP 3240. This is an **exclusive USB mode**: the local USB AirPrint, RAW 9100 and web scan backends cannot use the exported device. Network printer/scanner targets, settings and OTA remain available. USB/IP is off by default. A client on the station IPv4 subnet must match an enabled allowlist rule granting **both print and scan**; change those rules in the physical setup hotspot, not the LAN workbench. Do not forward the port to the Internet. See [the USB/IP guide](docs/usbip.zh-CN.md) for the client commands and validation limits.
 
 ## Workbench and network destinations
 
 - **Default printer** (`/#/printer`): switch USB / LAN TCP 9100 without rebooting. AirPrint uses this default. Select an encoder that matches the target's real language, such as `generic-pcl5e` or `generic-ps`; an open port is not sufficient.
 - **Workbench printers**: retain one supported USB destination and up to **four RAW network destinations**, then select per file print. The workbench accepts one IPP job at a time. Extra queues are not separately advertised through DNS-SD and do not forward IPP-only targets. The bridge's incoming port 9100 still goes directly to USB.
 - **Scanner** (`/#/scanner`): independently select USB / network **HTTP eSCL**. HTTPS and ADF are not supported. Network scanning does not add a USB scanner driver.
-- **Device settings** (`/#/settings`): discovery name, hostname, DHCP/static IPv4 and print/scan allowlist. Network changes reboot the bridge; allowlist changes affect new requests without rebooting. An active USB/IP session periodically rechecks its access rule.
+- **Device settings** (`/#/settings`): discovery name, hostname, DHCP/static IPv4 and print/scan allowlist. Network changes reboot the bridge; in normal mode, allowlist changes affect new requests without rebooting. In USB/IP mode the LAN allowlist is read-only; use the setup hotspot to change it.
 - Allowlisting is off by default, with up to **12 IPv4/IPv6/MAC rules** and separate print/scan permissions. MAC rules require on-link ARP/NDP resolution, do not reliably identify routed clients and can be spoofed. They are not authentication. Use the setup portal's `/access` page for recovery.
 
 ## HP cold-boot firmware
@@ -125,7 +123,7 @@ OnePrint can cache a user-provided `.dl` and send it to the exact USB printer af
 3. Subsequent cold starts use the cache without Internet access. Optional online matching is off by default. Get the enrollment code from the workbench and have an administrator grant the exact HP 1018/1020 USB model; the device only downloads signed, reviewed files and never replaces the local cache without validation. USB print jobs wait for firmware evidence. **Sent, unconfirmed** means printing has not been released; even confirmed firmware does not prove paper output.
 4. Replacements are verified in a second bank before activation, within the existing `prn_fw` partition. Only one file is active at a time. Devices without a suitable partition show why uploading is unavailable.
 
-See [use and migration](docs/hp-coldboot-safety.md) and the [current validation record](docs/hp-coldboot-optimization-validation.md). Physical cold-start and complete print acceptance are still pending. The [online matching API](server/oneprint-api/README.md) is separate from the signed ESP32 OTA API; the device update page only offers an explicit, newer signed package. This service needs OnePrint to own the USB printer; it waits while a computer holds a USB/IP session.
+See [use and migration](docs/hp-coldboot-safety.md) and the [current validation record](docs/hp-coldboot-optimization-validation.md). Physical cold-start and complete print acceptance are still pending. The [online matching API](server/oneprint-api/README.md) is separate from the signed ESP32 OTA API; the device update page only offers an explicit, newer signed package. This service needs OnePrint to own the USB printer; it does not run in exclusive USB/IP mode.
 
 ## Hardware & controls
 
@@ -146,7 +144,7 @@ See [use and migration](docs/hp-coldboot-safety.md) and the [current validation 
 | Hold 3–5 s while idle, then release | Arm bare `.bin` OTA for 2 minutes; read the one-time code over UART |
 | Hold ≥ 6 s while idle, then release | Reboot into setup hotspot |
 
-LED: **blue blinking** = Wi-Fi connecting; **blue solid** = setup; **red slow blink** = Wi-Fi offline; **amber very slow blink** = cloud status unknown (not yet checked); **amber slow blink** = cloud confirmed unreachable; **green solid** = Wi-Fi and cloud online; **green blinking** = printing; **cyan blinking** = scanning; **purple slow** = bare OTA armed, fast = updating/validating (**keep power on**); **red fast blinking** = recent failure; **white 80 ms flash** = local USB printer heartbeat (every 2 s) or USB/IP attachment (double flash every 3 s); **three white flashes** = identify request. Network colour is the base; USB is overlaid only while idle. See [the status LED design](docs/status-led.md).
+LED: **blue blinking** = connecting; **blue solid** = setup; **yellow** = online without a supported USB printer; **green** = USB ready, blinking while printing; **cyan blinking** = scanning; **purple slow** = bare OTA armed, fast = updating/validating (**keep power on**); **red blinking** = recent failure; **white flash** = identify request. Yellow is USB status, not proof that a network destination is unavailable.
 
 <details>
 <summary>Hardware photos and workbench screenshots</summary>

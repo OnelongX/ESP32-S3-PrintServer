@@ -17,6 +17,7 @@
 #include "psa/crypto.h"
 #endif
 #define DOWNLOAD_TIMEOUT_US (45 * INT64_C(1000000))
+#define MIN_CLOCK UINT64_C(1735689600) // 2025-01-01; signed validity and TLS also apply.
 #define AUTO_NS "printer_fw_auto"
 #define AUTH_NS "printer_fw_auth"
 #define AUTH_KEY "token_v1"
@@ -207,7 +208,7 @@ static bool verified(const char *wire,size_t n,const printer_fw_profile_t *p,pri
                      printer_fw_manifest_t *m,uint8_t hash[32])
 {
     time_t now=time(NULL);
-    return now>=0 && (uint64_t)now>=PFW_MIN_NETWORK_TIME && printer_fw_manifest_envelope(wire,n,env) &&
+    return now>=0 && (uint64_t)now>=MIN_CLOCK && printer_fw_manifest_envelope(wire,n,env) &&
            verify_envelope(env,hash) && printer_fw_manifest_payload((const char *)env->data,env->length,p,(uint64_t)now,m);
 }
 const char *printer_fw_download(const printer_fw_profile_t *p,uint8_t *data,
@@ -215,7 +216,7 @@ const char *printer_fw_download(const printer_fw_profile_t *p,uint8_t *data,
 {
     if(!p || p!=printer_fw_profile(0x03f0,p->pid) || !data || !progress) return "firmware model not reviewed";
     time_t now=time(NULL);
-    if(now<0 || (uint64_t)now<PFW_MIN_NETWORK_TIME) return "network time not synchronized";
+    if(now<0 || (uint64_t)now<MIN_CLOCK) return "network time not synchronized";
     uint8_t raw[32];
     bool provisioned=load_secret(raw,false,false);
     char authorization[72]="Bearer ";

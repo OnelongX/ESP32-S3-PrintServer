@@ -1,4 +1,4 @@
-﻿// Public-callback CAPT behavioral regression fixture; NOT a protocol oracle.
+// Public-callback CAPT behavioral regression fixture; NOT a protocol oracle.
 #include "printer_driver.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -64,12 +64,10 @@ typedef struct {
     uint16_t fail_write, fault_cmd;
     int fault;
     uint8_t parms[40], setup_flags[8];
-    unsigned nflags, bad_fire, short_payload, zero_reads;
+    unsigned nflags, bad_fire, short_payload;
 } transport_t;
 static transport_t t;
 static unsigned checks, failures;
-// Optional byte sink for host/capt_sim (not used by capt_host itself).
-static FILE *sim_capture;
 #define CHECK(expr) do { checks++; if (!(expr)) { \
     fprintf(stderr,"FAIL %s:%d: %s\n",__func__,__LINE__,#expr); failures++; } } while (0)
 static unsigned le16(const uint8_t *p) { return p[0] | ((unsigned)p[1]<<8); }
@@ -170,7 +168,6 @@ static int write_cb(void *ctx, const uint8_t *p, size_t n) {
     unsigned cmd=t.txlen ? le16(t.tx) : n>=4 ? le16(p) : 0;
     if (cmd==t.fail_write && (!t.payload_fail || t.txlen)) return -1;
     REQUIRE(t.txlen+n<=sizeof(t.tx));
-    if (sim_capture) fwrite(p, 1, n, sim_capture);
     for (size_t i=0;i<n;i++) { t.hash^=p[i]; t.hash*=UINT64_C(1099511628211); }
     t.bytes+=n; memcpy(t.tx+t.txlen,p,n); t.txlen+=n;
     if (t.txlen>=4) {
@@ -182,21 +179,8 @@ static int write_cb(void *ctx, const uint8_t *p, size_t n) {
 static int read_cb(void *ctx, uint8_t *p, size_t cap, uint32_t timeout) {
     (void)ctx; REQUIRE(timeout==5000 && cap>0 && cap<=256);
     unsigned cmd=le16(t.rx);
-    // A permanently stalled progress counter must eventually look like the
-    // hardware read timeout, otherwise a synthetic host polls forever.
-    if (cmd==XSTATUS && t.progress_polls>100 &&
-        (t.stuck_receive || t.stuck_decode || t.stuck_out ||
-         t.stuck_complete || t.stale_counters)) {
-        if (++t.zero_reads > 1000) return -1;
-        return 0;
-    }
     if (t.fault_cmd==cmd && t.rxpos>=t.fail_read_after) {
-        if (t.fault==TIMEOUT) {
-            // A real host read returns a timeout to the driver; a synthetic
-            // host that returns 0 forever must not hang the fixture.
-            if (++t.zero_reads > 1000) return -1;
-            return 0;
-        }
+        if (t.fault==TIMEOUT) return 0;
         if (t.fault==DISCONNECT) return -1;
     }
     size_t n=t.rxlen-t.rxpos;
@@ -206,11 +190,7 @@ static int read_cb(void *ctx, uint8_t *p, size_t cap, uint32_t timeout) {
         size_t limit=t.rxpos<6 ? 6-t.rxpos : 64-((t.rxpos-6)%64);
         if (n>limit) n=limit;
     } else if (t.fragment && n>t.fragment) n=t.fragment;
-    if (!n) {
-        if (++t.zero_reads > 1000) return -1;
-        return 0;
-    }
-    t.zero_reads=0;
+    if (!n) return 0;
     memcpy(p,t.rx+t.rxpos,n); t.rxpos+=n; return (int)n;
 }
 static int sync_cb(void *ctx, const char *what) {
@@ -547,4 +527,3 @@ int main(int argc, char **argv) {
     printf("CAPT: %u checks, %u failures\n",checks,failures);
     return failures?1:0;
 }
-

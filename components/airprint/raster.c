@@ -59,12 +59,7 @@ AP_HOT static int decode_page(reader_t *r, const raster_page_t *pg, const raster
 {
     const int bpp = pg->bytes_pp;
     const size_t line_bytes = (size_t)pg->width * bpp;
-    // A PWG line from a desktop driver can be wider than the fragmented
-    // internal heap's largest block. Keep the fast path, then fall back to
-    // PSRAM rather than aborting the whole job.
     uint8_t *line = AP_MALLOC_FAST(line_bytes);
-    if (!line)
-        line = AP_MALLOC_BULK(line_bytes);
     if (!line)
         return RASTER_ERR_NOMEM;
     int ret = cb->page_begin ? cb->page_begin(user, pg) : 0;

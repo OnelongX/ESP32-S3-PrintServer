@@ -1,8 +1,5 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { requestSettings } from '../lib/settings';
-
-  type CloudSettings = { enabled?: boolean; flags: number; online?: boolean; autoRegistration?: boolean; autoManaged?: boolean; registration?: string; deviceRef?: string; cloudLink?: string; lastCloudSuccessAgo?: number };
 
   let { csrf }: { csrf: string } = $props();
   let enabled = $state(false);
@@ -41,7 +38,6 @@
   let available = $state(false);
   let reachable = $state(true);
   let revision = 0;
-  let retryRefresh = $state<() => void>(() => {});
 
   onMount(() => {
     let live = true;
@@ -52,7 +48,12 @@
       inFlight = true;
       const startedAt = revision;
       try {
-        const data = await requestSettings<CloudSettings>('/api/settings/cloud');
+        const response = await fetch('/api/settings/cloud', {
+          cache: 'no-store',
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!response.ok) throw new Error('设备暂时无法访问云支持设置');
+        const data = await response.json();
         if (!live || busy || startedAt !== revision) return;
         if (!available || autoManaged !== !!data.autoManaged) {
           enableOta = !!(data.flags & 2);
@@ -66,7 +67,7 @@
         registration = data.registration || '';
         deviceRef = data.deviceRef || '';
         cloudLink = data.cloudLink || '';
-        lastSuccess = Number.isSafeInteger(data.lastCloudSuccessAgo) ? data.lastCloudSuccessAgo! : -1;
+        lastSuccess = Number.isSafeInteger(data.lastCloudSuccessAgo) ? data.lastCloudSuccessAgo : -1;
         available = true;
         reachable = true;
       } catch {
@@ -76,7 +77,6 @@
       }
     }
 
-    retryRefresh = () => { void refresh(); };
     void refresh();
     const timer = setInterval(refresh, 10000);
     return () => {
@@ -95,8 +95,6 @@
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: `${csrf}\n${command}`,
-    }).catch(() => {
-      throw new Error('保存响应中断或超时，保存结果未知。请重新读取设置确认后再操作。');
     });
   }
 
@@ -126,9 +124,7 @@
     note = '';
     try {
       const response = await post(`permissions\n${permissions}`);
-      if (response.status === 503) throw new Error('设备正在同步或维护，请保留当前输入，稍后重试。');
-      if (!response.ok) throw new Error(response.status === 401 || response.status === 403
-        ? '管理授权已失效，请重新登录并核对管理口令。' : '未能保存权限，请稍后重试。');
+      if (!response.ok) throw new Error('未能保存权限，请核对管理口令后重试。');
       flags = permissions;
       token = '';
       note = '远程权限已保存。';
@@ -278,12 +274,6 @@
       <input class="input" type="password" bind:value={token} autocomplete="off" disabled={busy} />
     </label>
     {#if note}<p role="status">{note}</p>{/if}
-  </section>
-{:else}
-  <section class="card card-pad cloud">
-    <h2>云适配与远程支持</h2>
-    <p role={reachable ? 'status' : 'alert'}>{reachable ? '正在读取云支持设置…' : '暂时无法读取云支持设置，设备会自动重试。'}</p>
-    {#if !reachable}<div><button class="btn" onclick={retryRefresh}>重试读取云支持设置</button></div>{/if}
   </section>
 {/if}
 

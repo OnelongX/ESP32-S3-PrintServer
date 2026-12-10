@@ -57,10 +57,6 @@ const printer_driver_t *print_job_driver(void)
 
 static const printer_driver_t *match_usb_info(const usb_printer_info_t *info)
 {
-#ifdef PRINTSERVER_QEMU_CLOUD_TEST
-    if (info->vid == CANON_VID && info->pid == 0x183b && usb_printer_qemu_cups_mismatch())
-        return printer_driver_find("generic-pcl5e"); // Simulate a wrong device-local choice.
-#endif
     if (info->ipp_usb)
         return printer_driver_find("generic-ipp-pwg");
     return cloud_profile_driver(info, printer_driver_match_usb(info->vid, info->pid, info->device_id, info->product));

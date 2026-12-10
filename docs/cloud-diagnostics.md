@@ -59,3 +59,22 @@
 - `MODE=debug` 的完整日志/核心转储仍走 debug 服务（8080/2323），不在此通道；
 - 日志环是 RAM，重启即丢；崩溃前的内容只有 debug 模式的 RTC 日志能保留；
 - 云端服务端不在本仓库，接口以本文档为准。
+
+## 已知问题库（`server/oneprint-control/diagnose.js`）
+
+管理页的“请求诊断”结果旁不再只给原始 JSON，而是按 USB 事件序列 + 机型给出结论：
+
+| 规则 | 触发 | 结论 |
+|---|---|---|
+| `scan-read-image` | `scan_failed` 且 `label=read_image` | 扫描读图阶段 USB 中断：换短线直插、带供电集线器、150dpi 复测 |
+| `scan-startjob` | `scan_failed` 且 `label=StartJob` | 扫描启动写入失败：拔插 USB、换线、查面板错误 |
+| `usb-flapping` | `attach>=3` 或 `reconnect>=2` | USB 反复重连：供电/线材问题 |
+| `usb-transfer-error` | `transfer` 且 `b=1` | USB 传输错误 |
+| `usb-timeout` | `timeout` | USB 超时 |
+| `usb-open-failed` | `open_failed` | 接口被占用/无法打开 |
+| `no-print` / `no-scan` | `no_print` / `no_scan`、`scan_claim_failed` | 机型接口不支持 |
+| `usb-detached` | 未声明且有 `detach` | 打印机掉线 |
+| `unsupported-model` | 有 VID:PID 但无驱动 | 记录到云端候选，等待目录/转码 |
+
+规则按顺序匹配，第一条命中即返回；无命中返回 `ok`。原始报告仍保留在“结构化诊断”折叠区。
+测试：`server/oneprint-control/diagnose.test.js`。

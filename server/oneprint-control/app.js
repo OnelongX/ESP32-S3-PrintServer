@@ -170,6 +170,14 @@ function renderDevices(data){
       const diag=el('button','请求诊断');diag.onclick=()=>{if(confirm(`请求 ${d.id} 上传一份诊断（含最近日志）？`))action({action:'diagnostics',id:d.id});};a.append(diag);
       const b=el('button','撤销授权');b.onclick=()=>{if(confirm(`撤销 ${d.id}？已执行的维护操作不会自动恢复。`))action({action:'revoke',id:d.id});};a.append(b);
     }
+    if(d.diagnosis){
+      const sec=el('section');sec.className='adaptation';
+      const badge=el('span',d.diagnosis.severity==='ok'?'正常':'需处理');badge.className='adaptation-badge';
+      badge.dataset.tone=d.diagnosis.severity==='ok'?'good':d.diagnosis.severity==='high'?'bad':'neutral';
+      sec.append(el('strong','已知问题诊断'),badge,el('p',d.diagnosis.title));
+      for(const step of d.diagnosis.steps)sec.append(el('p','· '+step));
+      a.append(sec);
+    }
     $('devices').append(a);
   }
   if([...$('target').options].some(o=>o.value===current))$('target').value=current;

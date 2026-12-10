@@ -9,6 +9,7 @@ import { boundedRead, OTA_MAX } from '../oneprint-api/server.js';
 import { assess, summarizeCheck, canRecordPrint, evidenceKey, readReferences, validHash, identityFor } from './driver-check.js';
 import {cupsRoute, readPdf, workerClient, looksLikePrint, digestBytes, CupsFailure, conversionFailure} from './cups-job.js';
 import {adminAuth} from './admin-auth.js';
+import {diagnose} from './diagnose.js';
 const hex = /^[a-f0-9]{64}$/;
 const version = /^\d{1,5}\.\d{1,5}\.\d{1,5}(?:-[A-Za-z0-9.-]+)?$/;
 const name = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
@@ -304,7 +305,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
           const driverCheck=assess(report,refs,online?{device:d.id,key,verdict}:null);
           const adaptation=summarizeCheck(report,driverCheck,{online,revoked:d.revoked,cupsEnabled:!!convert,
             route:online&&convert&&report?cupsRoute(report,refs):null,verifiedAt});
-          return {...d,online,report,driverCheck,adaptation,proof:online&&canRecordPrint(driverCheck)?evidenceKey(d.id,report):null};
+          return {...d,online,report,driverCheck,adaptation,diagnosis:report?diagnose(report):null,proof:online&&canRecordPrint(driverCheck)?evidenceKey(d.id,report):null};
         });
         const at=now();
         const pending=db.prepare('SELECT id,seen FROM pending_device WHERE created>? ORDER BY seen DESC,id').all(at-PENDING_TTL)

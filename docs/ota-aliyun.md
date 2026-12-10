@@ -3,6 +3,8 @@
 设备 OTA 的下载地址由固件里的 `OTA_HOST` 决定，默认等于 `HOST`（`https://oneprint.cloud`）。
 把它指向阿里云 CDN/OSS 加速域名即可加速，无需改协议。
 
+> 逐步配置手册见 `docs/aliyun-cdn-setup.md`。
+
 ## 固件侧
 
 ```c

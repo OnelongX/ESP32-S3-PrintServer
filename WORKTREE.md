@@ -49,7 +49,7 @@ sessions were building/flashing the same checkout and board.
 - Parallel work is preserved on `wip/parallel-session` (`796bd47`); main does
   not include its extra cloud/CUPS changes.
 - `_deploy-*` and `windows/dist/` remain untracked. Brother acceptance passed
-  on 0.3.143; Canon and tray auto-attach still pending.
+  on 0.3.152; Canon and tray auto-attach still pending.
 
 ## Brother acceptance (2026-12-10)
 
@@ -66,7 +66,26 @@ sessions were building/flashing the same checkout and board.
     allowed with Host/CSRF (0.3.142), rule 192.168.3.125.
   - Local 9100 ACL blocked the loopback proxy; loopback is exempt (0.3.143).
 - Canon MG2580S pending (user will swap the USB cable); then tag
-  `v0.3.143-usbip`. No tag yet.
+  `v0.3.152-harness` (0.3.135 failed acceptance). No tag yet.
+
+## 0.3.152 phone/web/USB/IP acceptance (2026-12-10)
+
+- 0.3.152-harness `ota_0 valid`; Brother MFC-7470D connected/idle; boot heap
+  `internal free 74251, largest 32768, min 42208, psram 900172`.
+- `usbip attach` OK; while attached, `/scan/stream.jpg` returned 280,371 bytes
+  with JPEG SOI/EOI (`scan: streamed scan`).
+- `/events` SSE HTTP 200 `text/event-stream`; web scan OK; **Android print OK**;
+  **iPhone AirPrint OK** (user-confirmed 2026-12-10).
+- Resource fixes: USB OUT DMA `2 x 16 KB -> 2 x 4 KB`; `SPIRAM_MALLOC_ALWAYSINTERNAL=2048`;
+  HTTP connection pthread stacks in PSRAM (`esp_pthread_set_cfg` in the airprint
+  listen thread); scan worker 20 KB; events hub 12 KB; JPEG strip buffers PSRAM.
+- Harness: `tools/preflight.ps1` (main `859cb74`) checks the embedded budgets,
+  host USB/IP tests, normal + USB/IP builds, tray, OTA sign/verify, and QEMU
+  when available. Static `_Static_assert` guards are in the sources.
+- Residual risk: the first boot after flashing 0.3.152 produced one core
+  dump/reboot (~4 s); the second boot was stable. Keep it under review.
+- Canon MG2580S still pending; tag not created. Proposed tag
+  `v0.3.152-harness` (not `v0.3.135-usbip`; 0.3.135 failed).
 
 ## What changed
 
@@ -200,16 +219,18 @@ sessions were building/flashing the same checkout and board.
 
 ## Canon MG2580S (pending)
 
-- Brother acceptance passed on 0.3.143; the USB cable is currently on the
-  Brother. Swap it to the Canon MG2580S, power on, then attach/test on 0.3.143.
+- Brother acceptance passed on 0.3.152; the USB cable is currently on the
+  Brother. Swap it to the Canon MG2580S, power on, then attach/test on 0.3.152.
 - Expected: `/api/state` shows `Canon MG2500 series` connected and scanner
   true; Windows creates the Canon USBPRINT node and queue; the test page
-  prints. The interface-1 selection is host-tested and included in 0.3.143.
+  prints; Android/iPhone and the web scan work. The interface-1 selection is
+  host-tested and included in 0.3.152.
 
 ## Remaining (hardware/Windows only)
 
 These cannot be fixed by a pure host simulation, so they were left unchanged:
-- Canon MG2580S real-hardware acceptance: pending (Brother passed on 0.3.143).
+- Canon MG2580S real-hardware acceptance: pending (Brother + Android + iPhone
+  passed on 0.3.152).
 - Reverse bulk IN and cached `GET_PORT_STATUS` are implemented/host-tested;
   the Brother test page printed, but reverse status behavior with Canon is
   still to check.

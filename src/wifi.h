@@ -24,4 +24,6 @@ bool wifi_setup_active(void);
 bool wifi_get_ip(char *buf, size_t n);
 // Network byte order; exact station address and a unicast peer on its IPv4 subnet.
 bool wifi_ipv4_on_link(uint32_t local, uint32_t peer);
+// Current station IPv4 in network byte order, or 0 when not connected.
+uint32_t wifi_ipv4_address(void);
 int wifi_rssi(void);

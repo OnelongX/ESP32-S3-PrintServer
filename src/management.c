@@ -337,9 +337,11 @@ bool management_http(airprint_http_t *h, const char *method, const char *path)
         else if (queues) printer_queues_list(h, admin_state() == ADMIN_OPEN || admin_session_valid(airprint_http_admin_session(h)) ? s_csrf : "");
         else get_access(h);
     } else if (!strcmp(method, "POST")) {
-        if (!network && !queues && s_hooks->access_setup_only) {
+        if (!network && !queues && strcmp(path, ACCESS_PATH) && s_hooks->access_setup_only) {
             // In USB/IP mode, the LAN management page offers no administrator
-            // authentication. Only the physically entered setup AP may grant USB access.
+            // authentication. ACL changes are the USB/IP gate itself and remain
+            // available with the Host/CSRF checks; other settings require the
+            // physically entered setup AP.
             airprint_http_close_after_response(h);
             json(h, "403 Forbidden", "{\"error\":\"access_setup_only\"}");
             return true;

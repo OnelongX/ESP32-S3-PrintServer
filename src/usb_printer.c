@@ -22,6 +22,7 @@
 #include <string.h>
 
 #include "esp_check.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -118,7 +119,7 @@ typedef struct {
     usb_printer_status_t status;        // parsed GetStatusResponse (under lock)
     uint8_t port_status;                // last successful GET_PORT_STATUS
     bool port_status_valid;             // port_status can be served to USB/IP
-    uint8_t usbip_rx[USBIP_RX_BUF_SIZE]; // reverse data for a USB/IP client
+    uint8_t *usbip_rx;                  // PSRAM ring for a USB/IP client
     size_t usbip_rx_head, usbip_rx_len;
 } printer_t;
 
@@ -271,6 +272,13 @@ static void usbip_rx_push(const uint8_t *src, size_t n)
 {
     if (!n)
         return;
+    if (!s_p.usbip_rx) {
+        // Keep the 4 KiB reverse ring out of internal RAM: the USB/IP tasks
+        // need their stacks there, and this buffer is only a convenience copy.
+        s_p.usbip_rx = heap_caps_malloc(USBIP_RX_BUF_SIZE, MALLOC_CAP_SPIRAM);
+        if (!s_p.usbip_rx)
+            return;
+    }
     xSemaphoreTake(s_p.lock, portMAX_DELAY);
     if (n >= USBIP_RX_BUF_SIZE) {
         src += n - USBIP_RX_BUF_SIZE;
@@ -292,7 +300,7 @@ static void usbip_rx_push(const uint8_t *src, size_t n)
 
 size_t usb_printer_usbip_rx_take(uint8_t *dst, size_t cap)
 {
-    if (!dst || !cap) return 0;
+    if (!dst || !cap || !s_p.usbip_rx) return 0;
     xSemaphoreTake(s_p.lock, portMAX_DELAY);
     size_t n = s_p.usbip_rx_len < cap ? s_p.usbip_rx_len : cap;
     for (size_t i = 0; i < n; i++) {

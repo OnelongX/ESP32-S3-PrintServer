@@ -112,7 +112,11 @@ static void listener(void *arg)
         struct sockaddr_storage local;
         socklen_t local_len = sizeof(local);
         bool has_local = getsockname(fd, (struct sockaddr *)&local, &local_len) == 0;
-        if (!access_control_allows(&peer, has_local ? &local : NULL, ACCESS_PRINT)) {
+        // The USB/IP proxy is a local loopback client; the ACL is for remote
+        // clients and must not block the proxy's local 9100 forwarding.
+        bool loopback = peer.ss_family == AF_INET &&
+                        ((const struct sockaddr_in *)&peer)->sin_addr.s_addr == htonl(INADDR_LOOPBACK);
+        if (!loopback && !access_control_allows(&peer, has_local ? &local : NULL, ACCESS_PRINT)) {
             const struct linger reset = {.l_onoff = 1, .l_linger = 0};
             setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset));
             close(fd);

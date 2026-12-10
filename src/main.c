@@ -316,7 +316,18 @@ static bool device_busy(void)
 // debug server, the way to fix things) has worked for a while
 static bool healthy(void)
 {
-    return services_healthy() && (strcmp(MODE, "debug") != 0 || s_debug_server_up);
+    bool wifi = wifi_connected();
+    bool services = s_services_up;
+    bool web = airprint_web_listening();
+    bool ipp = airprint_ipp_listening();
+    bool debug = strcmp(MODE, "debug") != 0 || s_debug_server_up;
+    bool ok = wifi && services && web && ipp && debug;
+    static TickType_t last;
+    if (!ok && xTaskGetTickCount() - last >= pdMS_TO_TICKS(5000)) {
+        last = xTaskGetTickCount();
+        ESP_LOGW(TAG, "health: wifi=%d services=%d web=%d ipp=%d debug=%d", wifi, services, web, ipp, debug);
+    }
+    return ok;
 }
 
 static void ota_confirm_task(void *arg)
@@ -378,8 +389,7 @@ static void network_task(void *arg)
             printer_fw_online_init();
         if (!s_usbip_mode && !strcmp(MODE, "normal"))
             cloud_start(cloud_busy, device_maintenance_begin, device_maintenance_end);
-        bool raw_ok = s_usbip_mode || strcmp(MODE, "dev") == 0 || strcmp(RAW9100, "1") != 0 ||
-                      raw9100_start(NULL) == ESP_OK;
+        bool raw_ok = strcmp(MODE, "dev") == 0 || raw9100_start(NULL) == ESP_OK;
         bool usbip_ok = !s_usbip_mode || usbip_start() == ESP_OK;
         if (!usbip_ok)
             ESP_LOGE(TAG, "USB/IP failed to start");
@@ -414,11 +424,13 @@ void app_main(void)
     ESP_ERROR_CHECK(status_led_init());
     status_led_set(LED_CONNECTING);
     oled_start(HOSTNAME);
-    if (!s_usbip_mode)
-        ESP_ERROR_CHECK(usb_printer_start(on_printer));
+    // The proxy keeps the physical printer on the local USB driver and
+    // forwards remote OUT data into local 9100, so the local USB host must be
+    // started in USB/IP mode too (a second USB/IP client only reads it).
+    ESP_ERROR_CHECK(usb_printer_start(on_printer));
     if (strcmp(MODE, "dev") != 0)
         web_ota_init(device_maintenance_begin, device_maintenance_end);
-    if (!s_usbip_mode && strcmp(MODE, "dev") != 0)
+    if (strcmp(MODE, "dev") != 0)
         printer_fw_start();
     esp_ota_img_states_t state;
     const esp_partition_t *run = esp_ota_get_running_partition();

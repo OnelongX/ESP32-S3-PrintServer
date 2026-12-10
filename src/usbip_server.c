@@ -1016,7 +1016,18 @@ static bool initialize_import(handoff_t *h)
 static void serve(session_t *s)
 {
     uint8_t h[USBIP_DEVICE_SIZE];
-    if (!peer_allowed(s) || !read_exact(s, h, 8, false, false)) return;
+    ESP_LOGW(TAG, "serve: local=%08x peer=%08x sta=%08x fam=%d/%d",
+             (unsigned)((struct sockaddr_in *)&s->local)->sin_addr.s_addr,
+             (unsigned)((struct sockaddr_in *)&s->peer)->sin_addr.s_addr,
+             (unsigned)wifi_ipv4_address(), s->local.ss_family, s->peer.ss_family);
+    if (!peer_allowed(s)) {
+        ESP_LOGW(TAG, "serve: peer denied %d", atomic_load(&s_denial));
+        return;
+    }
+    if (!read_exact(s, h, 8, false, false)) {
+        ESP_LOGW(TAG, "serve: header read failed");
+        return;
+    }
     unsigned op = usbip_operation(h);
     if (op == USBIP_REQ_LIST) {
         bool ready = atomic_load(&s_attached) && atomic_load(&s_gate) == FREE && peer_allowed(s);
@@ -1047,6 +1058,10 @@ static void serve(session_t *s)
     expected = RESERVED;
     if (ready)
         ready = atomic_compare_exchange_strong(&s_gate, &expected, EXPORTED);
+    ESP_LOGW(TAG, "import: owned=%d dev=%d cfg=%d devlen=%u cfg_len=%u peer=%d attached=%d waiting=%d gate=%d ready=%d",
+             owned ? 1 : 0, s_dev ? 1 : 0, s_cfg ? 1 : 0, s_proxy_dev_len, s_proxy_cfg_len,
+             peer_allowed(s) ? 1 : 0, atomic_load(&s_attached) ? 1 : 0,
+             usb_printer_local_waiting() ? 1 : 0, atomic_load(&s_gate), ready ? 1 : 0);
     usbip_operation_reply(h, op, ready ? 0 : 1);
     if (send_all(s, h, 8) && ready) {
         usbip_device_t visible = s_meta;
@@ -1121,8 +1136,12 @@ static void client_task(void *arg)
         setsockopt(s.fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
         setsockopt(s.fd, IPPROTO_TCP, TCP_KEEPINTVL, &retry, sizeof(retry));
         setsockopt(s.fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof(probes));
-        if (getsockname(s.fd, (struct sockaddr *)&s.local, &local_len) == 0) serve(&s);
-        else note(ERR_SOCKET);
+        if (getsockname(s.fd, (struct sockaddr *)&s.local, &local_len) == 0) {
+            // wifi_ipv4_on_link requires the exact station address; lwIP's
+            // accepted-socket local address is not reliable across configs.
+            ((struct sockaddr_in *)&s.local)->sin_addr.s_addr = wifi_ipv4_address();
+            serve(&s);
+        } else note(ERR_SOCKET);
         close(s.fd);
     }
 }
@@ -1130,18 +1149,23 @@ static void client_task(void *arg)
 static esp_err_t start_server(void)
 {
     int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (fd < 0) { note(ERR_SOCKET); return ESP_FAIL; }
+    if (fd < 0) { ESP_LOGE(TAG, "socket failed: errno %d", errno); note(ERR_SOCKET); return ESP_FAIL; }
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     const struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(USBIP_PORT),
                                      .sin_addr.s_addr = htonl(INADDR_ANY)};
     esp_err_t err = ESP_FAIL;
-    if (bind(fd, (const struct sockaddr *)&addr, sizeof(addr)) != 0) { note(ERR_BIND); goto failed; }
-    if (listen(fd, 1) != 0) { note(ERR_LISTEN); goto failed; }
+    if (bind(fd, (const struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        ESP_LOGE(TAG, "bind failed: errno %d", errno); note(ERR_BIND); goto failed;
+    }
+    if (listen(fd, 1) != 0) { ESP_LOGE(TAG, "listen failed: errno %d", errno); note(ERR_LISTEN); goto failed; }
     const usb_host_client_config_t client = {.max_num_event_msg = 5, .async = {.client_event_callback = event_cb}};
     err = usb_host_client_register(&client, &s_client);
-    if (err != ESP_OK) { note(ERR_CLIENT); goto failed; }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "client register failed: %s", esp_err_to_name(err)); note(ERR_CLIENT); goto failed;
+    }
     if (xTaskCreate(client_task, "usbip", 6144, (void *)(intptr_t)fd, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "client task create failed");
         usb_host_client_deregister(s_client);
         note(ERR_TASK);
         err = ESP_ERR_NO_MEM;

@@ -367,6 +367,15 @@ bool wifi_get_ip(char *buf, size_t n)
     return false;
 }
 
+uint32_t wifi_ipv4_address(void)
+{
+    esp_netif_ip_info_t info;
+    if (!wifi_connected() || !s_netif || !esp_netif_is_netif_up(s_netif) ||
+        esp_netif_get_ip_info(s_netif, &info) != ESP_OK)
+        return 0;
+    return info.ip.addr;
+}
+
 bool wifi_ipv4_on_link(uint32_t local, uint32_t peer)
 {
     esp_netif_ip_info_t info;

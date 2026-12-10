@@ -23,6 +23,7 @@ namespace OnePrintTray
             if (args.Length > 0 && args[0] == "--selftest") return SelfTest();
             if (args.Length > 0 && args[0] == "--status") return StatusDump();
             if (args.Length > 0 && args[0] == "--clean-whatif") return CleanWhatIf();
+            if (args.Length > 0 && args[0] == "--discover") return DiscoverCli();
             bool created;
             mutex = new Mutex(true, "OnePrintTray", out created);
             if (!created)
@@ -38,6 +39,17 @@ namespace OnePrintTray
             Application.Run(app);
             GC.KeepAlive(mutex);
             return 0;
+        }
+
+        internal static int DiscoverCli()
+        {
+            OnePrintTarget t = AirUsbDiscovery.Discover(3000, "192.168.3.151");
+            string text = t == null || string.IsNullOrEmpty(t.Host)
+                ? "no OnePrint AirUSB device found (_usbip._tcp)"
+                : "host=" + t.Host + " port=" + t.Port + " busid=" + t.BusId + " model=" + (t.Model ?? "?");
+            try { File.WriteAllText(Path.Combine(BaseDir(), "discover.txt"), text + Environment.NewLine, Encoding.UTF8); } catch { }
+            Console.WriteLine(text);
+            return t == null || string.IsNullOrEmpty(t.Host) ? 1 : 0;
         }
 
         internal static string BaseDir()
@@ -153,6 +165,7 @@ namespace OnePrintTray
         private readonly ToolStripMenuItem printersItem = new ToolStripMenuItem("打开打印机");
         private readonly ToolStripMenuItem cleanPreviewItem = new ToolStripMenuItem("清理预览");
         private readonly ToolStripMenuItem cleanItem = new ToolStripMenuItem("清理队列");
+        private readonly ToolStripMenuItem discoverItem = new ToolStripMenuItem("重新发现 AirUSB");
         private readonly ToolStripMenuItem settingsItem = new ToolStripMenuItem("设置...");
         private readonly ToolStripMenuItem autostartItem = new ToolStripMenuItem("开机启动");
         private readonly ToolStripMenuItem logItem = new ToolStripMenuItem("查看日志");
@@ -166,6 +179,7 @@ namespace OnePrintTray
         private volatile bool busy;
         private volatile bool paused;
         private string device = "192.168.3.151";
+        private string busid = "1-1";
         private bool autostart;
         private State state = State.Disconnected;
 
@@ -213,6 +227,7 @@ namespace OnePrintTray
                     string key = line.Substring(0, eq).Trim();
                     string value = line.Substring(eq + 1).Trim();
                     if (key == "ip" && value.Length > 0) device = value;
+                    if (key == "busid" && value.Length > 0) busid = value;
                     if (key == "autostart") autostart = value == "1";
                 }
             }
@@ -221,7 +236,7 @@ namespace OnePrintTray
 
         private void SaveConfig()
         {
-            try { File.WriteAllText(configPath, "ip=" + device + Environment.NewLine + "autostart=" + (autostart ? "1" : "0") + Environment.NewLine, Encoding.UTF8); }
+            try { File.WriteAllText(configPath, "ip=" + device + Environment.NewLine + "busid=" + busid + Environment.NewLine + "autostart=" + (autostart ? "1" : "0") + Environment.NewLine, Encoding.UTF8); }
             catch { }
         }
 
@@ -233,6 +248,7 @@ namespace OnePrintTray
             ToolStripSeparator sep2 = new ToolStripSeparator();
             ToolStripSeparator sep3 = new ToolStripSeparator();
             connectItem.Click += delegate { paused = false; ThreadPool.QueueUserWorkItem(delegate { Attach(); }); };
+            discoverItem.Click += delegate { paused = false; ThreadPool.QueueUserWorkItem(delegate { AutoHost(); Attach(); }); };
             detachItem.Click += delegate { Detach(); };
             testItem.Click += delegate { TestPage(); };
             printersItem.Click += delegate { OpenPrinters(); };
@@ -251,7 +267,7 @@ namespace OnePrintTray
             adminItem.Click += delegate { RestartAdmin(); };
             exitItem.Click += delegate { Cleanup(); ExitThread(); };
             menu.Items.AddRange(new ToolStripItem[] {
-                statusItem, sep1, connectItem, detachItem, testItem, printersItem,
+                statusItem, sep1, connectItem, discoverItem, detachItem, testItem, printersItem,
                 sep2, cleanPreviewItem, cleanItem, settingsItem, autostartItem,
                 logItem, adminItem, sep3, exitItem
             });
@@ -326,13 +342,23 @@ namespace OnePrintTray
             return text.Length <= 63 ? text : text.Substring(0, 60) + "...";
         }
 
+        private void AutoHost()
+        {
+            OnePrintTarget t = AirUsbDiscovery.Discover(2500, device);
+            if (t == null || string.IsNullOrEmpty(t.Host)) { Log("airusb: no _usbip._tcp record; keeping " + device); return; }
+            device = t.Host;
+            busid = string.IsNullOrEmpty(t.BusId) ? "1-1" : t.BusId;
+            SaveConfig();
+            Log("airusb: host=" + device + " busid=" + busid + " model=" + (t.Model ?? "?"));
+        }
+
         private void Attach()
         {
             if (busy || paused) return;
             busy = true;
             Post(delegate { SetState(State.Attaching, "正在连接..."); });
             string output;
-            int code = RunScript("-Device " + Quote(device), out output);
+            int code = RunScript("-Device " + Quote(device) + " -BusId " + Quote(busid), out output);
             Log("attach exit=" + code + Environment.NewLine + output);
             if (code == 0)
             {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { mkdtemp, mkdir, writeFile, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -109,5 +109,60 @@ test('admin lists and downloads HP firmware from the configured roots', async ()
     }
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+const pair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const sig = b => sign('sha256', b, { key: pair.privateKey, dsaEncoding: 'ieee-p1363' });
+function image() {
+  const img = Buffer.alloc(4096);
+  img[0] = 0xe9; img[23] = 1; img.writeUInt16LE(9, 12); img.writeUInt32LE(0xabcd5432, 32);
+  img.write('0.3.37', 48); img.write('usb_host_probe', 80); img.write('ESPPRINT/N16R8/1\0', 288);
+  Buffer.from(hash(img.subarray(0, -32)), 'hex').copy(img, img.length - 32);
+  const head = Buffer.alloc(76);
+  head.write('ESPSIGN1'); img.copy(head, 8, 48, 80); head.writeUInt32LE(img.length, 40);
+  img.copy(head, 44, img.length - 32);
+  return Buffer.concat([head, sig(head), img]);
+}
+
+test('firmware upload validates the package, stores it and re-lists it', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oneprint-up-'));
+  const app = control({ allowLegacyAdmin: true, dbPath: join(dir, 'db'), adminHash: hash(admin), dataDir: dir, otaKey: async () => pair.publicKey });
+  await new Promise(r => app.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${app.address().port}/api/v1/control/`;
+  const pkg = image(), sha = hash(pkg);
+  const upload = (body, type = 'application/octet-stream') => fetch(url + 'admin/firmware', {
+    method: 'POST', headers: { Authorization: `Bearer ${admin}`, 'Content-Type': type }, body });
+  try {
+    const ok = await upload(pkg);
+    assert.equal(ok.status, 200);
+    assert.equal((await ok.json()).sha256, sha);
+    assert.equal((await upload(Buffer.from('garbage'))).status, 400);
+    assert.equal((await upload(pkg, 'text/plain')).status, 400);
+    const list = await (await fetch(url + 'admin/firmware', { headers: { Authorization: `Bearer ${admin}` } })).json();
+    assert.ok(list.firmware.some(f => f.sha === sha && f.version === '0.3.37'));
+    const del = await fetch(url + 'admin/action', {
+      method: 'POST', headers: { Authorization: `Bearer ${admin}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'firmware_delete', id: 'firmware', sha256: sha }) });
+    assert.equal(del.status, 200);
+  } finally {
+    await new Promise(r => app.close(r));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('admin static routes serve the hashed asset and 404 unknown views', async () => {
+  const app = control({ allowLegacyAdmin: true, dbPath: ':memory:', adminHash: hash(admin) });
+  await new Promise(r => app.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${app.address().port}`;
+  try {
+    const page = await (await fetch(base + '/control/')).text();
+    const asset = /app\.[0-9a-f]{12}\.js/.exec(page)?.[0];
+    assert.ok(asset);
+    assert.equal((await fetch(base + '/control/' + asset)).status, 200);
+    assert.equal((await fetch(base + '/control/drivers')).status, 200);
+    assert.equal((await fetch(base + '/control/nope')).status, 404);
+  } finally {
+    await new Promise(r => app.close(r));
   }
 });

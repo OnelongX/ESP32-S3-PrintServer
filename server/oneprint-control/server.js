@@ -58,6 +58,7 @@ export function catalogBlob(version, entries) {
   head.writeUInt32LE(len,12);
   return Buffer.concat([head,...parts]);
 }
+const CONTROL_VIEWS=new Set(['/control/','/control/overview','/control/devices','/control/updates','/control/drivers','/control/firmware','/control/conversion','/control/history','/control/account']);
 const ASSET_HASH=createHash('sha256').update(readFileSync(new URL('app.js',import.meta.url))).update(readFileSync(new URL('style.css',import.meta.url))).digest('hex').slice(0,12);
 export function control({dbPath, adminHash, dataDir, adminOrigin='https://oneprint.cloud', allowLegacyAdmin=false, otaKey=()=>trustAnchor('ota'), profileKey=()=>trustAnchor('adapter'), now=()=>Date.now(), validateOta=checkOta, references=()=>readReferences(process.env.CONTROL_CUPS_REFERENCE), convert=workerClient(process.env.CONTROL_CUPS_SOCKET)}) {
   const catalogDir=join(dirname(dbPath),'catalog');
@@ -184,6 +185,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
           return reply(res,200,readFileSync(new URL(file,import.meta.url)),
             asset[3]==='js'?'text/javascript; charset=utf-8':'text/css; charset=utf-8');
         }
+        if(!CONTROL_VIEWS.has(url))return reply(res,404,{});
         const page=readFileSync(new URL('index.html',import.meta.url),'utf8')
           .replace('app.js',`app.${ASSET_HASH}.js`).replace('style.css',`style.${ASSET_HASH}.css`);
         return reply(res,200,page,'text/html; charset=utf-8');
@@ -512,6 +514,14 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
           audit('unrevoke',a.id);return true;
         });
         if(!restored)return reply(res,404,{});
+      }else if(a.action==='delete'){
+        if(!db.prepare('SELECT 1 FROM device WHERE id=?').get(a.id))return reply(res,404,{});
+        transaction(()=>{
+          for(const table of ['task','print_evidence','cups_job','diagnostic','pending_device'])
+            db.prepare(`DELETE FROM ${table} WHERE device=?`).run(a.id);
+          db.prepare('DELETE FROM device WHERE id=?').run(a.id);
+          audit('delete_device',a.id);return true;
+        });
       }else if(a.action==='revoke'){
         const revoked=transaction(()=>{
           const r=db.prepare('UPDATE device SET revoked=1,report=NULL WHERE id=? AND revoked=0').run(a.id);
@@ -625,7 +635,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         const id=randomUUID();db.prepare('INSERT INTO task VALUES(?,?,?,?,?,?,?)').run(id,a.id,kind,JSON.stringify(p),'queued',now()+3600000,now());audit(kind,a.id,id);
       }
       return reply(res,200,{ok:true});
-    }catch{if(!res.headersSent)reply(res,400,{error:'request_rejected'});else res.destroy();}
+    }catch(e){console.error('request failed:',e);if(!res.headersSent)reply(res,400,{error:'request_rejected'});else res.destroy();}
   });server.maxConnections=64;server.on('close',()=>db.close());return server;
 }
 if(process.argv[1]&&fileURLToPath(import.meta.url)===resolve(process.argv[1]))control({dbPath:process.env.CONTROL_DB||'/state/control.sqlite',adminHash:process.env.CONTROL_ADMIN_HASH,dataDir:process.env.DATA_DIR||'/data'}).listen(8080,'0.0.0.0');

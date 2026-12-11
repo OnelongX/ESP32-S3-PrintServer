@@ -180,6 +180,12 @@ function renderDevices(data){
     }else{
       const b=el('button','重新启用');b.onclick=()=>{if(confirm(`重新启用 ${d.id}？设备会按原凭据恢复轮询。`))action({action:'unrevoke',id:d.id});};a.append(b);
     }
+    const del=el('button','删除');del.type='button';
+    del.onclick=async()=>{
+      if(!confirm(`删除设备记录 ${d.id}？只删除云端记录，不影响设备本身。`))return;
+      if(await action({action:'delete',id:d.id}))refresh('devices',true);
+    };
+    a.append(del);
     if(d.diagnosis){
       const sec=el('section');sec.className='adaptation';
       const badge=el('span',d.diagnosis.severity==='ok'?'正常':'需处理');badge.className='adaptation-badge';

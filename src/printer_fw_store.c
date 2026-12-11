@@ -337,6 +337,30 @@ static esp_err_t commit_payload(const esp_partition_t *part,uint16_t pid,uint8_t
     return publish_bank(part,&dst,PFW_COMMIT_IMAGE,dst.header_crc);
 }
 
+// Store a cloud-downloaded payload. The policy pins model, length and SHA-256,
+// so only reviewed firmware can reach the banks and, later, the USB upload.
+bool printer_fw_store_payload(uint16_t pid, uint8_t *data, size_t length)
+{
+    const esp_partition_t *part=find_slot();
+    if (!part || !data || length<4096 || length>PFW_BANK_DATA-sizeof(pfw_header_t)) return false;
+    psa_hash_operation_t sha=PSA_HASH_OPERATION_INIT;
+    uint8_t digest[32];
+    size_t n=0;
+    bool ok=psa_crypto_init()==PSA_SUCCESS && psa_hash_setup(&sha,PSA_ALG_SHA_256)==PSA_SUCCESS &&
+            psa_hash_update(&sha,data,length)==PSA_SUCCESS &&
+            psa_hash_finish(&sha,digest,sizeof digest,&n)==PSA_SUCCESS && n==32;
+    (void)psa_hash_abort(&sha);
+    if (!ok || printer_fw_payload_error(0x03f0,pid,length,digest)) return false;
+    return commit_payload(part,pid,data,length,"cloud-dl.dl",crc32_update(0,data,length),digest,NULL,NULL)==ESP_OK;
+}
+
+void printer_fw_note_error(const char *message)
+{
+    portENTER_CRITICAL(&s_status_mux);
+    snprintf(s_last_error,sizeof s_last_error,"%s",message?message:"");
+    portEXIT_CRITICAL(&s_status_mux);
+}
+
 static void fw_upload_task(void *arg)
 {
     (void)arg;

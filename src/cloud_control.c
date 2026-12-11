@@ -9,6 +9,8 @@
 #include "scan_service.h"
 #include "shared_buf.h"
 #include "printer_target.h"
+#include "printer_fw_policy.h"
+#include "printer_fw_store.h"
 #include "management.h"
 #include "access_control.h"
 #include "wifi.h"
@@ -707,14 +709,15 @@ static bool uuid(const char *s) {
     return true;
 }
 // Fetch an HP printer firmware (`.dl`) over HTTPS and verify its SHA-256.
-// The bytes are not stored: this validates the transfer path the adapter will
-// use, and reports the verified size back to the console.
+// A pinned model (1018/1020) is committed to the printer-firmware store, so the
+// next cold-boot upload can send it to the printer; other files stay a probe.
 static void dl_fetch(const char *id,const char *sha) {
     uint8_t expected[32];
     if(!enabled(0)||strlen(sha)!=64||!unhex(sha,expected,32)) {
         result(id,"failed");
         return;
     }
+    const printer_fw_profile_t *profile=printer_fw_profile_by_sha(expected);
     char url[160];
     snprintf(url,sizeof url,HOST "/firmware/v1/%s.dl",sha);
     esp_http_client_handle_t c=client_sized(url,4096);
@@ -723,19 +726,27 @@ static void dl_fetch(const char *id,const char *sha) {
         return;
     }
     esp_http_client_set_timeout_ms(c,20000);
-    int64_t started=esp_timer_get_time(),deadline=started+150LL*1000000;
+    int64_t started=esp_timer_get_time(),deadline=started+300LL*1000000;
     bool ok=esp_http_client_open(c,0)==ESP_OK;
     int64_t total=ok?esp_http_client_fetch_headers(c):-1;
     ok=ok&&total>0&&total<=4*1024*1024;
     uint8_t *buf=ok?malloc(4096):NULL;
     ok=ok&&buf;
+    uint8_t *payload=ok&&profile?heap_caps_malloc((size_t)total+3,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT):NULL;
     psa_hash_operation_t hash=PSA_HASH_OPERATION_INIT;
     ok=ok&&psa_crypto_init()==PSA_SUCCESS&&psa_hash_setup(&hash,PSA_ALG_SHA_256)==PSA_SUCCESS;
     int64_t got=0;
     while(ok&&esp_timer_get_time()<deadline) {
         int k=esp_http_client_read(c,(char*)buf,4096);
         if(k<0) { ok=false; break; }
-        if(!k) break;
+        if(!k) {
+            if(got<total) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
+            break;
+        }
+        if(payload) {
+            if(got+k>total) { ok=false; break; }
+            memcpy(payload+got,buf,k);
+        }
         got+=k;
         if(psa_hash_update(&hash,buf,k)!=PSA_SUCCESS) { ok=false; break; }
     }
@@ -745,8 +756,21 @@ static void dl_fetch(const char *id,const char *sha) {
     psa_hash_abort(&hash);
     free(buf);
     esp_http_client_cleanup(c);
-    ESP_LOGI("cloud","dl %s: %lld/%lld bytes in %lld ms: %s",sha,(long long)got,(long long)total,
-             (long long)((esp_timer_get_time()-started)/1000),ok?"verified":"failed");
+    bool stored=false;
+    printer_fw_note_error("");
+    if(!ok) {
+        printer_fw_note_error("dl: download or SHA-256 failed");
+    } else if(profile && payload) {
+        stored=printer_fw_store_payload(profile->pid,payload,(size_t)total);
+        if(!stored) {
+            ok=false;
+            printer_fw_note_error("dl: printer firmware store rejected the payload");
+        }
+    }
+    free(payload);
+    ESP_LOGI("cloud","dl %s: %lld/%lld bytes in %lld ms: %s%s",sha,(long long)got,(long long)total,
+             (long long)((esp_timer_get_time()-started)/1000),ok?"verified":"failed",
+             stored?", stored for the printer":profile?", not a pinned printer firmware":"");
     result(id,ok?"downloaded":"failed");
 }
 static void command(char *s) {

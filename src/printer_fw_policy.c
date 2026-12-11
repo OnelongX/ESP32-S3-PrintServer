@@ -16,6 +16,12 @@ const printer_fw_profile_t *printer_fw_profile(uint16_t vid, uint16_t pid)
         if (profiles[i].pid == pid) return &profiles[i];
     return NULL;
 }
+const printer_fw_profile_t *printer_fw_profile_by_sha(const uint8_t sha[32])
+{
+    for (size_t i=0; i<sizeof profiles/sizeof profiles[0]; i++)
+        if (!memcmp(profiles[i].sha256, sha, 32)) return &profiles[i];
+    return NULL;
+}
 bool printer_fw_decode_device_id(const uint8_t *data, size_t got, char *out, size_t cap)
 {
     if (!data || !out || cap < 2 || got < 2) return false;

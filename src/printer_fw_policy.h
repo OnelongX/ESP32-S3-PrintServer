@@ -10,6 +10,8 @@ typedef struct {
     uint8_t sha256[32];
 } printer_fw_profile_t;
 const printer_fw_profile_t *printer_fw_profile(uint16_t vid, uint16_t pid);
+// Look a pinned profile up by the payload SHA-256 (cloud dl tasks carry a SHA).
+const printer_fw_profile_t *printer_fw_profile_by_sha(const uint8_t sha[32]);
 // Decode a complete IEEE 1284 USB reply; its big-endian length includes the two length bytes.
 bool printer_fw_decode_device_id(const uint8_t *data, size_t got, char *out, size_t cap);
 // Preserve complete fields and firmware evidence from a validated long HP reply.

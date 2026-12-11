@@ -11,6 +11,12 @@ bool printer_fw_coldboot_model(uint16_t vid, uint16_t pid);
 // True when (vid, pid) is a RAM-firmware HP LaserJet without an active FWVER: tag in device_id.
 bool printer_fw_needs_upload(uint16_t vid, uint16_t pid, const char *device_id);
 
+// Store a cloud-downloaded payload (only pinned model/length/SHA-256 reach the
+// banks). `data` must have room for 3 padding bytes past `length`.
+bool printer_fw_store_payload(uint16_t pid, uint8_t *data, size_t length);
+// Surface a cloud download failure in the /api/printer-fw status (support aid).
+void printer_fw_note_error(const char *message);
+
 // Clears per-attach upload state when the USB printer disconnects.
 void printer_fw_on_disconnect(void);
 

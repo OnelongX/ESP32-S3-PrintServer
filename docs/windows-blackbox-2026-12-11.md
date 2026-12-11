@@ -51,10 +51,23 @@ wiaTransfer = { ok: false, error: "Unspecified error" }
 
 Bugcheck：3 条历史记录，挂载/断开后无新增。
 
+## 实际打印（`-Print`）
+
+```
+打印机：Brother MFC-7470D Printer（USB001，厂商驱动）
+提交：  "OnePrint acceptance 2026-12-11T22:39:…" | Out-Printer
+结果：  submitted=true，5 秒后队列为空（作业完成）
+USB/IP：设备侧 proxyBytes=10543（打印流经 USB/IP 转发到物理打印机）
+设备：  打印后 idle，0 活动作业
+```
+
+这是 Windows 厂商驱动 → USB/IP → ESP32 代理 → 物理打印机的完整链路；纸张/墨量需人工目视确认。
+
 ## 结论
 
 - Windows 能正确枚举 USB/IP 虚拟设备，**USBPRINT 类驱动与 Brother 厂商驱动均绑定成功**，队列存在
   （USB001）；
+- **实际打印走通**：作业提交后完成，USB/IP 代理转发了 10.5 KB 打印流；
 - WIA **枚举成功**，但 `Transfer` 失败（`Unspecified error`）——与此前记录的厂商 minidriver
   拒绝虚拟设备一致；
 - 本次挂载/断开未产生新的蓝屏记录。

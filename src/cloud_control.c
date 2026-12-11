@@ -711,7 +711,7 @@ static bool uuid(const char *s) {
 // use, and reports the verified size back to the console.
 static void dl_fetch(const char *id,const char *sha) {
     uint8_t expected[32];
-    if(!enabled(0)||is_busy()||strlen(sha)!=64||!unhex(sha,expected,32)) {
+    if(!enabled(0)||strlen(sha)!=64||!unhex(sha,expected,32)) {
         result(id,"failed");
         return;
     }
@@ -723,7 +723,7 @@ static void dl_fetch(const char *id,const char *sha) {
         return;
     }
     esp_http_client_set_timeout_ms(c,20000);
-    int64_t started=esp_timer_get_time(),deadline=started+45LL*1000000;
+    int64_t started=esp_timer_get_time(),deadline=started+150LL*1000000;
     bool ok=esp_http_client_open(c,0)==ESP_OK;
     int64_t total=ok?esp_http_client_fetch_headers(c):-1;
     ok=ok&&total>0&&total<=4*1024*1024;
@@ -749,7 +749,6 @@ static void dl_fetch(const char *id,const char *sha) {
              (long long)((esp_timer_get_time()-started)/1000),ok?"verified":"failed");
     result(id,ok?"downloaded":"failed");
 }
-
 static void command(char *s) {
     char *ctx=NULL,*type=strtok_r(s," ",&ctx),*id=strtok_r(NULL," ",&ctx),*arg=strtok_r(NULL," ",&ctx);
     if(!type)return;

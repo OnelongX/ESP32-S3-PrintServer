@@ -547,8 +547,9 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
       }else if(a.action==='delete'){
         if(!db.prepare('SELECT 1 FROM device WHERE id=?').get(a.id))return reply(res,404,{});
         transaction(()=>{
-          for(const table of ['task','print_evidence','cups_job','diagnostic','pending_device'])
+          for(const table of ['task','print_evidence','cups_job','diagnostic'])
             db.prepare(`DELETE FROM ${table} WHERE device=?`).run(a.id);
+          db.prepare('DELETE FROM pending_device WHERE id=?').run(a.id);
           db.prepare('DELETE FROM device WHERE id=?').run(a.id);
           audit('delete_device',a.id);return true;
         });

@@ -296,6 +296,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
       }
       if(url==='/api/v1/control/admin/devices'&&method==='GET'){
         transaction(expire);
+        db.prepare('DELETE FROM diagnostic WHERE created<?').run(now()-30*86400000);
         db.prepare('UPDATE device SET report=NULL WHERE seen<?').run(now()-7*86400000);
         db.prepare("DELETE FROM task WHERE state NOT IN ('queued','dispatched','rebooting') AND created<?").run(now()-30*86400000);
         db.prepare('DELETE FROM print_evidence WHERE at<?').run(now()-30*86400000);
@@ -306,12 +307,19 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
           const driverCheck=assess(report,refs,online?{device:d.id,key,verdict}:null);
           const adaptation=summarizeCheck(report,driverCheck,{online,revoked:d.revoked,cupsEnabled:!!convert,
             route:online&&convert&&report?cupsRoute(report,refs):null,verifiedAt});
-          return {...d,online,report,driverCheck,adaptation,diagnosis:report?diagnose(report):null,proof:online&&canRecordPrint(driverCheck)?evidenceKey(d.id,report):null};
+          return {...d,online,report,driverCheck,adaptation,diagnosis:report?diagnose(report):null,diagnostic:db.prepare('SELECT id,created FROM diagnostic WHERE device=? ORDER BY created DESC LIMIT 1').get(d.id)||null,proof:online&&canRecordPrint(driverCheck)?evidenceKey(d.id,report):null};
         });
         const at=now();
         const pending=db.prepare('SELECT id,seen FROM pending_device WHERE created>? ORDER BY seen DESC,id').all(at-PENDING_TTL)
           .map(p=>({...p,fresh:p.seen>at-PENDING_FRESH}));
         return reply(res,200,{devices,pending,tasks:db.prepare('SELECT id,device,kind,state,expires,created FROM task ORDER BY created DESC LIMIT 200').all(),audit:db.prepare('SELECT * FROM audit ORDER BY rowid DESC LIMIT 100').all()});
+      }
+      if(url.startsWith('/api/v1/control/admin/diagnostic')&&method==='GET'){
+        const id=new URL(url,'http://x').searchParams.get('id');
+        if(!id||!taskId.test(id))return reply(res,400,{});
+        const row=db.prepare('SELECT id,device,created,body FROM diagnostic WHERE id=?').get(id);
+        if(!row)return reply(res,404,{});
+        return reply(res,200,row);
       }
       if(url!=='/api/v1/control/admin/action'||method!=='POST')return reply(res,404,{});
       const a=await body(req); if(!authorized())return; if(!a||typeof a.id!=='string'||!name.test(a.id))return reply(res,400,{});

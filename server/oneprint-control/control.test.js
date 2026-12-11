@@ -208,5 +208,9 @@ test('a published catalog is signed, downloadable once per version, and diagnost
     assert.equal(await poll({...report(),catalog:2}),'none');
     const view=await (await call('admin/devices',admin)).json();
     assert.equal(view.tasks.find(t=>t.id===id).state,'completed');
+    assert.equal(view.devices[0].diagnostic.id,id);
+    const stored=await (await call('admin/diagnostic?id='+id,admin)).json();
+    assert.equal(stored.id,id);
+    assert.match(stored.body,/boot ok/);
   }finally{await new Promise(r=>app.close(r));await rm(dir,{recursive:true,force:true});}
 });

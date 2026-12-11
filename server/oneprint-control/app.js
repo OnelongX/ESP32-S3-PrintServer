@@ -178,6 +178,25 @@ function renderDevices(data){
       for(const step of d.diagnosis.steps)sec.append(el('p','· '+step));
       a.append(sec);
     }
+    if(d.diagnostic){
+      const sec=el('section');sec.className='adaptation';
+      sec.append(el('strong','最近诊断'),el('p','上传时间：'+date(d.diagnostic.created)));
+      const b=el('button','查看诊断内容');
+      b.onclick=async()=>{
+        try {
+          const r=await fetch('/api/v1/control/admin/diagnostic?id='+encodeURIComponent(d.diagnostic.id));
+          if(!r.ok)throw new Error('HTTP '+r.status);
+          const data=await r.json();
+          let pre=sec.querySelector('pre');
+          if(!pre){pre=el('pre');sec.append(pre);}
+          pre.textContent=JSON.stringify(JSON.parse(data.body),null,2);
+        } catch(error) {
+          alert('读取诊断失败：'+error.message);
+        }
+      };
+      sec.append(b);
+      a.append(sec);
+    }
     $('devices').append(a);
   }
   if([...$('target').options].some(o=>o.value===current))$('target').value=current;

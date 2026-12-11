@@ -200,6 +200,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         // Key-authorized publishing: only the holder of the adapter private key
         // can produce a valid OPC1 signature, so the offline signer may publish
         // without an admin session. This is the one-command operator path.
+        try {
         const data=await body(req,24000);
         const wire=data?.wire;
         if(typeof wire!=='string'||!/^[a-f0-9]+$/.test(wire)||wire.length%2)return reply(res,400,{});
@@ -228,6 +229,10 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         db.prepare('INSERT INTO catalog(version,sha256,size,created) VALUES(?,?,?,?)').run(version,sha256,blob.length,now());
         audit('catalog_published','','');
         return reply(res,200,{ok:true,version,sha256,count});
+        } catch(e) {
+          console.error('catalog publish failed:', e);
+          return reply(res,500,{error:'catalog_publish_failed'});
+        }
       }
       const token=/^Bearer ([a-f0-9]{64})$/.exec(req.headers.authorization||'')?.[1];
       const digest=token&&req.headersDistinct.authorization?.length===1?hash(token):null;

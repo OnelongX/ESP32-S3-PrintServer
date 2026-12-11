@@ -159,3 +159,24 @@ Samsung 条目本身无硬件可验，属于规则集完整性验证。
 
 > 本次通过直接写库+文件发布（管理台需要登录会话）；走「发布目录」表单效果相同，
 > 且会做同样的签名、版本递增和冲突校验。
+## 一条命令发布（2026-12-11）
+
+管理台两步流程之外，提供免登录的一条命令：
+
+```powershell
+pwsh tools/publish-catalog.ps1 -Version 4 -Entry `
+  '04f9:0271:brother-mfc7470d:Brother:MFC-7470D:PJL;04e8:3297:generic-spl2:Samsung::SPL;04a9:176d:canon-mg2500::MG2500 series:'
+```
+
+它在本机签名，然后 POST 到 `POST /api/v1/control/catalog`。
+该接口**不需要管理会话**：只有持有适配器私钥的人才能生成有效 OPC1 签名，
+签名本身就是发布权限。服务端仍做版本递增、同版本同内容幂等、冲突检测。
+
+部署注意：容器以 `node`（uid 1000）运行，`/state/catalog` 必须可写：
+
+```bash
+chown -R 1000:1000 /srv/oneprint-control/catalog
+```
+
+实测：v4（3 条：Brother / Samsung / Canon MG2500）一条命令发布成功，
+设备轮询后上报 `catalog=4`。

@@ -111,3 +111,17 @@ QEMU 无法覆盖的部分：QEMU 没有 OTG 控制器，USB/IP 的“真实 USB
 - **管理台 Web UI**：`web/tests/admin-e2e.mjs`（`tools/preflight.ps1 -E2e`）用无头 Chromium
   覆盖真实登录表单、首次登录改密、重新登录、导航、固件上传表单与设备面板；没有浏览器时
   输出 SKIP 并返回 0。
+
+## 虚拟打印机（Gadget）补充（2026-12-12）
+
+真机缺口（GDI 冷启动下发、CAPT USB 链路）可以用 gadget 板补齐，不需要买打印机：
+
+- `tools/virtual-printer/hp1020-ffs.c` + `run.sh`：在 Raspberry Pi Zero 等 OTG 板上以
+  `03f0:2b17` 枚举，冷启动 ID 无 `FWVER:`；收到 126151 字节 sihp payload 后重绑为
+  loaded（带 `FWVER:`），随后捕获 ZjStream；
+- `tools/virtual-printer/capt-ffs.c` + `run-capt.sh`：`04a9:266a`（LBP3000）骨架，
+  实现 QEMU fixture 的命令/应答状态机并捕获光栅块。
+
+覆盖：真实 USB 枚举/传输 + 冷启动下发语义；**不覆盖** ASIC 时序、纸路与画质。
+两台 daemon 均未在本机硬件上运行（无 gadget 板），README 记录了接线、预期设备侧
+状态（`/api/printer-fw` 的 `usb_needs_fw` / `last_upload`）与离线解码命令。

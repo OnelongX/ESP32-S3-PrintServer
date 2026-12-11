@@ -586,13 +586,24 @@ typedef struct {
     uint8_t expected[32];
     char id[37],version[32];
     size_t received;
+    int64_t started, last_log;
     bool consent_held;
 } transfer_t;
 static bool ota_read(void *v,void *b,size_t n,int64_t deadline) {
     transfer_t *t=v;
-    if(!exact(t->h,b,n,deadline,2))return false;
+    if(!exact(t->h,b,n,deadline,2)){
+        int64_t ms=(esp_timer_get_time()-t->started)/1000;
+        ESP_LOGW("cloud","ota read failed after %u bytes in %lld ms",(unsigned)t->received,(long long)ms);
+        return false;
+    }
     if(!t->received&&(n!=OTA_SIGNED_PREFIX||memcmp((uint8_t *)b+8,t->version,32)))return false;
     t->received+=n;
+    // Progress every 512 KB: distinguishes a slow link from repeated reconnects.
+    if(t->last_log+512*1024<=(int64_t)t->received) {
+        t->last_log=(int64_t)t->received;
+        int64_t ms=(esp_timer_get_time()-t->started)/1000;
+        ESP_LOGI("cloud","ota %u bytes in %lld ms (%u B/s)",(unsigned)t->received,(long long)ms,(unsigned)(ms>0?(int64_t)t->received*1000/ms:0));
+    }
     return psa_hash_update(&t->hash,b,n)==PSA_SUCCESS;
 }
 typedef struct {
@@ -613,11 +624,17 @@ static bool ota_finish(void *v) {
     t->consent_held=true;
     return enabled(2)&&save("pending",&p,sizeof p);
 }
+static void ota_watchdog(void *arg) {
+    (void)arg;
+    ESP_LOGW("cloud","ota watchdog: releasing the maintenance gate");
+    web_ota_force_release();
+}
 static void ota(const char *id,const char *hash,unsigned n,const char *ver) {
     if(!enabled(2)||is_busy()||n<OTA_SIGNED_PREFIX+4096||n>OTA_SIGNED_PREFIX+4*1024*1024)return;
     transfer_t t= {
         .hash=PSA_HASH_OPERATION_INIT
     };
+    t.started=esp_timer_get_time();
     if(!unhex(hash,t.expected,32)){result(id,"failed");return;}
     memcpy(t.id,id,37);
     snprintf(t.version,sizeof t.version,"%s",ver);
@@ -626,14 +643,20 @@ static void ota(const char *id,const char *hash,unsigned n,const char *ver) {
     t.h=client_sized(url,4096);
     if(t.h)esp_http_client_set_timeout_ms(t.h,60000);
     if(!t.h){result(id,"failed");return;}
+    esp_timer_handle_t wd=NULL;
+    const esp_timer_create_args_t wa= { .callback=ota_watchdog, .name="ota_wd" };
+    if(esp_timer_create(&wa,&wd)==ESP_OK)esp_timer_start_once(wd,330LL*1000000);
     const char *err="download";
     if(esp_http_client_open(t.h,0)==ESP_OK&&esp_http_client_fetch_headers(t.h)==n&&!esp_http_client_is_chunked_response(t.h)&&esp_http_client_get_status_code(t.h)==200&&psa_crypto_init()==PSA_SUCCESS&&psa_hash_setup(&t.hash,PSA_ALG_SHA_256)==PSA_SUCCESS)err=web_ota_signed_stream(n,ota_read,ota_finish,&t);
+    if(wd) { esp_timer_stop(wd); esp_timer_delete(wd); }
     psa_hash_abort(&t.hash);
     esp_http_client_cleanup(t.h);
     if(!err) {
+        ESP_LOGI("cloud","ota downloaded %u bytes in %lld ms",(unsigned)t.received,(long long)((esp_timer_get_time()-t.started)/1000));
         esp_restart();
     }
     else if(strcmp(err,"busy")&&strcmp(err,"not_ready")) {
+        ESP_LOGW("cloud","ota failed: %s after %u bytes in %lld ms",err,(unsigned)t.received,(long long)((esp_timer_get_time()-t.started)/1000));
         pending_t empty= {
             0
         };

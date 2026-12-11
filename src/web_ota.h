@@ -10,6 +10,8 @@ bool web_ota_armed(void);
 bool web_ota_busy(void);
 
 // Internal outbound cloud client only: same signature, slot and job gate as LAN OTA.
+// A stuck cloud download must not keep the maintenance gate closed.
+void web_ota_force_release(void);
 const char *web_ota_signed_stream(size_t total, bool (*reader)(void *, void *, size_t, int64_t),
                                   bool (*finish)(void *), void *ctx);
 bool web_ota_consume_code(const uint8_t digits[8]);

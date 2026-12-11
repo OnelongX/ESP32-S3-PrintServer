@@ -168,6 +168,14 @@ static bool check_image(const uint8_t *p)
 }
 
 typedef bool (*ota_reader_t)(void *, void *, size_t, int64_t);
+static atomic_bool s_force_released;
+void web_ota_force_release(void)
+{
+    if (!atomic_load(&s_busy)) return;
+    atomic_store(&s_force_released, true);
+    if (s_leave) s_leave();
+    atomic_store(&s_busy, false);
+}
 static const char *install(const esp_partition_t *part, size_t size, bool signed_pkg,
                            const uint8_t auth[OTA_SIGNED_PREFIX], int64_t deadline,
                            ota_reader_t reader, bool (*finish)(void *), void *ctx)
@@ -246,7 +254,8 @@ done:
     if (signed_pkg) psa_hash_abort(&hash);
     if (open) esp_ota_abort(ota);
     free(buf);
-    s_leave();
+    // A watchdog may already have reopened the gate; never release it twice.
+    if (!atomic_exchange(&s_force_released, false)) s_leave();
     status_led_report_error();
     atomic_store(&s_busy, false);
     ESP_LOGW(TAG, "upload refused or failed: %s", esp_err_to_name(err));

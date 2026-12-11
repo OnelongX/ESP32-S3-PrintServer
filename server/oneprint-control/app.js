@@ -351,7 +351,7 @@ $('firmware-upload').onsubmit=async e=>{
       headers:{'Content-Type':'application/octet-stream'},body:await file.arrayBuffer(),credentials:'same-origin'});
     const data=await res.json().catch(()=>({}));
     if(!res.ok){
-      const why={invalid_firmware:'固件签名校验未通过',too_large:'文件太大（上限 4 MB）',content_type:'文件类型不正确'}[data.error]||`上传失败（${res.status}）`;
+      const why={invalid_firmware:'固件签名校验未通过',too_large:'文件太大（上限 20 MB）',content_type:'文件类型不正确'}[data.error]||`上传失败（${res.status}）`;
       throw Error(why);
     }
     say(`已上传 ${data.version}（${data.sha256.slice(0,12)}…）`);

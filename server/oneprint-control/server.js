@@ -358,7 +358,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         const type=String(req.headers['content-type']||'');
         if(!type.startsWith('application/octet-stream'))return reply(res,400,{error:'content_type'});
         let blob;
-        try{blob=await rawBody(req,4*1024*1024);}catch(e){return reply(res,413,{error:'too_large'});}
+        try{blob=await rawBody(req,20*1024*1024);}catch(e){return reply(res,413,{error:'too_large'});}
         let pkg;
         try{pkg=validateOta(blob,await otaKey());}catch(e){return reply(res,400,{error:'invalid_firmware'});}
         const dir=join(dataDir,'ota','esp32s3-n16r8');

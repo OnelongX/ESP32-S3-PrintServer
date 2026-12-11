@@ -196,6 +196,39 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         if(data.length!==row.size)return reply(res,500,{});
         return reply(res,200,data,'application/octet-stream');
       }
+      if(url==='/api/v1/control/catalog'&&method==='POST') {
+        // Key-authorized publishing: only the holder of the adapter private key
+        // can produce a valid OPC1 signature, so the offline signer may publish
+        // without an admin session. This is the one-command operator path.
+        const data=await body(req,24000);
+        const wire=data?.wire;
+        if(typeof wire!=='string'||!/^[a-f0-9]+$/.test(wire)||wire.length%2)return reply(res,400,{});
+        const blob=Buffer.from(wire,'hex');
+        if(blob.length<80||blob.length>20000||blob.subarray(0,4).toString()!=='OPC1')return reply(res,400,{});
+        const version=blob.readUInt32LE(4),count=blob.readUInt32LE(8),bodyLength=blob.readUInt32LE(12);
+        if(!version||!count||count>128||bodyLength<16||bodyLength+64!==blob.length)return reply(res,400,{});
+        let at=16;
+        for(let i=0;i<count;i++){
+          if(at+8>bodyLength)return reply(res,400,{});
+          const il=blob[at+4],ml=blob[at+5],dl=blob[at+6],cl=blob[at+7];
+          if(!il||il>40||ml>40||dl>40||cl>40)return reply(res,400,{});
+          at+=8+il+ml+dl+cl;
+          if(at>bodyLength)return reply(res,400,{});
+        }
+        if(at!==bodyLength)return reply(res,400,{});
+        const {verify}=await import('node:crypto');
+        if(!verify('sha256',blob.subarray(0,bodyLength),{key:await profileKey(),dsaEncoding:'ieee-p1363'},blob.subarray(bodyLength)))return reply(res,400,{});
+        const sha256=createHash('sha256').update(blob).digest('hex');
+        const existing=db.prepare('SELECT sha256 FROM catalog WHERE version=?').get(version);
+        if(existing)return existing.sha256===sha256?reply(res,200,{ok:true,idempotent:true,version}):reply(res,409,{error:'version_conflict'});
+        const latest=db.prepare('SELECT max(version) AS v FROM catalog').get().v;
+        if(latest&&version<latest)return reply(res,409,{error:'version_regression'});
+        mkdirSync(catalogDir,{recursive:true});
+        writeFileSync(join(catalogDir,sha256+'.bin'),blob);
+        db.prepare('INSERT INTO catalog(version,sha256,size,created) VALUES(?,?,?,?)').run(version,sha256,blob.length,now());
+        audit('catalog_published','','');
+        return reply(res,200,{ok:true,version,sha256,count});
+      }
       const token=/^Bearer ([a-f0-9]{64})$/.exec(req.headers.authorization||'')?.[1];
       const digest=token&&req.headersDistinct.authorization?.length===1?hash(token):null;
       const adminPath=url.startsWith('/api/v1/control/admin/');

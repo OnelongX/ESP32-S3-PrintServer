@@ -40,7 +40,7 @@
 
 | 缺口 | 工具 | 状态 |
 |---|---|---|
-| USB/IP 长会话 + 本地打印/扫描排队交接 | QEMU/host harness | 待补 |
+| USB/IP 长会话 + 本地打印/扫描排队交接 | `host/usb_share_host`（FIFO/交接/取消/重枚举）+ 真机步骤 | 状态机已覆盖，真机待验 |
 | Windows 驱动黑盒验收 | `tools/collect-windows-acceptance.ps1` | 已提供 |
 | GDI 原始数据损坏回归 | `tools/test_gdi_zjstream_corrupt.py` | 已提供（10 项） |
 | 公网 CDN 云 OTA | `docs/aliyun-cdn-setup.md` + `OTA_HOST` | 待配 CDN |
@@ -77,3 +77,11 @@ Windows 上没有 bash/make 时，`-HostFull`/`QemuFull` 会被跳过，必须�
 2. `usbip attach` 返回 0 ≠ 驱动可用；
 3. harness PASS ≠ 真实打印机兼容；
 4. 只有“真实出纸/真实 WIA 取图”才算真机验收。
+
+## USB/IP 与本地打印/扫描的交接
+
+状态机层面已有覆盖：`host/usb_share_host` 用 fake USB 验证了
+FIFO handoff、延迟 DMA、超时恢复、失败释放、重新枚举、detach 和取消。
+
+QEMU 无法覆盖的部分：QEMU 没有 OTG 控制器，USB/IP 的“真实 USB 设备 + 传输”
+只能上真机。真机验收步骤见 `docs/usbip-handback-acceptance.md`。

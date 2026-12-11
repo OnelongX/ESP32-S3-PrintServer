@@ -65,6 +65,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
     CREATE TABLE IF NOT EXISTS pending_device(id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, created INTEGER NOT NULL, seen INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS task(id TEXT PRIMARY KEY, device TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL, expires INTEGER NOT NULL, created INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS print_evidence(device TEXT PRIMARY KEY, key TEXT NOT NULL, verdict TEXT NOT NULL, at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS catalog_rule(vid INTEGER NOT NULL, pid INTEGER NOT NULL, driver TEXT NOT NULL, mfg TEXT NOT NULL DEFAULT '', mdl TEXT NOT NULL DEFAULT '', cmd TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL, PRIMARY KEY(vid,pid));
     CREATE TABLE IF NOT EXISTS cups_job(id TEXT PRIMARY KEY, device TEXT NOT NULL, identity TEXT NOT NULL, driver TEXT NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS cups_candidate(identity TEXT PRIMARY KEY, vid INTEGER, pid INTEGER, mfg TEXT, mdl TEXT, cmd TEXT, seen INTEGER, conversions INTEGER DEFAULT 0, physical TEXT DEFAULT 'unverified');
     CREATE TABLE IF NOT EXISTS cups_profile(identity TEXT PRIMARY KEY, wire TEXT NOT NULL, revision INTEGER NOT NULL);
@@ -195,6 +196,9 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         try{data=readFileSync(join(catalogDir,art[1]+'.bin'));}catch{return reply(res,404,{});}
         if(data.length!==row.size)return reply(res,500,{});
         return reply(res,200,data,'application/octet-stream');
+      }
+      if(url==='/api/v1/control/catalog/rules'&&method==='GET') {
+        return reply(res,200,{rules:db.prepare('SELECT vid,pid,driver,mfg,mdl,cmd FROM catalog_rule ORDER BY vid,pid').all()});
       }
       if(url==='/api/v1/control/catalog'&&method==='POST') {
         // Key-authorized publishing: only the holder of the adapter private key
@@ -347,6 +351,10 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         db.prepare('DELETE FROM cups_job WHERE at<?').run(now()-30*86400000);
         db.prepare('DELETE FROM cups_candidate WHERE seen<?').run(now()-90*86400000);
         return reply(res,200,{profiles:db.prepare("SELECT identity,revision FROM cups_profile WHERE wire!='' ORDER BY revision DESC LIMIT 1000").all(),jobs:db.prepare('SELECT j.*,f.reason AS failure FROM cups_job j LEFT JOIN cups_job_failure f ON j.id=f.job ORDER BY j.at DESC,j.id LIMIT 100').all(),candidates:db.prepare('SELECT * FROM cups_candidate ORDER BY seen DESC LIMIT 100').all()});
+      }
+      if(url==='/api/v1/control/admin/catalog_rules'&&method==='GET'){
+        if(!authorized())return;
+        return reply(res,200,{rules:db.prepare('SELECT vid,pid,driver,mfg,mdl,cmd FROM catalog_rule ORDER BY vid,pid').all()});
       }
       if(url==='/api/v1/control/admin/devices'&&method==='GET'){
         transaction(expire);
@@ -505,6 +513,24 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         const body=Buffer.concat([Buffer.from('OPC1','ascii'),Buffer.alloc(12),...chunks]);
         body.writeUInt32LE(version,4);body.writeUInt32LE(entries.length,8);body.writeUInt32LE(total,12);
         return reply(res,200,{payload:body.toString('hex'),version,count:entries.length,bytes:total});
+      }else if(a.action==='catalog_rule'){
+        const rule=a.rule||{};
+        const vid=parseInt(String(rule.vid??''),16),pid=parseInt(String(rule.pid??''),16);
+        const field=k=>String(rule[k]??'');
+        if(!Number.isInteger(vid)||vid<0||vid>0xffff||!Number.isInteger(pid)||pid<0||pid>0xffff)return reply(res,400,{error:'vid_pid'});
+        if(a.op==='delete'){
+          db.prepare('DELETE FROM catalog_rule WHERE vid=? AND pid=?').run(vid,pid);
+          audit('catalog_rule_deleted','','');
+          return reply(res,200,{ok:true});
+        }
+        if(a.op!=='add')return reply(res,400,{});
+        const driver=field('driver'),mfg=field('mfg'),mdl=field('mdl'),cmd=field('cmd');
+        const bytes=s=>Buffer.byteLength(s,'utf8');
+        if(!driver||bytes(driver)>40||bytes(mfg)>40||bytes(mdl)>40||bytes(cmd)>40)return reply(res,400,{error:'field'});
+        if(!vid&&!pid&&!mdl)return reply(res,400,{error:'model'});
+        db.prepare('INSERT INTO catalog_rule(vid,pid,driver,mfg,mdl,cmd,updated) VALUES(?,?,?,?,?,?,?) ON CONFLICT(vid,pid) DO UPDATE SET driver=excluded.driver,mfg=excluded.mfg,mdl=excluded.mdl,cmd=excluded.cmd,updated=excluded.updated').run(vid,pid,driver,mfg,mdl,cmd,now());
+        audit('catalog_rule_saved','','');
+        return reply(res,200,{ok:true});
       }else if(a.action==='publish_catalog'){
         // The private key stays offline: the operator uploads an already
         // signed OPC1 blob, this server only validates and serves it.

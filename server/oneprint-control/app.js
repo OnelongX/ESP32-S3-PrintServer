@@ -71,6 +71,7 @@ function showView(){
   const view=session.mustChange?'account':Object.hasOwn(views,requested)?requested:'overview';
   $('view-title').textContent=session.mustChange?'首次登录设置':views[view];
   for(const panel of document.querySelectorAll('[data-panel]'))panel.hidden=panel.dataset.panel!==view;
+  if(view==='maintenance')loadCatalogRules();
   for(const link of document.querySelectorAll('[data-view]')){
     link.hidden=session.mustChange&&link.dataset.view!=='account';
     if(link.dataset.view===view)link.setAttribute('aria-current','page');else link.removeAttribute('aria-current');
@@ -339,6 +340,31 @@ $('catalog-compose').onsubmit=async e=>{
     say(`载荷 ${r.bytes} 字节、${r.count} 条；用 tools/sign_printer_catalog.py --payload 签名后粘贴到下方发布。`);
   }catch(err){reportError(err,epoch);}
 };
+async function loadCatalogRules(){
+  try{
+    const r=await api('catalog_rules');
+    const box=$('catalog-rules');box.replaceChildren();
+    for(const rule of r.rules){
+      const vp=`${rule.vid.toString(16).padStart(4,'0')}:${rule.pid.toString(16).padStart(4,'0')}`;
+      const row=el('div','row');
+      row.append(el('code',vp),el('span',` → ${rule.driver}  ${rule.mfg} ${rule.mdl} ${rule.cmd}`.trimEnd()));
+      const del=el('button','删除');del.type='button';
+      del.onclick=async()=>{
+        if(!confirm(`删除 ${vp} 的规则？`))return;
+        if(await action({action:'catalog_rule',id:'catalog',op:'delete',rule:{vid:rule.vid.toString(16),pid:rule.pid.toString(16)}}))loadCatalogRules();
+      };
+      row.append(del);box.append(row);
+    }
+    if(!r.rules.length)box.append(el('p','暂未添加规则。'));
+  }catch(err){reportError(err,epoch);}
+}
+$('catalog-rule-add').onsubmit=async e=>{
+  e.preventDefault();
+  const rule={vid:$('rule-vid').value.trim(),pid:$('rule-pid').value.trim(),driver:$('rule-driver').value.trim(),
+              mfg:$('rule-mfg').value.trim(),mdl:$('rule-mdl').value.trim(),cmd:$('rule-cmd').value.trim()};
+  if(await action({action:'catalog_rule',id:'catalog',op:'add',rule})){$('catalog-rule-add').reset();loadCatalogRules();}
+};
+loadCatalogRules();
 try{useSession(await api('session'));}catch(e){useSession(null,e.code==='login_required'?'':e.message);}
 
 setInterval(()=>{if(['overview','conversion'].includes(currentView()))refreshView();},10000);

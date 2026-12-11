@@ -51,6 +51,17 @@
         <section class="view" data-panel="maintenance" hidden><h2>新建维护任务</h2><p class="muted">仅发送到已授权的指定设备。</p>
           <form id="task" method="post"><label>设备<select id="target" required></select></label><label>类型<select id="kind"><option value="ota">指定签名 OTA</option><option value="profile">签名适配配置</option></select></label><label class="wide">固件 SHA256 / 签名配置 HEX<textarea id="payload" rows="3" required></textarea></label><button>创建单设备任务</button></form>
           <h2 class="subheading">打印目录</h2>
+          <div id="catalog-rules"></div>
+          <form id="catalog-rule-add" method="post">
+            <label>VID <input id="rule-vid" placeholder="04f9" required></label>
+            <label>PID <input id="rule-pid" placeholder="0271" required></label>
+            <label>驱动 <input id="rule-driver" placeholder="brother-mfc7470d" required></label>
+            <label>MFG <input id="rule-mfg" placeholder="Brother"></label>
+            <label>MDL <input id="rule-mdl" placeholder="MFC-7470D"></label>
+            <label>CMD <input id="rule-cmd" placeholder="PJL"></label>
+            <button>添加规则</button>
+          </form>
+          <p class="muted">规则添加后自动保存。发布：<code>pwsh tools/publish-catalog.ps1 -FromServer -Version N</code>（本机签名，一条命令）。</p>
           <form id="catalog-compose" method="post">
             <label>版本 <input id="catalog-version" type="number" min="1" value="1" required></label>
             <label class="wide">条目（每行 vid:pid:driver:mfg:mdl:cmd）<textarea id="catalog-entries" rows="4" placeholder="04a9:176d:canon-mg2500::MG2500 series:" required></textarea></label>

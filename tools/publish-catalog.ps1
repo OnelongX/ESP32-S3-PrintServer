@@ -3,7 +3,8 @@
 # catalog whose adapter signature verifies, so no admin session is needed.
 param(
     [Parameter(Mandatory)][int]$Version,
-    [Parameter(Mandatory)][string[]]$Entry,
+    [string[]]$Entry = @(),
+    [switch]$FromServer,
     [string]$Pem = (Join-Path $env:USERPROFILE '.oneprint\adapter.pem'),
     [string]$Server = 'https://oneprint.cloud',
     [string]$Openssl = 'C:\Program Files\Git\usr\bin\openssl.exe',
@@ -14,7 +15,12 @@ $ErrorActionPreference = 'Stop'
 if (-not (Test-Path -LiteralPath $Pem)) { throw "private key not found: $Pem" }
 if (-not (Test-Path -LiteralPath $Openssl)) { throw "openssl not found: $Openssl" }
 
+if ($FromServer) {
+    $Entry = @((Invoke-RestMethod -Uri "$Server/api/v1/control/catalog/rules" -TimeoutSec 30).rules | ForEach-Object {
+        '{0}:{1}:{2}:{3}:{4}:{5}' -f $_.vid.ToString('x4'), $_.pid.ToString('x4'), $_.driver, $_.mfg, $_.mdl, $_.cmd })
+}
 $items = @($Entry | ForEach-Object { $_ -split '[;,]' } | Where-Object { $_ })
+if (-not $items.Count) { throw 'no rules: add them in the admin or pass -Entry' }
 foreach ($item in $items) {
     if ($item.Split(':').Count -ne 6) { throw "entry must be vid:pid:driver:mfg:mdl:cmd : $item" }
 }

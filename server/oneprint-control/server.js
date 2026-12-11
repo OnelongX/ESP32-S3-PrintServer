@@ -410,7 +410,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
           try{
             const fd=openSync(join(dir,f),'r');const head=Buffer.alloc(76);
             try{readSync(fd,head,0,76,0);}finally{closeSync(fd);}
-            if(head.subarray(0,8).toString()==='ESPSIGN1')version=head.subarray(8,40).toString().replace(/\\0.*$/,'');
+            if(head.subarray(0,8).toString()==='ESPSIGN1')version=head.subarray(8,40).toString('latin1').replace(/\0.*$/,'').replace(/[^\x20-\x7e]/g,'').trim();
           }catch{}
           return {sha:f.slice(0,-7),size:st.size,at:st.mtimeMs,version};
         }).sort((a,b)=>b.at-a.at);

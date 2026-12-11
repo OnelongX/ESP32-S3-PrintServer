@@ -389,14 +389,15 @@ async function loadFirmware(){
       const row=el('div');row.className='rule';
       const meta=el('span',`${(f.size/1024/1024).toFixed(2)} MB · ${new Date(f.at).toLocaleString()} · ${f.sha.slice(0,16)}…`);
       meta.className='meta';
+      const label=(f.version||'').replace(/[^\x20-\x7e]/g,'').trim()||('固件 '+f.sha.slice(0,8));
       const dl=el('a','下载');dl.className='button';dl.href='/ota/v1/esp32s3-n16r8/'+f.sha+'.espota';dl.setAttribute('download','');
       const del=el('button','删除');del.type='button';
       del.onclick=async()=>{
-        if(!confirm(`删除固件 ${f.version||f.sha.slice(0,12)}？此操作不可撤销。`))return;
+        if(!confirm(`删除固件 ${label}？此操作不可撤销。`))return;
         if(await action({action:'firmware_delete',id:'firmware',sha256:f.sha}))loadFirmware();
       };
       const actions=el('div');actions.style.display='flex';actions.style.gap='8px';actions.append(dl,del);
-      row.append(el('code',f.version||'未知版本'),meta,actions);
+      row.append(el('code',label),meta,actions);
       box.append(row);
     }
     if(!r.firmware.length)box.append(el('p','暂无已发布固件。'));

@@ -1,6 +1,7 @@
 #include "management.h"
 #include "cloud_control.h"
 #include "admin_auth.h"
+#include "recovery.h"
 #include "usbip_server.h"
 
 #include <arpa/inet.h>
@@ -323,9 +324,38 @@ static bool admin_http(airprint_http_t *h, const char *method, const char *path)
     return true;
 }
 
+// Local, CSRF-protected recovery: clears Wi-Fi, cloud and driver settings and
+// restarts into the setup hotspot. Never reachable through the cloud.
+static bool recovery_http(airprint_http_t *h, const char *method, const char *csrf)
+{
+    if (!local_authority(h)) {
+        airprint_http_close_after_response(h);
+        json(h, "403 Forbidden", "{\"error\":\"invalid_host\"}");
+        return true;
+    }
+    int64_t len = airprint_http_body_length(h);
+    char body[96];
+    const size_t l = strlen(csrf);
+    bool ok = !strcmp(method, "POST") && len > 0 && len < (int64_t)sizeof body &&
+              !strcmp(airprint_http_content_type(h), SETTINGS_TYPE) &&
+              airprint_http_read_body(h, body, len) == len &&
+              (size_t)len == l + 1 + 8 && !memcmp(body, csrf, l) && body[l] == '\n' &&
+              !memcmp(body + l + 1, "recovery", 8);
+    wifi_setup_clear(body, sizeof body);
+    if (!ok) {
+        airprint_http_close_after_response(h);
+        json(h, "400 Bad Request", "{\"error\":\"invalid_request\"}");
+        return true;
+    }
+    json(h, "200 OK", "{\"ok\":true}");
+    recovery_trigger();
+    return true;
+}
+
 bool management_http(airprint_http_t *h, const char *method, const char *path)
 {
     if (s_hooks && admin_http(h, method, path)) return true;
+    if (!strcmp(path, "/api/settings/recovery")) return recovery_http(h, method, s_csrf);
     if (s_hooks && admin_state() != ADMIN_OPEN && admin_route(method, path)) {
         const char *type = airprint_http_content_type(h);
         if (!local_authority(h)) {

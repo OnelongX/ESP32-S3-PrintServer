@@ -12,3 +12,5 @@ bool recovery_boot(void);
 
 // Call once the device has been healthy for a while; clears the crash counter.
 void recovery_healthy(void);
+// Local, CSRF-protected trigger from the device's own settings page.
+void recovery_trigger(void);

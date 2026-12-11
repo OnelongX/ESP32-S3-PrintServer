@@ -14,7 +14,10 @@ static const char *TAG = "recovery";
 #define NS_SETUP "net_setup"
 #define NS_CLOUD "cloud_v1"
 #define NS_RECOVERY "recovery"
-#define BOOT_GPIO CONFIG_PRINT_BUTTON_GPIO
+// GPIO0 (BOOT) cannot be used here: holding it through reset enters the ROM
+// serial-download mode and the app never runs. The second button is a normal
+// input pin and is safe to hold at power-on.
+#define BOOT_GPIO CONFIG_PRINT_BUTTON2_GPIO
 #define HOLD_MS 2500
 #define CRASH_LIMIT 3
 
@@ -31,7 +34,7 @@ static void ensure_nvs(void)
 // A short press, or a floating pin, must not trigger it.
 static bool button_held(void)
 {
-#if CONFIG_PRINT_BUTTON_GPIO >= 0
+#if CONFIG_PRINT_BUTTON2_GPIO >= 0
     gpio_config_t io = {
         .pin_bit_mask = 1ULL << BOOT_GPIO,
         .mode = GPIO_MODE_INPUT,
@@ -113,4 +116,21 @@ void recovery_healthy(void)
 {
     ensure_nvs();
     clear_crash_count();
+}
+
+static void recovery_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(300)); // let the HTTP response leave first
+    ensure_nvs();
+    erase_settings();
+    clear_crash_count();
+    vTaskDelay(pdMS_TO_TICKS(200));
+    esp_restart();
+}
+
+void recovery_trigger(void)
+{
+    if (xTaskCreate(recovery_task, "recovery", 4096, NULL, 5, NULL) != pdPASS)
+        ESP_LOGE(TAG, "cannot start the recovery task");
 }

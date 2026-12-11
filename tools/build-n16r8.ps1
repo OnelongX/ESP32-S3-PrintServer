@@ -1,7 +1,7 @@
 # Build with ESP-IDF already exported, or use the existing workspace toolchain.
 [CmdletBinding()]
 param([switch]$Qemu, [switch]$Brother, [switch]$Brother7470D, [switch]$Provisioning, [switch]$CloudTest,
-      [switch]$UsbIp, [string]$Version, [string]$OtaHost)
+      [switch]$UsbIp, [switch]$UsbIpImport, [string]$Version, [string]$OtaHost)
 if (($Brother -or $Brother7470D -or $Provisioning -or $CloudTest) -and -not $Qemu) { throw 'Test profiles require -Qemu.' }
 $profiles = @($Brother, $Brother7470D, $Provisioning, $CloudTest) | Where-Object { $_ }
 if ($profiles.Count -gt 1) { throw 'Choose only one QEMU test profile.' }
@@ -42,6 +42,7 @@ try {
     [string[]]$extra = @()
     if ($Qemu) { $extra += @('-DPRINTSERVER_QEMU_SELFTEST=ON', '-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.qemu') }
     if ($UsbIp) { $extra += '-DPRINTSERVER_USBIP=ON' } else { $extra += '-DPRINTSERVER_USBIP=OFF' }
+    if ($UsbIpImport) { $extra += '-DPRINTSERVER_USBIP_IMPORT=ON' }
     if ($OtaHost) { $extra += "-DOTA_HOST=$OtaHost" }
     if ($Provisioning) { $extra += '-DPRINTSERVER_QEMU_PROVISIONING=ON' }
     if ($CloudTest) { $extra += @('-DPRINTSERVER_QEMU_PROVISIONING=ON', '-DPRINTSERVER_QEMU_CLOUD_TEST=ON') }

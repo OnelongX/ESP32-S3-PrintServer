@@ -85,3 +85,16 @@ FIFO handoff、延迟 DMA、超时恢复、失败释放、重新枚举、detach 
 
 QEMU 无法覆盖的部分：QEMU 没有 OTG 控制器，USB/IP 的“真实 USB 设备 + 传输”
 只能上真机。真机验收步骤见 `docs/usbip-handback-acceptance.md`。
+
+## 0.4.0 新增的 harness 覆盖（2026-12-11）
+
+- **云端控制服务**：`server/oneprint-control/harness.test.js`（随 `tools/run_tests.sh`
+  的 `node --test` 一起跑）：
+  - `validReport` 接受 `result.state=downloaded`，拒绝未知状态与非法任务 ID；
+  - `firmware_delete`：删除成功 200、重复删除 404、非法 SHA 400；
+  - 设备删除：同时清理任务、诊断、待确认记录；
+  - HP 固件列表与按 SHA 下载（`HP_FIRMWARE_DIRS` 指向临时目录）。
+- **恢复模式**：QEMU 自检新增 `recovery_selftest()`，验证清除 Wi-Fi/USB-IP/云配置、
+  设置 `setup_once`、崩溃计数第 3 次触发并清零；真机网页入口已验证。
+- **未覆盖**：`dl` 下载任务（设备侧 HTTPS 流）只在真机验证，没有 host/QEMU 用例；
+  管理台 Web UI 没有 e2e（依赖手动与 `WEB=1` 的既有用例）。

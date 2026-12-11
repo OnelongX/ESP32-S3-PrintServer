@@ -594,18 +594,6 @@ static bool recv_exact(httpd_req_t *r, void *buf, size_t len)
     return true;
 }
 
-static bool skip_bytes(httpd_req_t *r, size_t len)
-{
-    uint8_t tmp[256];
-    while (len) {
-        size_t n = len < sizeof(tmp) ? len : sizeof(tmp);
-        if (!recv_exact(r, tmp, n))
-            return false;
-        len -= n;
-    }
-    return true;
-}
-
 static bool stream_reader(void *ctx, void *buf, size_t len, int64_t deadline)
 {
     stream_ota_t *s = ctx;
@@ -647,11 +635,11 @@ static esp_err_t firmware_page(httpd_req_t *r)
     if (err != ESP_OK)
         return err;
     SEND("<h1>恢复固件</h1>");
-    SEND("<p>支持两种文件：签名包（.espota，约 2.2 MB）或完整镜像（-full.bin，16 MB）。"
-         "完整镜像只提取其中的签名 app 写入备用分区，不会重写 bootloader/分区表；"
-         "写入后自动重启，签名不通过会被拒绝。此页面只在本机配网热点可用。</p>");
+    SEND("<p>只接受 OnePrint 签名固件包（.espota）。上传后写入备用分区并自动重启，"
+         "签名不通过会被拒绝。完整镜像（-full.bin）不含签名，请用串口或官方烧录工具写入。"
+         "此页面只在本机配网热点可用。</p>");
     SEND("<form method=post action=/update enctype=multipart/form-data>"
-         "<label>固件文件<input type=file name=firmware accept='.espota,.bin' required></label>"
+         "<label>固件包<input type=file name=firmware accept='.espota' required></label>"
          "<button>上传并重启</button></form>");
     SEND("<p><a href=/>返回配网</a></p>");
     return end(r);
@@ -693,18 +681,12 @@ static esp_err_t firmware_post(httpd_req_t *r)
     uint8_t sniff[4];
     if (!recv_exact(r, sniff, sizeof(sniff)))
         return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "读取请求失败");
-    if (sniff[0] == 0xE9) {
-        // Full image: skip to the app at 0x20000 and stream its signed package.
-        if (total < 0x20000 + OTA_SIGNED_PREFIX)
-            return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "完整镜像太小");
-        if (!skip_bytes(r, 0x20000 - sizeof(sniff)) ||
-            !recv_exact(r, s.prefix, OTA_SIGNED_PREFIX))
-            return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "读取完整镜像失败");
-    } else {
-        memcpy(s.prefix, sniff, sizeof(sniff));
-        if (!recv_exact(r, s.prefix + sizeof(sniff), OTA_SIGNED_PREFIX - sizeof(sniff)))
-            return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "读取固件失败");
-    }
+    if (sniff[0] == 0xE9)
+        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST,
+            "这是完整镜像（full.bin）。网页恢复只接受签名包 .espota；完整镜像请用串口或官方烧录工具。");
+    memcpy(s.prefix, sniff, sizeof(sniff));
+    if (!recv_exact(r, s.prefix + sizeof(sniff), OTA_SIGNED_PREFIX - sizeof(sniff)))
+        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "读取固件失败");
     uint32_t stated = le32(s.prefix + 40);
     if (stated < 4096 || stated > 8 * 1024 * 1024 || !ota_signed_header_any(s.prefix, stated))
         return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "签名校验失败：不是有效的 OnePrint 签名固件");

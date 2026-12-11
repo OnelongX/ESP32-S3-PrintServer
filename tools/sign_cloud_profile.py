@@ -27,6 +27,7 @@ if __name__ == '__main__':
     p.add_argument('--revision', required=True, type=int)
     p.add_argument('--openssl', default='openssl')
     p.add_argument('--restore-local', action='store_true', help='Restore built-in matching using a higher revision')
+    p.add_argument('--canon-g3010', action='store_true', help='Pin the reviewed Canon G3010 family')
     p.add_argument('--approve', action='store_true', required=True)
     a = p.parse_args()
     print(issue(a.key, a.identity, a.revision, a.openssl, 0 if a.restore_local else 2 if a.canon_g3010 else 1))

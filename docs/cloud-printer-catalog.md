@@ -97,3 +97,28 @@ python tools/sign_printer_catalog.py --entry ... --version 1 ^
 ```
 
 实测：0.3.170 设备轮询到目录版本 1，下载并验签成功，上报 `catalog=1`。
+## OPP1 驱动档案验收（2026-12-11，0.3.170）
+
+用新适配器密钥签了一份 `OPP1` 档案（revision 1，selector 1，108 字节，
+绑定设备 identity `b5f17a5d…c791`），独立验证签名有效。
+
+| 环节 | 结果 |
+|---|---|
+| 密钥签名 | ✅ 独立验证通过（P-256/SHA-256） |
+| 云下发 `profile` 命令 | ✅ 设备 `allowProfile=1` 后收到 |
+| 设备验签 | ✅ 到达 `profile_target()` |
+| 设备应用 | ❌ 策略拒绝 |
+| 任务回执 | ✅ `failed` 正确上报 |
+
+失败原因是**设计使然**（`src/cloud_control.c` 的 `profile_target`）：
+
+```c
+if(i->vid!=CANON_VID||i->pid!=0x183b||base||(selector!=0&&selector!=2)||c[0])return false;
+```
+
+- 只允许已评审的 Canon G3010（`04a9:183b`，CMD 缺失）与 Samsung `04e8:3297`（SPL2）；
+- 有内置驱动的机型（如 Brother MFC-7470D）不会被档案覆盖。
+
+结论：OPP1 的签名/下发/验签链路已验证；**应用成功**的验收需要 G3010 或 Samsung
+`04e8:3297` 硬件。另修复了 `tools/sign_cloud_profile.py` 缺少 `--canon-g3010`
+参数导致的崩溃。

@@ -78,3 +78,22 @@ body .. body+64：ECDSA P-256 / SHA-256 签名（覆盖 [0, body)）
   新协议族仍需固件里的编码器；
 - 目录大小上限 128 条、单字段 40 字节；
 - 云端服务端不在本仓库，接口以本文档为准。
+
+## 密钥轮换（2026-12-11）
+
+原 `adapter_public_key.inc` 对应的私钥已丢失，无法再签目录/驱动档案。已轮换：
+
+```powershell
+python tools/gen_adapter_key.py --key C:\Users\GYKJ\.oneprint\adapter.pem
+```
+
+- 私钥保存在 `~/.oneprint/adapter.pem`，**不入仓库、离线保存**；
+- 重新生成 `src/adapter_public_key.inc`，重新构建并刷入固件（0.3.170）；
+- 之后用该 PEM 签目录：
+
+```powershell
+python tools/sign_printer_catalog.py --entry ... --version 1 ^
+  --key C:\Users\GYKJ\.oneprint\adapter.pem --openssl "C:\Program Files\Git\usr\bin\openssl.exe" --out catalog.bin
+```
+
+实测：0.3.170 设备轮询到目录版本 1，下载并验签成功，上报 `catalog=1`。

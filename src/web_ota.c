@@ -32,7 +32,10 @@
 #define UPLOAD_SLICE 4096
 #define CODE_LEN 8
 #define CODE_LIFETIME_US (120 * INT64_C(1000000))
-#define UPLOAD_LIMIT_US (90 * INT64_C(1000000))
+// A cloud OTA downloads a 2.2 MB image over the internet; 90 s only allows
+// about 25 KB/s and times out on slow cross-border links. Keep a bound, but
+// one that also works with a CDN-less origin.
+#define UPLOAD_LIMIT_US (300 * INT64_C(1000000))
 #define IMAGE_DESC_OFFSET (sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t))
 
 // The ESP32-S3 linker places this immediately after esp_app_desc_t. Require

@@ -195,6 +195,13 @@ if ($E2e) {
             if ($LASTEXITCODE -ne 0) { throw "web e2e exited $LASTEXITCODE" }
         } finally { Pop-Location }
     }
+    Run 'admin console e2e (headless Chromium)' {
+        Push-Location (Join-Path $root 'web')
+        try {
+            & node tests/admin-e2e.mjs
+            if ($LASTEXITCODE -ne 0) { throw "admin console e2e exited $LASTEXITCODE" }
+        } finally { Pop-Location }
+    }
 } else { Skip 'web e2e' 'opt-in (-E2e)' }
 
 if ($HostFull) {

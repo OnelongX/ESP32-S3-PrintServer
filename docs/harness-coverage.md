@@ -100,4 +100,6 @@ QEMU 无法覆盖的部分：QEMU 没有 OTG 控制器，USB/IP 的“真实 USB
   设备上报 `downloaded` 后任务状态落库、未知 SHA 返回 404（`harness.test.js`）；
   `tools/qemu_bridge_smoke.py --cloud` 另有设备侧用例（fixture 提供 `/firmware/v1/<sha>.dl`，
   断言设备上报 `downloaded`），需要 qemu-system-xtensa + bash，本机未运行，在 CI 执行。
-- **未覆盖**：管理台 Web UI 没有 e2e（依赖手动与 `WEB=1` 的既有用例）。
+- **管理台 Web UI**：`web/tests/admin-e2e.mjs`（`tools/preflight.ps1 -E2e`）用无头 Chromium
+  覆盖真实登录表单、首次登录改密、重新登录、导航、固件上传表单与设备面板；没有浏览器时
+  输出 SKIP 并返回 0。

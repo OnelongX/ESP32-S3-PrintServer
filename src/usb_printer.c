@@ -17,6 +17,10 @@
 #include "usb_scan_wait.h"
 #include "brother_scan.h"
 #include "printer_driver.h"
+#ifdef PRINTSERVER_USBIP_IMPORT
+#include "usbip_printer.h"
+static bool s_import;
+#endif
 
 #include <stdatomic.h>
 #include <string.h>
@@ -1163,6 +1167,17 @@ static void lib_task(void *arg)
 esp_err_t usb_printer_start(usb_printer_conn_cb_t cb)
 {
     s_p.conn_cb = cb;
+#ifdef PRINTSERVER_USBIP_IMPORT
+#if defined(USBIP_IMPORT_HOST)
+    if (usbip_printer_import(USBIP_IMPORT_HOST, 3240)) {
+        s_import = true;
+        usb_printer_info_t info;
+        if (usbip_printer_info(&info) && cb)
+            cb(true, &info);
+        return ESP_OK;
+    }
+#endif
+#endif
     s_p.lock = xSemaphoreCreateMutex();
     s_p.ctrl_mutex = xSemaphoreCreateMutex();
     s_p.ctrl_sem = xSemaphoreCreateBinary();
@@ -1195,6 +1210,10 @@ esp_err_t usb_printer_start(usb_printer_conn_cb_t cb)
 
 bool usb_printer_connected(void)
 {
+#ifdef PRINTSERVER_USBIP_IMPORT
+    if (s_import)
+        return true;
+#endif
     return s_p.connected && !s_p.gone;
 }
 
@@ -1242,6 +1261,10 @@ bool usb_printer_qemu_cups_mismatch(void)
 
 bool usb_printer_get_info(usb_printer_info_t *out)
 {
+#ifdef PRINTSERVER_USBIP_IMPORT
+    if (s_import)
+        return usbip_printer_info(out);
+#endif
 #ifdef PRINTSERVER_QEMU_CLOUD_TEST
     qemu_cups_usb_t mode=atomic_load(&s_qemu_cups);
     if(mode!=QEMU_CUPS_SAMSUNG) {
@@ -1401,11 +1424,19 @@ static esp_err_t begin_print(bool raw, bool firmware, uint32_t stall_ms, uint32_
 
 esp_err_t usb_printer_job_begin(void)
 {
+#ifdef PRINTSERVER_USBIP_IMPORT
+    if (s_import)
+        return ESP_OK;
+#endif
     return begin_print(false, false, 0, 0, NULL, NULL);
 }
 
 esp_err_t usb_printer_job_begin_wait(usb_job_stop_fn stop, void *ctx)
 {
+#ifdef PRINTSERVER_USBIP_IMPORT
+    if (s_import)
+        return ESP_OK;
+#endif
     return begin_print(false, false, 0, USB_JOB_WAIT_MS, stop, ctx);
 }
 
@@ -1492,6 +1523,10 @@ static esp_err_t submit_fill(void)
 
 esp_err_t usb_printer_write(const uint8_t *data, size_t len)
 {
+#ifdef PRINTSERVER_USBIP_IMPORT
+    if (s_import)
+        return usbip_printer_write(data, len) < 0 ? ESP_FAIL : ESP_OK;
+#endif
     while (len > 0) {
         ESP_RETURN_ON_ERROR(job_check(), TAG, "job aborted");
         ESP_RETURN_ON_ERROR(get_fill_buffer(), TAG, "no buffer");
@@ -1509,6 +1544,10 @@ esp_err_t usb_printer_write(const uint8_t *data, size_t len)
 
 esp_err_t usb_printer_flush(void)
 {
+#ifdef PRINTSERVER_USBIP_IMPORT
+    if (s_import)
+        return ESP_OK;
+#endif
     if (s_p.fill)
         ESP_RETURN_ON_ERROR(submit_fill(), TAG, "submit");
     TickType_t since = xTaskGetTickCount(), last_log = since;
@@ -1544,6 +1583,10 @@ esp_err_t usb_printer_wait_response(const char *needle, uint32_t timeout_ms)
 
 int usb_printer_read(uint8_t *buf, size_t cap, uint32_t timeout_ms)
 {
+#ifdef PRINTSERVER_USBIP_IMPORT
+    if (s_import)
+        return usbip_printer_read(buf, cap, timeout_ms);
+#endif
     if (!buf || !cap)
         return 0;
     if (!s_p.ep_in || atomic_load(&s_p.in_stopped) || s_p.protocol == 4 || !s_p.in)
@@ -1643,6 +1686,10 @@ void usb_printer_job_end(bool reset)
 
 void usb_printer_job_end_with_hook(bool reset, void (*before_release)(void))
 {
+#ifdef PRINTSERVER_USBIP_IMPORT
+    if (s_import)
+        return;
+#endif
     // the job's last bytes (end of page, end of job) are still in the
     // transfer being filled unless the driver synced at the end: send them.
     // Not after a cancel or a failed transfer (job_check stops the flush).

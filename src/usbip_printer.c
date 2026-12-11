@@ -1,13 +1,14 @@
 // Imported printer backend (PRINTSERVER_USBIP_IMPORT).
 //
 // After usbip_client imports the virtual printer, read its device/config
-// descriptors and the printer-class IEEE-1284 id, then offer write/read over
-// USB/IP URBs. This is the first half of milestone 2 in docs/usbip-import.md:
-// routing usb_printer.c through this backend is still to do.
+// descriptors and the printer-class IEEE-1284 id, then offer control/write/read
+// over USB/IP URBs. usb_printer.c routes its job I/O here when the import is
+// active (docs/usbip-import.md).
 #include "usbip_printer.h"
 
 #if PRINTSERVER_USBIP_IMPORT
 
+#include <stdio.h>
 #include <string.h>
 
 #include "esp_log.h"
@@ -19,14 +20,13 @@ static usb_printer_info_t s_info;
 static uint8_t s_ep_out = 0x01, s_ep_in = 0x82;
 static bool s_ready;
 
-static bool control_in(uint8_t bm, uint8_t req, uint16_t value, uint16_t index,
-                       uint8_t *data, uint16_t len)
+bool usbip_printer_control(uint8_t bm, uint8_t req, uint16_t value, uint16_t index,
+                           uint8_t *data, uint16_t len, size_t *actual)
 {
     uint8_t setup[8] = {bm, req, (uint8_t)value, (uint8_t)(value >> 8),
                         (uint8_t)index, (uint8_t)(index >> 8),
                         (uint8_t)len, (uint8_t)(len >> 8)};
-    size_t actual = 0;
-    return usbip_client_submit(0, true, setup, data, len, &actual) && actual == len;
+    return usbip_client_submit(0, (bm & 0x80) != 0, setup, data, len, actual);
 }
 
 static void copy_string(char *dst, size_t cap, const char *src)
@@ -40,7 +40,8 @@ bool usbip_printer_import(const char *host, uint16_t port)
     if (!usbip_client_start(host, port))
         return false;
     uint8_t dd[18];
-    if (!control_in(0x80, 6, 0x0100, 0, dd, sizeof dd)) {
+    size_t got = 0;
+    if (!usbip_printer_control(0x80, 6, 0x0100, 0, dd, sizeof dd, &got) || got != sizeof dd) {
         ESP_LOGE(TAG, "device descriptor failed");
         return false;
     }
@@ -50,21 +51,20 @@ bool usbip_printer_import(const char *host, uint16_t port)
     s_info.raw_stream = true;
 
     uint8_t cfg[256];
-    if (!control_in(0x80, 6, 0x0200, 0, cfg, 9) || cfg[0] < 9) {
+    if (!usbip_printer_control(0x80, 6, 0x0200, 0, cfg, 9, &got) || cfg[0] < 9) {
         ESP_LOGE(TAG, "config descriptor failed");
         return false;
     }
     uint16_t total = (uint16_t)(cfg[2] | (cfg[3] << 8));
-    if (total > sizeof cfg || !control_in(0x80, 6, 0x0200, 0, cfg, total)) {
+    if (total > sizeof cfg || !usbip_printer_control(0x80, 6, 0x0200, 0, cfg, total, &got)) {
         ESP_LOGE(TAG, "config descriptor read failed");
         return false;
     }
-    // Walk the interface/endpoint descriptors; keep the printer-class bulk pair.
     unsigned cls = 0;
     for (unsigned at = 0; at + 2 <= total && cfg[at] >= 2; at += cfg[at]) {
-        if (cfg[at + 1] == 4) { // interface
+        if (cfg[at + 1] == 4) {
             cls = cfg[at + 5];
-        } else if (cfg[at + 1] == 5 && cfg[at] >= 7) { // endpoint
+        } else if (cfg[at + 1] == 5 && cfg[at] >= 7) {
             uint8_t addr = cfg[at + 2], attr = cfg[at + 3] & 3;
             if (cls == 7 && attr == 2) {
                 if (addr & 0x80) s_ep_in = addr;
@@ -75,9 +75,9 @@ bool usbip_printer_import(const char *host, uint16_t port)
 
     // USB printer class GET_DEVICE_ID: 2-byte big-endian length + the 1284 string.
     uint8_t raw[384];
-    if (control_in(0xA1, 0, 0, 0, raw, sizeof raw)) {
+    if (usbip_printer_control(0xA1, 0, 0, 0, raw, sizeof raw, &got) && got >= 2) {
         size_t declared = ((size_t)raw[0] << 8) | raw[1];
-        if (declared >= 2 && declared <= sizeof raw) {
+        if (declared >= 2 && declared <= got) {
             size_t n = declared - 2;
             if (n >= sizeof s_info.device_id) n = sizeof s_info.device_id - 1;
             memcpy(s_info.device_id, raw + 2, n);
@@ -88,7 +88,6 @@ bool usbip_printer_import(const char *host, uint16_t port)
         snprintf(s_info.device_id, sizeof s_info.device_id,
                  "MFG:HP;MDL:Imported printer;CLS:PRINTER;");
     }
-    // A minimal name from the 1284 MDL field when present.
     const char *mdl = strstr(s_info.device_id, "MDL:");
     char model[48] = "Imported printer";
     if (mdl) {

@@ -86,3 +86,80 @@ curl -s -o /dev/null -w 'ui=%{http_code}\n' https://oneprint.cloud/control/     
 | 设备 poll 400 | 服务端旧代码不接受 `catalog` 字段 |
 | `/catalog/v1/` 404 | nginx 未加 location 或未 reload |
 | 管理台空白 | 静态资源未更新，确认镜像 tag |
+
+## 本次部署记录（2026-12-11，0.3.157）
+
+### 做了什么
+
+1. 服务器没有 `git`，用本机打包构建上下文并 `scp` 上传：
+
+   ```powershell
+   tar -czf oneprint-0.3.157.tgz server src
+   scp oneprint-0.3.157.tgz root@oneprint.cloud:/opt/
+   ```
+
+2. 服务器上解包并构建：
+
+   ```bash
+   mkdir -p /opt/oneprint-0.3.157 && tar xzf /opt/oneprint-0.3.157.tgz -C /opt/oneprint-0.3.157
+   cd /opt/oneprint-0.3.157
+   docker build -f server/oneprint-control/Dockerfile -t oneprint-control:0.3.157 .
+   ```
+
+3. 备份数据库（服务器无 `sqlite3`，主库 + WAL 一起拷贝）：
+
+   ```bash
+   mkdir -p /srv/backup-0.3.157
+   cp -a /srv/oneprint-control/control.sqlite* /srv/backup-0.3.157/
+   ```
+
+4. 用与旧容器完全相同的挂载/环境/端口重建容器，只换镜像 tag：
+
+   ```bash
+   docker stop oneprint-control && docker rm oneprint-control
+   docker run -d --name oneprint-control --restart unless-stopped --read-only \
+     -v /srv/oneprint-control:/state \
+     -v /opt/oneprint-api/data:/data:ro \
+     -v /opt/oneprint-cups-0.3.43.YFY4b3/driver-reference.json:/reference/driver-reference.json:ro \
+     -v /srv/oneprint-cups-socket:/run/oneprint-cups:ro \
+     -e CONTROL_ADMIN_HASH=<原值> \
+     -e CONTROL_CUPS_REFERENCE=/reference/driver-reference.json \
+     -e CONTROL_CUPS_SOCKET=/run/oneprint-cups/worker.sock \
+     -e 'CONTROL_CUPS_WORKERS=<原值>' \
+     -p 127.0.0.1:18766:8080 \
+     oneprint-control:0.3.157
+   ```
+
+5. nginx 增加 `/catalog/v1/`（原文件备份为 `.bak-0.3.157`），校验并重载：
+
+   ```bash
+   nginx -t && systemctl reload nginx
+   ```
+
+### 验证结果
+
+```
+https://oneprint.cloud/                              200
+https://www.oneprint.cloud/                          200
+https://oneprint.cloud/control/                      200
+https://oneprint.cloud/api/v1/control/admin/devices  401
+https://oneprint.cloud/catalog/v1/printer/<sha>.bin  404（路由存在，无该目录）
+容器 oneprint-control  oneprint-control:0.3.157  Up
+```
+
+### 注意
+
+- `/data` 在容器里是只读的，目录文件改为写到 `/state/catalog`（与 SQLite 同目录），代码已适配；
+- `CONTROL_CUPS_WORKERS` 原值本身是一串用 `n` 连接的异常值，本次**原样保留**，
+  避免改变 CUPS 行为；后续可单独修正；
+- 旧镜像 `oneprint-control:brfilter` 仍在，回滚只需用它重建容器；
+- 备份为文件拷贝（主库 + WAL），不是 SQLite 在线备份。
+
+### 回滚
+
+```bash
+docker stop oneprint-control && docker rm oneprint-control
+docker run -d --name oneprint-control ... oneprint-control:brfilter
+```
+
+nginx 回滚：`cp /etc/nginx/oneprint-control-locations.inc.bak-0.3.157 /etc/nginx/oneprint-control-locations.inc && nginx -t && systemctl reload nginx`

@@ -373,7 +373,9 @@ async function loadHpFirmware(){
       const row=el('div');row.className='rule';
       const meta=el('span',`${(f.size/1024).toFixed(0)} KB · ${f.sha256.slice(0,16)}…`);meta.className='meta';
       const dl=el('a','下载');dl.className='button';dl.href='/api/v1/control/admin/hp_firmware/'+f.sha256;dl.setAttribute('download',f.name);
-      row.append(el('code',f.name),meta,dl);
+      const short=f.name.length>24?f.name.slice(0,12)+'…'+f.name.slice(-4):f.name;
+      const nameEl=el('code',short);nameEl.title=f.name;
+      row.append(nameEl,meta,dl);
       box.append(row);
     }
     if(!r.files.length)box.append(el('p','暂未找到 HP 固件（/hp 挂载为空）。'));

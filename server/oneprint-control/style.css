@@ -21,3 +21,7 @@ label.check{display:flex;align-items:center;gap:8px}label.check input{width:auto
 #catalog-rule-add button{grid-column:3;justify-self:end}
 .rule a.button{justify-self:end;display:inline-block;padding:8px 16px;border-radius:10px;background:#2563eb;color:#fff;text-decoration:none;font-size:14px}
 .rule a.button:hover{background:#1d4ed8}
+
+/* Long firmware names must not overflow the card grid. */
+.rule{grid-template-columns:minmax(110px,220px) minmax(0,1fr) auto}
+.rule code{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}

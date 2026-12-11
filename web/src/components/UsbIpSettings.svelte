@@ -35,7 +35,7 @@
       });
       if (typeof data.enabled !== 'boolean') throw new Error('保存结果未知，请重新读取设置确认。');
       enabled = data.enabled;
-      message = '已保存，立即生效，重启后保留。';
+      message = '已保存，设备即将重启以生效。';
       error = false;
     } catch (e) {
       message = e instanceof Error ? e.message : '保存失败，请重新读取设置。';
@@ -49,7 +49,7 @@
 {#if supported}
   <section class="card card-pad" aria-labelledby="usbip-settings-heading">
     <h2 id="usbip-settings-heading">虚拟 USB 自动切换</h2>
-    <p class="muted small">默认开启，TCP 3240。电脑挂载时等待本地作业结束，解除挂载后自动恢复本地打印和扫描。</p>
+    <p class="muted small">默认开启，TCP 3240。电脑端占用期间，本机打印/扫描会排队等待（最长约 90 秒）；断开电脑端连接后自动恢复。保存设置后设备会自动重启以生效。</p>
     <form onsubmit={(event) => { event.preventDefault(); void save(); }}>
       <label><input type="checkbox" bind:checked={enabled} disabled={!loaded || busy} />启用虚拟 USB</label>
       <div class="row wrap">

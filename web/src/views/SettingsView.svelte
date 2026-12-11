@@ -253,7 +253,7 @@
       <h2 id="access-heading">打印／扫描白名单</h2>
       <p class="muted small">默认关闭；开启后按客户端的 IP 或 MAC 放行，每条规则可分别授权打印和扫描。MAC 适合 DHCP 客户端，仅限同一二层网络；iPhone 请使用当前 Wi‑Fi 的固定私有地址。</p>
       {#if access.setupOnly}
-        <p role="status">USB/IP 独占模式已开启。白名单在工作台中只读；请先断开电脑端 USB/IP 连接，长按 BOOT 约 6 秒进入配网热点修改。</p>
+        <p role="status">USB/IP 已开启：电脑端正在打印或扫描时，本机任务会排队等待（最长约 90 秒）；断开电脑端连接后自动恢复。白名单在工作台中只读，如需修改请断开电脑端后长按 BOOT 约 6 秒进入配网热点。</p>
       {/if}
       <p class="muted small">USB/IP 使用明文 TCP 3240；白名单关闭时，同一局域网内的主机都可尝试连接，请只在可信网络使用。</p>
       <form onsubmit={saveAccess}>

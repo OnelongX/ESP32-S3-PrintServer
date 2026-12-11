@@ -40,7 +40,7 @@
 
 | 缺口 | 工具 | 状态 |
 |---|---|---|
-| USB/IP 长会话 + 本地打印/扫描排队交接 | `host/usb_share_host`（FIFO/交接/取消/重枚举）+ 真机步骤 | 状态机已覆盖，真机待验 |
+| USB/IP 长会话 + 本地打印/扫描排队交接 | `host/usb_share_host` + 真机记录（2026-12-11，Brother 出纸确认） | 本地交接已验证；主机侧打印未验证 |
 | Windows 驱动黑盒验收 | `tools/collect-windows-acceptance.ps1` | 已提供 |
 | GDI 原始数据损坏回归 | `tools/test_gdi_zjstream_corrupt.py` | 已提供（10 项） |
 | 公网 CDN 云 OTA | `docs/aliyun-cdn-setup.md` + `OTA_HOST` | 待配 CDN |

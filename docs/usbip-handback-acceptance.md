@@ -46,3 +46,22 @@
 
 - Canon MG2580S 不要做 attach（UDE 蓝屏风险）；
 - 用 Brother 或其他已验证机型做交接测试。
+## 本次真机记录（2026-12-11）
+
+- 设备：0.3.159，Brother MFC-7470D，USB/IP 模式；
+- PC：Windows 11，usbip-win2；
+
+| 步骤 | 结果 |
+|---|---|
+| attach `1-1` | 成功，`usbip://192.168.3.151:3240/1-1` |
+| Windows 枚举 | 复合设备 + `USB\VID_04F9&PID_0271&MI_01`（扫描） |
+| attach 期间提交本地 RAW | 08:58:44 提交，4s 后 spooler `Printing`，8s 内完成 |
+| **实际出纸** | **已确认** |
+| detach | `usbip=ready`，printer connected |
+| 再 attach / 再 detach | 两轮稳定，无需重启 |
+
+结论：
+
+- 本地作业在 USB/IP attach 期间**可以完成**（代理按作业串行，不阻塞）；
+- 未观察到丢任务、重复打印、死锁或需要重启；
+- 未覆盖：主机侧经 USB/IP 打印（测试 PC 没有绑定厂商 USB 打印驱动）、WIA/TWAIN、长时间稳定性。

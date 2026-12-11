@@ -345,11 +345,12 @@ $('catalog-compose').onsubmit=async e=>{
 async function loadFirmware(){
   try{
     const r=await api('firmware');
-    const box=firmware;box.replaceChildren();
+    const box=$('firmware');box.replaceChildren();
     for(const f of r.firmware){
-      const row=el('div','row');
-      const when=new Date(f.at).toLocaleString();
-      row.append(el('strong',f.version||'未知版本'),el('span',   MB  ),el('code',f.sha.slice(0,16)+'…'));
+      const row=el('div');row.className='rule';
+      const meta=el('span',`${(f.size/1024/1024).toFixed(2)} MB · ${new Date(f.at).toLocaleString()} · ${f.sha.slice(0,16)}…`);
+      meta.className='meta';
+      row.append(el('code',f.version||'未知版本'),meta);
       box.append(row);
     }
     if(!r.firmware.length)box.append(el('p','暂无已发布固件。'));
@@ -361,8 +362,10 @@ async function loadCatalogRules(){
     const box=$('catalog-rules');box.replaceChildren();
     for(const rule of r.rules){
       const vp=`${rule.vid.toString(16).padStart(4,'0')}:${rule.pid.toString(16).padStart(4,'0')}`;
-      const row=el('div','row');
-      row.append(el('code',vp),el('span',` → ${rule.driver}  ${rule.mfg} ${rule.mdl} ${rule.cmd}`.trimEnd()));
+      const row=el('div');row.className='rule';
+      const meta=el('span',`${rule.driver} · ${rule.mfg} ${rule.mdl} ${rule.cmd}`.trimEnd());
+      meta.className='meta';
+      row.append(el('code',vp),meta);
       const del=el('button','删除');del.type='button';
       del.onclick=async()=>{
         if(!confirm(`删除 ${vp} 的规则？`))return;

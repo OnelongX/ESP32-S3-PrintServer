@@ -9,3 +9,13 @@ label.check{display:flex;align-items:center;gap:8px}label.check input{width:auto
 .adaptation-badge{display:inline-block;margin:0 0 0 10px;padding:4px 10px;border-radius:999px;background:#eaf0f7;color:#33536f;font-size:13px;font-weight:700}.adaptation-badge[data-tone=good]{background:#e2f4e9;color:#17643c}.adaptation-badge[data-tone=bad]{background:#fde9e7;color:#9d2926}.view article section.adaptation{background:#f3f7fc;border-radius:8px;padding:12px}.adaptation p{font-size:14px}
 
 .conversion-error{color:#842c24;background:#fcece9;padding:9px 12px;border-radius:8px}
+
+/* Catalog rules and firmware packages: one card per row. */
+#catalog-rules,#firmware{display:grid;gap:8px;margin:12px 0}
+.rule{display:grid;grid-template-columns:110px minmax(0,1fr) auto;align-items:center;gap:12px;padding:10px 14px;border:1px solid #e3e7ef;border-radius:10px;background:#fff}
+.rule code{font-weight:600;font-size:13px}
+.rule .meta{color:#5b6472;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rule button{justify-self:end}
+#catalog-rule-add{display:grid;grid-template-columns:repeat(3,minmax(140px,1fr));gap:10px;align-items:end}
+#catalog-rule-add label{margin:0;display:flex;flex-direction:column;gap:4px;font-size:13px;color:#3b4250}
+#catalog-rule-add button{grid-column:3;justify-self:end}

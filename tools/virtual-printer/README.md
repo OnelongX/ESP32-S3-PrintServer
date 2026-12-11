@@ -73,3 +73,25 @@ python3 tools/bjl_decode.py /tmp/hp1020-print.bin
 
 QEMU 的 ESP32-S3 机器没有 OTG 控制器，无法跑 USB Host 路径；host 侧 `capt_sim` /
 `bjl_host` 只覆盖驱动/编码器。Gadget 方案是“无真机”下最接近真实 USB 链路的做法。
+
+## CAPT（Canon LBP3000）骨架
+
+同一套 gadget 机制，换成 CAPT 型号：
+
+```sh
+cc -O2 -Wall -o capt-ffs capt-ffs.c
+sudo ./run-capt.sh
+```
+
+- 枚举 `04a9:266a`（LBP3000），vendor-specific 接口（0xFF），bulk OUT/IN；
+- `capt-ffs` 实现 `src/qemu_capt_peer.h` 的命令/应答状态机：
+  命令 `[cmd u16][total u16][payload]`，应答按 6 字节分片；
+- 光栅块（`0xc0a0`）落到 `/tmp/lbp3000-raster.bin`，用
+  `tools/lbp3000_raster_verify.py` 解码；
+- 只验证 USB/命令/应答/光栅流，**不验证** CAPT ASIC 真实时序与出纸。
+
+已知不确定点（需真机抓包确认）：
+
+- LBP3000 真实接口类/端点布局（这里按 vendor-specific 0xFF 建模）；
+- 各命令的应答长度与字段（取自 QEMU fixture 的模型）；
+- CAPT v3（LBP3010/3100）差异。

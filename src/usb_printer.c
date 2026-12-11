@@ -1566,6 +1566,25 @@ esp_err_t usb_printer_flush(void)
 
 esp_err_t usb_printer_wait_response(const char *needle, uint32_t timeout_ms)
 {
+#ifdef PRINTSERVER_USBIP_IMPORT
+    if (s_import) {
+        char acc[96] = {0};
+        TickType_t start = xTaskGetTickCount();
+        while (xTaskGetTickCount() - start < pdMS_TO_TICKS(timeout_ms)) {
+            uint8_t buf[32];
+            int n = usbip_printer_read(buf, sizeof buf, 50);
+            if (n > 0) {
+                size_t used = strlen(acc);
+                size_t copy = (size_t)n < sizeof(acc) - 1 - used ? (size_t)n : sizeof(acc) - 1 - used;
+                memcpy(acc + used, buf, copy);
+                acc[used + copy] = 0;
+                if (strstr(acc, needle))
+                    return ESP_OK;
+            }
+        }
+        return ESP_ERR_TIMEOUT;
+    }
+#endif
     if (!s_p.ep_in)
         return ESP_ERR_NOT_SUPPORTED;   // unidirectional printer: nothing to wait for
     TickType_t start = xTaskGetTickCount();
@@ -1760,6 +1779,12 @@ esp_err_t usb_printer_refresh_device_id(void)
 esp_err_t usb_printer_port_status(uint8_t *status)
 {
     if (!status) return ESP_ERR_INVALID_ARG;
+#ifdef PRINTSERVER_USBIP_IMPORT
+    if (s_import) {
+        size_t got = 0;
+        return usbip_printer_control(0xA1, 1, 0, 0, status, 1, &got) && got == 1 ? ESP_OK : ESP_FAIL;
+    }
+#endif
     if (s_p.protocol == 4)
         return ESP_ERR_NOT_SUPPORTED;
     uint8_t req = USB_BM_REQUEST_TYPE_DIR_IN | USB_BM_REQUEST_TYPE_TYPE_CLASS | USB_BM_REQUEST_TYPE_RECIP_INTERFACE;

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Build the OnePrint 0.3.156 flashing tutorial as a Word document."""
+"""Build the OnePrint 0.3.157 flashing tutorial as a Word document."""
 import os
 import sys
 
@@ -11,7 +11,7 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
 
-OUT = sys.argv[1] if len(sys.argv) > 1 else "OnePrint-0.3.156-刷机教程.docx"
+OUT = sys.argv[1] if len(sys.argv) > 1 else "OnePrint-0.3.157-刷机教程.docx"
 
 CN = "微软雅黑"
 LATIN = "Calibri"
@@ -154,7 +154,7 @@ def table(headers, rows, widths):
 def set_page_number_footer(section):
     p = section.footer.paragraphs[0]
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    r = p.add_run("OnePrint 0.3.156 刷机教程   ·   第 ")
+    r = p.add_run("OnePrint 0.3.157 刷机教程   ·   第 ")
     set_run(r, size=8.5, color=GREY)
     fld_begin = OxmlElement("w:fldChar")
     fld_begin.set(qn("w:fldCharType"), "begin")
@@ -197,7 +197,7 @@ r = p.add_run("OnePrint")
 set_run(r, size=30, bold=True, color=BLUE)
 p = doc.add_paragraph()
 p.paragraph_format.space_after = Pt(2)
-r = p.add_run("0.3.156 刷机教程")
+r = p.add_run("0.3.157 刷机教程")
 set_run(r, size=22, bold=True, color=DARK)
 p = doc.add_paragraph()
 p.paragraph_format.space_after = Pt(18)
@@ -206,7 +206,7 @@ set_run(r, size=11, color=GREY)
 
 p = doc.add_paragraph()
 p.paragraph_format.space_after = Pt(4)
-r = p.add_run("适用固件：OnePrint-0.3.156-full.bin / .app.bin / .espota")
+r = p.add_run("适用固件：OnePrint-0.3.157-full.bin / .app.bin / .espota")
 set_run(r, size=10.5, color=DARK)
 
 note("full 镜像会清空 NVS（Wi-Fi、管理密码、云端 token、USB/IP ACL 等），"
@@ -252,9 +252,9 @@ h2("刷机文件")
 table(
     ["文件", "大小", "地址", "用途"],
     [
-        ["OnePrint-0.3.156-full.bin", "16 MB", "0x0", "首次安装/救砖/恢复，会清 NVS"],
-        ["OnePrint-0.3.156.app.bin", "约 2.2 MB", "0x20000", "串口只更新 app，保留 NVS"],
-        ["OnePrint-0.3.156.espota", "约 2.2 MB", "OTA", "网页/命令行 OTA，保留 NVS"],
+        ["OnePrint-0.3.157-full.bin", "16 MB", "0x0", "首次安装/救砖/恢复，会清 NVS"],
+        ["OnePrint-0.3.157.app.bin", "约 2.2 MB", "0x20000", "串口只更新 app，保留 NVS"],
+        ["OnePrint-0.3.157.espota", "约 2.2 MB", "OTA", "网页/命令行 OTA，保留 NVS"],
     ],
     [6.2, 2.4, 2.2, 5.8],
 )
@@ -272,7 +272,7 @@ body("2）进入 SPIDownload 页面，勾选第一行并选择文件、填写地
 table(
     ["行", "文件", "地址"],
     [
-        ["1", "OnePrint-0.3.156-full.bin", "0x0"],
+        ["1", "OnePrint-0.3.157-full.bin", "0x0"],
     ],
     [1.6, 9.0, 3.0],
 )
@@ -280,7 +280,7 @@ body("或者只更新 app：")
 table(
     ["行", "文件", "地址"],
     [
-        ["1", "OnePrint-0.3.156.app.bin", "0x20000"],
+        ["1", "OnePrint-0.3.157.app.bin", "0x20000"],
     ],
     [1.6, 9.0, 3.0],
 )
@@ -308,11 +308,11 @@ body("新版是 esptool（命令 write-flash），旧版是 esptool.py（命令 
 h2("烧 full（首次/恢复，会清 NVS）")
 code("python -m esptool --chip esp32s3 -p COM6 -b 460800 write-flash \\\n"
      "  --flash-mode dio --flash-freq 80m --flash-size 16MB \\\n"
-     "  0x0 OnePrint-0.3.156-full.bin")
+     "  0x0 OnePrint-0.3.157-full.bin")
 h2("只烧 app（保留 NVS）")
 code("python -m esptool --chip esp32s3 -p COM6 -b 460800 write-flash \\\n"
      "  --flash-mode dio --flash-freq 80m --flash-size 16MB \\\n"
-     "  0x20000 OnePrint-0.3.156.app.bin")
+     "  0x20000 OnePrint-0.3.157.app.bin")
 h2("分别烧四个文件")
 code("python -m esptool --chip esp32s3 -p COM6 -b 460800 write-flash \\\n"
      "  --flash-mode dio --flash-freq 80m --flash-size 16MB \\\n"
@@ -342,23 +342,23 @@ bullet("首次开机进入 Wi-Fi 配网热点（OnePrint-...），用手机或�
 bullet("配网完成后访问设备 IP，例如 http://192.168.3.151。")
 body("验证：")
 code("http://<设备IP>/api/state")
-body("应看到 printer、scan.scanner=true、usbip 状态，以及固件版本 0.3.156。")
+body("应看到 printer、scan.scanner=true、usbip 状态，以及固件版本 0.3.157。")
 
 # 6
 h1("6. OTA 升级")
-body("OTA 使用签名包 ota/OnePrint-0.3.156.espota，保留 NVS 和配置。")
+body("OTA 使用签名包 ota/OnePrint-0.3.157.espota，保留 NVS 和配置。")
 h2("网页升级")
 bullet("浏览器打开设备页面。")
 bullet("进入固件更新 / OTA。")
-bullet("选择 OnePrint-0.3.156.espota 上传。")
+bullet("选择 OnePrint-0.3.157.espota 上传。")
 bullet("设备校验签名和版本（必须比当前版本新），写入备用 OTA 分区。")
 bullet("重启后确认；确认失败会自动回滚。")
 h2("命令行升级")
-code("python tools/signed_ota.py <设备IP> ota/OnePrint-0.3.156.espota")
+code("python tools/signed_ota.py <设备IP> ota/OnePrint-0.3.157.espota")
 bullet("设备启用了 LAN token 时追加 --token <token>。")
 bullet("脚本只 POST 一次，不会自动重试。")
-bullet("升级后设备切换 OTA 分区并重启，确认成功后版本变为 0.3.156。")
-note("OTA 要求包版本严格大于当前版本。当前 0.3.152 可直接升 0.3.156；"
+bullet("升级后设备切换 OTA 分区并重启，确认成功后版本变为 0.3.157。")
+note("OTA 要求包版本严格大于当前版本。当前 0.3.152 可直接升 0.3.157；"
      "同版本不能重复安装。")
 
 # 7
@@ -376,7 +376,7 @@ bullet("用 full 整片重刷。")
 bullet("必要时先 erase-flash 再刷 full。")
 bullet("full 会清 NVS，刷完要重新配网。")
 h2("OTA 失败")
-bullet("版本必须更新（0.3.156 > 当前版本）。")
+bullet("版本必须更新（0.3.157 > 当前版本）。")
 bullet("espota 必须由对应私钥签名，设备公钥不匹配会被拒绝。")
 bullet("设备需联网且 OTA 授权已通过。")
 bullet("查看 /update/status 的返回码与原因。")

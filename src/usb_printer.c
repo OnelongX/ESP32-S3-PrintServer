@@ -138,6 +138,27 @@ typedef struct {
 } printer_t;
 
 static printer_t s_p;
+#if defined(PRINTSERVER_USBIP_IMPORT) && defined(USBIP_IMPORT_HOST)
+static void usbip_import_task(void *arg)
+{
+    (void)arg;
+    // Give the boot health confirmation time, then retry the import.
+    vTaskDelay(pdMS_TO_TICKS(10000));
+    for (int i = 0; i < 8; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(3000));
+        if (usbip_printer_import(USBIP_IMPORT_HOST, 3240)) {
+            s_import = true;
+            usb_printer_info_t info;
+            if (usbip_printer_info(&info) && s_p.conn_cb)
+                s_p.conn_cb(true, &info);
+            ESP_LOGI("usbip_import", "import active: %04x:%04x", info.vid, info.pid);
+            vTaskDelete(NULL);
+        }
+    }
+    ESP_LOGE("usbip_import", "import failed after retries");
+    vTaskDelete(NULL);
+}
+#endif
 static usb_job_gate_t s_jobs = USB_JOB_GATE_INIT;
 static atomic_bool s_share_owned, s_share_requested, s_share_suspended, s_import_waiting;
 static atomic_bool s_scan_capable;
@@ -1169,13 +1190,10 @@ esp_err_t usb_printer_start(usb_printer_conn_cb_t cb)
     s_p.conn_cb = cb;
 #ifdef PRINTSERVER_USBIP_IMPORT
 #if defined(USBIP_IMPORT_HOST)
-    if (usbip_printer_import(USBIP_IMPORT_HOST, 3240)) {
-        s_import = true;
-        usb_printer_info_t info;
-        if (usbip_printer_info(&info) && cb)
-            cb(true, &info);
-        return ESP_OK;
-    }
+    // The network stack is not up yet at this point; importing here would
+    // create a socket too early and crash. Try again once Wi-Fi/lwIP is up.
+    xTaskCreate(usbip_import_task, "usbip_import", 8192, NULL, 4, NULL);
+    return ESP_OK;
 #endif
 #endif
     s_p.lock = xSemaphoreCreateMutex();

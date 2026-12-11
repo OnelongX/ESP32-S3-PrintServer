@@ -117,10 +117,33 @@ bool usbip_client_start(const char *host, uint16_t port)
         return false;
     }
     int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0 || connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
-        ESP_LOGE(TAG, "connect %s:%u failed", host, port);
-        if (fd >= 0)
-            close(fd);
+    if (fd < 0) {
+        ESP_LOGE(TAG, "socket failed");
+        return false;
+    }
+    // Bounded connect: a dropped SYN must not stall the boot past the OTA
+    // health-confirmation window.
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof addr);
+    if (rc != 0 && errno == EINPROGRESS) {
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(fd, &wfds);
+        struct timeval wait = {.tv_sec = 3, .tv_usec = 0};
+        rc = select(fd + 1, NULL, &wfds, NULL, &wait) > 0 ? 0 : -1;
+        if (rc == 0) {
+            int err = 0;
+            socklen_t len = sizeof err;
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
+            if (err)
+                rc = -1;
+        }
+    }
+    fcntl(fd, F_SETFL, flags);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "connect %s:%u failed (3s)", host, port);
+        close(fd);
         return false;
     }
     struct timeval tv = {.tv_sec = 10, .tv_usec = 0};

@@ -19,6 +19,7 @@
 #include "freertos/task.h"
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
+#include "ota_signature.h"
 #include "web_ota.h"
 
 static httpd_handle_t s_http;
@@ -569,29 +570,75 @@ static esp_err_t resume_saved(httpd_req_t *r)
 }
 
 // ---- Recovery firmware upload (setup portal) ----
-// A signed release can be installed from the setup hotspot without serial or
-// LAN access: the portal has no print/scan gate, so this uses the recovery
-// installer (any signed version, including the running one).
-typedef struct { const uint8_t *p; size_t n, off; } mem_ota_t;
-static bool mem_reader(void *ctx, void *buf, size_t len, int64_t deadline)
+// The portal has no print/scan gate, so this uses the recovery installer (any
+// signed version, including the running one). It accepts a signed .espota
+// package or the 16 MB full image: the app at 0x20000 is streamed out and
+// verified, but the bootloader and partition table are never rewritten from
+// here (serial flashing covers those).
+typedef struct {
+    httpd_req_t *req;
+    uint8_t prefix[OTA_SIGNED_PREFIX];
+    size_t prefix_len, prefix_off, remaining;
+} stream_ota_t;
+
+static bool recv_exact(httpd_req_t *r, void *buf, size_t len)
 {
-    (void)deadline;
-    mem_ota_t *m = ctx;
-    if (m->off + len > m->n)
-        return false;
-    memcpy(buf, m->p + m->off, len);
-    m->off += len;
+    uint8_t *p = buf;
+    while (len) {
+        int n = httpd_req_recv(r, (char *)p, len);
+        if (n <= 0)
+            return false;
+        p += n;
+        len -= n;
+    }
     return true;
 }
 
-static char *find_bytes(char *h, size_t n, const char *needle, size_t m)
+static bool skip_bytes(httpd_req_t *r, size_t len)
 {
-    if (!m || m > n)
-        return NULL;
-    for (size_t i = 0; i + m <= n; ++i)
-        if (!memcmp(h + i, needle, m))
-            return h + i;
-    return NULL;
+    uint8_t tmp[256];
+    while (len) {
+        size_t n = len < sizeof(tmp) ? len : sizeof(tmp);
+        if (!recv_exact(r, tmp, n))
+            return false;
+        len -= n;
+    }
+    return true;
+}
+
+static bool stream_reader(void *ctx, void *buf, size_t len, int64_t deadline)
+{
+    stream_ota_t *s = ctx;
+    uint8_t *p = buf;
+    while (len) {
+        if (esp_timer_get_time() > deadline)
+            return false;
+        if (s->prefix_off < s->prefix_len) {
+            size_t n = s->prefix_len - s->prefix_off;
+            if (n > len)
+                n = len;
+            memcpy(p, s->prefix + s->prefix_off, n);
+            s->prefix_off += n;
+            p += n;
+            len -= n;
+        } else if (s->remaining) {
+            size_t n = s->remaining < len ? s->remaining : len;
+            int k = httpd_req_recv(s->req, (char *)p, n);
+            if (k <= 0)
+                return false;
+            s->remaining -= (size_t)k;
+            p += k;
+            len -= (size_t)k;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static uint32_t le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
 static esp_err_t firmware_page(httpd_req_t *r)
@@ -600,10 +647,11 @@ static esp_err_t firmware_page(httpd_req_t *r)
     if (err != ESP_OK)
         return err;
     SEND("<h1>恢复固件</h1>");
-    SEND("<p>只接受 OnePrint 签名固件包（.espota）。上传后写入备用分区并自动重启；"
-         "签名不通过或版本字段无效会被拒绝。此页面只在本机配网热点可用。</p>");
+    SEND("<p>支持两种文件：签名包（.espota，约 2.2 MB）或完整镜像（-full.bin，16 MB）。"
+         "完整镜像只提取其中的签名 app 写入备用分区，不会重写 bootloader/分区表；"
+         "写入后自动重启，签名不通过会被拒绝。此页面只在本机配网热点可用。</p>");
     SEND("<form method=post action=/update enctype=multipart/form-data>"
-         "<label>固件包<input type=file name=firmware accept='.espota,.bin' required></label>"
+         "<label>固件文件<input type=file name=firmware accept='.espota,.bin' required></label>"
          "<button>上传并重启</button></form>");
     SEND("<p><a href=/>返回配网</a></p>");
     return end(r);
@@ -612,7 +660,7 @@ static esp_err_t firmware_page(httpd_req_t *r)
 static esp_err_t firmware_post(httpd_req_t *r)
 {
     const size_t total = r->content_len;
-    if (total < 512 || total > 4 * 1024 * 1024)
+    if (total < 512 || total > 20 * 1024 * 1024)
         return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "文件大小无效");
     char ct[128];
     if (httpd_req_get_hdr_value_str(r, "Content-Type", ct, sizeof(ct)) != ESP_OK)
@@ -625,46 +673,51 @@ static esp_err_t firmware_post(httpd_req_t *r)
     size_t bl = strlen(boundary);
     while (bl && boundary[bl - 1] == '"')
         boundary[--bl] = 0;
-    char *body = heap_caps_malloc(total, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!body)
-        return httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR, "内存不足");
-    size_t got = 0;
-    while (got < total) {
-        int n = httpd_req_recv(r, body + got, total - got);
-        if (n <= 0) {
-            free(body);
-            return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "读取请求失败");
-        }
-        got += n;
-    }
-    char *hdr = find_bytes(body, got, "\r\n\r\n", 4);
-    char *src = hdr ? hdr + 4 : NULL;
-    char *tail = NULL;
-    size_t want = 2 + bl;
-    for (size_t i = got; i >= want; --i) {
-        char *q = body + i - want;
-        if (q >= src && !memcmp(q, "\r\n", 2) && !memcmp(q + 2, boundary, bl)) {
-            tail = q;
+    // Multipart part headers, terminated by a blank line (bounded).
+    char head[512];
+    size_t hn = 0;
+    bool ready = false;
+    while (hn < sizeof(head) - 1) {
+        int n = httpd_req_recv(r, head + hn, 1);
+        if (n <= 0)
+            break;
+        hn++;
+        if (hn >= 4 && !memcmp(head + hn - 4, "\r\n\r\n", 4)) {
+            ready = true;
             break;
         }
-        if (i == want)
-            break;
     }
-    size_t len = (src && tail && tail > src) ? (size_t)(tail - src) : 0;
-    if (!len) {
-        free(body);
-        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "没有找到固件内容");
+    if (!ready)
+        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "表单格式无效");
+    stream_ota_t s = {.req = r};
+    uint8_t sniff[4];
+    if (!recv_exact(r, sniff, sizeof(sniff)))
+        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "读取请求失败");
+    if (sniff[0] == 0xE9) {
+        // Full image: skip to the app at 0x20000 and stream its signed package.
+        if (total < 0x20000 + OTA_SIGNED_PREFIX)
+            return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "完整镜像太小");
+        if (!skip_bytes(r, 0x20000 - sizeof(sniff)) ||
+            !recv_exact(r, s.prefix, OTA_SIGNED_PREFIX))
+            return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "读取完整镜像失败");
+    } else {
+        memcpy(s.prefix, sniff, sizeof(sniff));
+        if (!recv_exact(r, s.prefix + sizeof(sniff), OTA_SIGNED_PREFIX - sizeof(sniff)))
+            return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "读取固件失败");
     }
-    mem_ota_t m = {.p = (const uint8_t *)src, .n = len};
-    const char *err = web_ota_signed_recovery(len, mem_reader, NULL, &m);
-    free(body);
+    uint32_t stated = le32(s.prefix + 40);
+    if (stated < 4096 || stated > 8 * 1024 * 1024 || !ota_signed_header_any(s.prefix, stated))
+        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "签名校验失败：不是有效的 OnePrint 签名固件");
+    s.prefix_len = OTA_SIGNED_PREFIX;
+    s.remaining = stated;
+    const char *err = web_ota_signed_recovery(OTA_SIGNED_PREFIX + stated, stream_reader, NULL, &s);
     if (err) {
         esp_err_t rc = begin(r, "400 Bad Request", false);
         if (rc != ESP_OK)
             return rc;
         SEND("<h1>固件未写入</h1><p>原因：");
         SEND(err);
-        SEND("。请确认是 OnePrint 签名包。</p>");
+        SEND("。请确认是 OnePrint 签名包或官方完整镜像。</p>");
         return end(r);
     }
     esp_err_t rc = begin(r, "200 OK", false);

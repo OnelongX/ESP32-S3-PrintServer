@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkOta, trustAnchor, newer } from '../oneprint-api/publish.js';
 import { boundedRead, OTA_MAX } from '../oneprint-api/server.js';
@@ -58,6 +58,7 @@ export function catalogBlob(version, entries) {
   return Buffer.concat([head,...parts]);
 }
 export function control({dbPath, adminHash, dataDir, adminOrigin='https://oneprint.cloud', allowLegacyAdmin=false, otaKey=()=>trustAnchor('ota'), profileKey=()=>trustAnchor('adapter'), now=()=>Date.now(), validateOta=checkOta, references=()=>readReferences(process.env.CONTROL_CUPS_REFERENCE), convert=workerClient(process.env.CONTROL_CUPS_SOCKET)}) {
+  const catalogDir=join(dirname(dbPath),'catalog');
   const db=new DatabaseSync(dbPath); db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=3000;
     CREATE TABLE IF NOT EXISTS device(id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, revoked INTEGER DEFAULT 0, seen INTEGER DEFAULT 0, report TEXT);
     CREATE TABLE IF NOT EXISTS pending_device(id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, created INTEGER NOT NULL, seen INTEGER NOT NULL);
@@ -176,7 +177,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         const row=db.prepare('SELECT size FROM catalog WHERE sha256=?').get(art[1]);
         if(!row)return reply(res,404,{});
         let data;
-        try{data=readFileSync(join(dataDir,'catalog',art[1]+'.bin'));}catch{return reply(res,404,{});}
+        try{data=readFileSync(join(catalogDir,art[1]+'.bin'));}catch{return reply(res,404,{});}
         if(data.length!==row.size)return reply(res,500,{});
         return reply(res,200,data,'application/octet-stream');
       }
@@ -447,8 +448,8 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         if(existing)return existing.sha256===sha256?reply(res,200,{ok:true,idempotent:true}):reply(res,409,{error:'version_conflict'});
         const latest=db.prepare('SELECT max(version) AS v FROM catalog').get().v;
         if(latest&&version<latest)return reply(res,409,{error:'version_regression'});
-        mkdirSync(join(dataDir,'catalog'),{recursive:true});
-        writeFileSync(join(dataDir,'catalog',sha256+'.bin'),blob);
+        mkdirSync(catalogDir,{recursive:true});
+        writeFileSync(join(catalogDir,sha256+'.bin'),blob);
         db.prepare('INSERT INTO catalog(version,sha256,size,created) VALUES(?,?,?,?)').run(version,sha256,blob.length,now());
         audit('catalog_published','','');
       }else if(a.action==='diagnostics'){

@@ -37,6 +37,7 @@
 #include "printer_fw_store.h"
 #include "printer_target.h"
 #include "raw9100.h"
+#include "recovery.h"
 #include "scan_service.h"
 #include "sdkconfig.h"
 #include "status_led.h"
@@ -432,8 +433,20 @@ static void network_task(void *arg)
     vTaskDelete(NULL);
 }
 
+// Clear the crash counter once the device has stayed up for a minute.
+static void recovery_health_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(60 * 1000));
+    recovery_healthy();
+    vTaskDelete(NULL);
+}
+
 void app_main(void)
 {
+    // A BOOT hold through power-on, or three quick reboots, clears Wi-Fi,
+    // cloud and driver settings and restarts into the setup hotspot.
+    recovery_boot();
     // Dev/QEMU use synthetic I/O. Do not expose raw USB alongside the
     // deliberately unauthenticated legacy debug server, either.
 #ifdef PRINTSERVER_USBIP
@@ -469,5 +482,7 @@ void app_main(void)
     ESP_ERROR_CHECK(xTaskCreate(ota_confirm_task, "ota_confirm", 3072, NULL, 2, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     if (xTaskCreate(network_task, "network", 6144, (void *)(intptr_t)debug, 4, NULL) != pdPASS)
         ESP_LOGE(TAG, "cannot start network task");
+    if (xTaskCreate(recovery_health_task, "recovery_ok", 2048, NULL, 1, NULL) != pdPASS)
+        ESP_LOGW(TAG, "cannot start the recovery health task");
 }
 #endif

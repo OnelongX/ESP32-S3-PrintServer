@@ -75,7 +75,8 @@ class Device:
         if bm in (0x00, 0x02) and req in (9, 1, 3, 11):
             return b""
         if bm == 0xA1 and req == 0:  # printer GET_DEVICE_ID
-            return (LOADED_ID if self.loaded else COLD_ID).encode()[:length]
+            raw = (LOADED_ID if self.loaded else COLD_ID).encode()[: max(0, length - 2)]
+            return struct.pack("!H", len(raw) + 2) + raw
         return None
 
     def bulk_out(self, data: bytes) -> int:

@@ -202,7 +202,10 @@ bool usbip_client_submit(uint8_t ep, bool in, const uint8_t setup[8],
     put32(head + 36, 0);
     if (setup)
         memcpy(head + 40, setup, 8);
-    bool ok = write_all(s_sock, head, sizeof head) && (!in || !len || write_all(s_sock, data, len));
+    // For an IN transfer the buffer receives data: never write it. For OUT,
+    // send the payload after the header.
+    bool ok = write_all(s_sock, head, sizeof head) &&
+              (in || !len || write_all(s_sock, data, len));
     uint8_t ret[USBIP_RET_HEADER]; // basic 20 + ret_submit 20, not the 48-byte submit header
     if (ok && read_all(s_sock, ret, sizeof ret)) {
         int32_t status = (int32_t)get32(ret + 20);

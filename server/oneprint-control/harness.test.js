@@ -166,3 +166,42 @@ test('admin static routes serve the hashed asset and 404 unknown views', async (
     await new Promise(r => app.close(r));
   }
 });
+test('dl task: dispatch by SHA, verify the receipt state and reject unknown firmware', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oneprint-dl-'));
+  const dl = Buffer.concat([Buffer.from('HPFW'), Buffer.alloc(256, 3)]);
+  const sha = hash(dl);
+  await mkdir(join(hpDir, 'dl'), { recursive: true });
+  await writeFile(join(hpDir, 'dl', 'sihp1020.dl'), dl);
+  let time = 1800000000000;
+  const app = control({ allowLegacyAdmin: true, dbPath: join(dir, 'db'), adminHash: hash(admin), dataDir: dir, now: () => time });
+  await new Promise(r => app.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${app.address().port}/api/v1/control/`;
+  const call = (p, t, b) => fetch(url + p, {
+    headers: { Authorization: `Bearer ${t}`, ...(b ? { 'Content-Type': 'application/json' } : {}) },
+    method: b ? 'POST' : 'GET', body: b ? JSON.stringify(b) : undefined });
+  const action = b => call('admin/action', admin, b);
+  const poll = async r => {
+    time += 30000;
+    const res = await call('poll', device, r);
+    assert.equal(res.status, 200);
+    return res.text();
+  };
+  const view = async () => (await call('admin/devices', admin)).json();
+  try {
+    assert.equal((await action({ action: 'enroll', id: 'desk', enrollment: hash(device) })).status, 200);
+    const r = { ...report(), allowProfile: true };
+    assert.equal(await poll(r), 'none');
+    assert.equal((await action({ action: 'dl', id: 'desk', sha256: '0'.repeat(64) })).status, 404);
+    assert.equal((await action({ action: 'dl', id: 'desk', sha256: sha })).status, 200);
+    const command = await poll(r);
+    assert.equal(command, `dl ${(await view()).tasks[0].id} ${sha}`);
+    const id = command.split(' ')[1];
+    assert.equal(await poll(r), command);
+    assert.equal((await view()).tasks[0].state, 'dispatched');
+    assert.equal(await poll({ ...r, result: { id, state: 'downloaded' } }), 'none');
+    assert.equal((await view()).tasks[0].state, 'downloaded');
+  } finally {
+    await new Promise(r => app.close(r));
+    await rm(dir, { recursive: true, force: true });
+  }
+});

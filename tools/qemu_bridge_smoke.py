@@ -40,7 +40,7 @@ def http(port, method, path, body=None, ctype='application/xml', host=None, extr
     # A service that is just coming up can accept and close a connection; retry
     # briefly instead of treating that as a test failure.
     last = None
-    for attempt in range(6):
+    for attempt in range(15):
         conn = HTTPConnection('127.0.0.1', port, timeout=35)
         try:
             headers = {'Content-Type': ctype, 'Connection': 'close'}
@@ -1094,15 +1094,15 @@ def test_setup(portal, web, air, wait_for, access, mac_acl=False):
     wait_for('QEMU_SELFTEST ipp ready', 15)
     if access == 'off':
         wait_for('QEMU_SETUP static IPv4 and hostname applied', 1)
-    status, _, page = http(lan_web, 'GET', '/')
+    status, _, page = http(lan_web, 'GET', '/', host=actual_ip.decode())
     assert status == 200 and b'name=token' not in page, status
-    assert http(lan_web, 'GET', '/manage')[0] == 404
-    assert http(lan_web, 'GET', '/network')[0] == 404
-    assert http(lan_web, 'POST', '/rescan', urlencode({'token': token}), ctype)[0] == 404
-    assert http(lan_web, 'GET', '/access')[0] == 404
-    assert http(lan_web, 'POST', '/access', 'token=' + token, ctype)[0] == 404
-    assert http(lan_web, 'POST', '/resume', 'token=' + token, ctype)[0] == 404
-    state = json.loads(http(lan_web, 'GET', '/api/state')[2])
+    assert http(lan_web, 'GET', '/manage', host=actual_ip.decode())[0] == 404
+    assert http(lan_web, 'GET', '/network', host=actual_ip.decode())[0] == 404
+    assert http(lan_web, 'POST', '/rescan', urlencode({'token': token}), ctype, host=actual_ip.decode())[0] == 404
+    assert http(lan_web, 'GET', '/access', host=actual_ip.decode())[0] == 404
+    assert http(lan_web, 'POST', '/access', 'token=' + token, ctype, host=actual_ip.decode())[0] == 404
+    assert http(lan_web, 'POST', '/resume', 'token=' + token, ctype, host=actual_ip.decode())[0] == 404
+    state = json.loads(http(lan_web, 'GET', '/api/state', host=actual_ip.decode())[2])
     assert state['access'] == {'enabled': access != 'off', 'count': len(rule)}, state['access']
     assert state['usbip'] == {'state': 'disabled', 'listening': False, 'port': 3240, 'busid': '1-1',
                               'enabled': True, 'automatic': True, 'discovery': False, 'lastError': 'none', 'lastDenied': 'none'}, state['usbip']

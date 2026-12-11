@@ -96,7 +96,8 @@ QEMU 无法覆盖的部分：QEMU 没有 OTG 控制器，USB/IP 的“真实 USB
   - HP 固件列表与按 SHA 下载（`HP_FIRMWARE_DIRS` 指向临时目录）。
 - **恢复模式**：QEMU 自检新增 `recovery_selftest()`，验证清除 Wi-Fi/USB-IP/云配置、
   设置 `setup_once`、崩溃计数第 3 次触发并清零；真机网页入口已验证。
-- **`dl` 下载任务**：`tools/qemu_bridge_smoke.py --cloud` 在 `test_cloud_auto` 中新增
-  用例：fixture 提供 `/firmware/v1/<sha>.dl`，管理端创建 `dl` 任务，断言设备上报
-  `downloaded`。该用例需要 qemu-system-xtensa + bash，本机未运行，在 CI 执行。
+- **`dl` 下载任务**：服务端用例验证按 SHA 建任务、下发 `dl <task> <sha>`、重复下发、
+  设备上报 `downloaded` 后任务状态落库、未知 SHA 返回 404（`harness.test.js`）；
+  `tools/qemu_bridge_smoke.py --cloud` 另有设备侧用例（fixture 提供 `/firmware/v1/<sha>.dl`，
+  断言设备上报 `downloaded`），需要 qemu-system-xtensa + bash，本机未运行，在 CI 执行。
 - **未覆盖**：管理台 Web UI 没有 e2e（依赖手动与 `WEB=1` 的既有用例）。

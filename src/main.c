@@ -396,8 +396,12 @@ static void network_task(void *arg)
         management_init(&s_settings_hooks);
         if (!s_usbip_mode && strcmp(MODE, "dev") != 0)
             printer_fw_online_init();
-        if (!s_usbip_mode && !strcmp(MODE, "normal"))
+        if (!strcmp(MODE, "normal")) {
+            // USB/IP keeps the cloud link (catalog, diagnostics, OTA) but
+            // never accepts cloud CUPS conversion or printer probes.
+            cloud_set_usbip(s_usbip_mode);
             cloud_start(cloud_busy, device_maintenance_begin, device_maintenance_end);
+        }
         bool raw_ok = strcmp(MODE, "dev") == 0 || raw9100_start(NULL) == ESP_OK;
         bool usbip_ok = !s_usbip_mode;
         if (s_usbip_mode) {

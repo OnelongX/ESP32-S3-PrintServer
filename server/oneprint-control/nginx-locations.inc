@@ -43,3 +43,15 @@ location ^~ /control/ {
     proxy_pass http://127.0.0.1:18766;
     proxy_cache off;
 }
+# The device fetches the signed printer catalog without the control Bearer.
+location ^~ /catalog/v1/ {
+    access_log off;
+    proxy_cache off;
+    client_max_body_size 1k;
+    proxy_pass http://127.0.0.1:18766;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_connect_timeout 3s;
+    proxy_read_timeout 15s;
+    gzip off;
+}

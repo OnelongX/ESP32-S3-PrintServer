@@ -159,7 +159,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
       // device confirms the new version, so a lost download retries.
       if(command==='none'){
         const c=db.prepare('SELECT version,sha256,size FROM catalog ORDER BY version DESC LIMIT 1').get();
-        if(c&&r.catalog!==c.version)command=`catalog ${c.version} ${c.sha256} ${c.size}`;
+        if(c&&(r.catalog===undefined||r.catalog<c.version))command=`catalog ${c.version} ${c.sha256} ${c.size}`;
       }
       if(command==='none'&&convert&&r.cupsFallback&&r.boot&&r.usbGeneration!==undefined&&cupsRoute(r,references()))command='cups-ready';
       return {status:200,command};
@@ -277,8 +277,9 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         if(!d)return reply(res,404,{});
         const raw=await body(req,65536);
         if(!raw||typeof raw.id!=='string'||!taskId.test(raw.id))return reply(res,400,{});
-        const t=db.prepare("SELECT state FROM task WHERE id=? AND device=? AND kind='diag'").get(raw.id,d.id);
+        const t=db.prepare("SELECT state,expires FROM task WHERE id=? AND device=? AND kind='diag'").get(raw.id,d.id);
         if(!t)return reply(res,404,{});
+        if(!['queued','dispatched'].includes(t.state)||t.expires<=now())return reply(res,409,{});
         const data=JSON.stringify(raw);
         if(data.length>60000)return reply(res,413,{});
         db.prepare('INSERT OR REPLACE INTO diagnostic VALUES(?,?,?,?)').run(raw.id,d.id,data,now());
@@ -431,9 +432,16 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         const {verify}=await import('node:crypto');
         if(!verify('sha256',blob.subarray(0,body),{key:await profileKey(),dsaEncoding:'ieee-p1363'},blob.subarray(body)))return reply(res,400,{});
         const sha256=createHash('sha256').update(blob).digest('hex');
+        // Same version + same bytes is an idempotent re-publish; the same
+        // version with different bytes, or a lower version, is rejected so
+        // that a version always identifies exactly one catalog.
+        const existing=db.prepare('SELECT sha256 FROM catalog WHERE version=?').get(version);
+        if(existing)return existing.sha256===sha256?reply(res,200,{ok:true,idempotent:true}):reply(res,409,{error:'version_conflict'});
+        const latest=db.prepare('SELECT max(version) AS v FROM catalog').get().v;
+        if(latest&&version<latest)return reply(res,409,{error:'version_regression'});
         mkdirSync(join(dataDir,'catalog'),{recursive:true});
         writeFileSync(join(dataDir,'catalog',sha256+'.bin'),blob);
-        db.prepare('INSERT INTO catalog(version,sha256,size,created) VALUES(?,?,?,?) ON CONFLICT(version) DO UPDATE SET sha256=excluded.sha256,size=excluded.size,created=excluded.created').run(version,sha256,blob.length,now());
+        db.prepare('INSERT INTO catalog(version,sha256,size,created) VALUES(?,?,?,?)').run(version,sha256,blob.length,now());
         audit('catalog_published','','');
       }else if(a.action==='diagnostics'){
         if(!db.prepare('SELECT 1 FROM device WHERE id=? AND revoked=0').get(a.id))return reply(res,404,{});

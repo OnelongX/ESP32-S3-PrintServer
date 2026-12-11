@@ -185,7 +185,16 @@ test('a published catalog is signed, downloadable once per version, and diagnost
     assert.equal((await fetch(`${base}/catalog/v1/printer/${'0'.repeat(64)}.bin`)).status,404);
 
     assert.equal(await poll({...report(),catalog:2}),'none');
+    // A device ahead of the server is never asked to downgrade.
+    assert.equal(await poll({...report(),catalog:5}),'none');
     assert.equal(await poll(),`catalog 2 ${sha} ${size}`);
+    // Same version + same bytes is idempotent; different bytes or a lower
+    // version is rejected, so a version identifies exactly one catalog.
+    assert.equal((await action({action:'publish_catalog',id:'catalog',wire:signed.toString('hex')})).status,200);
+    const other=catalogBlob(2,[{vid:0x04a9,pid:0x9999,driver:'generic-ps'}]);
+    assert.equal((await action({action:'publish_catalog',id:'catalog',wire:Buffer.concat([other,sig(other)]).toString('hex')})).status,409);
+    const older=catalogBlob(1,[{vid:0x04a9,pid:0x176d,driver:'canon-mg2500'}]);
+    assert.equal((await action({action:'publish_catalog',id:'catalog',wire:Buffer.concat([older,sig(older)]).toString('hex')})).status,409);
 
     assert.equal((await action({action:'diagnostics',id:'desk'})).status,200);
     assert.equal((await action({action:'diagnostics',id:'desk'})).status,409);
@@ -195,6 +204,7 @@ test('a published catalog is signed, downloadable once per version, and diagnost
     const upload=await call('diagnostics',device,{id,version:'0.3.155',log:'boot ok'});
     assert.equal(upload.status,200);
     assert.equal((await call('diagnostics',device,{id:'0'.repeat(36),log:'x'})).status,400);
+    assert.equal((await call('diagnostics',device,{id,log:'again'})).status,409);
     assert.equal(await poll({...report(),catalog:2}),'none');
     const view=await (await call('admin/devices',admin)).json();
     assert.equal(view.tasks.find(t=>t.id===id).state,'completed');

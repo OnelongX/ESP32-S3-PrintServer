@@ -82,6 +82,7 @@ static bool polling; // Protected by settings_lock.
 static atomic_bool started;
 static atomic_bool online;
 static atomic_bool cups_busy;
+static atomic_bool usbip_mode;
 static atomic_uint cups_generation;
 static atomic_uint cups_ready_until;
 #define CUPS_UPLOAD_MAX (2 * 1024 * 1024)
@@ -451,11 +452,15 @@ static void catalog_fetch(const char *vers,const char *hash,const char *sizes) {
        !verify_signature(catalog_buf[slot],n-PRINTER_CATALOG_SIGNATURE,catalog_buf[slot]+n-PRINTER_CATALOG_SIGNATURE)||
        !printer_catalog_parse(catalog_buf[slot],n,&cat)||cat.version!=v)return;
     nvs_handle_t h;
+    bool stored=false;
     if(nvs_open(NS,NVS_READWRITE,&h)==ESP_OK) {
-        nvs_set_blob(h,"catalog",catalog_buf[slot],n);
-        nvs_commit(h);
+        stored=nvs_set_blob(h,"catalog",catalog_buf[slot],n)==ESP_OK&&nvs_commit(h)==ESP_OK;
         nvs_close(h);
     }
+    // Only switch the live catalog after it is durably stored, otherwise a
+    // reboot would silently fall back to the old version while the device has
+    // already reported the new one to the cloud.
+    if(!stored)return;
     portENTER_CRITICAL(&lock);
     catalog_len[slot]=(unsigned)n;
     catalog_active=(unsigned)slot;
@@ -509,11 +514,16 @@ static void diag_upload(const char *id) {
     if(used) {
         esp_http_client_handle_t cli=client(HOST "/api/v1/control/diagnostics");
         if(cli) {
+            bool sent=false;
             esp_http_client_set_method(cli,HTTP_METHOD_POST);
             if(esp_http_client_set_header(cli,"Authorization",auth)==ESP_OK&&
                esp_http_client_set_header(cli,"Content-Type","application/json")==ESP_OK&&
-               esp_http_client_open(cli,(int)used)==ESP_OK&&esp_http_client_write(cli,body,(int)used)==(int)used)
-                esp_http_client_fetch_headers(cli);
+               esp_http_client_open(cli,(int)used)==ESP_OK&&esp_http_client_write(cli,body,(int)used)==(int)used) {
+                int64_t len=esp_http_client_fetch_headers(cli);
+                int status=len>=0?esp_http_client_get_status_code(cli):0;
+                sent=status>=200&&status<300&&esp_http_client_is_complete_data_received(cli);
+            }
+            if(!sent)ESP_LOGW("cloud","diagnostics upload was not confirmed");
             esp_http_client_cleanup(cli);
         }
     }
@@ -731,7 +741,7 @@ static void cloud_poll(void) {
     const printer_driver_t *drv = i.ipp_usb ? printer_driver_find("generic-ipp-pwg") :
         cloud_profile_driver(&i, printer_driver_match_usb(i.vid,i.pid,i.device_id,i.product));
     if(!i.vid)drv=NULL;
-    check_driver(drv,h);
+    if(!atomic_load(&usbip_mode))check_driver(drv,h);
     char probe[100]="null";
     if(drv&&probe_cache.driver==drv&&!memcmp(h,probe_cache.identity,32))
         snprintf(probe,sizeof probe,"{\"bytes\":%u,\"hash\":\"%s\"}",probe_cache.bytes,probe_cache.hash);
@@ -754,7 +764,7 @@ static void cloud_poll(void) {
     }
     char r[100]="null";
     if(result_id[0])snprintf(r,sizeof r,"{\"id\":\"%s\",\"state\":\"%s\"}",result_id,result_state);
-    int n=snprintf(body,CAP,"{\"cupsFallback\":true,\"version\":\"%s\",\"uptime\":%u,\"heap\":%u,\"rssi\":%d,\"otaValid\":%s,\"allowOta\":%s,\"allowProfile\":%s,\"printer\":{\"vid\":%u,\"pid\":%u,\"mfg\":\"%s\",\"mdl\":\"%s\",\"cmd\":\"%s\",\"driver\":\"%s\",\"identity\":\"%s\"},\"print\":\"%s\",\"scan\":\"%s\",\"diagnostics\":%s,\"result\":%s,\"scanner\":%s,\"boot\":\"%s\",\"usbGeneration\":%u,\"catalog\":%u,\"probe\":%s}",esp_app_get_description()->version,(unsigned)(esp_timer_get_time()/1000000),(unsigned)esp_get_free_heap_size(),wifi_rssi(),valid?"true":"false",enabled(2)?"true":"false",enabled(4)?"true":"false",i.vid,i.pid,em,ed,ec,drv?drv->id:"",hx,state(a.job.state),state(scan.state),diag,r,print_job_usb_scan_model()?"true":"false",boot_id,(unsigned)usb_generation,(unsigned)catalog_version,probe);
+    int n=snprintf(body,CAP,"{\"cupsFallback\":%s,\"version\":\"%s\",\"uptime\":%u,\"heap\":%u,\"rssi\":%d,\"otaValid\":%s,\"allowOta\":%s,\"allowProfile\":%s,\"printer\":{\"vid\":%u,\"pid\":%u,\"mfg\":\"%s\",\"mdl\":\"%s\",\"cmd\":\"%s\",\"driver\":\"%s\",\"identity\":\"%s\"},\"print\":\"%s\",\"scan\":\"%s\",\"diagnostics\":%s,\"result\":%s,\"scanner\":%s,\"boot\":\"%s\",\"usbGeneration\":%u,\"catalog\":%u,\"probe\":%s}",atomic_load(&usbip_mode)?"false":"true",esp_app_get_description()->version,(unsigned)(esp_timer_get_time()/1000000),(unsigned)esp_get_free_heap_size(),wifi_rssi(),valid?"true":"false",enabled(2)?"true":"false",enabled(4)?"true":"false",i.vid,i.pid,em,ed,ec,drv?drv->id:"",hx,state(a.job.state),state(scan.state),diag,r,print_job_usb_scan_model()?"true":"false",boot_id,(unsigned)usb_generation,(unsigned)catalog_version,probe);
     free(diag);
     diag=NULL;
     if(n<=0||n>=CAP||!enabled(0)||usb_generation!=usb_printer_generation())goto done;
@@ -872,6 +882,9 @@ static void worker(void *arg) {
         vTaskDelay(pdMS_TO_TICKS((wait_s+(esp_random()%5u))*1000u));
 #endif
     }
+}
+void cloud_set_usbip(bool on) {
+    atomic_store(&usbip_mode,on);
 }
 void cloud_start(bool (*busy)(void),bool (*enter)(void),void (*leave)(void)) {
     uint8_t boot_nonce[16];
@@ -1086,7 +1099,7 @@ bool cloud_http(airprint_http_t *h,const char *method,const char *path,const cha
 
 static bool cups_ready(unsigned generation)
 {
-    return atomic_load(&started) && enabled(0) && !printer_target_is_net() &&
+    return atomic_load(&started) && enabled(0) && !atomic_load(&usbip_mode) && !printer_target_is_net() &&
         atomic_load(&cups_ready_until) > (unsigned)(esp_timer_get_time()/1000000) &&
         atomic_load(&cups_generation) == generation && generation == usb_printer_generation() &&
         usb_printer_get_info(&(usb_printer_info_t){0}) && !print_job_usb_driver();

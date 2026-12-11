@@ -7,7 +7,7 @@
 
 | 机型 | 本地 USB | Windows USB/IP 打印 | 结论 |
 |---|---|---|---|
-| Brother MFC-7470D | ✅ 实测 | ✅ 实测（usbip-win2 + 直连驱动） | 可用 |
+| Brother MFC-7470D | ✅ 实测 | ✅ 实测（usbip-win2 + 直连驱动） | 可用；attach/detach 稳定，attach 期间本地打印可完成 |
 | Canon MG2580S | ✅ 直连 | ⚠️ **不建议**：ude 驱动可能蓝屏 | 建议直连 PC |
 | 其他机型 | 未验证 | 未验证 | 未验证 |
 
@@ -37,7 +37,7 @@ WIA/TWAIN 经 USB/IP 失败的原因是厂商 minidriver 拒绝 UDE 虚拟设备
 
 | 机型 | 结果 |
 |---|---|
-| Brother MFC-7470D | ✅ A4/150dpi 完整 JPEG |
+| Brother MFC-7470D | ✅ A4 150/300/600 dpi 完整 JPEG（0.3.169） |
 | Canon MG2580S | ❌ `StartJob` 超时 / `read_image` USB 传输错误（与墨水无关） |
 
 ## 安全边界
@@ -46,7 +46,21 @@ WIA/TWAIN 经 USB/IP 失败的原因是厂商 minidriver 拒绝 UDE 虚拟设备
 - 只在可信局域网使用，不要把 3240 暴露到公网；
 - 详见 `docs/usbip-security.md`。
 
+
+## 2026-12-11 交接实测（Brother MFC-7470D，0.3.159）
+
+- `usbip attach -r 192.168.3.151 -b 1-1` 成功，Windows 枚举出
+  `USB\VID_04F9&PID_0271` 复合设备与 `MI_01`（扫描）；
+- 设备侧 `usbip=attached`；attach 期间提交本地 RAW 作业，
+  4 秒进入 `Printing`、8 秒内完成，**实际出纸已确认**；
+- `detach` 后设备回到 `usbip=ready`，再 attach / 再 detach 两轮均稳定，
+  无需重启；
+- 未覆盖：主机侧经 USB/IP 打印（测试 PC 未绑定厂商 USB 打印驱动）。
+
+详见 `docs/usbip-handback-acceptance.md` 的「本次真机记录」。
 ## 更新记录
 
 - 2026-12-11：Brother 打印 + 本地扫描验证；Canon USB/IP 蓝屏记录；
   WIA 经 USB/IP 确认不可用；本矩阵随 0.3.157 发布。
+- 2026-12-11 续：0.3.159 交接实测（attach/detach 稳定、本地打印出纸）；
+  0.3.169 本地扫描 150/300/600 dpi 全部通过。

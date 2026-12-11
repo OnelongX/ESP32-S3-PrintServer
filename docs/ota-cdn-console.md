@@ -70,3 +70,13 @@ pwsh tools/build-n16r8.ps1 -UsbIp -OtaHost 'https://ota.oneprint.cloud'
 - 当前设备在 0.3.166；用 `-Version 0.3.168` 构建 CDN 版本，先局域网 OTA 刷入，再云 OTA 到 0.3.169；
 - 若 CDN 回源 404，检查回源 Host 是否为 `oneprint.cloud`；
 - 若设备仍慢，说明瓶颈在设备 TLS 而不是 RTT，需要另做传输优化。
+
+## 实际生效的源站改动（2026-12-11）
+
+`/etc/nginx/conf.d/oneprint-ota.conf` 增加 `ota.oneprint.cloud` 的 80/443 server 块：
+
+- 复用 `/etc/nginx/ssl/oneprint.cloud/fullchain.pem`；
+- `include /etc/nginx/oneprint-api-locations.inc`（含 `/ota/v1/`）；
+- 其余路径 404。
+
+没有它，ESA 回源 Host 为 `ota.oneprint.cloud` 时会落到默认站点并返回 404。

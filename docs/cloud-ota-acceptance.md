@@ -78,3 +78,34 @@ POST /api/v1/control/admin/action
    服务端 `/api/v1/control/register` 是否返回 200/202。
 
 > 注意：`replace_enrollment` 会清空该设备的旧 report 与旧任务，属于预期行为。
+## 验收记录：CDN 链路成功（2026-12-11）
+
+- 设备：0.3.168（`OTA_HOST=https://ota.oneprint.cloud`）；
+- 目标：0.3.169，2,228,364 字节，sha256 `0eafed89…`；
+- CDN：阿里云边缘安全加速 ESA，`ota.oneprint.cloud` → 源站 `oneprint.cloud`；
+- 源站：新增 `ota.oneprint.cloud` 的 nginx server 块（沿用 `oneprint.cloud` 证书），
+  `/ota/v1/` 反代到 oneprint-api。
+
+时间线：
+
+```
+t=50s  uploading（下载中）
+t=90s  0.3.169 / ota_0 / pending（已重启到新槽）
+t=110s 0.3.169 / ota_0 / valid（健康确认通过）
+```
+
+结果：
+
+```
+task     = installed
+device   = 0.3.169, result={id, state:installed}, otaValid=1
+cloud    = online, link ok
+```
+
+对比：直连时下载 90–195s 且失败；CDN 后下载约 40s，一次通过。
+
+## 关键前提
+
+- ESA 回源带 `Host: ota.oneprint.cloud`，源站必须有对应 server_name，否则 404；
+- 源站证书只需覆盖 `oneprint.cloud`，ESA 回源校验通过（实测）；
+- 控制 API 经 ESA 仍正常（401/轮询），但需关注 WAF 规则。

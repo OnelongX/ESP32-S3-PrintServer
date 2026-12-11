@@ -180,3 +180,21 @@ chown -R 1000:1000 /srv/oneprint-control/catalog
 
 实测：v4（3 条：Brother / Samsung / Canon MG2500）一条命令发布成功，
 设备轮询后上报 `catalog=4`。
+## 规则列表（2026-12-11）
+
+管理台「打印目录」现在是一个**规则列表**：
+
+- 逐行添加：VID / PID / 驱动 / MFG / MDL / CMD；
+- 保存即持久化到 `catalog_rule` 表（重启不丢）；
+- 每行可删除；同 VID:PID 再次添加等于修改；
+- 发布不必再手工拼 HEX：
+
+```powershell
+pwsh tools/publish-catalog.ps1 -FromServer -Version 5
+```
+
+脚本从 `/api/v1/control/catalog/rules` 读取规则，本机签名，POST 到
+`/api/v1/control/catalog`，一条命令完成发布。
+
+实测：列表 3 条（Canon MG2500 / Samsung SPL2 / Brother 7470D），
+`-FromServer` 发布 v5（186 字节），设备轮询后上报 `catalog=5`。

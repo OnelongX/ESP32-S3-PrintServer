@@ -95,3 +95,6 @@ server/oneprint-api/data/
 OnePrint-*.zip
 _deploy-*.zip
 windows/dist/
+server/oneprint-control/tmp-cat-db*
+server/oneprint-control/local-cat-server.mjs
+

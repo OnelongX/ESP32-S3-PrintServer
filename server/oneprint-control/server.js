@@ -166,7 +166,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
       return {status:200,command};
     });
   }
-  const reply=(res,status,body,type='application/json')=>{const data=Buffer.from(type==='application/json'?JSON.stringify(body):body);res.writeHead(status,{'Content-Type':type,'Content-Length':data.length,'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"});res.end(data);};
+  const reply=(res,status,body,type='application/json')=>{const data=Buffer.from(type==='application/json'?JSON.stringify(body):body);res.writeHead(status,{'Content-Type':type,'Content-Length':data.length,'Cache-Control':'no-store, private','Vary':'Cookie, Authorization','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"});res.end(data);};
   const server=createServer({requestTimeout:10000,headersTimeout:8000,maxHeaderSize:8192},async(req,res)=>{
     try {
       const url=req.url, method=req.method;

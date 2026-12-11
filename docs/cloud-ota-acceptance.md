@@ -64,3 +64,17 @@ POST /api/v1/control/admin/action
 - 证书必须是公共 CA；
 - 同版本不能重复安装（服务端 `newer()` 会拒绝）；
 - 被撤销的设备任何云操作都会 410，先恢复登记。
+
+## 七、重新登记被撤销的设备（管理台步骤）
+
+设备侧 `/api/settings/cloud` 显示 `registration=revoked` 时：
+
+1. 打开设备网页 → 设置 → 云服务；
+2. 关闭再开启云（或点“重新授权/轮换”），页面会给出 **enrollment**（64 位 hex）；
+3. 打开管理台 → 设备列表 → 找到该设备（引用号为 `op-…`）→ “重新登记/替换登记”；
+4. 填入 enrollment，提交；
+5. 设备端等待一次 poll，`registration` 变为 `approved`，`online` 变为 `true`；
+6. 若 30 秒内仍是 `revoked`，确认管理台操作的是同一 `op-` 引用号，并检查
+   服务端 `/api/v1/control/register` 是否返回 200/202。
+
+> 注意：`replace_enrollment` 会清空该设备的旧 report 与旧任务，属于预期行为。

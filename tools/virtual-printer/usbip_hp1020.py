@@ -57,6 +57,7 @@ class Device:
     def __init__(self, capture: str) -> None:
         self.capture = capture
         self.out = bytearray()
+        self.pending_in = b""
         self.loaded = False
 
     def control(self, setup: bytes) -> bytes | None:
@@ -83,6 +84,12 @@ class Device:
         self.out += data
         with open(self.capture, "ab") as f:
             f.write(data)
+        # HP GDI job handshake: the driver waits for a 1284.4 reply containing
+        # the start/end job keyword. Queue it for the next bulk IN read.
+        if b"@PJL JOB" in data:
+            self.pending_in += b"\x00\x00\x00\x1b\x01@EJL 1284.4\nStartJob\n"
+        if b"@PJL EOJ" in data:
+            self.pending_in += b"\x00\x00\x00\x1b\x01@EJL 1284.4\nEndJob\n"
         if not self.loaded and len(self.out) >= SIHP_LEN:
             payload = bytes(self.out[:SIHP_LEN])
             if hashlib.sha256(payload).hexdigest() == SIHP_SHA:
@@ -90,6 +97,13 @@ class Device:
                 print("sihp payload verified; re-enumerate (disconnect)", flush=True)
                 return -1
         return 0
+
+    def bulk_in(self, length: int) -> bytes:
+        if not self.pending_in:
+            return b""  # zero-length packet: the driver's wait loop just retries
+        data = self.pending_in[:length]
+        self.pending_in = self.pending_in[length:]
+        return data
 
 
 def recvn(sock: socket.socket, n: int) -> bytes:
@@ -146,6 +160,8 @@ def main() -> int:
                             rc = -32
                         else:
                             data = reply[:length] if length else reply
+                    else:
+                        data = device.bulk_in(length) if length else b""
                 if rc == -1:
                     break
                 out = struct.pack("!IIIII", URB_RET, seq, devid, direction, ep)

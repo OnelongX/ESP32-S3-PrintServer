@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkOta, trustAnchor, newer } from '../oneprint-api/publish.js';
@@ -641,6 +641,15 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         const id=randomUUID();
         db.prepare('INSERT INTO task VALUES(?,?,?,?,?,?,?)').run(id,a.id,'diag','{}','queued',now()+3600000,now());
         audit('diag',a.id,id);
+      }else if(a.action==='firmware_delete'){
+        if(typeof a.sha256!=='string'||!hex.test(a.sha256))return reply(res,400,{});
+        const file=join(dataDir,'ota','esp32s3-n16r8',a.sha256+'.espota');
+        if(!existsSync(file))return reply(res,404,{});
+        const active=db.prepare("SELECT 1 FROM task WHERE kind='ota' AND state IN ('queued','dispatched','rebooting') AND json_extract(payload,'$.sha256')=?").get(a.sha256);
+        if(active)return reply(res,409,{error:'firmware_in_use'});
+        unlinkSync(file);
+        audit('firmware_deleted','',a.sha256);
+        return reply(res,200,{ok:true});
       }else{
         const d=db.prepare('SELECT * FROM device WHERE id=? AND revoked=0').get(a.id);if(!d||!d.report)return reply(res,404,{});
         const r=JSON.parse(d.report);let p,kind;

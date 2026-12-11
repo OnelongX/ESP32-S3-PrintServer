@@ -53,7 +53,7 @@ USB/IP 导入实现各一份；`usb_printer.c` 只依赖 backend。
 
 ## 里程碑
 
-1. **本文件 + `src/usbip_client.c` 骨架**：连接、DEVLIST/IMPORT、URB submit 编解码；
+1. **本文件 + `src/usbip_client.c` + `src/usbip_printer.c`**：连接、DEVLIST/IMPORT、URB submit、导入 printer 的 info/write/read（已编译通过，ON/OFF 两种构建）；
 2. 虚拟设备层：把 backend 接口实现出来，`usb_printer.c` 切换到 backend；
 3. 在 PC 上跑 `usbip_hp1020.py`，设备侧执行“枚举 + GET_DEVICE_ID + 打印”；
 4. 与 gadget 方案（tools/virtual-printer/hp1020-ffs.c）二选一保留，或并存。

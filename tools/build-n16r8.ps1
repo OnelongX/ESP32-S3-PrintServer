@@ -1,7 +1,7 @@
 # Build with ESP-IDF already exported, or use the existing workspace toolchain.
 [CmdletBinding()]
 param([switch]$Qemu, [switch]$Brother, [switch]$Brother7470D, [switch]$Provisioning, [switch]$UsbIp,
-      [string]$Version)
+      [string]$Version, [string]$OtaHost)
 if (($Brother -or $Brother7470D -or $Provisioning) -and -not $Qemu) { throw 'Test profiles require -Qemu.' }
 if (($Brother -and ($Brother7470D -or $Provisioning)) -or ($Brother7470D -and $Provisioning)) { throw 'Choose only one QEMU test profile.' }
 if ($UsbIp -and $Qemu) { throw 'USB/IP mode requires a real ESP32-S3.' }
@@ -41,6 +41,7 @@ try {
     [string[]]$extra = @()
     if ($Qemu) { $extra += @('-DPRINTSERVER_QEMU_SELFTEST=ON', '-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.qemu') }
     if ($UsbIp) { $extra += '-DPRINTSERVER_USBIP=ON' } else { $extra += '-DPRINTSERVER_USBIP=OFF' }
+    if ($OtaHost) { $extra += "-DOTA_HOST=$OtaHost" }
     if ($Provisioning) { $extra += '-DPRINTSERVER_QEMU_PROVISIONING=ON' }
     if ($Brother7470D) { $extra += '-DPRINTSERVER_QEMU_BROTHER_7470D=ON' }
     if ($Brother) { $extra += '-DPRINTSERVER_QEMU_BROTHER=ON' }

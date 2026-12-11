@@ -58,6 +58,17 @@ bool ota_cloud_grant(const uint8_t nonce[32], uint8_t flags, const uint8_t signa
     return verify_release_signature(message,sizeof(message),signature);
 }
 
+// Any signed release: used by the recovery portal, where the running image may
+// be the same or newer than the one being restored.
+bool ota_signed_header_any(const uint8_t h[OTA_SIGNED_PREFIX], uint32_t size)
+{
+    if(memcmp(h,"ESPSIGN1",8)) return false;
+    uint32_t stated=(uint32_t)h[40] | (uint32_t)h[41]<<8 | (uint32_t)h[42]<<16 | (uint32_t)h[43]<<24;
+    unsigned a[3];
+    if(stated!=size || !version(h+8,a)) return false;
+    return verify_release_signature(h,76,h+76);
+}
+
 bool ota_signed_header(const uint8_t h[OTA_SIGNED_PREFIX], uint32_t size, const char current[32])
 {
     if(memcmp(h,"ESPSIGN1",8)) return false;

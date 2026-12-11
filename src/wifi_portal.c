@@ -10,11 +10,16 @@
 #include <strings.h>
 
 #include "esp_http_server.h"
+#include "esp_heap_caps.h"
 #include "esp_idf_version.h"
 #include "esp_random.h"
+#include "esp_system.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
+#include "web_ota.h"
 
 static httpd_handle_t s_http;
 static esp_netif_t *s_sta;
@@ -272,6 +277,7 @@ static esp_err_t home(httpd_req_t *r)
         if (s_has_wifi) SEND("<p><a href=/network>修改已保存网络的 IP 与设备名称</a></p><p><a href=/access>设备访问控制</a></p>");
         SEND("<a href=/manage>热点管理 · 修改热点密码</a>");
         if (s_physical) SEND("<p><a href=/admin>工作台管理员设置</a></p>");
+        SEND("<p><a href=/update>恢复固件（从网页刷签名包）</a></p>");
     }
     return end(r);
 }
@@ -562,6 +568,115 @@ static esp_err_t resume_saved(httpd_req_t *r)
     return queue_config(r, &cfg, true);
 }
 
+// ---- Recovery firmware upload (setup portal) ----
+// A signed release can be installed from the setup hotspot without serial or
+// LAN access: the portal has no print/scan gate, so this uses the recovery
+// installer (any signed version, including the running one).
+typedef struct { const uint8_t *p; size_t n, off; } mem_ota_t;
+static bool mem_reader(void *ctx, void *buf, size_t len, int64_t deadline)
+{
+    (void)deadline;
+    mem_ota_t *m = ctx;
+    if (m->off + len > m->n)
+        return false;
+    memcpy(buf, m->p + m->off, len);
+    m->off += len;
+    return true;
+}
+
+static char *find_bytes(char *h, size_t n, const char *needle, size_t m)
+{
+    if (!m || m > n)
+        return NULL;
+    for (size_t i = 0; i + m <= n; ++i)
+        if (!memcmp(h + i, needle, m))
+            return h + i;
+    return NULL;
+}
+
+static esp_err_t firmware_page(httpd_req_t *r)
+{
+    esp_err_t err = begin(r, "200 OK", false);
+    if (err != ESP_OK)
+        return err;
+    SEND("<h1>恢复固件</h1>");
+    SEND("<p>只接受 OnePrint 签名固件包（.espota）。上传后写入备用分区并自动重启；"
+         "签名不通过或版本字段无效会被拒绝。此页面只在本机配网热点可用。</p>");
+    SEND("<form method=post action=/update enctype=multipart/form-data>"
+         "<label>固件包<input type=file name=firmware accept='.espota,.bin' required></label>"
+         "<button>上传并重启</button></form>");
+    SEND("<p><a href=/>返回配网</a></p>");
+    return end(r);
+}
+
+static esp_err_t firmware_post(httpd_req_t *r)
+{
+    const size_t total = r->content_len;
+    if (total < 512 || total > 4 * 1024 * 1024)
+        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "文件大小无效");
+    char ct[128];
+    if (httpd_req_get_hdr_value_str(r, "Content-Type", ct, sizeof(ct)) != ESP_OK)
+        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "缺少 Content-Type");
+    const char *b = strstr(ct, "boundary=");
+    if (!b)
+        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "不是 multipart 表单");
+    char boundary[96];
+    snprintf(boundary, sizeof(boundary), "--%s", b + 9);
+    size_t bl = strlen(boundary);
+    while (bl && boundary[bl - 1] == '"')
+        boundary[--bl] = 0;
+    char *body = heap_caps_malloc(total, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!body)
+        return httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR, "内存不足");
+    size_t got = 0;
+    while (got < total) {
+        int n = httpd_req_recv(r, body + got, total - got);
+        if (n <= 0) {
+            free(body);
+            return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "读取请求失败");
+        }
+        got += n;
+    }
+    char *hdr = find_bytes(body, got, "\r\n\r\n", 4);
+    char *src = hdr ? hdr + 4 : NULL;
+    char *tail = NULL;
+    size_t want = 2 + bl;
+    for (size_t i = got; i >= want; --i) {
+        char *q = body + i - want;
+        if (q >= src && !memcmp(q, "\r\n", 2) && !memcmp(q + 2, boundary, bl)) {
+            tail = q;
+            break;
+        }
+        if (i == want)
+            break;
+    }
+    size_t len = (src && tail && tail > src) ? (size_t)(tail - src) : 0;
+    if (!len) {
+        free(body);
+        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "没有找到固件内容");
+    }
+    mem_ota_t m = {.p = (const uint8_t *)src, .n = len};
+    const char *err = web_ota_signed_recovery(len, mem_reader, NULL, &m);
+    free(body);
+    if (err) {
+        esp_err_t rc = begin(r, "400 Bad Request", false);
+        if (rc != ESP_OK)
+            return rc;
+        SEND("<h1>固件未写入</h1><p>原因：");
+        SEND(err);
+        SEND("。请确认是 OnePrint 签名包。</p>");
+        return end(r);
+    }
+    esp_err_t rc = begin(r, "200 OK", false);
+    if (rc != ESP_OK)
+        return rc;
+    SEND("<h1>固件已写入</h1><p>设备即将重启，请稍候。</p>");
+    end(r);
+    vTaskDelay(pdMS_TO_TICKS(800));
+    esp_restart();
+    return ESP_OK;
+}
+
 esp_err_t wifi_portal_start(esp_netif_t *ap, esp_netif_t *sta, const wifi_setup_network_t *current,
                             bool has_wifi, const char *hostname_default, const char *name_default, bool physical)
 {
@@ -594,7 +709,7 @@ esp_err_t wifi_portal_start(esp_netif_t *ap, esp_netif_t *sta, const wifi_setup_
     config.open_fn = open_ap_client;
     config.stack_size = 6144;
     config.max_open_sockets = 3;
-    config.max_uri_handlers = 13;
+    config.max_uri_handlers = 16;
     config.lru_purge_enable = true;
     config.recv_wait_timeout = 3;
     config.send_wait_timeout = 3;
@@ -622,6 +737,8 @@ esp_err_t wifi_portal_start(esp_netif_t *ap, esp_netif_t *sta, const wifi_setup_
     const httpd_uri_t resume = {.uri = "/resume", .method = HTTP_POST, .handler = resume_saved};
     const httpd_uri_t admin = {.uri = "/admin", .method = HTTP_GET, .handler = admin_get};
     const httpd_uri_t admin_post = {.uri = "/admin", .method = HTTP_POST, .handler = admin_save};
+    const httpd_uri_t firmware = {.uri = "/update", .method = HTTP_GET, .handler = firmware_page};
+    const httpd_uri_t firmware_save = {.uri = "/update", .method = HTTP_POST, .handler = firmware_post};
     err = httpd_register_uri_handler(s_http, &index);
     if (err == ESP_OK) err = httpd_register_uri_handler(s_http, &manual);
     if (err == ESP_OK) err = httpd_register_uri_handler(s_http, &refresh);
@@ -638,6 +755,8 @@ esp_err_t wifi_portal_start(esp_netif_t *ap, esp_netif_t *sta, const wifi_setup_
     if (err == ESP_OK) err = httpd_register_uri_handler(s_http, &resume);
     if (err == ESP_OK) err = httpd_register_uri_handler(s_http, &admin);
     if (err == ESP_OK) err = httpd_register_uri_handler(s_http, &admin_post);
+    if (err == ESP_OK) err = httpd_register_uri_handler(s_http, &firmware);
+    if (err == ESP_OK) err = httpd_register_uri_handler(s_http, &firmware_save);
     if (err != ESP_OK)
         wifi_portal_stop();
     return err;

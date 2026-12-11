@@ -285,6 +285,28 @@ const char *web_ota_signed_stream(size_t total, ota_reader_t reader, bool (*fini
     return install(part, total - sizeof auth, true, auth, deadline, reader, finish, ctx);
 }
 
+// Recovery portal upload: any signed release, including the running version.
+const char *web_ota_signed_recovery(size_t total, ota_reader_t reader, bool (*finish)(void *), void *ctx)
+{
+    const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    if (!part || !run || part->address == run->address ||
+        total < OTA_SIGNED_PREFIX + UPLOAD_SLICE || total > part->size + OTA_SIGNED_PREFIX)
+        return "not_ready";
+    int64_t deadline = esp_timer_get_time() + UPLOAD_LIMIT_US;
+    uint8_t auth[OTA_SIGNED_PREFIX];
+    if (!reader(ctx, auth, sizeof auth, deadline) || !ota_signed_header_any(auth, total - sizeof auth))
+        return "signature";
+    if (atomic_exchange(&s_busy, true)) return "busy";
+    if (s_enter) {
+        if (!s_enter()) { atomic_store(&s_busy, false); return "busy"; }
+    } else {
+        // No print/scan gate is mounted in the setup portal; skip s_leave.
+        atomic_store(&s_force_released, true);
+    }
+    return install(part, total - sizeof auth, true, auth, deadline, reader, finish, ctx);
+}
+
 // A physically issued, single-use code may authorize a local cloud enrollment.
 bool web_ota_consume_code(const uint8_t digits[8])
 {

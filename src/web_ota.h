@@ -14,4 +14,7 @@ bool web_ota_busy(void);
 void web_ota_force_release(void);
 const char *web_ota_signed_stream(size_t total, bool (*reader)(void *, void *, size_t, int64_t),
                                   bool (*finish)(void *), void *ctx);
+// Recovery portal: accepts any signed release, including the running version.
+const char *web_ota_signed_recovery(size_t total, bool (*reader)(void *, void *, size_t, int64_t),
+                                    bool (*finish)(void *), void *ctx);
 bool web_ota_consume_code(const uint8_t digits[8]);

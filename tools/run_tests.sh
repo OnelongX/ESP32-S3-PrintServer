@@ -53,6 +53,7 @@ host/usb_share_host
 python3 tools/test_oneprint_usbip.py
 python3 tools/test_usbip_airusb_harness.py
 python3 tools/test_gdi_zjstream_harness.py
+python3 tools/test_gdi_zjstream_corrupt.py
 python3 tools/test_lbp3000_usbip_probe.py
 python3 tools/test_lbp3000_raw_probe.py
 python3 tools/test_lbp3000_raster_verify.py

@@ -32,7 +32,7 @@ export function validReport(r) {
     keys(r.diagnostics,['capacity','overwritten','claimed','vid','pid','driver','events']) && num(r.diagnostics.capacity) && num(r.diagnostics.overwritten) && typeof r.diagnostics.claimed==='boolean' && num(r.diagnostics.vid) && num(r.diagnostics.pid) && str(r.diagnostics.driver,47) && Array.isArray(r.diagnostics.events) && r.diagnostics.events.length<=32 && r.diagnostics.events.every(e=>keys(e,['s','kind','a','b','label','row','header','declared','missing','planes','zlp','polls','bed_max','bed_mm'])&&num(e.s)&&kinds.includes(e.kind)&&signed(e.a)&&signed(e.b)&&str(e.label,47)&&Object.entries(e).every(([k,v])=>['kind','label'].includes(k)||signed(v))) &&
     (r.result===null || keys(r.result,['id','state']) && typeof r.result.id==='string' && taskId.test(r.result.id) && ['failed','rebooting','installed','rolled_back','applied'].includes(r.result.state));
 }
-const HP_FIRMWARE_DIRS=['/hp/device-api','/hp/intake'];
+const HP_FIRMWARE_DIRS=(process.env.HP_FIRMWARE_DIRS||'/hp/device-api,/hp/intake').split(',').filter(Boolean);
 const walkFirmware=(dir,out,depth)=>{
   if(depth>4)return;
   let entries;
@@ -46,7 +46,7 @@ const walkFirmware=(dir,out,depth)=>{
 const hpFirmwareList=()=>{
   const files=[];
   for(const dir of HP_FIRMWARE_DIRS)walkFirmware(dir,files,0);
-  return files.map(p=>{const st=statSync(p);return {name:p.split('/').pop(),path:p,size:st.size,at:st.mtimeMs,sha256:createHash('sha256').update(readFileSync(p)).digest('hex')};})
+  return files.map(p=>{const st=statSync(p);return {name:p.split(/[\\\\/]/).pop(),path:p,size:st.size,at:st.mtimeMs,sha256:createHash('sha256').update(readFileSync(p)).digest('hex')};})
     .sort((a,b)=>a.name.localeCompare(b.name));
 };
 const rawBody=async(req,max)=>{const chunks=[];let len=0;for await(const c of req){len+=c.length;if(len>max)throw Error('too large');chunks.push(c);}return Buffer.concat(chunks);};

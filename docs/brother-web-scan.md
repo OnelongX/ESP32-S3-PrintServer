@@ -41,3 +41,14 @@ Brother 暂不广播 AirScan/eSCL，不支持 ADF 多页扫描；佳能原有的
 - 协议参考：[brscan SANE 后端](https://github.com/neicker/brscan/tree/master/libsane-brother)（会话、命令、行头与状态），[Brother DCP-L2520D direct USB](https://github.com/tvminh19/brother-dcp-l2520d-scanner)（© 2026 tvminh19，MIT；USB 会话及色平面），[brscanner 协议记录](https://github.com/maciekmm/brscanner)（分辨率/几何响应）。这些开源参考的实物机型并非本项目要验收的机型；固件没有链接厂家驱动、SANE、Python 或 libusb。
 - 独立 C 后端使用 ESP-IDF USB Host，按描述符取 interface 1 上的 bulk IN/OUT。先做会话握手及几何查询，再读行记录并即时转 RGB、生成 JPEG，不留整张原始图。错误与取消均尝试结束会话。设备断开时销毁所属 USB 资源。
 - 主机测试验证分片读、PackBits、颜色、扫描范围、分辨率回退、缺数据、协议错误及取消后重试。Brother 两个 QEMU 配置使用模拟 USB 记录验证同一网页接口的保留/流式 JPEG，以及与打印互斥；Canon 配置另验证网页 JPEG、eSCL 与热点配网。
+
+## 2026-12-11 真机扫描验收（MFC-7470D，0.3.169）
+
+- 设备：Brother MFC-7470D（`04f9:0271`），本地 USB，非 USB/IP；
+- 接口：`GET /scan/stream.jpg?dpi=150&mode=color&paper=a4`；
+- 结果：HTTP 200，**280,483 字节，15.5 秒**；
+- 设备状态：`state=done, dpi=150, 1240x1754, lines=1754/1754, elapsed=15.5, phase=brother_close`，无错误；
+- JPEG：SOI/EOI 完整，SOF0 1240x1754（A4 @150dpi）；
+- 文件已删除，未保留副本。
+
+结论：MFC-7470D 的本地网页流式扫描在 0.3.169 上通过。

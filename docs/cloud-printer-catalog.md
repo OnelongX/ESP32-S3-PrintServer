@@ -122,3 +122,19 @@ if(i->vid!=CANON_VID||i->pid!=0x183b||base||(selector!=0&&selector!=2)||c[0])ret
 结论：OPP1 的签名/下发/验签链路已验证；**应用成功**的验收需要 G3010 或 Samsung
 `04e8:3297` 硬件。另修复了 `tools/sign_cloud_profile.py` 缺少 `--canon-g3010`
 参数导致的崩溃。
+## 目录组装器（2026-12-11）
+
+管理台「打印目录」现在支持两步发布，私钥始终不进入服务器：
+
+1. 填版本 + 条目（每行 `vid:pid:driver:mfg:mdl:cmd`）→ 「生成待签名载荷」；
+2. 复制返回的 OPC1 载荷 HEX，在本机签名：
+
+```powershell
+python tools/sign_printer_catalog.py --payload <hex> --key C:\Users\GYKJ\.oneprint\adapter.pem ^
+  --openssl "C:\Program Files\Git\usr\bin\openssl.exe" --out catalog.bin
+```
+
+3. 把 `catalog.bin` 的 HEX 粘贴到「已签名 OPC1 目录」框 → 发布。
+
+服务端只做格式校验、拼装和验签，不持有签名密钥。测试覆盖
+`compose_catalog → 本地签名 → publish_catalog` 的完整往返。

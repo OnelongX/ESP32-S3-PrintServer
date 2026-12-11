@@ -430,6 +430,28 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
           audit('revoke',a.id);return true;
         });
         if(!revoked)return reply(res,404,{});
+      }else if(a.action==='compose_catalog'){
+        // The adapter key stays offline: this composes the exact OPC1 body so
+        // the operator can sign it locally and paste the signed hex back.
+        const entries=Array.isArray(a.entries)?a.entries:[];
+        const version=Number(a.version);
+        if(!Number.isInteger(version)||version<1||version>0xffffffff)return reply(res,400,{error:'version'});
+        if(entries.length<1||entries.length>128)return reply(res,400,{error:'count'});
+        const chunks=[];let total=16;
+        for(const e of entries){
+          const vid=parseInt(String((e&&e.vid)??''),16),pid=parseInt(String((e&&e.pid)??''),16);
+          const fields=['id','mfg','mdl','cmd'].map(k=>Buffer.from(String((e&&e[k])??''),'utf8'));
+          if(!Number.isInteger(vid)||vid<0||vid>0xffff||!Number.isInteger(pid)||pid<0||pid>0xffff)return reply(res,400,{error:'vid_pid'});
+          if(!fields[0].length||fields.slice(0).some(f=>f.length>40))return reply(res,400,{error:'field'});
+          if(!vid&&!pid&&!fields[2].length)return reply(res,400,{error:'model'});
+          const head=Buffer.alloc(8);
+          head.writeUInt16LE(vid,0);head.writeUInt16LE(pid,2);
+          head[4]=fields[0].length;head[5]=fields[1].length;head[6]=fields[2].length;head[7]=fields[3].length;
+          chunks.push(head,...fields);total+=8+fields.reduce((n,b)=>n+b.length,0);
+        }
+        const body=Buffer.concat([Buffer.from('OPC1','ascii'),Buffer.alloc(12),...chunks]);
+        body.writeUInt32LE(version,4);body.writeUInt32LE(entries.length,8);body.writeUInt32LE(total,12);
+        return reply(res,200,{payload:body.toString('hex'),version,count:entries.length,bytes:total});
       }else if(a.action==='publish_catalog'){
         // The private key stays offline: the operator uploads an already
         // signed OPC1 blob, this server only validates and serves it.

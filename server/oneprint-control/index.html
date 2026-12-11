@@ -51,6 +51,12 @@
         <section class="view" data-panel="maintenance" hidden><h2>新建维护任务</h2><p class="muted">仅发送到已授权的指定设备。</p>
           <form id="task" method="post"><label>设备<select id="target" required></select></label><label>类型<select id="kind"><option value="ota">指定签名 OTA</option><option value="profile">签名适配配置</option></select></label><label class="wide">固件 SHA256 / 签名配置 HEX<textarea id="payload" rows="3" required></textarea></label><button>创建单设备任务</button></form>
           <h2 class="subheading">打印目录</h2>
+          <form id="catalog-compose" method="post">
+            <label>版本 <input id="catalog-version" type="number" min="1" value="1" required></label>
+            <label class="wide">条目（每行 vid:pid:driver:mfg:mdl:cmd）<textarea id="catalog-entries" rows="4" placeholder="04a9:176d:canon-mg2500::MG2500 series:" required></textarea></label>
+            <button>生成待签名载荷</button>
+            <label class="wide">待签名 OPC1 载荷（HEX，复制后用 tools/sign_printer_catalog.py --payload 签名）<textarea id="catalog-payload" rows="3" readonly></textarea></label>
+          </form>
           <form id="catalog" method="post"><label class="wide">已签名 OPC1 目录（HEX，由 tools/sign_printer_catalog.py 生成）<textarea id="catalog-wire" rows="3" required></textarea></label><button>发布目录</button></form>
           <h2 class="subheading">任务记录</h2><div id="tasks"></div>
         </section>

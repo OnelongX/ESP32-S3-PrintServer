@@ -309,6 +309,23 @@ submit('enroll',async ()=>{
 });
 $('task').onsubmit=async e=>{e.preventDefault();const kind=$('kind').value,id=$('target').value,p=$('payload').value.trim();if(!id||!confirm(`确认向 ${id} 下发维护任务？`))return;if(await action({action:kind,id,[kind==='ota'?'sha256':'wire']:p}))$('payload').value='';};
 $('catalog').onsubmit=async e=>{e.preventDefault();const wire=$('catalog-wire').value.trim();if(!wire||!confirm('发布新目录？设备会在下次轮询时更新。'))return;if(await action({action:'publish_catalog',id:'catalog',wire}))$('catalog-wire').value='';};
+$('catalog-compose').onsubmit=async e=>{
+  e.preventDefault();
+  const version=Number($('catalog-version').value);
+  const entries=$('catalog-entries').value.split('\n').map(s=>s.trim()).filter(Boolean).map(line=>{
+    const part=line.split(':');
+    if(part.length!==6)return null;
+    const [vid,pid,id,mfg,mdl,cmd]=part;
+    return {vid,pid,id,mfg,mdl,cmd};
+  });
+  if(!entries.length||entries.some(x=>!x)){say('条目格式应为 vid:pid:driver:mfg:mdl:cmd');return;}
+  try{
+    const r=await api('action',{action:'compose_catalog',id:'catalog',version,entries});
+    $('catalog-payload').value=r.payload;
+    $('catalog-payload').select?.();
+    say(`载荷 ${r.bytes} 字节、${r.count} 条；用 tools/sign_printer_catalog.py --payload 签名后粘贴到下方发布。`);
+  }catch(err){reportError(err,epoch);}
+};
 try{useSession(await api('session'));}catch(e){useSession(null,e.code==='login_required'?'':e.message);}
 
 setInterval(()=>{if(['', '#overview', '#conversion'].includes(location.hash))refreshView();},10000);

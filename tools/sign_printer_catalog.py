@@ -145,6 +145,7 @@ def main():
     p.add_argument("--version", type=int)
     p.add_argument("--key", type=Path, help="P-256 private key (PEM)")
     p.add_argument("--openssl", default="openssl")
+    p.add_argument("--payload", help="sign an existing OPC1 payload (hex) from the admin composer")
     p.add_argument("--out", type=Path)
     p.add_argument("--skip-anchor-check", action="store_true", help="testing only")
     p.add_argument("--self-test", action="store_true")
@@ -152,6 +153,24 @@ def main():
 
     if a.self_test:
         self_test()
+        return 0
+    if a.payload:
+        if not a.key:
+            p.error("--key is required with --payload")
+        try:
+            payload = bytes.fromhex(a.payload)
+        except ValueError:
+            p.error("--payload must be hex")
+        if (len(payload) < HEADER or payload[0:4] != MAGIC
+                or struct.unpack("<I", payload[8:12])[0] > MAX_ENTRIES
+                or struct.unpack("<I", payload[12:16])[0] != len(payload)):
+            p.error("--payload is not a well-formed OPC1 body")
+        blob = sign(payload, a.key, a.openssl, not a.skip_anchor_check)
+        if a.out:
+            a.out.write_bytes(blob)
+            print(f"wrote {a.out} ({len(blob)} bytes, version {struct.unpack('<I', payload[4:8])[0]})")
+        else:
+            print(blob.hex())
         return 0
     if not a.entry or a.version is None or not a.key or not a.out:
         p.error("--entry, --version, --key and --out are required (or --self-test)")

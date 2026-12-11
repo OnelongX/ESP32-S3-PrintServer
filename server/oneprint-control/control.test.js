@@ -231,3 +231,28 @@ test('a mistakenly revoked device can be restored without re-enrollment',async()
     assert.equal((await call('admin/action',admin,{action:'unrevoke',id:'desk'})).status,404);
   }finally{await new Promise(r=>app.close(r));}
 });
+test('the admin composes an OPC1 body that the offline signer can publish',async()=>{
+  const {createSign}=await import('node:crypto');
+  const app=control({allowLegacyAdmin:true,dbPath:':memory:',adminHash:hash(admin),profileKey:async()=>pair.publicKey});
+  await new Promise(r=>app.listen(0,'127.0.0.1',r));
+  const base=`http://127.0.0.1:${app.address().port}/api/v1/control/`;
+  const call=(p,t,b)=>fetch(base+p,{headers:{Authorization:`Bearer ${t}`,...(b?{'Content-Type':'application/json'}:{})},method:b?'POST':'GET',body:b?JSON.stringify(b):undefined});
+  try{
+    assert.equal((await call('admin/action',admin,{action:'enroll',id:'desk',enrollment:hash(device)})).status,200);
+    const r=await call('admin/action',admin,{action:'compose_catalog',id:'catalog',version:7,entries:[
+      {vid:'04a9',pid:'176d',id:'canon-mg2500',mfg:'',mdl:'MG2500 series',cmd:''},
+      {vid:'04e8',pid:'3297',id:'samsung-ml191x-252x',mfg:'Samsung',mdl:'',cmd:'SPL'}]});
+    assert.equal(r.status,200);
+    const {payload,count,bytes}=await r.json();
+    assert.equal(count,2);
+    const body=Buffer.from(payload,'hex');
+    assert.equal(bytes,body.length);
+    assert.equal(body.subarray(0,4).toString(),'OPC1');
+    assert.equal(body.readUInt32LE(4),7);
+    assert.equal(body.readUInt32LE(8),2);
+    assert.equal(body.readUInt32LE(12),body.length);
+    const signed=Buffer.concat([body,sig(body)]);
+    const pub=await call('admin/action',admin,{action:'publish_catalog',id:'catalog',wire:signed.toString('hex')});
+    assert.equal(pub.status,200);
+  }finally{await new Promise(r=>app.close(r));}
+});

@@ -1463,6 +1463,17 @@ createServer((req,res)=>{{
     const write=res.writeHead.bind(res);
     res.writeHead=(code,headers)=>write(code,code===200?{{...headers,'X-Output-SHA256':'0'.repeat(64)}}:headers);
   }}
+  const hp=/^\/firmware\/v1\/([a-f0-9]{{64}})\.dl$/.exec(req.url);
+  if(req.method==='GET' && hp) {{
+    const p=join(dir,'hp',hp[1]+'.dl');
+    if(existsSync(p)) {{
+      const b=readFileSync(p);
+      res.writeHead(200,{{'Content-Length':b.length,'Connection':'close','Content-Type':'application/octet-stream'}});
+      return res.end(b);
+    }}
+    res.writeHead(404,{{'Content-Length':0}});
+    return res.end();
+  }}
   (sha ? release : cloud).emit('request',req,res);
 }}).listen({CLOUD_PORT},'127.0.0.1',()=>console.log('ready'));
 """
@@ -1569,6 +1580,16 @@ def test_cloud_auto(web, debug, log_text, folder):
         assert api('action', {'action': 'diagnostics', 'id': ref})[0] == 200
         wait(view, lambda d: any(t['kind'] == 'diag' and t['state'] == 'completed' for t in d['tasks']))
         print('PASS cloud catalog download/adoption and diagnostics upload')
+        # An HP firmware download task is fetched by the device, verified
+        # against its SHA-256 and reported as downloaded.
+        import hashlib
+        dl = bytes(range(256)) * 512
+        dl_sha = hashlib.sha256(dl).hexdigest()
+        (folder / 'hp').mkdir(exist_ok=True)
+        (folder / 'hp' / (dl_sha + '.dl')).write_bytes(dl)
+        assert api('action', {'action': 'dl', 'id': ref, 'sha256': dl_sha})[0] == 200
+        wait(view, lambda d: any(t['kind'] == 'dl' and t['state'] == 'downloaded' for t in d['tasks']))
+        print('PASS cloud HP .dl download task: verified and reported')
         reboot()
         assert wait(local,lambda s:s['online'])['flags']==7
         assert post('off')==200

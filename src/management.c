@@ -13,7 +13,10 @@
 
 #include "access_control.h"
 #include "esp_random.h"
+#include "esp_system.h"
 #include "events.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "printer_queues.h"
 
 #define NETWORK_PATH "/api/settings/network"
@@ -230,6 +233,13 @@ static void get_usbip(airprint_http_t *h)
     json(h, "200 OK", body);
 }
 
+static void usbip_restart_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(500));
+    esp_restart();
+}
+
 static void save_usbip(airprint_http_t *h, const char *body, size_t len)
 {
     char enabled[2];
@@ -245,6 +255,9 @@ static void save_usbip(airprint_http_t *h, const char *body, size_t len)
     }
     events_poke();
     get_usbip(h);
+    // The USB/IP export claims the USB at boot. Restart so the new toggle
+    // takes effect and the local USB driver owns the printer again.
+    xTaskCreate(usbip_restart_task, "usbip_reboot", 2048, NULL, 5, NULL);
 }
 
 static bool admin_route(const char *method, const char *path)

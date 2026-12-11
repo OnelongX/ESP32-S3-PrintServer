@@ -68,6 +68,11 @@ static void erase_settings(void)
         nvs_commit(h);
         nvs_close(h);
     }
+    if (nvs_open("usbip", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_erase_key(h, "enabled");
+        nvs_commit(h);
+        nvs_close(h);
+    }
     if (nvs_open(NS_CLOUD, NVS_READWRITE, &h) == ESP_OK) {
         nvs_erase_all(h);
         nvs_commit(h);

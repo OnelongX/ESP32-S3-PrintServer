@@ -410,6 +410,15 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
           db.prepare('INSERT INTO print_evidence VALUES(?,?,?,?) ON CONFLICT(device) DO UPDATE SET key=excluded.key, verdict=excluded.verdict, at=excluded.at').run(a.id,a.proof,a.verdict,now());
           audit(a.verdict==='passed'?'print_verified':'print_failed',a.id);
         });
+      }else if(a.action==='unrevoke'){
+        // Restore a mistakenly revoked device: it keeps its bearer and resumes
+        // polling on the next cycle, without local re-enrollment.
+        const restored=transaction(()=>{
+          const r=db.prepare('UPDATE device SET revoked=0 WHERE id=? AND revoked=1').run(a.id);
+          if(!r.changes)return false;
+          audit('unrevoke',a.id);return true;
+        });
+        if(!restored)return reply(res,404,{});
       }else if(a.action==='revoke'){
         const revoked=transaction(()=>{
           const r=db.prepare('UPDATE device SET revoked=1,report=NULL WHERE id=? AND revoked=0').run(a.id);

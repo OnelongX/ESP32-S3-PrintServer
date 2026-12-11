@@ -214,3 +214,20 @@ test('a published catalog is signed, downloadable once per version, and diagnost
     assert.match(stored.body,/boot ok/);
   }finally{await new Promise(r=>app.close(r));await rm(dir,{recursive:true,force:true});}
 });
+test('a mistakenly revoked device can be restored without re-enrollment',async()=>{
+  let time=1800000000000;
+  const app=control({allowLegacyAdmin:true,dbPath:':memory:',adminHash:hash(admin),profileKey:async()=>pair.publicKey,now:()=>time});
+  await new Promise(r=>app.listen(0,'127.0.0.1',r));
+  const base=`http://127.0.0.1:${app.address().port}/api/v1/control/`;
+  const call=(p,t,b)=>fetch(base+p,{headers:{Authorization:`Bearer ${t}`,...(b?{'Content-Type':'application/json'}:{})},method:b?'POST':'GET',body:b?JSON.stringify(b):undefined});
+  const poll=async()=>{time+=30000;return call('poll',device,report());};
+  try{
+    assert.equal((await call('admin/action',admin,{action:'enroll',id:'desk',enrollment:hash(device)})).status,200);
+    assert.equal((await poll()).status,200);
+    assert.equal((await call('admin/action',admin,{action:'revoke',id:'desk'})).status,200);
+    assert.equal((await poll()).status,404);
+    assert.equal((await call('admin/action',admin,{action:'unrevoke',id:'desk'})).status,200);
+    assert.equal((await poll()).status,200);
+    assert.equal((await call('admin/action',admin,{action:'unrevoke',id:'desk'})).status,404);
+  }finally{await new Promise(r=>app.close(r));}
+});

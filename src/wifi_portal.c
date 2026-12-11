@@ -635,11 +635,13 @@ static esp_err_t firmware_page(httpd_req_t *r)
     if (err != ESP_OK)
         return err;
     SEND("<h1>恢复固件</h1>");
-    SEND("<p>只接受 OnePrint 签名固件包（.espota）。上传后写入备用分区并自动重启，"
-         "签名不通过会被拒绝。完整镜像（-full.bin）不含签名，请用串口或官方烧录工具写入。"
-         "此页面只在本机配网热点可用。</p>");
+    SEND("<p role=alert><b>只上传签名包（.espota，约 2.2 MB）。</b>"
+         "请勿上传 -full.bin 完整镜像（16 MB）：网页无法校验它，且写入 bootloader/分区表"
+         "在断电时会损坏设备。</p>");
+    SEND("<p>完整镜像（-full.bin）请用串口 + 官方烧录工具（或 esptool）从 0x0 写入，"
+         "服务包「02-官方烧录工具」里已附带。签名包写入备用分区，失败可回滚。</p>");
     SEND("<form method=post action=/update enctype=multipart/form-data>"
-         "<label>固件包<input type=file name=firmware accept='.espota' required></label>"
+         "<label>签名包<input type=file name=firmware accept='.espota' required></label>"
          "<button>上传并重启</button></form>");
     SEND("<p><a href=/>返回配网</a></p>");
     return end(r);

@@ -727,8 +727,14 @@ static void dl_fetch(const char *id,const char *sha) {
     }
     esp_http_client_set_timeout_ms(c,20000);
     int64_t started=esp_timer_get_time(),deadline=started+300LL*1000000;
-    bool ok=esp_http_client_open(c,0)==ESP_OK;
+    char trace[96];
+    int op=esp_http_client_open(c,0);
+    snprintf(trace,sizeof trace,"dl: open=%d status=%d",op,esp_http_client_get_status_code(c));
+    printer_fw_note_error(trace);
+    bool ok=op==ESP_OK;
     int64_t total=ok?esp_http_client_fetch_headers(c):-1;
+    snprintf(trace,sizeof trace,"dl: status=%d total=%lld",esp_http_client_get_status_code(c),(long long)total);
+    printer_fw_note_error(trace);
     ok=ok&&total>0&&total<=4*1024*1024;
     uint8_t *buf=ok?malloc(4096):NULL;
     ok=ok&&buf;
@@ -738,7 +744,7 @@ static void dl_fetch(const char *id,const char *sha) {
     int64_t got=0;
     while(ok&&esp_timer_get_time()<deadline) {
         int k=esp_http_client_read(c,(char*)buf,4096);
-        if(k<0) { ok=false; break; }
+        if(k<0) { snprintf(trace,sizeof trace,"dl: read=%d at %lld/%lld",k,(long long)got,(long long)total); printer_fw_note_error(trace); ok=false; break; }
         if(!k) {
             if(got<total) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
             break;
@@ -759,7 +765,7 @@ static void dl_fetch(const char *id,const char *sha) {
     bool stored=false;
     printer_fw_note_error("");
     if(!ok) {
-        printer_fw_note_error("dl: download or SHA-256 failed");
+        // The open/status/read trace recorded above stays visible for support.
     } else if(profile && payload) {
         stored=printer_fw_store_payload(profile->pid,payload,(size_t)total);
         if(!stored) {

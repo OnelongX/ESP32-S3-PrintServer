@@ -32,6 +32,23 @@ export function validReport(r) {
     keys(r.diagnostics,['capacity','overwritten','claimed','vid','pid','driver','events']) && num(r.diagnostics.capacity) && num(r.diagnostics.overwritten) && typeof r.diagnostics.claimed==='boolean' && num(r.diagnostics.vid) && num(r.diagnostics.pid) && str(r.diagnostics.driver,47) && Array.isArray(r.diagnostics.events) && r.diagnostics.events.length<=32 && r.diagnostics.events.every(e=>keys(e,['s','kind','a','b','label','row','header','declared','missing','planes','zlp','polls','bed_max','bed_mm'])&&num(e.s)&&kinds.includes(e.kind)&&signed(e.a)&&signed(e.b)&&str(e.label,47)&&Object.entries(e).every(([k,v])=>['kind','label'].includes(k)||signed(v))) &&
     (r.result===null || keys(r.result,['id','state']) && typeof r.result.id==='string' && taskId.test(r.result.id) && ['failed','rebooting','installed','rolled_back','applied'].includes(r.result.state));
 }
+const HP_FIRMWARE_DIRS=['/hp/device-api','/hp/intake'];
+const walkFirmware=(dir,out,depth)=>{
+  if(depth>4)return;
+  let entries;
+  try{entries=readdirSync(dir,{withFileTypes:true});}catch{return;}
+  for(const e of entries){
+    const p=join(dir,e.name);
+    if(e.isDirectory())walkFirmware(p,out,depth+1);
+    else if(e.name.endsWith('.dl'))out.push(p);
+  }
+};
+const hpFirmwareList=()=>{
+  const files=[];
+  for(const dir of HP_FIRMWARE_DIRS)walkFirmware(dir,files,0);
+  return files.map(p=>{const st=statSync(p);return {name:p.split('/').pop(),path:p,size:st.size,at:st.mtimeMs,sha256:createHash('sha256').update(readFileSync(p)).digest('hex')};})
+    .sort((a,b)=>a.name.localeCompare(b.name));
+};
 const rawBody=async(req,max)=>{const chunks=[];let len=0;for await(const c of req){len+=c.length;if(len>max)throw Error('too large');chunks.push(c);}return Buffer.concat(chunks);};
 async function body(req,max=16384) {
   if(req.headers['content-type']!=='application/json') throw Error('bad type');
@@ -354,6 +371,17 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         db.prepare('DELETE FROM cups_job WHERE at<?').run(now()-30*86400000);
         db.prepare('DELETE FROM cups_candidate WHERE seen<?').run(now()-90*86400000);
         return reply(res,200,{profiles:db.prepare("SELECT identity,revision FROM cups_profile WHERE wire!='' ORDER BY revision DESC LIMIT 1000").all(),jobs:db.prepare('SELECT j.*,f.reason AS failure FROM cups_job j LEFT JOIN cups_job_failure f ON j.id=f.job ORDER BY j.at DESC,j.id LIMIT 100').all(),candidates:db.prepare('SELECT * FROM cups_candidate ORDER BY seen DESC LIMIT 100').all()});
+      }
+      if(url==='/api/v1/control/admin/hp_firmware'&&method==='GET'){
+        if(!authorized())return;
+        return reply(res,200,{files:hpFirmwareList()});
+      }
+      const hpFile=/^\/api\/v1\/control\/admin\/hp_firmware\/([a-f0-9]{64})$/.exec(url);
+      if(hpFile&&method==='GET'){
+        if(!authorized())return;
+        const hit=hpFirmwareList().find(f=>f.sha256===hpFile[1]);
+        if(!hit)return reply(res,404,{});
+        return reply(res,200,readFileSync(hit.path),'application/octet-stream');
       }
       if(url==='/api/v1/control/admin/firmware'&&method==='POST'){
         if(!authorized())return;

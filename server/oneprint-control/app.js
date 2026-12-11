@@ -72,7 +72,7 @@ function showView(){
   $('view-title').textContent=session.mustChange?'首次登录设置':views[view];
   for(const panel of document.querySelectorAll('[data-panel]'))panel.hidden=panel.dataset.panel!==view;
   if(view==='drivers')loadCatalogRules();
-  if(view==='firmware')loadFirmware();
+  if(view==='firmware'){loadFirmware();loadHpFirmware();}
   for(const link of document.querySelectorAll('[data-view]')){
     link.hidden=session.mustChange&&link.dataset.view!=='account';
     if(link.dataset.view===view)link.setAttribute('aria-current','page');else link.removeAttribute('aria-current');
@@ -365,6 +365,20 @@ $('firmware-upload').onsubmit=async e=>{
     loadFirmware();
   }catch(err){reportError(err,epoch);}
 };
+async function loadHpFirmware(){
+  try{
+    const r=await api('hp_firmware');
+    const box=$('hp-firmware');box.replaceChildren();
+    for(const f of r.files){
+      const row=el('div');row.className='rule';
+      const meta=el('span',`${(f.size/1024).toFixed(0)} KB · ${f.sha256.slice(0,16)}…`);meta.className='meta';
+      const dl=el('a','下载');dl.className='button';dl.href='/api/v1/control/admin/hp_firmware/'+f.sha256;dl.setAttribute('download',f.name);
+      row.append(el('code',f.name),meta,dl);
+      box.append(row);
+    }
+    if(!r.files.length)box.append(el('p','暂未找到 HP 固件（/hp 挂载为空）。'));
+  }catch(err){reportError(err,epoch);}
+}
 async function loadFirmware(){
   try{
     const r=await api('firmware');

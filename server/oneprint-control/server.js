@@ -57,6 +57,7 @@ export function catalogBlob(version, entries) {
   head.writeUInt32LE(len,12);
   return Buffer.concat([head,...parts]);
 }
+const ASSET_HASH=createHash('sha256').update(readFileSync(new URL('app.js',import.meta.url))).update(readFileSync(new URL('style.css',import.meta.url))).digest('hex').slice(0,12);
 export function control({dbPath, adminHash, dataDir, adminOrigin='https://oneprint.cloud', allowLegacyAdmin=false, otaKey=()=>trustAnchor('ota'), profileKey=()=>trustAnchor('adapter'), now=()=>Date.now(), validateOta=checkOta, references=()=>readReferences(process.env.CONTROL_CUPS_REFERENCE), convert=workerClient(process.env.CONTROL_CUPS_SOCKET)}) {
   const catalogDir=join(dirname(dbPath),'catalog');
   const db=new DatabaseSync(dbPath); db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=3000;
@@ -170,7 +171,21 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
   const server=createServer({requestTimeout:10000,headersTimeout:8000,maxHeaderSize:8192},async(req,res)=>{
     try {
       const url=req.url, method=req.method;
-      if(method==='GET'&&['/control/','/control/app.js','/control/style.css'].includes(url)) {const file=url.endsWith('/')?'index.html':url.split('/').at(-1);return reply(res,200,readFileSync(new URL(file,import.meta.url)),file.endsWith('.html')?'text/html; charset=utf-8':file.endsWith('.js')?'text/javascript; charset=utf-8':'text/css; charset=utf-8');}
+      if(method==='GET'&&(url==='/control/'||url.startsWith('/control/'))) {
+        // History-mode admin: assets carry a content hash so a deploy is never
+        // masked by a CDN copy of the previous app.js, and every route falls
+        // back to index.html.
+        const asset=/^\/control\/(app|style)\.([0-9a-f]{12})\.(js|css)$/.exec(url);
+        if(asset) {
+          if(asset[2]!==ASSET_HASH)return reply(res,404,{});
+          const file=asset[1]==='app'?'app.js':'style.css';
+          return reply(res,200,readFileSync(new URL(file,import.meta.url)),
+            asset[3]==='js'?'text/javascript; charset=utf-8':'text/css; charset=utf-8');
+        }
+        const page=readFileSync(new URL('index.html',import.meta.url),'utf8')
+          .replace('app.js',`app.${ASSET_HASH}.js`).replace('style.css',`style.${ASSET_HASH}.css`);
+        return reply(res,200,page,'text/html; charset=utf-8');
+      }
       const art=/^\/catalog\/v1\/printer\/([a-f0-9]{64})\.bin$/.exec(url);
       if(art){
         if(method!=='GET')return reply(res,405,{});

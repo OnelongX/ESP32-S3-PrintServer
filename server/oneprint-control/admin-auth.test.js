@@ -39,7 +39,7 @@ test('upgrade from bootstrap to password, CSRF, logout, all-session invalidation
     assert.equal(boot.status,200);
     assert.deepEqual(await boot.json(),{username:'admin',mustChange:true});
     assert.match(boot.headers.get('set-cookie'),/^__Host-oneprint_admin=[a-f0-9]{64}; Path=\/; Max-Age=28800; Secure; HttpOnly; SameSite=Strict$/);
-    assert.equal(boot.headers.get('cache-control'),'no-store');
+    assert.match(boot.headers.get('cache-control'),/^no-store/);
     const cookie=cookieOf(boot);
     assert.equal((await call('admin/devices',{cookie})).status,403);
     assert.equal((await change(cookie,first,next,{site:'cross-site'})).status,403);

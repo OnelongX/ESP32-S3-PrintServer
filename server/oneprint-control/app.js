@@ -60,9 +60,14 @@ const el=(tag,text)=>{const e=document.createElement(tag);if(text!==undefined)e.
 const views = {'overview':'设备概览','enrollment':'设备登记','maintenance':'维护任务','conversion':'CUPS 转换与适配','history':'操作审计','account':'账户安全'};
 const errors={incorrect_login:'账号或密码不正确。',incorrect_current_password:'当前密码不正确。',try_later:'尝试过于频繁，请至少等待 30 秒。',origin_rejected:'请求来源不受信任。请从 OnePrint 官网打开管理台。',invalid_new_password:'新密码需与旧密码不同，至少 12 个字符且不超过 256 字节。',invalid_credentials_input:'请检查账号和密码长度。',login_required:'登录已失效，请重新登录。',password_change_required:'请先设置新密码。',registration_stale:'设备暂未联系，请等待设备重新连上云端后再确认。',registration_missing:'登记请求已过期或已处理，请查看最新的设备列表。',registration_capacity:'已达到登记设备数量上限。'};
 function ready(){return session && !session.mustChange;}
+function currentView(){
+  const m=/^\/control\/([a-z]+)\/?$/.exec(location.pathname);
+  if(m)return m[1];
+  return location.hash.replace(/^#\/?/,'')||'overview';
+}
 function showView(){
   if(!session)return;
-  const requested=location.hash.slice(1);
+  const requested=currentView();
   const view=session.mustChange?'account':Object.hasOwn(views,requested)?requested:'overview';
   $('view-title').textContent=session.mustChange?'首次登录设置':views[view];
   for(const panel of document.querySelectorAll('[data-panel]'))panel.hidden=panel.dataset.panel!==view;
@@ -299,6 +304,14 @@ $('logout').onclick=async()=>{
   try{await api('logout',{});if(e===epoch)useSession(null,'已退出登录。');}
   catch(err){reportError(err,e);}finally{$('logout').disabled=false;}
 };
+document.addEventListener('click',e=>{
+  const link=e.target.closest?.('[data-view]');
+  if(!link||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey)return;
+  e.preventDefault();
+  history.pushState(null,'',link.getAttribute('href'));
+  showView();refreshView();
+});
+window.addEventListener('popstate',()=>{showView();refreshView();});
 window.addEventListener('hashchange',()=>{showView();refreshView();});
 $('refresh').onclick=()=>refresh('devices',true);
 $('refresh-cups').onclick=()=>refresh('cups',true);
@@ -328,4 +341,4 @@ $('catalog-compose').onsubmit=async e=>{
 };
 try{useSession(await api('session'));}catch(e){useSession(null,e.code==='login_required'?'':e.message);}
 
-setInterval(()=>{if(['', '#overview', '#conversion'].includes(location.hash))refreshView();},10000);
+setInterval(()=>{if(['overview','conversion'].includes(currentView()))refreshView();},10000);

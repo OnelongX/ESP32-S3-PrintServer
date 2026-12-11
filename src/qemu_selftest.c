@@ -738,9 +738,10 @@ static void provision_over_ethernet(esp_netif_t *netif)
 #endif
     static access_config_t acl_snapshot; // QEMU app_main has a small stack
     access_control_get(&acl_snapshot);
+    // USB/IP follows print/scan: an empty, disabled ACL allows it too.
     ESP_ERROR_CHECK(!acl_snapshot.enabled && acl_snapshot.count == 0 &&
                     access_control_allows(NULL, NULL, ACCESS_PRINT | ACCESS_SCAN) &&
-                    !access_control_allows_usbip(NULL, NULL) ? ESP_OK : ESP_FAIL);
+                    access_control_allows_usbip(NULL, NULL) ? ESP_OK : ESP_FAIL);
     // Exercise the real netif APIs on QEMU Ethernet; the physical STA
     // association and SoftAP radio are not emulated.
     const wifi_setup_network_t fixed = {.static_ip=1, .ip="192.168.4.50", .mask="255.255.255.0",
@@ -830,9 +831,9 @@ static void provision_over_ethernet(esp_netif_t *netif)
                 ESP_ERROR_CHECK(access_control_allows(&peer, NULL, ACCESS_SCAN) ==
                                 (!acl->enabled || (d->permissions & ACCESS_SCAN)) ? ESP_OK : ESP_FAIL);
                 ESP_ERROR_CHECK(access_control_allows_usbip(&peer, NULL) ==
-                                (acl->enabled && d->permissions == (ACCESS_PRINT | ACCESS_SCAN)) ? ESP_OK : ESP_FAIL);
+                                (!acl->enabled || d->permissions == (ACCESS_PRINT | ACCESS_SCAN)) ? ESP_OK : ESP_FAIL);
             }
-            ESP_LOGI(TAG, "QEMU_SETUP native USB/IP ACL requires enabled print and scan permissions");
+            ESP_LOGI(TAG, "QEMU_SETUP native USB/IP follows print and scan permissions");
             ESP_ERROR_CHECK(wifi_ipv4_apply(netif, &stored.network, "qemu"));
             if (stored.network.static_ip) {
                 verify_static(netif, &stored.network);

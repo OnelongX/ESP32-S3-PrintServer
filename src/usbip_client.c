@@ -26,6 +26,7 @@ static const char *TAG = "usbip_client";
 #define URB_SUBMIT 1
 #define URB_RET 3
 #define USBIP_HEADER 48
+#define USBIP_RET_HEADER 40
 #define USBIP_DEVICE_SIZE 312
 #define BUSID "1-1"
 
@@ -202,7 +203,7 @@ bool usbip_client_submit(uint8_t ep, bool in, const uint8_t setup[8],
     if (setup)
         memcpy(head + 40, setup, 8);
     bool ok = write_all(s_sock, head, sizeof head) && (!in || !len || write_all(s_sock, data, len));
-    uint8_t ret[USBIP_HEADER];
+    uint8_t ret[USBIP_RET_HEADER]; // basic 20 + ret_submit 20, not the 48-byte submit header
     if (ok && read_all(s_sock, ret, sizeof ret)) {
         int32_t status = (int32_t)get32(ret + 20);
         uint32_t got = get32(ret + 24);

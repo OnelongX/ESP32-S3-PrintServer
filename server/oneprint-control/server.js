@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkOta, trustAnchor, newer } from '../oneprint-api/publish.js';
@@ -360,7 +360,11 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         const firmware=names.map(f=>{
           const st=statSync(join(dir,f));
           let version='';
-          try{const head=readFileSync(join(dir,f)).subarray(0,76);if(head.subarray(0,8).toString()==='ESPSIGN1')version=head.subarray(8,40).toString().replace(/\\0.*$/,'');}catch{}
+          try{
+            const fd=openSync(join(dir,f),'r');const head=Buffer.alloc(76);
+            try{readSync(fd,head,0,76,0);}finally{closeSync(fd);}
+            if(head.subarray(0,8).toString()==='ESPSIGN1')version=head.subarray(8,40).toString().replace(/\\0.*$/,'');
+          }catch{}
           return {sha:f.slice(0,-7),size:st.size,at:st.mtimeMs,version};
         }).sort((a,b)=>b.at-a.at);
         return reply(res,200,{firmware});

@@ -1,5 +1,5 @@
-const taskState={queued:'等待设备',dispatched:'已下发 / 待确认',rebooting:'重启中',installed:'升级成功',rolled_back:'已回滚',failed:'失败',applied:'已应用',expired:'未下发 / 已过期',canceled:'已取消',unconfirmed:'结果未确认（超时或撤销授权）'};
-const kinds={ota:'固件升级',profile:'驱动适配'};
+const taskState={queued:'等待设备',dispatched:'已下发 / 待确认',rebooting:'重启中',installed:'升级成功',rolled_back:'已回滚',failed:'失败',applied:'已应用',expired:'未下发 / 已过期',canceled:'已取消',unconfirmed:'结果未确认（超时或撤销授权）',downloaded:'已下载',completed:'已完成'};
+const kinds={ota:'固件升级',profile:'驱动适配',dl:'下载固件'};
 const activity={idle:'空闲',pending:'等待',held:'暂停',processing:'处理中',completed:'已发送，未确认出纸',canceled:'已取消',aborted:'失败',waiting:'等待',scanning:'扫描中',done:'已完成',failed:'失败'};
 const actions={...taskState,...kinds,enroll:'绑定设备',cancel:'取消任务',revoke:'撤销授权',unrevoke:'重新启用'};
 const checkLabels={

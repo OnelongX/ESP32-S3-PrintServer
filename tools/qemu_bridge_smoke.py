@@ -37,17 +37,25 @@ def ports(count):
 
 
 def http(port, method, path, body=None, ctype='application/xml', host=None, extra_headers=None):
-    conn = HTTPConnection('127.0.0.1', port, timeout=35)
-    try:
-        headers = {'Content-Type': ctype, 'Connection': 'close'}
-        if host is not None:
-            headers['Host'] = host
-        headers.update(extra_headers or {})
-        conn.request(method, path, body, headers)
-        r = conn.getresponse()
-        return r.status, dict(r.getheaders()), r.read()
-    finally:
-        conn.close()
+    # A service that is just coming up can accept and close a connection; retry
+    # briefly instead of treating that as a test failure.
+    last = None
+    for attempt in range(6):
+        conn = HTTPConnection('127.0.0.1', port, timeout=35)
+        try:
+            headers = {'Content-Type': ctype, 'Connection': 'close'}
+            if host is not None:
+                headers['Host'] = host
+            headers.update(extra_headers or {})
+            conn.request(method, path, body, headers)
+            r = conn.getresponse()
+            return r.status, dict(r.getheaders()), r.read()
+        except ConnectionError as e:
+            last = e
+            time.sleep(1)
+        finally:
+            conn.close()
+    raise last
 
 
 def check_web_connection_timeouts(web, air):

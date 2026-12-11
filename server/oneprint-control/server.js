@@ -32,6 +32,7 @@ export function validReport(r) {
     keys(r.diagnostics,['capacity','overwritten','claimed','vid','pid','driver','events']) && num(r.diagnostics.capacity) && num(r.diagnostics.overwritten) && typeof r.diagnostics.claimed==='boolean' && num(r.diagnostics.vid) && num(r.diagnostics.pid) && str(r.diagnostics.driver,47) && Array.isArray(r.diagnostics.events) && r.diagnostics.events.length<=32 && r.diagnostics.events.every(e=>keys(e,['s','kind','a','b','label','row','header','declared','missing','planes','zlp','polls','bed_max','bed_mm'])&&num(e.s)&&kinds.includes(e.kind)&&signed(e.a)&&signed(e.b)&&str(e.label,47)&&Object.entries(e).every(([k,v])=>['kind','label'].includes(k)||signed(v))) &&
     (r.result===null || keys(r.result,['id','state']) && typeof r.result.id==='string' && taskId.test(r.result.id) && ['failed','rebooting','installed','rolled_back','applied'].includes(r.result.state));
 }
+const rawBody=async(req,max)=>{const chunks=[];let len=0;for await(const c of req){len+=c.length;if(len>max)throw Error('too large');chunks.push(c);}return Buffer.concat(chunks);};
 async function body(req,max=16384) {
   if(req.headers['content-type']!=='application/json') throw Error('bad type');
   const n=Number(req.headers['content-length']); if(!Number.isInteger(n)||n<1||n>max) throw Error('bad length');
@@ -351,6 +352,20 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         db.prepare('DELETE FROM cups_job WHERE at<?').run(now()-30*86400000);
         db.prepare('DELETE FROM cups_candidate WHERE seen<?').run(now()-90*86400000);
         return reply(res,200,{profiles:db.prepare("SELECT identity,revision FROM cups_profile WHERE wire!='' ORDER BY revision DESC LIMIT 1000").all(),jobs:db.prepare('SELECT j.*,f.reason AS failure FROM cups_job j LEFT JOIN cups_job_failure f ON j.id=f.job ORDER BY j.at DESC,j.id LIMIT 100').all(),candidates:db.prepare('SELECT * FROM cups_candidate ORDER BY seen DESC LIMIT 100').all()});
+      }
+      if(url==='/api/v1/control/admin/firmware'&&method==='POST'){
+        if(!authorized())return;
+        const type=String(req.headers['content-type']||'');
+        if(!type.startsWith('application/octet-stream'))return reply(res,400,{error:'content_type'});
+        let blob;
+        try{blob=await rawBody(req,4*1024*1024);}catch(e){return reply(res,413,{error:'too_large'});}
+        let pkg;
+        try{pkg=validateOta(blob,await otaKey());}catch(e){return reply(res,400,{error:'invalid_firmware'});}
+        const dir=join(dataDir,'ota','esp32s3-n16r8');
+        mkdirSync(dir,{recursive:true});
+        writeFileSync(join(dir,pkg.sha256+'.espota'),blob);
+        audit('firmware_uploaded','',pkg.sha256);
+        return reply(res,200,{ok:true,sha256:pkg.sha256,version:pkg.version});
       }
       if(url==='/api/v1/control/admin/firmware'&&method==='GET'){
         if(!authorized())return;

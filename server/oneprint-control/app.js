@@ -342,6 +342,23 @@ $('catalog-compose').onsubmit=async e=>{
     say(`载荷 ${r.bytes} 字节、${r.count} 条；用 tools/sign_printer_catalog.py --payload 签名后粘贴到下方发布。`);
   }catch(err){reportError(err,epoch);}
 };
+$('firmware-upload').onsubmit=async e=>{
+  e.preventDefault();
+  const file=$('firmware-file').files[0];
+  if(!file||!confirm(`上传 ${file.name} 到固件管理？`))return;
+  try{
+    const res=await fetch('/api/v1/control/admin/firmware',{method:'POST',
+      headers:{'Content-Type':'application/octet-stream'},body:await file.arrayBuffer(),credentials:'same-origin'});
+    const data=await res.json().catch(()=>({}));
+    if(!res.ok){
+      const why={invalid_firmware:'固件签名校验未通过',too_large:'文件太大（上限 4 MB）',content_type:'文件类型不正确'}[data.error]||`上传失败（${res.status}）`;
+      throw Error(why);
+    }
+    say(`已上传 ${data.version}（${data.sha256.slice(0,12)}…）`);
+    $('firmware-upload').reset();
+    loadFirmware();
+  }catch(err){reportError(err,epoch);}
+};
 async function loadFirmware(){
   try{
     const r=await api('firmware');
@@ -350,7 +367,8 @@ async function loadFirmware(){
       const row=el('div');row.className='rule';
       const meta=el('span',`${(f.size/1024/1024).toFixed(2)} MB · ${new Date(f.at).toLocaleString()} · ${f.sha.slice(0,16)}…`);
       meta.className='meta';
-      row.append(el('code',f.version||'未知版本'),meta);
+      const dl=el('a','下载');dl.className='button';dl.href='/ota/v1/esp32s3-n16r8/'+f.sha+'.espota';dl.setAttribute('download','');
+      row.append(el('code',f.version||'未知版本'),meta,dl);
       box.append(row);
     }
     if(!r.firmware.length)box.append(el('p','暂无已发布固件。'));

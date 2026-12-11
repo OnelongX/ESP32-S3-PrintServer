@@ -76,6 +76,10 @@
           <form id="catalog" method="post"><label class="wide">已签名 OPC1 目录（HEX，由 tools/sign_printer_catalog.py 生成）<textarea id="catalog-wire" rows="3" required></textarea></label><button>发布目录</button></form>
         </section>
         <section class="view" data-panel="firmware" hidden><h2>固件管理</h2><p class="muted">已发布的签名固件包（/ota/v1/），以及设备当前版本。</p>
+          <form id="firmware-upload" method="post">
+            <label class="wide">上传已签名固件包（.espota，签名校验通过才会保存）<input id="firmware-file" type="file" accept=".espota,.bin" required></label>
+            <button>上传固件</button>
+          </form>
           <div id="firmware"></div>
         </section>
         <section class="view" data-panel="conversion" hidden><div class="row"><h2>CUPS 转换与适配</h2><button id="refresh-cups" class="secondary" type="button">刷新转换状态</button></div><p id="cups-sync" class="muted"></p><p class="muted">转换、USB 发送和实机出纸分别记录；不保存作业文档。</p><div id="cups"></div></section>

@@ -19,3 +19,5 @@ label.check{display:flex;align-items:center;gap:8px}label.check input{width:auto
 #catalog-rule-add{display:grid;grid-template-columns:repeat(3,minmax(140px,1fr));gap:10px;align-items:end}
 #catalog-rule-add label{margin:0;display:flex;flex-direction:column;gap:4px;font-size:13px;color:#3b4250}
 #catalog-rule-add button{grid-column:3;justify-self:end}
+.rule a.button{justify-self:end;display:inline-block;padding:8px 16px;border-radius:10px;background:#2563eb;color:#fff;text-decoration:none;font-size:14px}
+.rule a.button:hover{background:#1d4ed8}

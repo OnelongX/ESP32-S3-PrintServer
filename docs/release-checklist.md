@@ -48,7 +48,16 @@
 4. **Canon MG2580S 打印**：缺墨时不出纸，换墨后重测；
 5. **USB/IP 明文、无 ACL**，只用于可信 LAN（`docs/usbip-security.md`）；
 6. **AirUSB 自动发现未验证**（`airusb=none`，需防火墙放行后复测）；
-7. Brother MFC-7470D：USB/IP 打印正常、本地扫描已验证可用。
+7. Brother MFC-7470D：USB/IP 打印正常、本地扫描已验证可用；WIA/TWAIN 经 USB/IP 未闭环；Canon MG2580S 不建议 USB/IP（提醒，不禁止）。完整矩阵见 `docs/usbip-compatibility.md`。
+
+## 发布说明必须包含
+
+- 固件版本、构建 commit、构建模式（MODE / USBIP）；
+- 测试数量（web / server / firmware / preflight）；
+- OTA 包 SHA256；
+- 已验证机型与未验证机型；
+- 已知限制（WIA、Canon、USB/IP 安全）；
+- 云端 OTA 验收状态（见 `docs/cloud-ota-acceptance.md`）。
 
 ## 四、发布后
 

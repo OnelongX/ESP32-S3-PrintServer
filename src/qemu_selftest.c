@@ -34,6 +34,7 @@
 #include "lwip/priv/nd6_priv.h"
 #endif
 #include "management.h"
+#include "recovery.h"
 #include "fake_brother_scanner.h"
 #include "oled.h"
 #include "nvs.h"
@@ -848,9 +849,65 @@ static void provision_over_ethernet(esp_netif_t *netif)
 }
 #endif
 
+// Recovery mode: the same NVS operations the boot path performs, without the
+// restart. The crash counter must trip on the third boot and reset afterwards.
+static void recovery_selftest(void)
+{
+    nvs_handle_t h;
+    uint8_t one = 1, value = 0;
+    bool ok = true;
+    if (nvs_open("net_setup", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "wifi_v1", one);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    if (nvs_open("usbip", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "enabled", one);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    if (nvs_open("cloud_v1", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "config", one);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    recovery_clear_settings();
+    if (nvs_open("net_setup", NVS_READONLY, &h) == ESP_OK) {
+        ok = ok && nvs_get_u8(h, "wifi_v1", &value) == ESP_ERR_NVS_NOT_FOUND;
+        ok = ok && nvs_get_u8(h, "setup_once", &value) == ESP_OK && value == 1;
+        nvs_close(h);
+    } else {
+        ok = false;
+    }
+    if (nvs_open("usbip", NVS_READONLY, &h) == ESP_OK) {
+        ok = ok && nvs_get_u8(h, "enabled", &value) == ESP_ERR_NVS_NOT_FOUND;
+        nvs_close(h);
+    } else {
+        ok = false;
+    }
+    if (nvs_open("cloud_v1", NVS_READONLY, &h) == ESP_OK) {
+        ok = ok && nvs_get_u8(h, "config", &value) == ESP_ERR_NVS_NOT_FOUND;
+        nvs_close(h);
+    } else {
+        ok = false;
+    }
+    recovery_clear_crash_count();
+    ok = ok && !recovery_due(0) && !recovery_due(2);
+    ok = ok && recovery_note_boot() == 1;
+    ok = ok && recovery_note_boot() == 2;
+    uint8_t boots = recovery_note_boot();
+    ok = ok && boots == 3 && recovery_due(boots);
+    recovery_clear_crash_count();
+    ok = ok && !recovery_due(recovery_note_boot() - 1);
+    recovery_clear_crash_count();
+    ESP_LOGI(TAG, "recovery selftest: %s", ok ? "passed" : "FAILED");
+    ESP_ERROR_CHECK(ok ? ESP_OK : ESP_FAIL);
+}
+
 void app_main(void)
 {
     debug_log_start(16 * 1024);
+    recovery_selftest();
     xTaskCreate(ota_confirm_task, "ota_confirm", 3072, NULL, 2, NULL);
     oled_start("qemu");     // no display on the emulated I2C bus: must just say so
 #if defined(PRINTSERVER_QEMU_BROTHER_7470D)

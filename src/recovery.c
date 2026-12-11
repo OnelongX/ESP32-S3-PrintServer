@@ -30,8 +30,8 @@ static void ensure_nvs(void)
     }
 }
 
-// Holding BOOT (active low) through power-on is the deliberate recovery path.
-// A short press, or a floating pin, must not trigger it.
+// Holding the second button (active low) through power-on is the deliberate
+// recovery path. A short press, or a floating pin, must not trigger it.
 static bool button_held(void)
 {
 #if CONFIG_PRINT_BUTTON2_GPIO >= 0
@@ -56,8 +56,9 @@ static bool button_held(void)
 #endif
 }
 
-static void erase_settings(void)
+void recovery_clear_settings(void)
 {
+    ensure_nvs();
     nvs_handle_t h;
     if (nvs_open(NS_SETUP, NVS_READWRITE, &h) == ESP_OK) {
         nvs_erase_key(h, "wifi_v1");
@@ -80,7 +81,7 @@ static void erase_settings(void)
     }
 }
 
-static void clear_crash_count(void)
+void recovery_clear_crash_count(void)
 {
     nvs_handle_t h;
     if (nvs_open(NS_RECOVERY, NVS_READWRITE, &h) == ESP_OK) {
@@ -90,7 +91,7 @@ static void clear_crash_count(void)
     }
 }
 
-bool recovery_boot(void)
+uint8_t recovery_note_boot(void)
 {
     ensure_nvs();
     uint8_t boots = 0;
@@ -103,15 +104,26 @@ bool recovery_boot(void)
         nvs_commit(h);
         nvs_close(h);
     }
+    return boots;
+}
 
+bool recovery_due(uint8_t boots)
+{
+    return boots >= CRASH_LIMIT;
+}
+
+bool recovery_boot(void)
+{
+    ensure_nvs();
+    uint8_t boots = recovery_note_boot();
     bool held = button_held();
-    if (!held && boots < CRASH_LIMIT)
+    if (!held && !recovery_due(boots))
         return false;
 
     ESP_LOGW(TAG, "recovery mode (%s): clearing Wi-Fi, cloud and driver settings",
-             held ? "BOOT held at power-on" : "repeated crashes");
-    erase_settings();
-    clear_crash_count();
+             held ? "second button held at power-on" : "repeated crashes");
+    recovery_clear_settings();
+    recovery_clear_crash_count();
     vTaskDelay(pdMS_TO_TICKS(200));
     esp_restart();
     return true;
@@ -120,7 +132,7 @@ bool recovery_boot(void)
 void recovery_healthy(void)
 {
     ensure_nvs();
-    clear_crash_count();
+    recovery_clear_crash_count();
 }
 
 static void recovery_task(void *arg)
@@ -128,8 +140,8 @@ static void recovery_task(void *arg)
     (void)arg;
     vTaskDelay(pdMS_TO_TICKS(300)); // let the HTTP response leave first
     ensure_nvs();
-    erase_settings();
-    clear_crash_count();
+    recovery_clear_settings();
+    recovery_clear_crash_count();
     vTaskDelay(pdMS_TO_TICKS(200));
     esp_restart();
 }

@@ -394,12 +394,13 @@ static void result(const char *id,const char *s) {
     // Profile and download-failure receipts also survive a power interruption.
     if(!save("receipt",&receipt,sizeof receipt))ESP_LOGW("cloud", "receipt persistence failed");
 }
-static esp_http_client_handle_t client(const char *url) {
+static esp_http_client_handle_t client_sized(const char *url,int buf) {
     esp_http_client_config_t cfg= {
-        .url=url,.timeout_ms=4000,.buffer_size=1024,.buffer_size_tx=1024,.disable_auto_redirect=true,.crt_bundle_attach=esp_crt_bundle_attach
+        .url=url,.timeout_ms=4000,.buffer_size=buf,.buffer_size_tx=buf,.disable_auto_redirect=true,.crt_bundle_attach=esp_crt_bundle_attach
     };
     return esp_http_client_init(&cfg);
 }
+static esp_http_client_handle_t client(const char *url) { return client_sized(url,1024); }
 // The catalog is a signed `OPC1` blob: version, identity entries and an ECDSA
 // P-256 signature. Only a strictly newer, correctly signed blob replaces the
 // stored one. A download never blocks printing or scanning.
@@ -622,7 +623,7 @@ static void ota(const char *id,const char *hash,unsigned n,const char *ver) {
     snprintf(t.version,sizeof t.version,"%s",ver);
     char url[180];
     snprintf(url,sizeof url,OTA_HOST "/ota/v1/esp32s3-n16r8/%s.espota",hash);
-    t.h=client(url);
+    t.h=client_sized(url,4096);
     if(t.h)esp_http_client_set_timeout_ms(t.h,60000);
     if(!t.h){result(id,"failed");return;}
     const char *err="download";

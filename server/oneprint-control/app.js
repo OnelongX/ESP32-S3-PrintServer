@@ -1,7 +1,7 @@
 const taskState={queued:'等待设备',dispatched:'已下发 / 待确认',rebooting:'重启中',installed:'升级成功',rolled_back:'已回滚',failed:'失败',applied:'已应用',expired:'未下发 / 已过期',canceled:'已取消',unconfirmed:'结果未确认（超时或撤销授权）'};
 const kinds={ota:'固件升级',profile:'驱动适配'};
 const activity={idle:'空闲',pending:'等待',held:'暂停',processing:'处理中',completed:'已发送，未确认出纸',canceled:'已取消',aborted:'失败',waiting:'等待',scanning:'扫描中',done:'已完成',failed:'失败'};
-const actions={...taskState,...kinds,enroll:'绑定设备',cancel:'取消任务',revoke:'撤销授权'};
+const actions={...taskState,...kinds,enroll:'绑定设备',cancel:'取消任务',revoke:'撤销授权',unrevoke:'重新启用'};
 const checkLabels={
   not_claimed:'未取得 USB 接口',claimed:'USB 已连接',inconsistent:'USB 上报有冲突',
   unknown:'无判定',family:'已匹配系列',conflict:'证据冲突',unreviewed:'未收录参考',not_selected:'未选驱动',
@@ -169,6 +169,8 @@ function renderDevices(data){
       if(r){const opt=el('option',d.id);opt.value=d.id;$('target').append(opt);}
       const diag=el('button','请求诊断');diag.onclick=()=>{if(confirm(`请求 ${d.id} 上传一份诊断（含最近日志）？`))action({action:'diagnostics',id:d.id});};a.append(diag);
       const b=el('button','撤销授权');b.onclick=()=>{if(confirm(`撤销 ${d.id}？已执行的维护操作不会自动恢复。`))action({action:'revoke',id:d.id});};a.append(b);
+    }else{
+      const b=el('button','重新启用');b.onclick=()=>{if(confirm(`重新启用 ${d.id}？设备会按原凭据恢复轮询。`))action({action:'unrevoke',id:d.id});};a.append(b);
     }
     if(d.diagnosis){
       const sec=el('section');sec.className='adaptation';

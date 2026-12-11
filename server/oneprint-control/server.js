@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkOta, trustAnchor, newer } from '../oneprint-api/publish.js';
@@ -351,6 +351,19 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         db.prepare('DELETE FROM cups_job WHERE at<?').run(now()-30*86400000);
         db.prepare('DELETE FROM cups_candidate WHERE seen<?').run(now()-90*86400000);
         return reply(res,200,{profiles:db.prepare("SELECT identity,revision FROM cups_profile WHERE wire!='' ORDER BY revision DESC LIMIT 1000").all(),jobs:db.prepare('SELECT j.*,f.reason AS failure FROM cups_job j LEFT JOIN cups_job_failure f ON j.id=f.job ORDER BY j.at DESC,j.id LIMIT 100').all(),candidates:db.prepare('SELECT * FROM cups_candidate ORDER BY seen DESC LIMIT 100').all()});
+      }
+      if(url==='/api/v1/control/admin/firmware'&&method==='GET'){
+        if(!authorized())return;
+        const dir=join(dataDir,'ota','esp32s3-n16r8');
+        let names=[];
+        try{names=readdirSync(dir).filter(f=>f.endsWith('.espota'));}catch{}
+        const firmware=names.map(f=>{
+          const st=statSync(join(dir,f));
+          let version='';
+          try{const head=readFileSync(join(dir,f)).subarray(0,76);if(head.subarray(0,8).toString()==='ESPSIGN1')version=head.subarray(8,40).toString().replace(/\\0.*$/,'');}catch{}
+          return {sha:f.slice(0,-7),size:st.size,at:st.mtimeMs,version};
+        }).sort((a,b)=>b.at-a.at);
+        return reply(res,200,{firmware});
       }
       if(url==='/api/v1/control/admin/catalog_rules'&&method==='GET'){
         if(!authorized())return;

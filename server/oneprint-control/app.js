@@ -57,7 +57,7 @@ const reads=new Map(), approvals=new Set();
 const say=s=>{$('status').textContent=s;};
 const date=t=>t?new Date(t).toLocaleString('zh-CN'):'尚未连接';
 const el=(tag,text)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=text;return e;};
-const views = {'overview':'设备概览','enrollment':'设备登记','maintenance':'维护任务','conversion':'CUPS 转换与适配','history':'操作审计','account':'账户安全'};
+const views = {'overview':'设备概览','enrollment':'设备登记','updates':'更新管理','drivers':'驱动管理','firmware':'固件管理','conversion':'CUPS 转换与适配','history':'操作审计','account':'账户安全'};
 const errors={incorrect_login:'账号或密码不正确。',incorrect_current_password:'当前密码不正确。',try_later:'尝试过于频繁，请至少等待 30 秒。',origin_rejected:'请求来源不受信任。请从 OnePrint 官网打开管理台。',invalid_new_password:'新密码需与旧密码不同，至少 12 个字符且不超过 256 字节。',invalid_credentials_input:'请检查账号和密码长度。',login_required:'登录已失效，请重新登录。',password_change_required:'请先设置新密码。',registration_stale:'设备暂未联系，请等待设备重新连上云端后再确认。',registration_missing:'登记请求已过期或已处理，请查看最新的设备列表。',registration_capacity:'已达到登记设备数量上限。'};
 function ready(){return session && !session.mustChange;}
 function currentView(){
@@ -71,7 +71,8 @@ function showView(){
   const view=session.mustChange?'account':Object.hasOwn(views,requested)?requested:'overview';
   $('view-title').textContent=session.mustChange?'首次登录设置':views[view];
   for(const panel of document.querySelectorAll('[data-panel]'))panel.hidden=panel.dataset.panel!==view;
-  if(view==='maintenance')loadCatalogRules();
+  if(view==='drivers')loadCatalogRules();
+  if(view==='firmware')loadFirmware();
   for(const link of document.querySelectorAll('[data-view]')){
     link.hidden=session.mustChange&&link.dataset.view!=='account';
     if(link.dataset.view===view)link.setAttribute('aria-current','page');else link.removeAttribute('aria-current');
@@ -340,6 +341,19 @@ $('catalog-compose').onsubmit=async e=>{
     say(`载荷 ${r.bytes} 字节、${r.count} 条；用 tools/sign_printer_catalog.py --payload 签名后粘贴到下方发布。`);
   }catch(err){reportError(err,epoch);}
 };
+async function loadFirmware(){
+  try{
+    const r=await api('firmware');
+    const box=firmware;box.replaceChildren();
+    for(const f of r.firmware){
+      const row=el('div','row');
+      const when=new Date(f.at).toLocaleString();
+      row.append(el('strong',f.version||'未知版本'),el('span',   MB  ),el('code',f.sha.slice(0,16)+'…'));
+      box.append(row);
+    }
+    if(!r.firmware.length)box.append(el('p','暂无已发布固件。'));
+  }catch(err){reportError(err,epoch);}
+}
 async function loadCatalogRules(){
   try{
     const r=await api('catalog_rules');
@@ -367,4 +381,4 @@ $('catalog-rule-add').onsubmit=async e=>{
 loadCatalogRules();
 try{useSession(await api('session'));}catch(e){useSession(null,e.code==='login_required'?'':e.message);}
 
-setInterval(()=>{if(['overview','conversion'].includes(currentView()))refreshView();},10000);
+setInterval(()=>{if(['overview','updates','conversion'].includes(currentView()))refreshView();},10000);

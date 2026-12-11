@@ -13,7 +13,9 @@
       <nav aria-label="管理导航">
         <a href="/control/overview" data-view="overview">设备概览</a>
         <a href="/control/enrollment" data-view="enrollment">设备登记</a>
-        <a href="/control/maintenance" data-view="maintenance">维护任务</a>
+        <a href="/control/updates" data-view="updates">更新管理</a>
+        <a href="/control/drivers" data-view="drivers">驱动管理</a>
+        <a href="/control/firmware" data-view="firmware">固件管理</a>
         <a href="/control/conversion" data-view="conversion">CUPS 转换与适配</a>
         <a href="/control/history" data-view="history">操作审计</a>
         <a href="/control/account" data-view="account">账户安全</a>
@@ -48,9 +50,11 @@
         <section class="view" data-panel="enrollment" hidden><h2>手动登记旧版设备</h2><p class="muted">新版设备联网后会自动出现在设备概览的待确认列表。此处仅用于旧版登记或更换登记码。</p>
           <form id="enroll" method="post"><label>设备名称（英文、数字）<input id="device" required maxlength="64"></label><label>设备登记码<input id="enrollment" required maxlength="64" minlength="64" autocomplete="off"></label><label class="wide check"><input type="checkbox" id="replace-enrollment">使用新码替换同名设备的登记</label><button>登记设备</button></form>
         </section>
-        <section class="view" data-panel="maintenance" hidden><h2>新建维护任务</h2><p class="muted">仅发送到已授权的指定设备。</p>
+        <section class="view" data-panel="updates" hidden><h2>更新管理</h2><p class="muted">仅发送到已授权的指定设备。</p>
           <form id="task" method="post"><label>设备<select id="target" required></select></label><label>类型<select id="kind"><option value="ota">指定签名 OTA</option><option value="profile">签名适配配置</option></select></label><label class="wide">固件 SHA256 / 签名配置 HEX<textarea id="payload" rows="3" required></textarea></label><button>创建单设备任务</button></form>
-          <h2 class="subheading">打印目录</h2>
+          <h2 class="subheading">任务记录</h2><div id="tasks"></div>
+        </section>
+        <section class="view" data-panel="drivers" hidden><h2>驱动管理</h2><p class="muted">规则保存到服务器；发布时本机签名。</p>
           <div id="catalog-rules"></div>
           <form id="catalog-rule-add" method="post">
             <label>VID <input id="rule-vid" placeholder="04f9" required></label>
@@ -62,6 +66,7 @@
             <button>添加规则</button>
           </form>
           <p class="muted">规则添加后自动保存。发布：<code>pwsh tools/publish-catalog.ps1 -FromServer -Version N</code>（本机签名，一条命令）。</p>
+          <h2 class="subheading">高级：手工拼装与发布</h2>
           <form id="catalog-compose" method="post">
             <label>版本 <input id="catalog-version" type="number" min="1" value="1" required></label>
             <label class="wide">条目（每行 vid:pid:driver:mfg:mdl:cmd）<textarea id="catalog-entries" rows="4" placeholder="04a9:176d:canon-mg2500::MG2500 series:" required></textarea></label>
@@ -69,7 +74,9 @@
             <label class="wide">待签名 OPC1 载荷（HEX，复制后用 tools/sign_printer_catalog.py --payload 签名）<textarea id="catalog-payload" rows="3" readonly></textarea></label>
           </form>
           <form id="catalog" method="post"><label class="wide">已签名 OPC1 目录（HEX，由 tools/sign_printer_catalog.py 生成）<textarea id="catalog-wire" rows="3" required></textarea></label><button>发布目录</button></form>
-          <h2 class="subheading">任务记录</h2><div id="tasks"></div>
+        </section>
+        <section class="view" data-panel="firmware" hidden><h2>固件管理</h2><p class="muted">已发布的签名固件包（/ota/v1/），以及设备当前版本。</p>
+          <div id="firmware"></div>
         </section>
         <section class="view" data-panel="conversion" hidden><div class="row"><h2>CUPS 转换与适配</h2><button id="refresh-cups" class="secondary" type="button">刷新转换状态</button></div><p id="cups-sync" class="muted"></p><p class="muted">转换、USB 发送和实机出纸分别记录；不保存作业文档。</p><div id="cups"></div></section>
         <section class="view" data-panel="history" hidden><h2>最近操作</h2><div id="audit" class="audit"></div></section>

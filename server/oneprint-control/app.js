@@ -57,7 +57,7 @@ const reads=new Map(), approvals=new Set();
 const say=s=>{$('status').textContent=s;};
 const date=t=>t?new Date(t).toLocaleString('zh-CN'):'尚未连接';
 const el=(tag,text)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=text;return e;};
-const views = {'overview':'设备概览','enrollment':'设备登记','updates':'更新管理','drivers':'驱动管理','firmware':'固件管理','conversion':'CUPS 转换与适配','history':'操作审计','account':'账户安全'};
+const views = {'overview':'设备概览','devices':'设备管理','updates':'更新管理','drivers':'驱动管理','firmware':'固件管理','conversion':'CUPS 转换与适配','history':'操作审计','account':'账户安全'};
 const errors={incorrect_login:'账号或密码不正确。',incorrect_current_password:'当前密码不正确。',try_later:'尝试过于频繁，请至少等待 30 秒。',origin_rejected:'请求来源不受信任。请从 OnePrint 官网打开管理台。',invalid_new_password:'新密码需与旧密码不同，至少 12 个字符且不超过 256 字节。',invalid_credentials_input:'请检查账号和密码长度。',login_required:'登录已失效，请重新登录。',password_change_required:'请先设置新密码。',registration_stale:'设备暂未联系，请等待设备重新连上云端后再确认。',registration_missing:'登记请求已过期或已处理，请查看最新的设备列表。',registration_capacity:'已达到登记设备数量上限。'};
 function ready(){return session && !session.mustChange;}
 function currentView(){
@@ -133,8 +133,9 @@ async function refresh(path,force=false){
   }finally{if(current())reads.delete(path);}
 }
 function refreshView(){
-  if(location.hash==='#account'||location.hash==='#enrollment')return;
-  void refresh(location.hash==='#conversion'?'cups':'devices');
+  const view=currentView();
+  if(view==='account'||view==='devices')return;
+  void refresh(view==='conversion'?'cups':'devices');
 }
 function renderDevices(data){
   const current=$('target').value;

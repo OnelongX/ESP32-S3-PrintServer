@@ -12,7 +12,7 @@
       <div class="brand"><span class="brand-mark" aria-hidden="true">O</span><div>OnePrint<small>云管理</small></div></div>
       <nav aria-label="管理导航">
         <a href="/control/overview" data-view="overview">设备概览</a>
-        <a href="/control/enrollment" data-view="enrollment">设备登记</a>
+        <a href="/control/devices" data-view="devices">设备管理</a>
         <a href="/control/updates" data-view="updates">更新管理</a>
         <a href="/control/drivers" data-view="drivers">驱动管理</a>
         <a href="/control/firmware" data-view="firmware">固件管理</a>
@@ -47,7 +47,7 @@
           <h3>待确认登记</h3><div id="pending"></div>
           <p class="muted">设备空闲时定期上报；离线不代表故障或升级失败。</p><div id="devices"></div>
         </section>
-        <section class="view" data-panel="enrollment" hidden><h2>手动登记旧版设备</h2><p class="muted">新版设备联网后会自动出现在设备概览的待确认列表。此处仅用于旧版登记或更换登记码。</p>
+        <section class="view" data-panel="devices" hidden><h2>设备管理</h2><p class="muted">新版设备联网后会自动出现在设备概览的待确认列表。此处仅用于旧版登记或更换登记码。</p>
           <form id="enroll" method="post"><label>设备名称（英文、数字）<input id="device" required maxlength="64"></label><label>设备登记码<input id="enrollment" required maxlength="64" minlength="64" autocomplete="off"></label><label class="wide check"><input type="checkbox" id="replace-enrollment">使用新码替换同名设备的登记</label><button>登记设备</button></form>
         </section>
         <section class="view" data-panel="updates" hidden><h2>更新管理</h2><p class="muted">仅发送到已授权的指定设备。</p>

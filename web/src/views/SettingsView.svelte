@@ -180,6 +180,26 @@
       savingAccess = false;
     }
   }
+  let rebootBusy = $state(false);
+  let rebootNote = $state('');
+  async function rebootDevice() {
+    if (rebootBusy) return;
+    if (!confirm('确定重启设备？重启期间打印和扫描会短暂中断。')) return;
+    rebootBusy = true;
+    rebootNote = '';
+    try {
+      const reply = await fetch('/api/reboot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-espprint-settings' },
+      });
+      if (!reply.ok) throw new Error('重启请求失败，请确认已登录管理员。');
+      rebootNote = '设备正在重启，约 10 秒后恢复。';
+    } catch (err) {
+      rebootNote = err instanceof Error ? err.message : '重启失败，请重试。';
+    } finally {
+      rebootBusy = false;
+    }
+  }
 </script>
 
 <div class="settings">
@@ -218,6 +238,12 @@
         <small class="muted">局域网网页仍使用 HTTP，请勿在公共网络输入密码。签名固件升级和现场恢复保留独立授权。</small>
       </section>
     {/if}
+    <section class="card card-pad" aria-labelledby="reboot-heading">
+      <h2 id="reboot-heading">重启设备</h2>
+      <p class="muted small">设置保存后若未自动生效，可在此重启。重启期间打印、扫描和网页会短暂中断。</p>
+      {#if rebootNote}<p role="status">{rebootNote}</p>{/if}
+      <button class="btn" type="button" disabled={rebootBusy} onclick={() => void rebootDevice()}>{rebootBusy ? '正在重启…' : '重启设备'}</button>
+    </section>
     {#if network && access}
     <section class="card card-pad" aria-labelledby="network-heading">
       <h2 id="network-heading">名称与网络</h2>

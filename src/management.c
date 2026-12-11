@@ -22,6 +22,7 @@
 #define NETWORK_PATH "/api/settings/network"
 #define USBIP_PATH "/api/settings/usbip"
 #define ACCESS_PATH "/api/settings/access"
+#define REBOOT_PATH "/api/reboot"
 #define SETTINGS_TYPE "application/x-espprint-settings"
 #define JSON_HEADERS "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
 
@@ -52,6 +53,13 @@ bool management_restarting(void)
 static void json(airprint_http_t *h, const char *status, const char *body)
 {
     airprint_http_send_ex(h, status, "application/json", JSON_HEADERS, body, strlen(body));
+}
+
+static void reboot_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(500));
+    esp_restart();
 }
 
 static void get_network(airprint_http_t *h)
@@ -268,6 +276,7 @@ static bool admin_route(const char *method, const char *path)
         !strcmp(path, "/api/settings/cloud") || !strcmp(path, "/api/usb-diagnostics")) return true;
     if (read) return false;
     return !strcmp(path, "/api/settings/printer-queues") ||
+           !strcmp(path, REBOOT_PATH) ||
            !strcmp(path, "/api/printer-target") || !strcmp(path, "/api/printer-target/test") ||
            !strcmp(path, "/api/scan-target") || !strcmp(path, "/api/scan-target/test") ||
            (n >= 15 && !memcmp(path, "/api/printer-fw", 15) && (n == 15 || path[15] == '/'));
@@ -392,6 +401,18 @@ bool management_http(airprint_http_t *h, const char *method, const char *path)
     bool cups = !strcmp(path, "/api/cups-print");
     bool cloud = !strcmp(path, "/api/settings/cloud");
     bool usbip = !strcmp(path, USBIP_PATH);
+    if (!strcmp(path, REBOOT_PATH)) {
+        if (strcmp(method, "POST"))
+            return false;
+        if (!local_authority(h) || !admin_session_valid(airprint_http_admin_session(h))) {
+            airprint_http_close_after_response(h);
+            json(h, "401 Unauthorized", "{\"error\":\"admin_required\"}");
+            return true;
+        }
+        xTaskCreate(reboot_task, "reboot", 2048, NULL, 5, NULL);
+        json(h, "202 Accepted", "{\"rebooting\":true}");
+        return true;
+    }
     bool network = !strcmp(path, NETWORK_PATH);
     bool queues = !strcmp(path, "/api/settings/printer-queues");
     if (!s_hooks || (!cups && !cloud && !usbip && !network && !queues && strcmp(path, ACCESS_PATH))) return false;

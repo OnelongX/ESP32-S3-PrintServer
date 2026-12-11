@@ -98,8 +98,16 @@ QEMU 无法覆盖的部分：QEMU 没有 OTG 控制器，USB/IP 的“真实 USB
   设置 `setup_once`、崩溃计数第 3 次触发并清零；真机网页入口已验证。
 - **`dl` 下载任务**：服务端用例验证按 SHA 建任务、下发 `dl <task> <sha>`、重复下发、
   设备上报 `downloaded` 后任务状态落库、未知 SHA 返回 404（`harness.test.js`）；
-  `tools/qemu_bridge_smoke.py --cloud` 另有设备侧用例（fixture 提供 `/firmware/v1/<sha>.dl`，
-  断言设备上报 `downloaded`），需要 qemu-system-xtensa + bash，本机未运行，在 CI 执行。
+  设备侧用例在 `tools/qemu_bridge_smoke.py --cloud --cloud-auto`（cloud fixture 提供
+  `/firmware/v1/<sha>.dl`，创建任务后断言设备上报 `downloaded`）；cloud 镜像用
+  `tools/build-n16r8.ps1 -Qemu -CloudTest` 构建（`build-qemu-cloud`）。
+  - 2026-12-12 修复了两处过时的 USB/IP ACL 断言（QEMU 配网自检原本会在启动时 panic）：
+    ACL 关闭时 USB/IP 允许、且 USB/IP 与打印/扫描同策略。
+  - **已知限制（Windows QEMU）**：配网切到正常模式后，宿主机 `hostfwd` 到
+    `192.168.4.50:80` 的连接被接受后立即关闭（`RemoteDisconnected`），设备侧已到
+    `QEMU_SELFTEST ipp ready`；`test_setup` 的 LAN Web 检查因此中断，`dl` 步骤未执行。
+    该场景应在 Linux/macOS 或 CI 上运行，或在 Windows 上先用固定 DHCP 租约/`guestfwd`
+    对比 slirp 的静态地址转发。
 - **管理台 Web UI**：`web/tests/admin-e2e.mjs`（`tools/preflight.ps1 -E2e`）用无头 Chromium
   覆盖真实登录表单、首次登录改密、重新登录、导航、固件上传表单与设备面板；没有浏览器时
   输出 SKIP 并返回 0。

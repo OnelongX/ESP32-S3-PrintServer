@@ -30,7 +30,7 @@ export function validReport(r) {
     keys(r.printer,['vid','pid','mfg','mdl','cmd','driver','identity']) && ['vid','pid'].every(k=>num(r.printer[k])&&r.printer[k]<=65535) && ['mfg','mdl','cmd'].every(k=>str(r.printer[k],95)) && str(r.printer.driver,47) && typeof r.printer.identity==='string' && hex.test(r.printer.identity) &&
     states.includes(r.print) && states.includes(r.scan) &&
     keys(r.diagnostics,['capacity','overwritten','claimed','vid','pid','driver','events']) && num(r.diagnostics.capacity) && num(r.diagnostics.overwritten) && typeof r.diagnostics.claimed==='boolean' && num(r.diagnostics.vid) && num(r.diagnostics.pid) && str(r.diagnostics.driver,47) && Array.isArray(r.diagnostics.events) && r.diagnostics.events.length<=32 && r.diagnostics.events.every(e=>keys(e,['s','kind','a','b','label','row','header','declared','missing','planes','zlp','polls','bed_max','bed_mm'])&&num(e.s)&&kinds.includes(e.kind)&&signed(e.a)&&signed(e.b)&&str(e.label,47)&&Object.entries(e).every(([k,v])=>['kind','label'].includes(k)||signed(v))) &&
-    (r.result===null || keys(r.result,['id','state']) && typeof r.result.id==='string' && taskId.test(r.result.id) && ['failed','rebooting','installed','rolled_back','applied'].includes(r.result.state));
+    (r.result===null || keys(r.result,['id','state']) && typeof r.result.id==='string' && taskId.test(r.result.id) && ['failed','rebooting','installed','rolled_back','applied','downloaded'].includes(r.result.state));
 }
 const HP_FIRMWARE_DIRS=(process.env.HP_FIRMWARE_DIRS||'/hp/device-api,/hp/intake').split(',').filter(Boolean);
 const walkFirmware=(dir,out,depth)=>{
@@ -153,7 +153,8 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
             (state==='installed'&&r.otaValid&&r.version===p.version)||
             (state==='rolled_back'&&r.otaValid&&r.version!==p.version)||state==='failed'||
             (state==='rebooting'&&t.state==='dispatched'))||
-            t.kind==='profile'&&['applied','failed'].includes(state);
+            t.kind==='profile'&&['applied','failed'].includes(state)||
+            t.kind==='dl'&&['downloaded','failed'].includes(state);
           if(valid&&state!==t.state){db.prepare('UPDATE task SET state=? WHERE id=?').run(state,t.id);audit(state,d.id,t.id);}
         }
       }
@@ -164,6 +165,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         if(t.kind==='ota'&&r.allowOta&&r.otaValid&&newer(p.version,r.version))command=`ota ${t.id} ${p.sha256} ${p.size} ${p.version}`;
         if(t.kind==='profile'&&r.allowProfile&&r.printer.identity===p.identity)command=`profile ${t.id} ${p.wire}`;
         if(t.kind==='diag')command=`diag ${t.id}`;
+        if(t.kind==='dl'&&r.allowProfile&&typeof p.sha256==='string')command=`dl ${t.id} ${p.sha256}`;
         if(command!=='none'&&t.state==='queued'){db.prepare("UPDATE task SET state='dispatched' WHERE id=?").run(t.id);audit('dispatched',d.id,t.id);}
       }
       // Non-executable, pre-signed, paper-verified model rule; retain the
@@ -644,6 +646,10 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         const r=JSON.parse(d.report);let p,kind;
         if(a.action==='ota'&&typeof a.sha256==='string'&&hex.test(a.sha256)&&r.allowOta&&r.otaValid){
           p=validateOta(await boundedRead(join(dataDir,'ota','esp32s3-n16r8',`${a.sha256}.espota`),OTA_MAX),await otaKey());if(p.sha256!==a.sha256||!newer(p.version,r.version))return reply(res,400,{});kind='ota';
+        }else if(a.action==='dl'&&r.allowProfile&&typeof a.sha256==='string'&&hex.test(a.sha256)){
+          const hit=hpFirmwareList().find(f=>f.sha256===a.sha256);
+          if(!hit)return reply(res,404,{error:'firmware_missing'});
+          p={sha256:hit.sha256,size:hit.size};kind='dl';
         }else if(a.action==='profile'&&r.allowProfile&&typeof a.wire==='string'&&/^[a-f0-9]{216}$/.test(a.wire)){
           const wire=Buffer.from(a.wire,'hex');const {verify}=await import('node:crypto');
           const selector=wire.readUInt32LE(8), pr=r.printer;
@@ -657,7 +663,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         const latest=db.prepare('SELECT * FROM device WHERE id=? AND revoked=0').get(a.id);
         if(!latest||latest.token_hash!==d.token_hash||!latest.report||now()-latest.seen>7*86400000)return reply(res,404,{});
         const current=JSON.parse(latest.report);
-        if(kind==='ota'&&(!current.allowOta||!current.otaValid||!newer(p.version,current.version))||kind==='profile'&&(!current.allowProfile||current.printer.identity!==p.identity))return reply(res,409,{});
+        if(kind==='ota'&&(!current.allowOta||!current.otaValid||!newer(p.version,current.version))||kind==='profile'&&(!current.allowProfile||current.printer.identity!==p.identity)||kind==='dl'&&!current.allowProfile)return reply(res,409,{});
         transaction(expire);
         if(db.prepare("SELECT id FROM task WHERE device=? AND state IN ('queued','dispatched','rebooting') AND expires>? LIMIT 1").get(a.id,now()))return reply(res,409,{});
         const id=randomUUID();db.prepare('INSERT INTO task VALUES(?,?,?,?,?,?,?)').run(id,a.id,kind,JSON.stringify(p),'queued',now()+3600000,now());audit(kind,a.id,id);

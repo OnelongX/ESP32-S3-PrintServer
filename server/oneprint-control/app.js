@@ -329,7 +329,7 @@ submit('enroll',async ()=>{
   if(replace&&!confirm(`确定使用新登记码绑定 ${id}？旧登记与尚未执行的任务将失效。`))return;
   if(await action({action:replace?'replace_enrollment':'enroll',id,enrollment:$('enrollment').value.trim()}))$('enroll').reset();
 });
-$('task').onsubmit=async e=>{e.preventDefault();const kind=$('kind').value,id=$('target').value,p=$('payload').value.trim();if(!id||!confirm(`确认向 ${id} 下发维护任务？`))return;if(await action({action:kind,id,[kind==='ota'?'sha256':'wire']:p}))$('payload').value='';};
+$('task').onsubmit=async e=>{e.preventDefault();const kind=$('kind').value,id=$('target').value,p=$('payload').value.trim();if(!id||!confirm(`确认向 ${id} 下发维护任务？`))return;if(await action({action:kind,id,[kind==='profile'?'wire':'sha256']:p}))$('payload').value='';};
 $('catalog').onsubmit=async e=>{e.preventDefault();const wire=$('catalog-wire').value.trim();if(!wire||!confirm('发布新目录？设备会在下次轮询时更新。'))return;if(await action({action:'publish_catalog',id:'catalog',wire}))$('catalog-wire').value='';};
 $('catalog-compose').onsubmit=async e=>{
   e.preventDefault();

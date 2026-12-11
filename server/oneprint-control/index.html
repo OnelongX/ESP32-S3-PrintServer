@@ -51,7 +51,7 @@
           <form id="enroll" method="post"><label>设备名称（英文、数字）<input id="device" required maxlength="64"></label><label>设备登记码<input id="enrollment" required maxlength="64" minlength="64" autocomplete="off"></label><label class="wide check"><input type="checkbox" id="replace-enrollment">使用新码替换同名设备的登记</label><button>登记设备</button></form>
         </section>
         <section class="view" data-panel="updates" hidden><h2>更新管理</h2><p class="muted">仅发送到已授权的指定设备。</p>
-          <form id="task" method="post"><label>设备<select id="target" required></select></label><label>类型<select id="kind"><option value="ota">指定签名 OTA</option><option value="profile">签名适配配置</option></select></label><label class="wide">固件 SHA256 / 签名配置 HEX<textarea id="payload" rows="3" required></textarea></label><button>创建单设备任务</button></form>
+          <form id="task" method="post"><label>设备<select id="target" required></select></label><label>类型<select id="kind"><option value="ota">指定签名 OTA</option><option value="profile">签名适配配置</option><option value="dl">下载 HP 固件</option></select></label><label class="wide">固件 SHA256 / 签名配置 HEX<textarea id="payload" rows="3" required></textarea></label><button>创建单设备任务</button></form>
           <h2 class="subheading">任务记录</h2><div id="tasks"></div>
         </section>
         <section class="view" data-panel="drivers" hidden><h2>驱动管理</h2><p class="muted">规则保存到服务器；发布时本机签名。</p>

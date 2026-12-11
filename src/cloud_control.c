@@ -706,6 +706,50 @@ static bool uuid(const char *s) {
     }
     return true;
 }
+// Fetch an HP printer firmware (`.dl`) over HTTPS and verify its SHA-256.
+// The bytes are not stored: this validates the transfer path the adapter will
+// use, and reports the verified size back to the console.
+static void dl_fetch(const char *id,const char *sha) {
+    uint8_t expected[32];
+    if(!enabled(0)||is_busy()||strlen(sha)!=64||!unhex(sha,expected,32)) {
+        result(id,"failed");
+        return;
+    }
+    char url[160];
+    snprintf(url,sizeof url,HOST "/firmware/v1/%s.dl",sha);
+    esp_http_client_handle_t c=client_sized(url,4096);
+    if(!c) {
+        result(id,"failed");
+        return;
+    }
+    esp_http_client_set_timeout_ms(c,20000);
+    int64_t started=esp_timer_get_time(),deadline=started+45LL*1000000;
+    bool ok=esp_http_client_open(c,0)==ESP_OK;
+    int64_t total=ok?esp_http_client_fetch_headers(c):-1;
+    ok=ok&&total>0&&total<=4*1024*1024;
+    uint8_t *buf=ok?malloc(4096):NULL;
+    ok=ok&&buf;
+    psa_hash_operation_t hash=PSA_HASH_OPERATION_INIT;
+    ok=ok&&psa_crypto_init()==PSA_SUCCESS&&psa_hash_setup(&hash,PSA_ALG_SHA_256)==PSA_SUCCESS;
+    int64_t got=0;
+    while(ok&&esp_timer_get_time()<deadline) {
+        int k=esp_http_client_read(c,(char*)buf,4096);
+        if(k<0) { ok=false; break; }
+        if(!k) break;
+        got+=k;
+        if(psa_hash_update(&hash,buf,k)!=PSA_SUCCESS) { ok=false; break; }
+    }
+    uint8_t digest[32];
+    size_t n=0;
+    ok=ok&&got==total&&psa_hash_finish(&hash,digest,sizeof digest,&n)==PSA_SUCCESS&&n==32&&!memcmp(digest,expected,32);
+    psa_hash_abort(&hash);
+    free(buf);
+    esp_http_client_cleanup(c);
+    ESP_LOGI("cloud","dl %s: %lld/%lld bytes in %lld ms: %s",sha,(long long)got,(long long)total,
+             (long long)((esp_timer_get_time()-started)/1000),ok?"verified":"failed");
+    result(id,ok?"downloaded":"failed");
+}
+
 static void command(char *s) {
     char *ctx=NULL,*type=strtok_r(s," ",&ctx),*id=strtok_r(NULL," ",&ctx),*arg=strtok_r(NULL," ",&ctx);
     if(!type)return;
@@ -718,6 +762,11 @@ static void command(char *s) {
     if(!strcmp(type,"diag")) {
         if(!id||!uuid(id)||!strcmp(id,result_id)||strtok_r(NULL," ",&ctx))return;
         diag_upload(id);
+        return;
+    }
+    if(!strcmp(type,"dl")) {
+        if(!id||!arg||!uuid(id)||!strcmp(id,result_id)||strtok_r(NULL," ",&ctx))return;
+        dl_fetch(id,arg);
         return;
     }
     if(!id||!arg||!uuid(id)||!strcmp(id,result_id))return;

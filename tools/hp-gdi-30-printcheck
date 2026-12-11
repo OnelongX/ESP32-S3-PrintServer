@@ -1,0 +1,116 @@
+#!/bin/sh
+# OnePrint 修正版 HP GDI 固件下发脚本（替代客户的 30-printcheck）
+#
+# 原版问题：
+#   1. `cat $FIRMWARE > $DEVICE` 之后紧接 `exit`，而且 `exit` 在 `[ -c $DEVICE ]`
+#      判断内部——第一次尝试后脚本直接退出，10 次重试循环实际从未生效。
+#   2. 失败原因只写“download failed”，不记录设备节点、文件大小和上传后的重新枚举。
+#   3. 打印守护 p910nd 可能已经占用 /dev/usb/lpN，原版没有先停后起。
+#
+# 本版：
+#   - 最多 10 次重试，成功即停止；失败记录原因；
+#   - 上传前显示固件大小，上传后等待并记录重新枚举结果（sihp 成功后 PID 会变）；
+#   - 兼容 busybox/ash（MIPS 打印盒）。
+#
+# 部署：
+#   cp hp-gdi-30-printcheck /etc/hotplug.d/usb/30-printcheck
+#   chmod 755 /etc/hotplug.d/usb/30-printcheck
+#   cp sihp1020.dl /etc/           # 126151 字节，SHA256 c14fdf0a…（与适配器固件一致）
+#   日志：/tmp/printlog
+set -u
+
+fw_path="/etc"
+lp_path="/sys/class/usbmisc"
+DEVUSB="/dev/usb"
+LOGFILE="/tmp/printlog"
+DEV_TYPE="usb_device"
+
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') : $*" >> "$LOGFILE"; }
+
+VIDPID=$(echo "${PRODUCT:-}" | awk -F"/" '{print $1"/"$2}')
+log "check_ini, ${PRODUCT:-}, ${DEVTYPE:-}, ${ACTION:-}, $VIDPID, ${INTERFACE:-}"
+[ "${DEVTYPE:-}" = "$DEV_TYPE" ] || exit 0
+
+# HP GDI 型号 → 固件（PID 与客户原脚本一致）
+firmware_for() {
+    case "$1" in
+        3f0/2b17) echo "$fw_path/sihp1020.dl" ;;
+        3f0/4117) echo "$fw_path/sihp1018.dl" ;;
+        3f0/1317) echo "$fw_path/sihp1005.dl" ;;
+        3f0/2c17) echo "$fw_path/sihp1022.dl" ;;
+        3f0/3d17) echo "$fw_path/sihpP1005.dl" ;;
+        3f0/3e17) echo "$fw_path/sihpP1006.dl" ;;
+        3f0/4817) echo "$fw_path/sihpP1007.dl" ;;
+        3f0/4917) echo "$fw_path/sihpP1008.dl" ;;
+        3f0/3f17) echo "$fw_path/sihpP1505.dl" ;;
+        *) echo "" ;;
+    esac
+}
+
+case "${ACTION:-}" in
+add)
+    sleep 1
+    log "check_usb, ${PRODUCT:-}, $DEVTYPE, $ACTION, $VIDPID"
+    if [ ! -d "$lp_path" ] || [ ! -d "$DEVUSB" ]; then
+        log "no usblp/usb directory ($lp_path, $DEVUSB)"
+        exit 0
+    fi
+    for lps in $(ls "$lp_path" 2>/dev/null); do
+        lp="$lp_path/$lps"
+        DEVICE="$DEVUSB/$lps"
+        [ -c "$DEVICE" ] || continue
+        desc="$lp/device/ieee1284_id"
+        uevent="$lp/device/uevent"
+        [ -r "$desc" ] || continue
+        cmd=$(sed 's/.*CMD:\(.*\);.*/\1/' "$desc" 2>/dev/null | cut -d ';' -f 1)
+        name=$(sed 's/.*DES:\(.*\);.*/\1/' "$desc" 2>/dev/null | cut -d ';' -f 1)
+        model=$(sed 's/.*MDL:\(.*\);.*/\1/' "$desc" 2>/dev/null | cut -d ';' -f 1)
+        id=$(grep PRODUCT "$uevent" 2>/dev/null | awk -F"=" '{print $2}' | awk -F"/" '{print $1"/"$2}')
+        [ "$id" = "$VIDPID" ] || continue
+        log "check_vid, ${PRODUCT:-}, $name, $model, $DEVICE, $VIDPID == $id, $(echo "$cmd" | tr -d ',')"
+        FIRMWARE=$(firmware_for "$id")
+        if [ -z "$FIRMWARE" ]; then
+            log "check_pcl, $id (不是已知 HP GDI 型号，不需要 sihp 固件)"
+            continue
+        fi
+        if [ ! -f "$FIRMWARE" ]; then
+            log "$FIRMWARE not exists"
+            continue
+        fi
+        log "firmware $FIRMWARE size=$(wc -c < "$FIRMWARE") bytes"
+        # 先停打印守护，避免它占用设备节点（按实际服务名修改）
+        # /etc/init.d/p910nd stop 2>/dev/null
+        ok=0
+        i=1
+        while [ "$i" -le 10 ]; do
+            log "Attempt number $i on $DEVICE"
+            if [ ! -c "$DEVICE" ]; then
+                log "no $DEVICE"
+                sleep 1
+                i=$((i + 1))
+                continue
+            fi
+            if cat "$FIRMWARE" > "$DEVICE" 2>>"$LOGFILE"; then
+                log "... download successful."
+                ok=1
+                break
+            fi
+            log "... download failed."
+            sleep 1
+            i=$((i + 1))
+        done
+        if [ "$ok" -eq 1 ]; then
+            sleep 2
+            log "after upload PRODUCT=$(grep -h PRODUCT "$DEVUSB"/*/uevent 2>/dev/null | head -1 | cut -d= -f2)"
+        else
+            log "firmware upload failed after 10 attempts"
+        fi
+        # /etc/init.d/p910nd restart 2>/dev/null
+        ;;
+    esac
+    ;;
+remove)
+    log "remove, ${PRODUCT:-}"
+    ;;
+esac
+exit 0

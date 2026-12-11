@@ -25,7 +25,22 @@ const step = (s) => console.log(`- ${s}`);
 const shot = (page, name) => page.screenshot({ path: `${OUT}ui-${name}.png` });
 const jobs = () => (existsSync(OUT) ? readdirSync(OUT).filter((f) => /^job-\d+\.prn$/.test(f)) : []);
 
-const browser = await chromium.launch({ channel: 'chrome', headless: true });
+async function launchBrowser() {
+  for (const channel of ['chrome', 'msedge']) {
+    try { return await chromium.launch({ channel, headless: true }); } catch { /* next */ }
+  }
+  return null;
+}
+const browser = await launchBrowser();
+if (!browser) {
+  console.log('SKIP web e2e: no Chromium browser (install Chrome or Edge)');
+  process.exit(0);
+}
+try { await fetch(BASE + '/', { signal: AbortSignal.timeout(3000) }); } catch {
+  console.log('SKIP web e2e: no server at ' + BASE);
+  await browser.close();
+  process.exit(0);
+}
 let page;
 try {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } });

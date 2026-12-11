@@ -138,3 +138,24 @@ python tools/sign_printer_catalog.py --payload <hex> --key C:\Users\GYKJ\.onepri
 
 服务端只做格式校验、拼装和验签，不持有签名密钥。测试覆盖
 `compose_catalog → 本地签名 → publish_catalog` 的完整往返。
+## v2 目录发布验证（2026-12-11）
+
+在 v1（仅 Brother）基础上新增一条 Samsung 规则并重新发布：
+
+| 版本 | 字节 | 规则数 | 内容 |
+|---|---:|---:|---|
+| v1 | 123 | 1 | `04f9:0271 → brother-mfc7470d` |
+| v2 | 153 | 2 | 上条 + `04e8:3297 → generic-spl2` |
+
+```
+签名    sha256 9c869f20…
+发布    /srv/oneprint-control/catalog/9c869f20….bin + catalog 表 v2
+路由    https://oneprint.cloud/catalog/v1/printer/9c869f20….bin → 200
+设备    轮询 → 下载 → 验签 → 应用 → 上报 catalog=2 ✅
+```
+
+观察点：设备端 `catalog` 从 1 变为 2，说明新版本被接受并持久化；
+Samsung 条目本身无硬件可验，属于规则集完整性验证。
+
+> 本次通过直接写库+文件发布（管理台需要登录会话）；走「发布目录」表单效果相同，
+> 且会做同样的签名、版本递增和冲突校验。

@@ -1,0 +1,97 @@
+﻿{
+    "generated":  "2026-12-11T22:38:53.1934584+08:00",
+    "host":  "DESKTOP-F3TM0VM",
+    "os":  "Microsoft Windows 11 Pro",
+    "usbip":  [
+                  "Imported USB devices",
+                  "====================",
+                  "Port 01: device in use at Full Speed(12Mbps)",
+                  "         Brother Industries, Ltd : unknown product (04f9:0271)",
+                  "           -\u003e usbip://192.168.3.151:3240/1-1",
+                  "           -\u003e remote bus/dev 001/001",
+                  "           -\u003e serial \u0027\u0027"
+              ],
+    "pnp":  [
+                {
+                    "Status":  "OK",
+                    "Class":  "USB",
+                    "FriendlyName":  "Brother MFC-7470D",
+                    "InstanceId":  "USB\\VID_04F9\u0026PID_0271\u0026MI_00\\3\u00262509AF98\u00262\u00260000",
+                    "Problem":  0
+                },
+                {
+                    "Status":  "OK",
+                    "Class":  "USB",
+                    "FriendlyName":  "USB Composite Device",
+                    "InstanceId":  "USB\\VID_04F9\u0026PID_0271\\E69809K4J657251",
+                    "Problem":  0
+                },
+                {
+                    "Status":  "OK",
+                    "Class":  "Printer",
+                    "FriendlyName":  "Brother MFC-7470D Printer",
+                    "InstanceId":  "USBPRINT\\BROTHERMFC-7470D\\4\u00262382A7D2\u00260\u0026USB001",
+                    "Problem":  0
+                },
+                {
+                    "Status":  "OK",
+                    "Class":  "Image",
+                    "FriendlyName":  "Brother MFC-7470D",
+                    "InstanceId":  "USB\\VID_04F9\u0026PID_0271\u0026MI_01\\3\u00262509AF98\u00262\u00260001",
+                    "Problem":  0
+                }
+            ],
+    "printers":  [
+                     {
+                         "Name":  "OnePrint RAW",
+                         "DriverName":  "Brother Laser Type1 Class Driver",
+                         "PortName":  "OnePrint_RAW2",
+                         "PrinterStatus":  0
+                     },
+                     {
+                         "Name":  "Canon MG2500 series Printer",
+                         "DriverName":  "Canon MG2500 series Printer",
+                         "PortName":  "USB002",
+                         "PrinterStatus":  0
+                     },
+                     {
+                         "Name":  "Brother MFC-7470D Printer",
+                         "DriverName":  "Brother MFC-7470D Printer",
+                         "PortName":  "USB001",
+                         "PrinterStatus":  0
+                     }
+                 ],
+    "spooler":  {
+                    "Status":  4,
+                    "StartType":  2
+                },
+    "wia":  [
+                {
+                    "id":  "{6BDD1FC6-810F-11D0-BEC7-08002BE2092F}\\0000",
+                    "type":  1,
+                    "name":  "Brother MFC-7470D"
+                }
+            ],
+    "wiaTransfer":  {
+                        "ok":  false,
+                        "error":  "Unspecified error\r\n"
+                    },
+    "printTest":  null,
+    "bugchecks":  [
+                      {
+                          "at":  "2026-12-11T01:31:47.2957845+08:00",
+                          "message":  "The computer has rebooted from a bugcheck.  The bugcheck was: 0x00000050 (0xffffd81b6754db58, 0x0000000000000000, 0xfffff8044b77c612, 0x0000000000000002). A dump was saved in: C:\\WINDOWS\\Minidump\\121126-14046-01.dmp. Report Id: f4101c14-504c-41a7-b042-5a901d8eded3."
+                      },
+                      {
+                          "at":  "2026-12-11T01:30:02.5055762+08:00",
+                          "message":  "The computer has rebooted from a bugcheck.  The bugcheck was: 0x00000050 (0xffffc21f7b6ccbb8, 0x0000000000000000, 0xfffff8004bdec612, 0x0000000000000002). A dump was saved in: C:\\WINDOWS\\Minidump\\121126-14234-02.dmp. Report Id: 9231492f-858a-43c5-8769-129db77d62e6."
+                      },
+                      {
+                          "at":  "2026-12-11T00:34:24.4778783+08:00",
+                          "message":  "The computer has rebooted from a bugcheck.  The bugcheck was: 0x00000050 (0xffffc1a28a645a58, 0x0000000000000000, 0xfffff8001d5ec612, 0x0000000000000002). A dump was saved in: C:\\WINDOWS\\Minidump\\121126-14234-01.dmp. Report Id: 115e8d6c-5a63-48c8-a25f-67bcfff51f6d."
+                      }
+                  ],
+    "notes":  [
+
+              ]
+}

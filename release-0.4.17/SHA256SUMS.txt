@@ -1,0 +1,3 @@
+﻿58383acfed59eb8f88fe7625839fd53bfd330660a886a77b4290abef38fd72b0  firmware/OnePrint-0.4.17-full.bin
+272fc6cad88e43c16a47826ca0c8f796c636530fdbf43e8e15fefa5e0daeee42  firmware/OnePrint-0.4.17.app.bin
+25f7010efa9c7c3838d3f8a50b697686fd42700deee92e75328d243900a7a8dc  ota/OnePrint-0.4.17.espota

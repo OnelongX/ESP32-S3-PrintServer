@@ -15,7 +15,7 @@ INC = -I../components/canon_bjl/include -I../components/airprint/include -I../co
       -I../components/scanner/include -I../components/scanner -I../components/webui/include \
       -I../components/oled/include
 
-all: ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host capt_host capt_sim bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host
+all: ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host capt_host capt_sim bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host ml1915_qpdl_host
 
 bjl_host: bjl_host.c $(BJL) $(PRINTERS) $(JPEG_ENC) ../components/airprint/printer_driver.c ../components/canon_bjl/include/*.h \
           ../components/airprint/include/printer_driver.h
@@ -26,6 +26,10 @@ bjl_host: bjl_host.c $(BJL) $(PRINTERS) $(JPEG_ENC) ../components/airprint/print
 log_ring_host: log_ring_host.c ../components/logring/log_ring.c ../components/logring/include/log_ring.h
 	$(CC) $(CFLAGS) $(INC) -I../components/logring/include log_ring_host.c ../components/logring/log_ring.c -o $@
 
+# Offline QPDL fixture: renders selected SPL2 profiles to a raw stream for
+# tools/ml1915_qpdl_verify.py (no printer and no USB involved).
+ml1915_qpdl_host: ml1915_qpdl_host.c ../components/printers/generic_spl2.c ../components/airprint/printer_driver.c
+	$(CC) $(CFLAGS) $(INC) ml1915_qpdl_host.c ../components/printers/generic_spl2.c ../components/airprint/printer_driver.c -lm -o $@
 catalog_host: catalog_host.c ../components/printers/catalog.c ../components/printers/catalog.h
 	$(CC) $(CFLAGS) $(INC) catalog_host.c ../components/printers/catalog.c -o $@
 
@@ -108,4 +112,4 @@ status_led_host: status_led_host.c ../src/led_state.h
 	$(CC) $(CFLAGS) -I../src status_led_host.c -o $@
 
 clean:
-	rm -rf ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host capt_host capt_sim capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host out *.prn *.png *.raw
+	rm -rf ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host capt_host capt_sim capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host ml1915_qpdl_host out *.prn *.png *.raw

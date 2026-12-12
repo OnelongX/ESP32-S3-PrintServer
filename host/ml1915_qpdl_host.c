@@ -4,7 +4,7 @@
 #include <string.h>
 #include "printer_driver.h"
 
-extern const printer_driver_t generic_spl2_driver, samsung_ml1915_driver, samsung_ml191x_252x_driver;
+extern const printer_driver_t generic_spl2_driver, samsung_ml1915_driver, samsung_ml191x_252x_driver, dell_b1163_driver;
 
 static int write_bytes(void *ctx, const uint8_t *data, size_t size)
 {
@@ -16,13 +16,14 @@ int main(int argc, char **argv)
     if (argc < 2 || argc > 4) return 2;
     const int generic = argc >= 3 && !strcmp(argv[2], "generic");
     const int family = argc >= 3 && !strcmp(argv[2], "family");
+    const int b1163 = argc >= 3 && !strcmp(argv[2], "b1163");
     const int letter = argc >= 3 && !strcmp(argv[2], "letter");
     const int blank = argc == 4 && !strcmp(argv[3], "blank");
-    if ((argc >= 3 && !generic && !letter && !family) || (argc == 4 && !blank)) return 2;
+    if ((argc >= 3 && !generic && !letter && !family && !b1163) || (argc == 4 && !blank)) return 2;
     FILE *out = fopen(argv[1], "wb");
     if (!out) return 2;
     const printer_io_t io = {.ctx = out, .write = write_bytes};
-    const printer_driver_t *d = generic ? &generic_spl2_driver : family ? &samsung_ml191x_252x_driver : &samsung_ml1915_driver;
+    const printer_driver_t *d = generic ? &generic_spl2_driver : family ? &samsung_ml191x_252x_driver : b1163 ? &dell_b1163_driver : &samsung_ml1915_driver;
     if (!generic && d->job_begin(d, &io, 300, 0)) return 1;
     void *job = d->job_begin(d, &io, 600, letter);
     int rc = job ? 0 : 1;

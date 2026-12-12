@@ -33,6 +33,8 @@ python3 tools/hp126_pclms_verify.py letter "$OUT/hp126-letter.prn"
 host/capt_host
 host/capt_sim 1 0 2 "$OUT/capt-sim-lbp3000.capt"
 python3 tools/test_capt_sim.py
+host/ml1915_qpdl_host "$OUT/b1163-a4.bin" b1163
+python3 tools/test_dell_b1163.py
 host/printer_fw_host
 host/printer_fw_online_host
 host/printer_fw_manifest_host

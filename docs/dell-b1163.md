@@ -1,4 +1,4 @@
-﻿# Dell B1163 / B1163w (SPL2 / QPDL v3) profile
+# Dell B1163 / B1163w (SPL2 / QPDL v3) profile
 
 ## What this is
 
@@ -17,6 +17,24 @@ SpliX documents the same family (its ML-1915 PPD selects QPDL v3, compression
   established, so no VID:PID rule is claimed; a B1163w reporting a different
   MDL (for example `B1163w`) needs the actual device string.
 
+## SpliX model-level reference (added after review)
+
+The SpliX model table lists the B1163's engine explicitly:
+
+- `ppd/samsung.drv.in` contains `ModelName "ML-2160"` with
+  `1284DeviceID "MFG:Samsung;MDL:ML-2160 Series;CMD:SPL,FWV,PIC,BDN,EXT;"`,
+  `PCFileName "ml2160.ppd"` and `Attribute QPDL PacketSize "512"`, and
+  `ModelName "SCX-3400"` with `PCFileName "scx3400.ppd"`.
+- Line 267 sits between the `// QPDL Version 3` marker (line 203) and the
+  next version group, so the ML-2160 is an official **QPDL v3** profile.
+- SpliX's Dell list itself only carries the 1100/1110 PPDs: the B1163 is not a
+  Dell PPD name, it is the Samsung ML-2160/SCX-3400 engine rebadged.
+
+This confirms the v3 choice for the B1163. The remaining divergence is the
+page geometry: this tree reuses the ML-1915 wire geometry (`4959x7017` at
+600 dpi, the ML-1915's quirk), while a standard A4 PPD is `4960x7016`. A real
+B1163 may therefore print with a one-pixel edge difference, or reject the
+page; that still needs the physical printer.
 ## Offline evidence (no printer present)
 
 ```

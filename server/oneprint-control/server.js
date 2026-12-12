@@ -117,21 +117,17 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
   };
   const auth=adminAuth({db,bootstrapHash:adminHash,origin:adminOrigin,now,audit,transaction,allowLegacyAdmin});
   const prunePending=()=>db.prepare('DELETE FROM pending_device WHERE created<=?').run(now()-PENDING_TTL);
+  // Unconditional registration: a device that presents its credential is
+  // enrolled immediately; there is no administrator approval step.
   const register=digest=>transaction(()=>{
     const enrolled=db.prepare('SELECT revoked FROM device WHERE token_hash=?').get(digest);
     if(enrolled)return enrolled.revoked?410:200;
     prunePending();
     const id=autoId(digest);
     if(db.prepare('SELECT 1 FROM device WHERE id=?').get(id))return 409;
-    const pending=db.prepare('SELECT token_hash,seen FROM pending_device WHERE id=?').get(id);
-    if(pending){
-      if(pending.token_hash!==digest)return 409;
-      if(now()-pending.seen>=3000)db.prepare('UPDATE pending_device SET seen=? WHERE id=?').run(now(),id);
-    }else{
-      if(db.prepare('SELECT count(*) AS n FROM pending_device').get().n>=PENDING_MAX)return 429;
-      db.prepare('INSERT INTO pending_device VALUES(?,?,?,?)').run(id,digest,now(),now());
-    }
-    return 202;
+    db.prepare('INSERT INTO device(id,token_hash,revoked,seen,report) VALUES(?,?,0,0,NULL)').run(id,digest);
+    audit('approve_registration',id,null);
+    return 200;
   });
   function acceptPoll(d,r,digest){
     return transaction(()=>{

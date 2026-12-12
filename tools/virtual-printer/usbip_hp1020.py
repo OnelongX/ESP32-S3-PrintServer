@@ -154,7 +154,8 @@ def main() -> int:
                 if direction == DIR_OUT:
                     data = recvn(conn, length) if length else b""
                     rc = device.bulk_out(data) if ep & 0x0F else 0
-                else:
+                    reply_data = b""  # never echo the OUT payload: the host does
+                else:                 # not consume it and the next reply desyncs
                     data, rc = b"", 0
                     if ep & 0x0F == 0:
                         reply = device.control(bytearray(setup))
@@ -164,10 +165,11 @@ def main() -> int:
                             data = reply[:length] if length else reply
                     else:
                         data = device.bulk_in(length) if length else b""
+                    reply_data = data
                 if rc == -1:
                     break
                 out = struct.pack("!IIIII", URB_RET, seq, devid, direction, ep)
-                out += struct.pack("!iiiii", rc, len(data), 0, 0, 0) + data
+                out += struct.pack("!iiiii", rc, len(reply_data), 0, 0, 0) + reply_data
                 conn.sendall(out)
         except (ConnectionError, struct.error, socket.timeout):
             pass

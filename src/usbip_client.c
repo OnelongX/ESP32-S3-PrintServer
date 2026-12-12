@@ -225,9 +225,14 @@ bool usbip_client_submit(uint8_t ep, bool in, const uint8_t setup[8],
         ok = false;
     }
     xSemaphoreGive(s_lock);
-    if (!ok)
-        ESP_LOGW(TAG, "urb ep=%02x dir=%s len=%u failed status=%ld got=%u read=%d",
-                 ep, in ? "in" : "out", (unsigned)len, (long)status, (unsigned)got, (int)read_ok);
+    if (!ok) {
+        char hex[41];
+        for (int i = 0; i < 20; ++i)
+            sprintf(hex + i * 2, "%02x", ret[i]);
+        hex[40] = 0;
+        ESP_LOGW(TAG, "urb ep=%02x dir=%s len=%u failed status=%ld got=%u read=%d ret=%s",
+                 ep, in ? "in" : "out", (unsigned)len, (long)status, (unsigned)got, (int)read_ok, hex);
+    }
     return ok;
 }
 

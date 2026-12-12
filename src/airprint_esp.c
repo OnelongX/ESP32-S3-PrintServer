@@ -20,6 +20,7 @@
 #include "esp_netif.h"
 #include "esp_pthread.h"
 #include "esp_timer.h"
+#include "esp_system.h"
 #include "brother_scan.h"
 #include "events.h"
 #include "fake_scanner.h"
@@ -417,6 +418,12 @@ static void url_decode_field(const char *src, char *dst, size_t cap)
 
 // Setup page on the main web (both the AP and, once provisioned, the LAN),
 // reusing the portal's own page chrome and CSS.
+static void setup_reboot_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(800));
+    esp_restart();
+}
 static void setup_page(airprint_http_t *h, const setup_networks_t *list)
 {
     static char body[8192];
@@ -487,8 +494,21 @@ static bool setup_http(airprint_http_t *h, const char *method, const char *path)
             p = amp ? amp + 1 : NULL;
         }
         bool ok = wifi_portal_submit_manual(ssid, pass);
-        const char *msg = ok ? "<p>已提交，正在连接…请稍候。</p><p><a href=/setup>返回</a></p>"
-                             : "<p>参数无效（SSID 1–32 字节，密码 8–63 字节或留空）。</p><p><a href=/setup>返回</a></p>";
+        const char *msg;
+        if (ok && !wifi_setup_active()) {
+            // Normal mode has no provisioning loop to consume the queue: request
+            // the setup boot and restart so the hotspot flow can apply it.
+            if (wifi_request_setup() == ESP_OK) {
+                xTaskCreate(setup_reboot_task, "setup_reboot", 2048, NULL, 5, NULL);
+                msg = "<p>设备将重启进入配网模式。</p><p>请连接热点 <b>OnePrint-Setup-…</b>，再打开 http://192.168.4.1/setup 输入 Wi-Fi。</p>";
+            } else {
+                msg = "<p>无法保存配网请求，请重试。</p><p><a href=/setup>返回</a></p>";
+            }
+        } else if (ok) {
+            msg = "<p>已提交，正在连接…请稍候。</p><p><a href=/setup>返回</a></p>";
+        } else {
+            msg = "<p>参数无效（SSID 1–32 字节，密码 8–63 字节或留空）。</p><p><a href=/setup>返回</a></p>";
+        }
         static char body[8192];  // the portal page chrome is ~3.5 KB
         int len = snprintf(body, sizeof body,
             "%s%s<h1>配网</h1>%s%s", wifi_portal_page_head(), wifi_portal_page_shell(), msg, wifi_portal_page_foot());

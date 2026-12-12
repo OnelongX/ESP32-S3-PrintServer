@@ -42,7 +42,7 @@
 #endif
 
 // iOS keeps several keep-alive connections open while it watches a job
-#define MAX_CONNECTIONS 8
+#define MAX_CONNECTIONS 12
 #ifdef ESP_PLATFORM
 #define CONN_STACK_SIZE (16 * 1024)     // IPP + raster + driver + USB/Wi-Fi calls share this stack
 #define LISTEN_STACK_SIZE (4 * 1024)

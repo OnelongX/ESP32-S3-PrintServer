@@ -131,8 +131,13 @@ def validate(data: bytes, report: dict) -> dict:
             "copies": 1, "source": 7, "media": 1, "economode": 0,
         }
         for key, expected in required.items():
-            if fields.get(key) != expected:
-                raise GdiError(f"page {number}: {key}={fields.get(key)!r}, expected {expected!r}")
+            got = fields.get(key)
+            if key == "economode" and got is None:
+                # The Pro family (P1102/M1132) omits ZJI_ECONOMODE; absent means the
+                # printer default (off), so only a wrong present value is rejected.
+                continue
+            if got != expected:
+                raise GdiError(f"page {number}: {key}={got!r}, expected {expected!r}")
         allowed_raster = (video_x, (video_x + 31) // 32 * 32)
         if paper == 1:
             allowed_raster = (5100, 5120)

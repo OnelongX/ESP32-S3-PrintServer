@@ -108,3 +108,5 @@ Not proven:
 The ZjStream differences (`raster_x` 4992 vs 4961, options `0x48` vs `0x5c`,
 prefix 115 vs 268 bytes) are accepted by the independent `jbgtopbm` decoder in
 these fixtures, but a physical printer acceptance is still required.
+
+- ECONOMODE must be 0 when the capture carries ZJI_ECONOMODE; the Pro family (P1102/M1132) omits that record, and absent means the printer default (off).

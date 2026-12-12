@@ -561,11 +561,15 @@ static bool web_http(airprint_http_t *h, const char *method, const char *path)
                               "Unauthorized", 12);
         return true;
     }
-    // Only writes need the internal stack (flash erase/write); reads of the
-    // same paths are safe on the PSRAM connection stack and must not compete
-    // for the scarce internal RAM.
-    bool write = strcmp(method, "GET") != 0 && strcmp(method, "HEAD") != 0;
-    if (!write || !http_touches_flash(path))
+    // Raw flash/partition reads (/api/printer-fw reads the prn_fw partition)
+    // and every flash write must run on an internal stack. NVS-only reads are
+    // safe on the PSRAM connection stack and must not compete for internal RAM.
+    bool internal = !strncmp(path, "/api/printer-fw", 15) || !strcmp(path, "/api/cups-print");
+    if (!internal) {
+        bool write = strcmp(method, "GET") != 0 && strcmp(method, "HEAD") != 0;
+        internal = write && http_touches_flash(path);
+    }
+    if (!internal)
         return web_dispatch(h, method, path);
     esp_pthread_cfg_t cfg = esp_pthread_get_default_config();
     cfg.stack_alloc_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;

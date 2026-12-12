@@ -1,5 +1,5 @@
 import { createServer as httpServer } from 'node:http';
-import { open } from 'node:fs/promises';
+import { open, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
@@ -170,4 +170,21 @@ export function createServer({ dataDir = process.env.DATA_DIR || '/data', privat
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const server = createServer();
   server.listen(Number(process.env.PORT || 8080), '0.0.0.0');
+  // Startup self-check: production once returned 500 because the firmware
+  // files were momentarily unreadable inside the container. Read them once at
+  // boot and say so, instead of failing a customer download first.
+  (async () => {
+    const dir = resolve(process.env.DATA_DIR || '/data', 'firmware');
+    try {
+      const names = (await readdir(dir)).filter((n) => n.endsWith('.dl'));
+      if (!names.length) throw Error('no .dl firmware files');
+      for (const name of names) {
+        const data = await readFile(resolve(dir, name));
+        if (!data.length) throw Error(name + ' is empty');
+      }
+      console.log('startup: firmware readable (' + names.length + ' files in ' + dir + ')');
+    } catch (error) {
+      console.error('startup: firmware NOT readable in ' + dir + ': ' + error.message);
+    }
+  })();
 }

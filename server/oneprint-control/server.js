@@ -134,7 +134,10 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
       const current=db.prepare('SELECT seen FROM device WHERE id=? AND revoked=0 AND token_hash=?').get(d.id,digest);
       if(!current)return {status:404};
       if(current.seen&&now()-current.seen<3000)return {status:429};
-      db.prepare('UPDATE device SET seen=?,report=? WHERE id=?').run(now(),JSON.stringify(r),d.id);
+      // A report without a real USB printer identity (0000:0000) is noise:
+      // keep the device, but drop the report so it never enters the inventory.
+      const realPrinter=!!(r.printer&&(r.printer.vid||r.printer.pid));
+      db.prepare('UPDATE device SET seen=?,report=? WHERE id=?').run(now(),realPrinter?JSON.stringify(r):null,d.id);
       const p=r.printer;
       if(convert&&r.diagnostics.claimed&&!p.driver&&!r.diagnostics.driver&&p.vid&&p.pid&&p.vid===r.diagnostics.vid&&p.pid===r.diagnostics.pid&&p.identity===identityFor(p)) {
         db.prepare('INSERT INTO cups_candidate(identity,vid,pid,mfg,mdl,cmd,seen) VALUES(?,?,?,?,?,?,?) ON CONFLICT(identity) DO UPDATE SET seen=excluded.seen').run(p.identity,p.vid,p.pid,p.mfg,p.mdl,p.cmd,now());

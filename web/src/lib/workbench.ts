@@ -52,7 +52,7 @@ export function overview({ online, reconnecting, printer: p, scan: s, target, sc
     return { bridge, usb, model, activity, scanner };
   }
   const usb = !online || !p ? '待确认' : p.connected ? '已匹配' : '未匹配';
-  const model = online && p?.connected ? p.model || 'USB 打印机' : 'USB 打印机';
+  const model = online && p?.connected ? p.model || 'USB 打印机' : '未检测到打印机';
   let activity: string;
   if (!online) activity = reconnecting ? '暂时收不到设备状态，请确认手机或电脑仍在同一局域网。' : '正在读取打印桥状态…';
   else if (!scanIsNet && s?.reconnect_usb) activity = 'USB 传输未结束，请拔插打印机的 USB 线后再试。';

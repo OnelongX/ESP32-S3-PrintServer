@@ -849,12 +849,18 @@ static esp_err_t start_mdns(const char *hostname)
 // replaced stays valid until the next change.
 static void set_identity(const printer_driver_t *drv)
 {
+    // Without an attached printer the configured default driver must not leak
+    // its model into IPP/eSCL/mDNS: present the product instead.
+    bool attached = usb_printer_connected();
     int i = s_device_id_cur ^ 1;
-    snprintf(s_device_id[i], sizeof(s_device_id[i]), "MFG:%s;MDL:%s;CMD:URF,PWG;CLS:PRINTER;", drv->usb_mfg,
-             drv->usb_mdl);
+    if (attached)
+        snprintf(s_device_id[i], sizeof(s_device_id[i]), "MFG:%s;MDL:%s;CMD:URF,PWG;CLS:PRINTER;", drv->usb_mfg,
+                 drv->usb_mdl);
+    else
+        snprintf(s_device_id[i], sizeof(s_device_id[i]), "MFG:OnePrint;MDL:OnePrint;CMD:URF,PWG;CLS:PRINTER;");
     s_device_id_cur = i;
     s_cfg.device_id = s_device_id[i];
-    s_cfg.make_model = drv->make_model;
+    s_cfg.make_model = attached ? drv->make_model : "OnePrint";
     s_cfg.driver = drv;
 }
 

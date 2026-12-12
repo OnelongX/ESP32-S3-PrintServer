@@ -61,6 +61,8 @@ AP_HOT static int decode_page(reader_t *r, const raster_page_t *pg, const raster
     const size_t line_bytes = (size_t)pg->width * bpp;
     uint8_t *line = AP_MALLOC_FAST(line_bytes);
     if (!line)
+        line = AP_MALLOC_BULK(line_bytes);  // internal RAM is tight with AP/mDNS/NAPT
+    if (!line)
         return RASTER_ERR_NOMEM;
     int ret = cb->page_begin ? cb->page_begin(user, pg) : 0;
     int y = 0;

@@ -149,6 +149,8 @@ def main() -> int:
                 devid, direction, ep = struct.unpack("!III", recvn(conn, 12))
                 flags, length, start, packets, interval = struct.unpack("!IIIII", recvn(conn, 20))
                 setup = recvn(conn, 8)
+                print(f"URB cmd={urb_cmd} seq={seq} dir={direction} ep={ep:#04x} len={length}",
+                      flush=True)
                 if direction == DIR_OUT:
                     data = recvn(conn, length) if length else b""
                     rc = device.bulk_out(data) if ep & 0x0F else 0

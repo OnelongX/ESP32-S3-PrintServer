@@ -73,3 +73,27 @@ GET /api/state: printer.model = HP LaserJet 1020
 pc 侧 usbip_hp1020.py: 收到 sihp payload、置 loaded、断开
 打印一页：pc 侧捕获的 ZjStream 与 host 参考一致（bjl_decode.py）
 ```
+
+## 验证记录（2026-12-12，真机）
+
+设备：ESP32-S3-N16R8，0.4.20 导入构建（`-UsbIp -UsbIpImport -UsbIpImportHost 192.168.3.125`）。
+PC：`tools/virtual-printer/usbip_hp1020.py`（USB/IP 服务器，03f0:2b17）。
+
+已验证：
+
+- IMPORT 成功（串口 `usbip_client: imported 03f0:2b17`），描述符/1284/驱动匹配：
+  `GET /api/state` → `printer.model = "HP LaserJet 1020 / ZjStream"`，connected。
+- 服务器收到的 URB 序列（枚举）：
+  `seq=1..4 ep=0x00 IN 18/9/32/384` → 设备描述符、配置（短/全）、GET_DEVICE_ID。
+- 作业阶段：`seq=5 ep=0x01 OUT 119`（PJL）成功；`seq=6 ep=0x01 OUT 16` 失败：
+  客户端 `urb ep=01 dir=out len=16 failed status=<garbage> got=<garbage> read=1`
+  → 应答头被数据/错位字节替代（URB_RET 帧错位）。
+
+未完成：导入后的整页打印（驱动在 16 字节 OUT 的回包读取处中止，`printer-write-error`，
+`bytes_out=119`）。下一步：服务器/客户端两侧打印应答前后 48 字节 hex，确定帧长度错位。
+
+相关修复（已提交）：
+- `URB_RET` 头为 40 字节（basic 20 + ret_submit 20），不是 48；
+- IN 请求不得写数据缓冲区（否则污染下一条 URB）；
+- 服务器 bulk IN 队列：`@PJL JOB` → StartJob 应答、`@PJL EOJ` → EndJob 应答；
+- 1284 GET_DEVICE_ID 加 2 字节大端长度前缀。

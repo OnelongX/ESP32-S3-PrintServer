@@ -207,9 +207,12 @@ bool usbip_client_submit(uint8_t ep, bool in, const uint8_t setup[8],
     bool ok = write_all(s_sock, head, sizeof head) &&
               (in || !len || write_all(s_sock, data, len));
     uint8_t ret[USBIP_RET_HEADER]; // basic 20 + ret_submit 20, not the 48-byte submit header
-    if (ok && read_all(s_sock, ret, sizeof ret)) {
-        int32_t status = (int32_t)get32(ret + 20);
-        uint32_t got = get32(ret + 24);
+    int32_t status = 0;
+    uint32_t got = 0;
+    bool read_ok = ok && read_all(s_sock, ret, sizeof ret);
+    if (read_ok) {
+        status = (int32_t)get32(ret + 20);
+        got = get32(ret + 24);
         ok = status == 0;
         if (ok && in) {
             if (got > len)
@@ -223,7 +226,8 @@ bool usbip_client_submit(uint8_t ep, bool in, const uint8_t setup[8],
     }
     xSemaphoreGive(s_lock);
     if (!ok)
-        ESP_LOGW(TAG, "urb ep=%02x dir=%s len=%u failed", ep, in ? "in" : "out", (unsigned)len);
+        ESP_LOGW(TAG, "urb ep=%02x dir=%s len=%u failed status=%ld got=%u read=%d",
+                 ep, in ? "in" : "out", (unsigned)len, (long)status, (unsigned)got, (int)read_ok);
     return ok;
 }
 

@@ -541,7 +541,11 @@ static bool web_http(airprint_http_t *h, const char *method, const char *path)
                               "Unauthorized", 12);
         return true;
     }
-    if (!http_touches_flash(path))
+    // Only writes need the internal stack (flash erase/write); reads of the
+    // same paths are safe on the PSRAM connection stack and must not compete
+    // for the scarce internal RAM.
+    bool write = strcmp(method, "GET") != 0 && strcmp(method, "HEAD") != 0;
+    if (!write || !http_touches_flash(path))
         return web_dispatch(h, method, path);
     esp_pthread_cfg_t cfg = esp_pthread_get_default_config();
     cfg.stack_alloc_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;

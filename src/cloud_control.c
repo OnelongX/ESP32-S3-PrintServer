@@ -885,6 +885,7 @@ static void cloud_poll(void) {
                 ok=true;
             }
         }
+        ESP_LOGW("cloud","poll link=%u status_errno=%d",(unsigned)link,esp_http_client_get_errno(cli));
         esp_http_client_cleanup(cli);
         xSemaphoreTake(settings_lock,portMAX_DELAY);
         ok=ok&&atomic_load(&mode)==start_mode;

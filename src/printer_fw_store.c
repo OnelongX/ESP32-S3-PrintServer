@@ -867,12 +867,14 @@ static void handle_post(airprint_http_t *h,const char *path)
         post_error(h,"500 Internal Server Error","{\"error\":\"firmware flash write or verification failed; previous committed record was not erased\"}"); return;
     }
     taskENTER_CRITICAL(&s_status_mux);
-    if (!s_write_attempted) {
-        strcpy(s_last_upload,"idle");
-        s_last_error[0]=0;
-        s_auto_attempts=0;
-        s_next_attempt_us=0;
-    }
+    // A manual upload is an explicit request: clear the one-shot delivery gate
+    // so the supervisor retries the new payload without a USB re-attach. Keep
+    // this unconditional; a previous failed attempt must not veto the upload.
+    s_write_attempted=false;
+    strcpy(s_last_upload,"idle");
+    s_last_error[0]=0;
+    s_auto_attempts=0;
+    s_next_attempt_us=0;
     taskEXIT_CRITICAL(&s_status_mux);
     manual_upload_end();
     char resp[1536];

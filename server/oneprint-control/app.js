@@ -71,7 +71,7 @@ function showView(){
   const view=session.mustChange?'account':Object.hasOwn(views,requested)?requested:'overview';
   $('view-title').textContent=session.mustChange?'首次登录设置':views[view];
   for(const panel of document.querySelectorAll('[data-panel]'))panel.hidden=panel.dataset.panel!==view;
-  if(view==='drivers')loadCatalogRules();
+  if(view==='drivers'){loadCatalogRules();loadPrinters();}
   if(view==='firmware'){loadFirmware();loadHpFirmware();}
   for(const link of document.querySelectorAll('[data-view]')){
     link.hidden=session.mustChange&&link.dataset.view!=='account';
@@ -401,6 +401,24 @@ async function loadFirmware(){
       box.append(row);
     }
     if(!r.firmware.length)box.append(el('p','暂无已发布固件。'));
+  }catch(err){reportError(err,epoch);}
+}
+async function loadPrinters(){
+  try{
+    const r=await api('printers');
+    const box=$('printers');box.replaceChildren();
+    if(!r.printers.length){box.append(el('p','暂无设备上报打印机。'));return;}
+    const table=el('table');table.className='printers';
+    const head=el('tr');
+    for(const h of ['厂商','型号','VID:PID','指令集','驱动','设备数'])head.append(el('th',h));
+    table.append(head);
+    for(const p of r.printers){
+      const tr=el('tr');
+      const vp=`${p.vid.toString(16).padStart(4,'0')}:${p.pid.toString(16).padStart(4,'0')}`;
+      for(const v of [p.mfg||'—',p.mdl||'—',vp,p.cmd||'—',p.driver||'（待兼容）',String(p.devices)])tr.append(el('td',v));
+      table.append(tr);
+    }
+    box.append(table);
   }catch(err){reportError(err,epoch);}
 }
 async function loadCatalogRules(){

@@ -25,3 +25,7 @@ label.check{display:flex;align-items:center;gap:8px}label.check input{width:auto
 /* Long firmware names must not overflow the card grid. */
 .rule{grid-template-columns:minmax(110px,220px) minmax(0,1fr) auto}
 .rule code{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+
+table.printers{width:100%;border-collapse:collapse;font-size:13px;margin:8px 0 16px}
+table.printers th,table.printers td{padding:6px 8px;border-bottom:1px solid #d7dedb;text-align:left;white-space:nowrap}
+table.printers th{font-weight:600}

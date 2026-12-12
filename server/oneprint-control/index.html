@@ -56,6 +56,9 @@
         </section>
         <section class="view" data-panel="drivers" hidden><h2>驱动管理</h2><p class="muted">规则保存到服务器；发布时本机签名。</p>
           <div id="catalog-rules"></div>
+          <h2 class="subheading">云端打印机清单</h2>
+          <p class="muted">设备上报的真实机型；「驱动」为空即待兼容。</p>
+          <div id="printers"></div>
           <form id="catalog-rule-add" method="post">
             <label>VID <input id="rule-vid" placeholder="04f9" required></label>
             <label>PID <input id="rule-pid" placeholder="0271" required></label>

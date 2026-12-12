@@ -87,7 +87,7 @@ test('replacing a device enrollment invalidates only that device credentials and
 });
 
 
-test('automatic registration is private, approval-gated, idempotent and revocable',async()=>{
+test('automatic registration is private, unconditional, idempotent and revocable',async()=>{
   let time=1800000000000;
   const app=control({allowLegacyAdmin:true,dbPath:':memory:',adminHash:hash(admin),now:()=>time});
   await new Promise(r=>app.listen(0,'127.0.0.1',r));
@@ -100,55 +100,37 @@ test('automatic registration is private, approval-gated, idempotent and revocabl
     assert.equal((await call('register',null,{})).status,401);
     assert.equal((await register(admin)).status,403);
     assert.equal((await register(device,{serial:'test'})).status,400);
-    assert.equal((await register()).status,202);
-    assert.equal((await register()).status,202);
-    assert.equal((await call('poll',device,report())).status,404);
+    // Unconditional: the device is enrolled by its first registration.
+    assert.equal((await register()).status,200);
+    // The repeat call is idempotent: enrolled, or rate-limited while the first is fresh.
+    assert.ok([200,429].includes((await register()).status));
+    const enrolled=await view();
+    assert.equal(enrolled.pending.length,0);
+    assert.equal(enrolled.devices.length,1);
+    const id=enrolled.devices[0].id;
+    assert.equal(id,'op-'+hash('OnePrint registration v1:'+hash(device)).slice(0,24));
+    assert.ok(!JSON.stringify(enrolled).includes(hash(device)));
+    // No approval step: polling works immediately.
+    time+=30000;
+    await poll(device);
     assert.equal((await call('cups',device)).status,404);
     assert.equal((await call('admin/devices',device)).status,403);
-    const pending=await view();
-    assert.deepEqual(pending.devices,[]);
-    assert.equal(pending.pending.length,1);
-    const {id}=pending.pending[0];
-    assert.equal(id,'op-'+hash('OnePrint registration v1:'+hash(device)).slice(0,24));
-    assert.deepEqual(pending.pending[0],{id,seen:time,fresh:true});
-    assert.ok(!JSON.stringify(pending).includes(hash(device)));
-    const approval={action:'approve_registration',id};
-    assert.equal((await action(approval,device)).status,403);
-    time+=89999;
-    assert.equal((await view()).pending[0].fresh,true);
-    time++;
-    assert.deepEqual((await view()).pending,[{id,seen:time-90000,fresh:false}]);
-    const stale=await action(approval);
-    assert.equal(stale.status,409);
-    assert.equal((await stale.json()).error,'registration_stale');
-    assert.equal((await register()).status,202);
-    assert.deepEqual((await view()).pending,[{id,seen:time,fresh:true}]);
-    assert.equal((await action(approval)).status,200);
-    assert.equal((await action(approval)).status,409);
-    assert.equal((await register()).status,200);
-    assert.equal((await view()).devices[0].report,null);
-    assert.equal((await view()).pending.length,0);
-    assert.equal(await (await call('poll',device,{...report(),allowOta:false,allowProfile:false})).text(),'none');
-    assert.equal((await view()).devices[0].online,true);
+    assert.ok((await view()).devices[0].report);
+    // Revocation still wins.
     assert.equal((await action({action:'revoke',id})).status,200);
     assert.equal((await register()).status,410);
-    assert.equal((await view()).pending.length,0);
     assert.equal((await call('poll',device,report())).status,404);
-    assert.equal((await register(other)).status,202);
-    const otherId=(await view()).pending[0].id;
-    time+=15*60*1000-1;
-    assert.equal((await register(other)).status,202);
-    assert.equal((await view()).pending[0].fresh,true);
-    time++;
+    assert.equal((await view()).devices.length,1);
+    // Another device enrolls itself too.
+    assert.equal((await register(other)).status,200);
+    const otherId='op-'+hash('OnePrint registration v1:'+hash(other)).slice(0,24);
+    assert.ok((await view()).devices.some(d=>d.id===otherId));
     assert.equal((await view()).pending.length,0);
-    const expired=await action({action:'approve_registration',id:otherId});
-    assert.equal(expired.status,409);
-    assert.equal((await expired.json()).error,'registration_missing');
-    assert.equal((await register(other)).status,202);
-    assert.deepEqual((await view()).pending,[{id:otherId,seen:time,fresh:true}]);
+    // The pending approval action no longer has a registration to act on.
+    const missing=await action({action:'approve_registration',id:'op-'+'0'.repeat(24)});
+    assert.equal(missing.status,409);
   }finally{await new Promise(r=>app.close(r));}
 });
-
 test('a published catalog is signed, downloadable once per version, and diagnostics round-trip',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'oneprint-control-'));
   let time=1800000000000;

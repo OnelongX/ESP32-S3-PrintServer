@@ -416,7 +416,19 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         if(!authorized())return;
         return reply(res,200,{rules:db.prepare('SELECT vid,pid,driver,mfg,mdl,cmd FROM catalog_rule ORDER BY vid,pid').all()});
       }
-      if(url==='/api/v1/control/admin/devices'&&method==='GET'){
+            if(url==='/api/v1/control/admin/printers'&&method==='GET'){
+        const list=db.prepare(`SELECT
+          coalesce(json_extract(report,'$.printer.mfg'),'') AS mfg,
+          coalesce(json_extract(report,'$.printer.mdl'),'') AS mdl,
+          coalesce(json_extract(report,'$.printer.vid'),0) AS vid,
+          coalesce(json_extract(report,'$.printer.pid'),0) AS pid,
+          coalesce(json_extract(report,'$.printer.cmd'),'') AS cmd,
+          coalesce(json_extract(report,'$.printer.driver'),'') AS driver,
+          count(*) AS devices, max(seen) AS last_seen
+          FROM device WHERE report IS NOT NULL
+          GROUP BY 1,2,3,4,5,6 ORDER BY devices DESC, mdl`).all();
+        return reply(res,200,{printers:list});
+      }if(url==='/api/v1/control/admin/devices'&&method==='GET'){
         transaction(expire);
         db.prepare('DELETE FROM diagnostic WHERE created<?').run(now()-30*86400000);
         db.prepare('UPDATE device SET report=NULL WHERE seen<?').run(now()-7*86400000);

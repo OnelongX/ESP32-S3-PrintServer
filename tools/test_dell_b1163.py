@@ -1,4 +1,4 @@
-﻿"""Offline Dell B1163 profile: the QPDL v3 fixture and its independent check.
+"""Offline Dell B1163 profile: the QPDL v3 fixture and its independent check.
 
 No printer, no USB and no vendor driver are involved. The fixture renders the
 Dell profile through the same QPDL encoder the firmware uses; the verifier
@@ -37,7 +37,17 @@ class DellB1163StreamTests(unittest.TestCase):
 
     @unittest.skipUnless(exe(MATCHER).is_file(), "build host/bjl_host first")
     def test_selected_by_ieee1284_model(self):
-        result = subprocess.run([str(exe(MATCHER)), "match", "0", "0", "MFG:Dell;MDL:B1163;"],
+        # IEEE 1284 identity observed on a real B1163 through a cloud report.
+        result = subprocess.run([str(exe(MATCHER)), "match", "0", "0",
+                                 "MFG:Dell;MDL:B1163 Mono MFP;CMD:SPL,FWV,EXT;"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "dell-b1163")
+
+    @unittest.skipUnless(exe(MATCHER).is_file(), "build host/bjl_host first")
+    def test_selected_by_usb_id(self):
+        # 413c:523e is the Dell B1163 pair seen in the same cloud report.
+        result = subprocess.run([str(exe(MATCHER)), "match", "413c", "523e", ""],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "dell-b1163")

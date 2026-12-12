@@ -10,13 +10,26 @@ SpliX documents the same family (its ML-1915 PPD selects QPDL v3, compression
 
 `dell-b1163` (`components/printers/generic_spl2.c`) reuses exactly that path:
 
-- identity `MFG:Dell; MDL:B1163`, 600 dpi, A4/Letter, monochrome, no scanner;
+- identity `MFG:Dell; MDL:B1163 Mono MFP; CMD:SPL,FWV,EXT` and USB `413c:523e`,\n  600 dpi, A4/Letter, monochrome, no scanner;
 - the same QPDL v3 page header, PJL block and 128-row `0x11` bands as the
   Samsung profiles (no new encoder);
 - selected by the IEEE 1284 model only. The Dell USB product id is **not**
   established, so no VID:PID rule is claimed; a B1163w reporting a different
   MDL (for example `B1163w`) needs the actual device string.
 
+## Observed on a real device (cloud report, 2026-12-12)
+
+The control server database holds one device that reported a B1163:
+
+- device `op-024b9aba7ea21ad6656570b0`, firmware `0.4.9`, last seen
+  2026-12-12 12:05 UTC;
+- `printer`: `vid 0x413c`, `pid 0x523e`, `mfg "Dell"`,
+  `mdl "B1163 Mono MFP"`, `cmd "SPL,FWV,EXT"`;
+- `driver "dell-b1163"` and `print "completed"`, so the printer accepted the
+  driver's output on that build. The cloud CUPS fallback was enabled but its
+  candidate/job tables only list the Brother, so this was a local device print.
+
+The identity above replaces the earlier guesses (`MDL:B1163`, no VID:PID).
 ## SpliX model-level reference (added after review)
 
 The SpliX model table lists the B1163's engine explicitly:

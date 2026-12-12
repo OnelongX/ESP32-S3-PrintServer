@@ -66,7 +66,7 @@ bool usbip_printer_import(const char *host, uint16_t port)
             cls = cfg[at + 5];
         } else if (cfg[at + 1] == 5 && cfg[at] >= 7) {
             uint8_t addr = cfg[at + 2], attr = cfg[at + 3] & 3;
-            if (cls == 7 && attr == 2) {
+            if ((cls == 7 || cls == 0xff) && attr == 2) {  // printer or vendor CAPT
                 if (addr & 0x80) s_ep_in = addr;
                 else s_ep_out = addr;
             }

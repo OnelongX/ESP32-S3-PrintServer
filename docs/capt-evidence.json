@@ -12,7 +12,7 @@
     },
     {
       "path": "host/capt_host.c",
-      "sha256": "6eb47480dfa88ebe83e621bd435225286fbe687ac1d6a1930937d7a246a0df73",
+      "sha256": "67dbca0e18630e99bad3bb3c253f6b0dd6c1343d735b8abbd1999047c6e213bf",
       "provenance": "Deterministic public-callback regression fixture with pre-fix healthy FNV baselines; synthetic transport, not a protocol oracle."
     }
   ],

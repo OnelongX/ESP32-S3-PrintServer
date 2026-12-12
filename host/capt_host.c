@@ -68,6 +68,7 @@ typedef struct {
 } transport_t;
 static transport_t t;
 static unsigned checks, failures;
+static FILE *sim_capture;  // set by capt_sim: receives the raw CAPT byte stream
 #define CHECK(expr) do { checks++; if (!(expr)) { \
     fprintf(stderr,"FAIL %s:%d: %s\n",__func__,__LINE__,#expr); failures++; } } while (0)
 static unsigned le16(const uint8_t *p) { return p[0] | ((unsigned)p[1]<<8); }
@@ -168,6 +169,7 @@ static int write_cb(void *ctx, const uint8_t *p, size_t n) {
     unsigned cmd=t.txlen ? le16(t.tx) : n>=4 ? le16(p) : 0;
     if (cmd==t.fail_write && (!t.payload_fail || t.txlen)) return -1;
     REQUIRE(t.txlen+n<=sizeof(t.tx));
+    if (sim_capture) fwrite(p, 1, n, sim_capture);
     for (size_t i=0;i<n;i++) { t.hash^=p[i]; t.hash*=UINT64_C(1099511628211); }
     t.bytes+=n; memcpy(t.tx+t.txlen,p,n); t.txlen+=n;
     if (t.txlen>=4) {

@@ -276,7 +276,6 @@ static bool admin_route(const char *method, const char *path)
         !strcmp(path, "/api/settings/cloud") || !strcmp(path, "/api/usb-diagnostics")) return true;
     if (read) return false;
     return !strcmp(path, "/api/settings/printer-queues") ||
-           !strcmp(path, REBOOT_PATH) ||
            !strcmp(path, "/api/printer-target") || !strcmp(path, "/api/printer-target/test") ||
            !strcmp(path, "/api/scan-target") || !strcmp(path, "/api/scan-target/test") ||
            (n >= 15 && !memcmp(path, "/api/printer-fw", 15) && (n == 15 || path[15] == '/'));
@@ -404,9 +403,13 @@ bool management_http(airprint_http_t *h, const char *method, const char *path)
     if (!strcmp(path, REBOOT_PATH)) {
         if (strcmp(method, "POST"))
             return false;
-        if (!local_authority(h) || !admin_session_valid(airprint_http_admin_session(h))) {
+        // LAN-trusted reboot: no administrator session required. Keep the host
+        // check and the non-simple content type against cross-site posts.
+        const char *type = airprint_http_content_type(h);
+        if (!local_authority(h) ||
+            (strcmp(type, SETTINGS_TYPE) && strcmp(type, "application/json"))) {
             airprint_http_close_after_response(h);
-            json(h, "401 Unauthorized", "{\"error\":\"admin_required\"}");
+            json(h, "403 Forbidden", "{\"error\":\"invalid_request\"}");
             return true;
         }
         xTaskCreate(reboot_task, "reboot", 2048, NULL, 5, NULL);

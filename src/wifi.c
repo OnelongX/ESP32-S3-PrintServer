@@ -29,6 +29,7 @@ static const char *TAG = "wifi_sta";
 static atomic_bool s_link, s_retry, s_ready, s_configured, s_setup_active;
 static int s_retries;  // event loop only
 static esp_netif_t *s_netif;
+static esp_netif_t *s_ap_netif;
 static void (*s_ap_ready_hook)(void);
 static wifi_setup_network_t s_network; // immutable once s_ready is published
 
@@ -51,6 +52,14 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         ESP_LOGI(TAG, "connected, IP " IPSTR, IP2STR(&e->ip_info.ip));
         s_retries = 0;
         atomic_store(&s_link, true);
+        // Repeater mode: the hotspot clients share the station uplink.
+        if (s_ap_netif) {
+            esp_err_t napt = esp_netif_napt_enable(s_ap_netif);
+            if (napt == ESP_OK)
+                ESP_LOGI(TAG, "NAPT enabled on the setup AP");
+            else
+                ESP_LOGW(TAG, "NAPT enable failed: %s", esp_err_to_name(napt));
+        }
 #ifdef CONFIG_LWIP_IPV6
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
         esp_netif_create_ip6_linklocal(s_netif);
@@ -121,19 +130,26 @@ static bool wait_for_station(const wifi_setup_config_t *cfg, int timeout_ms, cha
     return false;
 }
 
+static void build_ap_config(wifi_config_t *ap)
+{
+    uint8_t mac[6] = {0};
+    (void)esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP);
+    memset(ap, 0, sizeof *ap);
+    _Static_assert(sizeof(ap->ap.password) == WIFI_SETUP_AP_PASSWORD_SIZE, "unexpected AP password field size");
+    (void)wifi_setup_ap_load((char *)ap->ap.password);
+    int ssid_len = snprintf((char *)ap->ap.ssid, sizeof(ap->ap.ssid), "OnePrint-Setup-%02X%02X%02X",
+                            mac[3], mac[4], mac[5]);
+    ap->ap.ssid_len = (uint8_t)ssid_len;
+    ap->ap.authmode = WIFI_AUTH_WPA2_PSK;
+    ap->ap.channel = 0;  // follow the station channel in APSTA
+    ap->ap.max_connection = 1;
+    ap->ap.pmf_cfg.capable = true;
+}
+
 static esp_err_t setup_ap(void)
 {
-    uint8_t mac[6];
-    ESP_RETURN_ON_ERROR(esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP), TAG, "AP MAC");
-    wifi_config_t ap = {0};
-    _Static_assert(sizeof(ap.ap.password) == WIFI_SETUP_AP_PASSWORD_SIZE, "unexpected AP password field size");
-    ESP_RETURN_ON_ERROR(wifi_setup_ap_load((char *)ap.ap.password), TAG, "AP credentials");
-    int ssid_len = snprintf((char *)ap.ap.ssid, sizeof(ap.ap.ssid), "OnePrint-Setup-%02X%02X%02X", mac[3], mac[4], mac[5]);
-    ap.ap.ssid_len = (uint8_t)ssid_len;
-    ap.ap.authmode = WIFI_AUTH_WPA2_PSK;
-    ap.ap.channel = 1;
-    ap.ap.max_connection = 1;
-    ap.ap.pmf_cfg.capable = true;
+    wifi_config_t ap;
+    build_ap_config(&ap);
     atomic_store(&s_retry, false);
     esp_err_t err = esp_wifi_stop();
     if (err == ESP_OK) err = esp_wifi_set_mode(WIFI_MODE_APSTA);
@@ -182,11 +198,9 @@ esp_err_t wifi_scan_nearby(setup_networks_t *list)
 
 static esp_err_t provision(const wifi_setup_config_t *saved, bool configured, bool physical)
 {
-    esp_netif_t *ap = esp_netif_create_default_wifi_ap();
-    if (!ap)
-        return ESP_ERR_NO_MEM;
     esp_err_t err = setup_ap();
-    if (err == ESP_OK)
+    esp_netif_t *ap = s_ap_netif;
+    if (err == ESP_OK && ap)
         err = wait_for_netif_state(ap, true) ? ESP_OK : ESP_ERR_TIMEOUT;
     // The AP netif is up: let the caller start the printing services (IPP,
     // AirPrint/mDNS) on the hotspot before the portal takes over.
@@ -197,7 +211,6 @@ static esp_err_t provision(const wifi_setup_config_t *saved, bool configured, bo
                                 HOSTNAME, PRINTER_NAME, physical);
     if (err != ESP_OK) {
         esp_wifi_stop();
-        esp_netif_destroy_default_wifi(ap);
         return err;
     }
     atomic_store(&s_setup_active, true);
@@ -244,14 +257,12 @@ static esp_err_t provision(const wifi_setup_config_t *saved, bool configured, bo
     }
     err = wifi_portal_stop();
     atomic_store(&s_setup_active, false);
-    if (err == ESP_OK)
-        err = esp_wifi_set_mode(WIFI_MODE_STA);
-    if (err != ESP_OK)
+    // Keep the AP up (APSTA): 192.168.4.1 stays reachable and NAPT gives the
+    // hotspot clients internet through the station link.
+    if (err != ESP_OK) {
         esp_wifi_stop();
-    if (wait_for_netif_state(ap, false))
-        esp_netif_destroy_default_wifi(ap);
-    if (err != ESP_OK)
         return err;
+    }
     atomic_store(&s_retry, true);
     if (!atomic_load(&s_link))
         esp_wifi_connect();
@@ -290,11 +301,8 @@ esp_err_t wifi_start(void)
 #ifdef CONFIG_LWIP_IPV6
     ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_GOT_IP6, on_event, NULL), TAG, "IPv6 events");
 #endif
-    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "mode");
-    ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "start");
-    // A sleeping station answers mDNS and IPP slowly.
-    ESP_RETURN_ON_ERROR(esp_wifi_set_ps(WIFI_PS_NONE), TAG, "power save");
-
+    // Choose the mode before starting. A configured device runs APSTA so the
+    // hotspot stays up as a Wi-Fi repeater (NAPT) next to the station link.
     wifi_setup_config_t cfg = {0};
     bool online = false;
     bool requested = false;
@@ -303,7 +311,25 @@ esp_err_t wifi_start(void)
         ESP_LOGW(TAG, "cannot consume setup flag: %s", esp_err_to_name(err));
     bool configured = load_config(&cfg);
     atomic_store(&s_configured, configured);
-    if (!requested && configured) {
+    bool repeater = configured && !requested;
+    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(repeater ? WIFI_MODE_APSTA : WIFI_MODE_STA), TAG, "mode");
+    if (repeater) {
+        if (!s_ap_netif)
+            s_ap_netif = esp_netif_create_default_wifi_ap();
+        if (!s_ap_netif)
+            return ESP_ERR_NO_MEM;
+        wifi_config_t ap;
+        build_ap_config(&ap);
+        err = esp_wifi_set_config(WIFI_IF_AP, &ap);
+        wifi_setup_clear(&ap, sizeof(ap));
+        ESP_RETURN_ON_ERROR(err, TAG, "AP config");
+    }
+    ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "start");
+    // A sleeping station answers mDNS and IPP slowly.
+    ESP_RETURN_ON_ERROR(esp_wifi_set_ps(WIFI_PS_NONE), TAG, "power save");
+    if (repeater) {
+        if (s_ap_netif)
+            wait_for_netif_state(s_ap_netif, true);
         atomic_store(&s_retry, true);
         err = station_config(&cfg);
         if (err == ESP_OK) err = esp_wifi_connect();

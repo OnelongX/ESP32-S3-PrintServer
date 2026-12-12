@@ -17,6 +17,27 @@ SpliX documents the same family (its ML-1915 PPD selects QPDL v3, compression
   established, so no VID:PID rule is claimed; a B1163w reporting a different
   MDL (for example `B1163w`) needs the actual device string.
 
+## Data-driven catalog entry
+
+The firmware can pick a driver from a signed printer catalog instead of a
+hardcoded identity. The entry for this printer is:
+
+```
+413c:523e:dell-b1163:Dell:B1163 Mono MFP:
+```
+
+`vid:pid:id:mfg:mdl:cmd`; the CMD field is empty on purpose. The catalog
+matcher compares CMD as the **exact full string**, while the real B1163
+reports `CMD:SPL,FWV,EXT`. Earlier cloud staging rows used the bare `SPL`,
+which would never match this device. An empty CMD matches any and leaves the
+VID:PID and model as the discriminators (`host/catalog_host.c` covers exactly
+this case, next to the existing entries).
+
+To publish it for every device: insert the row into the control database's
+`catalog_rule` and re-sign the catalog with the issuer key
+(`tools/sign_printer_catalog.py --entry '413c:523e:dell-b1163:Dell:B1163 Mono MFP:'`),
+then let devices download the new catalog version. The local test covers the
+matcher only; the signature and the cloud deployment stay with the issuer.
 ## Observed on a real device (cloud report, 2026-12-12)
 
 The control server database holds one device that reported a B1163:

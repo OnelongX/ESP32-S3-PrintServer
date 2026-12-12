@@ -127,8 +127,10 @@ static void match_cases(void)
         {0x04a9, 0x176d, "canon-mg2500", NULL, "MG2500 series", NULL},
         {0x04e8, 0x3297, "samsung-ml191x-252x", "Samsung", NULL, "SPL"},
         {0, 0, "generic-ps", "Acme", "Laser 9", NULL},
+        // Real Dell B1163 identity observed through the cloud device report.
+        {0x413c, 0x523e, "dell-b1163", "Dell", "B1163 Mono MFP", NULL},
     };
-    size_t len = build(es, 3, 7);
+    size_t len = build(es, sizeof es / sizeof es[0], 7);
     CHECK(match(len, 0x04a9, 0x176d, "MFG:Canon;MDL:MG2500 series;CMD:BJL;", NULL) != NULL);
     CHECK(!strcmp(match(len, 0x04a9, 0x176d, "MFG:Canon;MDL:MG2500 series;CMD:BJL;", NULL), "canon-mg2500"));
 
@@ -142,6 +144,10 @@ static void match_cases(void)
     // Model-only entry needs the manufacturer and model to match.
     CHECK(!strcmp(match(len, 0x1234, 0x5678, "MFG:Acme;MDL:Laser 9;", NULL), "generic-ps"));
     CHECK(match(len, 0x1234, 0x5678, "MFG:Other;MDL:Laser 9;", NULL) == NULL);
+    // Dell B1163: USB pair plus the observed IEEE-1284 model.
+    const char *b1163 = match(len, 0x413c, 0x523e, "MFG:Dell;MDL:B1163 Mono MFP;CMD:SPL,FWV,EXT;", NULL);
+    CHECK(b1163 && !strcmp(b1163, "dell-b1163"));
+    CHECK(match(len, 0x413c, 0x523e, "MFG:HP;MDL:Other;", NULL) == NULL);
     CHECK(match(len, 0x1234, 0x5678, "MFG:Acme;MDL:Laser 8;", NULL) == NULL);
     // A product string stands in when the IEEE-1284 MDL is absent.
     CHECK(!strcmp(match(len, 0x1234, 0x5678, "MFG:Acme;", "Laser 9"), "generic-ps"));

@@ -1,0 +1,5 @@
+mfg,mdl,vid,pid,cmd,language,driver,devices,last_seen_ms
+Brother,DCP-7080,04f9,0368,"PJL,HBP",PJL only,generic-brlaser,1,1797081175441
+Brother,MFC-7470D,04f9,0271,"PJL,PCL,PCLXL",PCL XL,brother-mfc7470d,1,1797013965886
+Canon,MG2500 series,04a9,176d,"BJL,BJRaster3,BSCCe,IVEC,IVECPLI","BJL,BJRASTER3,BSCCE,IVEC,IVECPLI",canon-mg2500,1,1797081151150
+Dell,B1163 Mono MFP,413c,523e,"SPL,FWV,EXT",SPL2/QPDL,dell-b1163,1,1797081206477

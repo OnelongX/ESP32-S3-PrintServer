@@ -22,6 +22,7 @@ static const printer_paper_t papers[] = {
     {"Letter", "na_letter_8.5x11in", 21590, 27940},
 };
 
+extern const printer_driver_t generic_brlaser_driver;
 static const char uel[] = "\033%-12345X";
 static const char banner[] = "ESP32 Print Bridge";
 
@@ -32,7 +33,7 @@ typedef struct {
     int src_w, src_h, bpp, next_y, rows_written;
     size_t used;
     unsigned rows;
-    bool started, page, failed;
+    bool started, page, failed, minimal;
     uint8_t previous[MAX_ROW_BYTES];
     uint8_t band[BAND_BYTES];
 } brother_t;
@@ -58,7 +59,13 @@ static int start_job(brother_t *j)
 {
     static const uint8_t wake[128];
     char pjl[512];
-    int n = snprintf(pjl, sizeof(pjl),
+    int n;
+    if (j->minimal)
+        n = snprintf(pjl, sizeof(pjl), "%s@PJL JOB NAME=\"%s\"\n%s@PJL\n@PJL SET PAPER = %s\n"
+            "@PJL ENTER LANGUAGE = PCL\n\033E\033&l1X\033&u600D\033*t600R\033&l0S",
+            uel, banner, uel, j->paper == 0 ? "A4" : "LETTER");
+    else
+        n = snprintf(pjl, sizeof(pjl),
         "%s@PJL\n@PJL JOB NAME=\"%s\"\n%s@PJL\n"
         "@PJL SET RAS1200MODE = FALSE\n@PJL SET RESOLUTION = 600\n"
         "@PJL SET ECONOMODE = OFF\n@PJL SET SOURCETRAY = AUTO\n@PJL SET MEDIATYPE = PLAIN\n"
@@ -161,6 +168,7 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
         return NULL;
     j->io = *io;
     j->paper = paper;
+    // Brother DCP-7xxx class printers accept only the plain PCL job header;\n    // the MFC-7360 specific @PJL SET lines make them reject the job.\n    j->minimal = d == &generic_brlaser_driver;
     j->scale = DOT_DPI / dpi;
     j->width = to_dots(d->papers[paper].width) - LEFT_DOTS - RIGHT_DOTS;
     j->height = to_dots(d->papers[paper].height) - TOP_DOTS - BOTTOM_DOTS;

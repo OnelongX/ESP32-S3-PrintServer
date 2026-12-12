@@ -1244,6 +1244,13 @@ bool usb_printer_get_status(usb_printer_status_t *out)
 {
     if (!usb_printer_connected())
         return false;
+#ifdef PRINTSERVER_USBIP_IMPORT
+    if (s_import) {
+        if (out)
+            memset(out, 0, sizeof *out);
+        return false;  // the imported backend has no back-channel status yet
+    }
+#endif
     xSemaphoreTake(s_p.lock, portMAX_DELAY);
     *out = s_p.status;
     xSemaphoreGive(s_p.lock);

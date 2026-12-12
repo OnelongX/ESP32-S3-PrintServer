@@ -97,3 +97,14 @@ PC：`tools/virtual-printer/usbip_hp1020.py`（USB/IP 服务器，03f0:2b17）�
 - IN 请求不得写数据缓冲区（否则污染下一条 URB）；
 - 服务器 bulk IN 队列：`@PJL JOB` → StartJob 应答、`@PJL EOJ` → EndJob 应答；
 - 1284 GET_DEVICE_ID 加 2 字节大端长度前缀。
+
+## CAPT 验证记录（2026-12-12）
+
+- 服务器：`tools/virtual-printer/usbip_lbp3000.py`（04a9:266a，vendor 0xFF 接口，状态机移植自
+  `src/qemu_capt_peer.h`，命令 `[cmd][total][payload]`、应答 6 字节分片）。
+- 设备：`-UsbIp -UsbIpImport` 构建导入后，`/api/state` → `Canon LBP3000 / CAPT`。
+- 打印：URF A4 600 dpi 一页 → `canon-capt-lbp3000` 驱动 → USB/IP → 服务器捕获 21696 字节
+  CAPT 光栅；IPP status 0，任务 completed，1 页，7016/7016 行，`bytes_out=22614`。
+- 崩溃修复：导入构建下 `usb_printer_get_status` 会 take 未初始化的 `s_p.lock`
+  （`xQueueSemaphoreTake` assert）；已为导入路径加分支（无回传状态时返回 false）。
+- 局限不变：CAPT ASIC 时序/应答字段来自合成模型，真机接口类/端点布局仍需抓包确认。

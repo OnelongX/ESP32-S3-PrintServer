@@ -228,8 +228,9 @@ static int test_page(const printer_driver_t *d, const printer_io_t *io, int dpi,
 const printer_driver_t thermal_escpos_80_driver = {
     .id = "thermal-escpos-80",
     .make_model = "Generic ESC/POS 80mm Receipt",
-    .usb_mfg = "Generic",
-    .usb_mdl = "ESC/POS 80mm",
+    .usb_mfg = "Jiabo",
+    .usb_mdl = "GP-L80180I",
+    .usb_vid = 0x8866, .usb_pid = 0x0100,  // Jiabo GP-L80180I (ESC/POS 80mm)
     .color = false,
     .scanner = false,
     .resolutions = {200, 203},

@@ -3,6 +3,7 @@
   import ChevronRight from '@lucide/svelte/icons/chevron-right';
   import Usb from '@lucide/svelte/icons/usb';
   import Upload from '@lucide/svelte/icons/upload';
+  import Wifi from '@lucide/svelte/icons/wifi';
   import { device } from '../lib/device.svelte';
   import { files } from '../lib/files.svelte';
   import { work } from '../lib/process.svelte';
@@ -30,6 +31,7 @@
         {#if it.id === 'files'}<small>{files.loaded ? `${files.list.length} 个文件` : '…'}</small>{/if}
         {#if it.id === 'process'}<small>{work.loaded ? `${work.items.length} 页` : '…'}</small>{/if}<ChevronRight size={16}/></a>
     {/each}
+    <a href="/setup" title="连接或切换 Wi-Fi 网络"><Wifi size={21}/><span class="grow"><strong>配网 / 切换 Wi-Fi</strong><span class="hint">连接新的 Wi-Fi 网络，热点和局域网都可用</span></span><ChevronRight size={16}/></a>
     <a href="/usb-diagnostics.html" target="_blank" rel="noopener noreferrer" title="在新标签页打开 USB 诊断"><Usb size={21}/><span class="grow"><strong>USB 诊断</strong><span class="hint">查看接入记录、驱动和扫描错误</span></span><ChevronRight size={16}/></a>
     {#if hasUpdate}<a href="/update"><Upload size={21}/><span class="grow"><strong>固件更新</strong><span class="hint">查看当前版本、检查官方更新或上传固件</span></span><ChevronRight size={16}/></a>{/if}
   </div></section>

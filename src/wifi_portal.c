@@ -65,7 +65,8 @@ static bool local_host(httpd_req_t *r)
 {
     char host[24];
     return httpd_req_get_hdr_value_str(r, "Host", host, sizeof(host)) == ESP_OK &&
-           (!strcmp(host, WIFI_SETUP_IP) || !strcmp(host, WIFI_SETUP_IP ":80"));
+           (!strcmp(host, WIFI_SETUP_IP) || !strcmp(host, WIFI_SETUP_IP ":80") ||
+            !strcmp(host, WIFI_SETUP_IP ":8080"));
 }
 
 static void headers(httpd_req_t *r)
@@ -227,7 +228,7 @@ static esp_err_t network_fields(httpd_req_t *r)
 
 static esp_err_t home(httpd_req_t *r)
 {
-    if (!local_host(r)) return text(r, "403 Forbidden", "请直接打开 http://" WIFI_SETUP_IP "/ 进入配网。");
+    if (!local_host(r)) return text(r, "403 Forbidden", "请直接打开 http://" WIFI_SETUP_IP ":8080/ 进入配网。");
     bool manual = r->user_ctx != NULL;
     int st = atomic_load(&s_state), scan = atomic_load(&s_scan);
     bool form = st == FORM || st == FAILED;
@@ -289,7 +290,7 @@ static bool read_form(httpd_req_t *r, char *body, size_t cap, esp_err_t *err)
     char type[80];
     static const char form[] = "application/x-www-form-urlencoded";
     if (!local_host(r))
-        *err = text(r, "403 Forbidden", "请直接打开 http://" WIFI_SETUP_IP "/ 进入配网。");
+        *err = text(r, "403 Forbidden", "请直接打开 http://" WIFI_SETUP_IP ":8080/ 进入配网。");
     else if (r->content_len == 0 || r->content_len > cap)
         *err = text(r, "413 Payload Too Large", "表单大小无效，请返回配网页后重试。");
     else if (httpd_req_get_hdr_value_str(r, "Content-Type", type, sizeof(type)) != ESP_OK ||
@@ -384,7 +385,7 @@ static bool manage_available(void)
 static esp_err_t manage(httpd_req_t *r)
 {
     if (!local_host(r))
-        return text(r, "403 Forbidden", "请直接打开 http://" WIFI_SETUP_IP "/ 进入配网。");
+        return text(r, "403 Forbidden", "请直接打开 http://" WIFI_SETUP_IP ":8080/ 进入配网。");
     if (!manage_available())
         return text(r, "409 Conflict", "请返回配网页查看无线网络连接状态。");
     return manage_page(r, "200 OK", "");
@@ -471,7 +472,7 @@ static esp_err_t admin_save(httpd_req_t *r)
 
 static esp_err_t network_page(httpd_req_t *r)
 {
-    if (!local_host(r)) return text(r, "403 Forbidden", "请直接打开 http://" WIFI_SETUP_IP "/ 进入配网。");
+    if (!local_host(r)) return text(r, "403 Forbidden", "请直接打开 http://" WIFI_SETUP_IP ":8080/ 进入配网。");
     if (!s_has_wifi) return text(r, "409 Conflict", "还没有保存 Wi-Fi，请先配网。");
     if (!manage_available()) return text(r, "409 Conflict", "正在连接无线网络，请返回配网页查看结果。");
     if (begin(r, "200 OK", false) != ESP_OK) return ESP_FAIL;
@@ -483,7 +484,7 @@ static esp_err_t network_page(httpd_req_t *r)
 
 static esp_err_t access_page(httpd_req_t *r, const char *status, const char *message)
 {
-    if (!local_host(r)) return text(r, "403 Forbidden", "请直接打开 http://" WIFI_SETUP_IP "/ 进入配网。");
+    if (!local_host(r)) return text(r, "403 Forbidden", "请直接打开 http://" WIFI_SETUP_IP ":8080/ 进入配网。");
     if (!s_has_wifi) return text(r, "409 Conflict", "还没有保存 Wi-Fi，请先配网。");
     if (!manage_available()) return text(r, "409 Conflict", "正在连接无线网络，请返回配网页查看结果。");
     if (begin(r, status, false) != ESP_OK) return ESP_FAIL;
@@ -743,6 +744,7 @@ esp_err_t wifi_portal_start(esp_netif_t *ap, esp_netif_t *sta, const wifi_setup_
     atomic_store(&s_scan, SCAN_PENDING);
     s_refresh_after = 0;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.server_port = 8080;  // 80 stays free for the main web on the AP
     config.open_fn = open_ap_client;
     config.stack_size = 6144;
     config.max_open_sockets = 3;
@@ -808,6 +810,52 @@ bool wifi_portal_take(wifi_setup_config_t *out, bool *reuse_wifi)
     wifi_setup_clear(&s_next, sizeof(s_next));
     atomic_store(&s_state, TESTING);
     return true;
+}
+
+// Main-web setup page (port 80): queue a manual SSID/password. The validation
+// matches the portal form; the provisioning loop performs the trial.
+bool wifi_portal_submit_manual(const char *ssid, const char *password)
+{
+    if (atomic_load(&s_state) == TESTING)
+        return false;
+    size_t len = ssid ? strlen(ssid) : 0;
+    if (len == 0 || len >= sizeof s_next.credentials.ssid)
+        return false;
+    size_t plen = password ? strlen(password) : 0;
+    if (plen >= sizeof s_next.credentials.password || (plen && plen < 8))
+        return false;
+    wifi_setup_config_t cfg = {.network = s_current};
+    snprintf(cfg.credentials.ssid, sizeof cfg.credentials.ssid, "%s", ssid);
+    snprintf(cfg.credentials.password, sizeof cfg.credentials.password, "%s", password ? password : "");
+    s_next = cfg;
+    atomic_store(&s_state, QUEUED);
+    return true;
+}
+
+
+const char *wifi_portal_page_head(void) { return head; }
+const char *wifi_portal_page_shell(void) { return shell; }
+const char *wifi_portal_page_foot(void) { return foot; }
+void wifi_portal_escape(char *out, size_t cap, const char *value)
+{
+    char *d = out;
+    for (; *value && (size_t)(d - out) + 7 < cap; ++value) {
+        const char *esc = *value == '&' ? "&amp;" : *value == '<' ? "&lt;" : *value == '>' ? "&gt;" :
+                          *value == '"' ? "&quot;" : *value == 39 ? "&#39;" : NULL;
+        if (esc) { size_t n = strlen(esc); memcpy(d, esc, n); d += n; }
+        else *d++ = *value;
+    }
+    *d = 0;
+}
+
+const setup_networks_t *wifi_portal_last_networks(void)
+{
+    return &s_networks;
+}
+
+void wifi_portal_request_scan(void)
+{
+    atomic_store(&s_scan, SCAN_PENDING);
 }
 
 void wifi_portal_result(bool success, const char *ip)

@@ -383,6 +383,17 @@ static bool cloud_busy(void)
     return !services_healthy() || s_confirming || device_busy();
 }
 
+static bool s_airprint_started;
+static void on_ap_ready(void)
+{
+    // The setup hotspot is up: printing services (IPP, AirPrint/mDNS, web) must
+    // work on 192.168.4.1 too. Start the airprint stack once, here, and let the
+    // station path reuse it after provisioning.
+    if (!s_airprint_started &&
+        airprint_esp_start(wifi_hostname(), wifi_discovery_name(), on_airprint_job) == ESP_OK)
+        s_airprint_started = true;
+}
+
 static void network_task(void *arg)
 {
     bool debug = (bool)(intptr_t)arg;
@@ -392,6 +403,7 @@ static void network_task(void *arg)
     esp_pthread_cfg_t pcfg = esp_pthread_get_default_config();
     pcfg.stack_alloc_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
     esp_pthread_set_cfg(&pcfg);
+    wifi_set_ap_ready_hook(on_ap_ready);
     if (wifi_start() == ESP_OK) {
         s_settings_hooks.access_setup_only = s_usbip_mode;
         management_init(&s_settings_hooks);
@@ -414,7 +426,7 @@ static void network_task(void *arg)
             ESP_LOGE(TAG, "USB/IP failed to start");
         if (!raw_ok)
             ESP_LOGE(TAG, "RAW 9100 failed to start");
-        bool web_ok = airprint_esp_start(wifi_hostname(), wifi_discovery_name(), on_airprint_job) == ESP_OK;
+        bool web_ok = s_airprint_started || airprint_esp_start(wifi_hostname(), wifi_discovery_name(), on_airprint_job) == ESP_OK;
         if (!web_ok)
             ESP_LOGE(TAG, "AirPrint failed to start");
         s_services_up = raw_ok && web_ok && usbip_ok;

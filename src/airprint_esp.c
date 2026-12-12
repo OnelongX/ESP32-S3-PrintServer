@@ -6,10 +6,12 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <string.h>
 
 #include "airprint.h"
 #include "access_control.h"
+#include "wifi_portal.h"
 #include "canon_bjl.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
@@ -396,9 +398,109 @@ static bool protected_scan_route(const char *method, const char *path)
     return false;
 }
 
+static void url_decode_field(const char *src, char *dst, size_t cap)
+{
+    size_t o = 0;
+    for (size_t i = 0; src[i] && o + 1 < cap; ++i) {
+        if (src[i] == '+') {
+            dst[o++] = ' ';
+        } else if (src[i] == '%' && isxdigit((unsigned char)src[i + 1]) && isxdigit((unsigned char)src[i + 2])) {
+            char hex[3] = {src[i + 1], src[i + 2], 0};
+            dst[o++] = (char)strtol(hex, NULL, 16);
+            i += 2;
+        } else {
+            dst[o++] = src[i];
+        }
+    }
+    dst[o] = 0;
+}
+
+// Setup page on the main web (both the AP and, once provisioned, the LAN),
+// reusing the portal's own page chrome and CSS.
+static void setup_page(airprint_http_t *h, const setup_networks_t *list)
+{
+    static char body[8192];
+    int n = snprintf(body, sizeof body, "%s%s", wifi_portal_page_head(), wifi_portal_page_shell());
+    n += snprintf(body + n, sizeof body - n, "<h1>连接无线网络</h1><p>选择打印桥要加入的 2.4 GHz Wi-Fi。</p>");
+    if (list->count) {
+        n += snprintf(body + n, sizeof body - n,
+            "<form action=/setup/connect method=post autocomplete=off><fieldset><legend>附近网络</legend><div class=nets>");
+        for (unsigned i = 0; i < list->count && n < (int)sizeof body - 400; ++i) {
+            const setup_network_t *net = &list->rows[i];
+            char safe[6 * 33 + 1];
+            wifi_portal_escape(safe, sizeof safe, net->ssid);
+            n += snprintf(body + n, sizeof body - n,
+                "<label class=net><input type=radio name=ssid value=\"%s\"><span class=item><b>%s</b><small>%s · %s</small></span></label>",
+                safe, safe, net->rssi >= -60 ? "信号强" : net->rssi >= -75 ? "信号中" : "信号弱",
+                net->secure ? "加密" : "开放");
+        }
+        n += snprintf(body + n, sizeof body - n,
+            "</div></fieldset><label for=ssid2>或手动输入网络名称（隐藏网络）</label>"
+            "<input id=ssid2 name=ssid maxlength=32 autocapitalize=none spellcheck=false>"
+            "<label for=pw>Wi-Fi 密码</label><input id=pw name=password type=password maxlength=63>"
+            "<small>开放网络无需密码。</small><button>连接并保存</button></form>");
+    } else {
+        n += snprintf(body + n, sizeof body - n,
+            "<p class=tip>没有找到可用网络，请靠近路由器或手动输入。</p>"
+            "<form action=/setup/connect method=post autocomplete=off>"
+            "<label for=ssid>网络名称</label><input id=ssid name=ssid required maxlength=32 autocapitalize=none spellcheck=false>"
+            "<label for=pw>Wi-Fi 密码</label><input id=pw name=password type=password maxlength=63>"
+            "<small>开放网络无需密码。</small><button>连接并保存</button></form>");
+    }
+    n += snprintf(body + n, sizeof body - n, "<div class=links><a href=/setup>重新搜索</a></div><hr><a href=/>返回工作台</a>");
+    n += snprintf(body + n, sizeof body - n, "%s", wifi_portal_page_foot());
+    if (n < 0) n = 0;
+    airprint_http_send(h, "200 OK", "text/html; charset=utf-8", body, (size_t)n);
+}
+
+static bool setup_http(airprint_http_t *h, const char *method, const char *path)
+{
+    if (!strcmp(method, "GET") && !strcmp(path, "/setup")) {
+        wifi_portal_request_scan();
+        // Scan directly so the page lists networks on the LAN too, not only
+        // while the provisioning task is running on the hotspot.
+        static setup_networks_t scanned;
+        memset(&scanned, 0, sizeof scanned);
+        if (wifi_scan_nearby(&scanned) == ESP_OK && scanned.count)
+            setup_page(h, &scanned);
+        else
+            setup_page(h, wifi_portal_last_networks());
+        return true;
+    }
+    if (!strcmp(method, "POST") && !strcmp(path, "/setup/connect")) {
+        char raw[768] = {0};
+        int n = airprint_http_read_body(h, raw, sizeof raw - 1);
+        if (n < 0) n = 0;
+        raw[n] = 0;
+        char ssid[33] = {0}, pass[65] = {0};
+        for (char *p = raw; p && *p;) {
+            char *amp = strchr(p, '&');
+            if (amp) *amp = 0;
+            char *eq = strchr(p, '=');
+            if (eq) {
+                *eq = 0;
+                if (!strcmp(p, "ssid") && eq[1])
+                    url_decode_field(eq + 1, ssid, sizeof ssid);
+                else if (!strcmp(p, "password"))
+                    url_decode_field(eq + 1, pass, sizeof pass);
+            }
+            p = amp ? amp + 1 : NULL;
+        }
+        bool ok = wifi_portal_submit_manual(ssid, pass);
+        const char *msg = ok ? "<p>已提交，正在连接…请稍候。</p><p><a href=/setup>返回</a></p>"
+                             : "<p>参数无效（SSID 1–32 字节，密码 8–63 字节或留空）。</p><p><a href=/setup>返回</a></p>";
+        static char body[8192];  // the portal page chrome is ~3.5 KB
+        int len = snprintf(body, sizeof body,
+            "%s%s<h1>配网</h1>%s%s", wifi_portal_page_head(), wifi_portal_page_shell(), msg, wifi_portal_page_foot());
+        airprint_http_send(h, ok ? "202 Accepted" : "400 Bad Request", "text/html; charset=utf-8", body, (size_t)len);
+        return true;
+    }
+    return false;
+}
 static bool web_dispatch(airprint_http_t *h, const char *method, const char *path)
 {
-    return management_http(h, method, path) || printer_target_http(h, method, path) || scan_target_http(h, method, path) ||
+    return setup_http(h, method, path) ||
+           management_http(h, method, path) || printer_target_http(h, method, path) || scan_target_http(h, method, path) ||
            printer_fw_http(h, method, path) || usb_diag_http(h, method, path) ||
            print_job_usb_status_http(h, method, path) ||
            web_ota_http(h, method, path) || scan_service_http(h, method, path) ||

@@ -29,6 +29,7 @@ static const char *TAG = "wifi_sta";
 static atomic_bool s_link, s_retry, s_ready, s_configured, s_setup_active;
 static int s_retries;  // event loop only
 static esp_netif_t *s_netif;
+static void (*s_ap_ready_hook)(void);
 static wifi_setup_network_t s_network; // immutable once s_ready is published
 
 static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
@@ -158,7 +159,7 @@ static bool wait_for_netif_state(esp_netif_t *ap, bool up)
 
 // Blocking RF scan belongs to the provisioning task; the AP HTTP server
 // stays responsive. The same task serializes scans with connection trials.
-static esp_err_t nearby_networks(setup_networks_t *list)
+esp_err_t wifi_scan_nearby(setup_networks_t *list)
 {
     wifi_scan_config_t cfg = {.scan_type = WIFI_SCAN_TYPE_ACTIVE,
                               .scan_time.active = {.min = 30, .max = 100}};
@@ -186,8 +187,14 @@ static esp_err_t provision(const wifi_setup_config_t *saved, bool configured, bo
         return ESP_ERR_NO_MEM;
     esp_err_t err = setup_ap();
     if (err == ESP_OK)
-        err = wait_for_netif_state(ap, true) ? wifi_portal_start(ap, s_netif, &saved->network, configured,
-                                                            HOSTNAME, PRINTER_NAME, physical) : ESP_ERR_TIMEOUT;
+        err = wait_for_netif_state(ap, true) ? ESP_OK : ESP_ERR_TIMEOUT;
+    // The AP netif is up: let the caller start the printing services (IPP,
+    // AirPrint/mDNS) on the hotspot before the portal takes over.
+    if (err == ESP_OK && s_ap_ready_hook)
+        s_ap_ready_hook();
+    if (err == ESP_OK)
+        err = wifi_portal_start(ap, s_netif, &saved->network, configured,
+                                HOSTNAME, PRINTER_NAME, physical);
     if (err != ESP_OK) {
         esp_wifi_stop();
         esp_netif_destroy_default_wifi(ap);
@@ -203,7 +210,7 @@ static esp_err_t provision(const wifi_setup_config_t *saved, bool configured, bo
         wifi_setup_config_t cfg;
         bool reuse_wifi;
         if (!wifi_portal_take(&cfg, &reuse_wifi)) {
-            wifi_portal_poll_scan(nearby_networks);
+            wifi_portal_poll_scan(wifi_scan_nearby);
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
@@ -249,6 +256,11 @@ static esp_err_t provision(const wifi_setup_config_t *saved, bool configured, bo
     if (!atomic_load(&s_link))
         esp_wifi_connect();
     return ESP_OK;
+}
+
+void wifi_set_ap_ready_hook(void (*cb)(void))
+{
+    s_ap_ready_hook = cb;
 }
 
 esp_err_t wifi_start(void)

@@ -142,7 +142,7 @@ static void build_ap_config(wifi_config_t *ap)
     ap->ap.ssid_len = (uint8_t)ssid_len;
     ap->ap.authmode = WIFI_AUTH_WPA2_PSK;
     ap->ap.channel = 0;  // follow the station channel in APSTA
-    ap->ap.max_connection = 1;
+    ap->ap.max_connection = 4;  // printing hotspot: several phones at once
     ap->ap.pmf_cfg.capable = true;
 }
 

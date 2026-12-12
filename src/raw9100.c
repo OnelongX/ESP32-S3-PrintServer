@@ -20,6 +20,7 @@
 #define USB_STALL_MS 45000
 
 static const char *TAG = "raw9100";
+static bool s_started;
 static uint8_t s_buf[2048];
 static raw9100_backend_t s_backend;
 
@@ -159,6 +160,8 @@ static int open_raw_listener(void)
 
 esp_err_t raw9100_start(const raw9100_backend_t *backend)
 {
+    if (s_started)
+        return ESP_OK;  // idempotent: the setup AP may have started it already
     int fd = open_raw_listener();
     if (fd < 0) {
         ESP_LOGE(TAG, "listen on TCP %d failed (errno %d)", RAW_PORT, errno);
@@ -176,5 +179,6 @@ esp_err_t raw9100_start(const raw9100_backend_t *backend)
         return ESP_ERR_NO_MEM;
     }
     ESP_LOGI(TAG, "listening on TCP %d", RAW_PORT);
+    s_started = true;
     return ESP_OK;
 }

@@ -19,6 +19,7 @@
 #include "wifi_ipv4.h"
 #include "wifi_portal.h"
 #include "wifi_setup_store.h"
+#include "raw9100.h"
 
 #define STORED_TIMEOUT_MS 30000
 #define TRIAL_TIMEOUT_MS 25000
@@ -193,6 +194,11 @@ static esp_err_t provision(const wifi_setup_config_t *saved, bool configured, bo
         return err;
     }
     atomic_store(&s_setup_active, true);
+    // Setup AP: offer the print data path (RAW 9100) while the portal runs.
+    // IPP/web stay off: the portal owns port 80 and the airprint stack needs
+    // the station netif (raw9100_start is idempotent).
+    if (raw9100_start(NULL) != ESP_OK)
+        ESP_LOGW("wifi", "setup AP: RAW 9100 unavailable");
     while (true) {
         wifi_setup_config_t cfg;
         bool reuse_wifi;

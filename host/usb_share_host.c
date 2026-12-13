@@ -1,6 +1,13 @@
 // Exercise production local USB handoff with delayed DMA callbacks.
 #define ONEPRINT_USB_SHARE_TEST
+#include <stdbool.h>
+// usb_printer.c declares this in usb_printer.h, which the test HAL replaces;
+// the production body sits in the non-test region that this build excludes.
+// The prototype must precede the include because the file calls it above that
+// region.
+bool usb_printer_connected(void);
 #include "../src/usb_printer.c"
+bool usb_printer_connected(void) { return s_p.connected && !s_p.gone; }
 #include <stdio.h>
 #include <stdlib.h>
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s\n", __LINE__, #expr); exit(1); } } while (0)
@@ -53,13 +60,18 @@ static void reset(void)
     drain = present = true; stop_now = release_fails = false;
     releases = freed = closes = aborts = callbacks = ticks = gate_returns = 0;
 }
+// share_poll() holds USB for 2 s after a handoff so the USB/IP session can free
+// its DMA before the local driver reopens the device. Every expectation below
+// that is about the restored state must step over that grace first.
+#define RESTORE_GRACE_TICKS 2001
+
 int main(void)
 {
     reset(); previous_job = true;
     CHECK(usb_printer_share_begin(stopped, NULL));
     CHECK(!previous_job && !s_p.dev && s_p.connected && s_share_suspended && s_jobs.owned && freed == 1);
     CHECK(releases == 2 && closes == 1 && !callbacks && !s_p.generation);
-    usb_printer_share_end(); share_poll();
+    usb_printer_share_end(); share_poll(); ticks += RESTORE_GRACE_TICKS; share_poll();
     CHECK(s_p.dev && !s_share_owned && !s_jobs.owned && gate_returns == 1 && !s_p.generation);
 
     reset(); s_p.out_inflight = s_p.in_inflight = s_p.ctrl_inflight = true;
@@ -67,13 +79,14 @@ int main(void)
     CHECK(!usb_printer_share_begin(stopped, NULL)); // bounded handoff timeout
     CHECK(s_jobs.owned && s_share_owned && !s_share_suspended && !freed && !closes && aborts);
     s_p.out_inflight = s_p.in_inflight = s_p.ctrl_inflight = false; drain = true;
+    share_poll(); ticks += RESTORE_GRACE_TICKS;
     share_poll();
     CHECK(!s_jobs.owned && !s_share_owned && freed == 1 && s_p.dev && !s_p.generation);
 
     reset(); release_fails = true;
     CHECK(!usb_printer_share_begin(stopped, NULL));
     CHECK(!freed && !closes && s_jobs.owned);
-    release_fails = false; share_poll();
+    release_fails = false; share_poll(); ticks += RESTORE_GRACE_TICKS; share_poll();
     CHECK(!s_jobs.owned && freed == 1 && s_p.dev);
 
     reset(); CHECK(usb_printer_share_begin(stopped, NULL));
@@ -85,7 +98,8 @@ int main(void)
     reset(); CHECK(usb_printer_share_begin(stopped, NULL));
     present = false; usb_printer_share_detached();
     CHECK(!s_p.connected && s_p.generation == 1 && callbacks == 1);
-    usb_printer_share_end(); share_poll(); CHECK(!s_jobs.owned);
+    usb_printer_share_end(); share_poll(); ticks += RESTORE_GRACE_TICKS; share_poll();
+    CHECK(!s_jobs.owned);
 
     reset(); stop_now = true;
     CHECK(!usb_printer_share_begin(stopped, NULL) && !s_jobs.owned && !s_share_owned && !freed);

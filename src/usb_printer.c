@@ -75,6 +75,7 @@ typedef struct {
     // device (owned by the client task)
     uint8_t pending_addr;
     atomic_bool gone;
+    atomic_bool closing;                // teardown started: no new IN submissions
     atomic_bool connected;
     usb_device_handle_t dev;
     uint8_t intf, alt, ep_out, ep_in, protocol, config_index, ep0_mps;
@@ -193,7 +194,7 @@ static void in_submit(void)
 {
     if (s_share_owned || s_p.gone || s_p.scan_active || s_p.scan_stuck || atomic_load(&s_p.bin_rx_active) ||
         is_capt_printer(&s_p.info) || (s_p.info.vid != CANON_VID && s_p.protocol != 4) ||
-        !s_p.ep_in || atomic_load(&s_p.in_stopped))
+        !s_p.ep_in || atomic_load(&s_p.in_stopped) || atomic_load(&s_p.closing))
         return;
     if (atomic_exchange(&s_p.in_inflight, true))
         return;
@@ -351,6 +352,10 @@ static void in_cb(usb_transfer_t *xfer)
 {
     atomic_store(&s_p.in_inflight, false);
     s_p.in_last = xTaskGetTickCount();
+    // Teardown owns the endpoint from here: do not touch the ring buffers and
+    // never re-submit a transfer that release_device() is about to free.
+    if (atomic_load(&s_p.closing))
+        return;
     if (xfer->status == USB_TRANSFER_STATUS_COMPLETED && xfer->actual_num_bytes > 0 &&
         s_p.protocol != 4)
         usbip_rx_push(xfer->data_buffer, (size_t)xfer->actual_num_bytes);
@@ -512,8 +517,26 @@ static void free_scan_transfers(void)
     s_p.scan_out = s_p.scan_in = NULL;
 }
 
+// Defined below; needed by release_device() to stop a pending bulk IN before
+// the transfer is freed.
+static void abort_endpoint(uint8_t ep);
+
 static void release_device(void)
 {
+    // Stop new IN submissions first, then make sure the canned bulk IN (which
+    // re-submits itself) has really been reaped before any transfer is freed.
+    // Freeing an in-flight transfer lets the HCD complete into freed memory.
+    atomic_store(&s_p.closing, true);
+    if (atomic_load(&s_p.in_inflight) && !atomic_load(&s_p.gone))
+        abort_endpoint(s_p.ep_in);
+    for (int i = 0; i < 20 && atomic_load(&s_p.in_inflight); i++)
+        vTaskDelay(pdMS_TO_TICKS(5));
+    if (atomic_load(&s_p.in_inflight)) {
+        // The HCD still owns the transfer: keep the device and every transfer
+        // allocated rather than free memory a callback may still write to.
+        ESP_LOGW(TAG, "bulk IN still in flight at release; device kept");
+        return;
+    }
     if (s_p.claimed)
         usb_host_interface_release(s_p.client, s_p.dev, s_p.intf);
     s_p.claimed = false;
@@ -757,6 +780,8 @@ static void open_device(uint8_t addr)
         ESP_LOGW(TAG, "ignoring device %d: a printer is already attached", addr);
         return;
     }
+    atomic_store(&s_p.closing, false);
+    atomic_store(&s_p.in_stopped, false);
     usb_diag_event(UD_ATTACH, addr, 0);
     ESP_LOGI(TAG, "new USB device at address %d", addr);
     esp_err_t err = usb_host_device_open(s_p.client, addr, &s_p.dev);
@@ -2163,4 +2188,3 @@ void usb_scanner_end(void)
 }
 
 #endif // ONEPRINT_USB_SHARE_TEST
-

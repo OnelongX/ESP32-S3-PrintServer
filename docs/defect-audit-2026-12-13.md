@@ -1,0 +1,54 @@
+﻿# Defect audit 2026-12-13 (BUG-01 .. BUG-06)
+
+Scope: the external six-item audit against `oneprint-main-integration` at
+`2dd1c32` (0.4.43). Each item was checked in the code before any change; the
+verdicts below quote the current implementation, not the audit's description.
+
+## Status table
+
+| Item | Audit claim | Current code | Verdict |
+| --- | --- | --- | --- |
+| BUG-01 | canned bulk IN freed while in flight on hot-plug / Smart Install reset (UAF) | `in_inflight` atomic, `in_submit()` re-submit guard, `abort_endpoint()`, bounded reaping loops, but `release_device()` freed `s_p.in` without checking the flag and there was no unified teardown state | **partly real** — hardened here |
+| BUG-02 | 8 MB PSRAM whole-page precompression pool overflows; no page/job end on abort | `canon_capt.c` has no `heap_caps_malloc`/`MALLOC_CAP_SPIRAM`/pool at all: it streams Hi-SCoA (`hs_push_bits`), honours `CAPT_FL_BUFFERFULL`, and always sends `page_end` + `CAPT_JOB_END` (0xE0A9) from the finalizer | **premise absent** |
+| BUG-03 | interface 0 hard-coded, hub/composite enumeration leaks DMA | `find_printer_interface()` walks the config descriptor by class/subclass/protocol and ranks via `proto_rank()`; scanner interface matched separately; OUT DMA is `4096 x 2` static with a compile-time 24 KB budget assert | **premise absent** |
+| BUG-04 | cold-boot firmware re-flashed with no idempotence; loose ZJS/XQX fallback | `printer_fw_needs_upload()` parses `FWVER:` out of the IEEE-1284 ID and skips the upload when the value is non-empty; `printer_fw_coldboot_model()` is a PID allowlist; driver matching uses comma-token equality (`cmd_has_token`), no `strstr` anywhere | **premise absent** |
+| BUG-05 | transcode blocks lwIP, no back pressure, clients contend for USB | the raster line buffer already prefers `AP_MALLOC_FAST` (internal) and only falls back to PSRAM; USB access is serialised by `usb_job_gate` (three waiters, 90 s) — but the transcode is not pinned to Core 1 | **partly real** — see follow-up |
+| BUG-06 | W5500 SPI competes with USB HCD | this build has no W5500 or SPI Ethernet driver; the only Ethernet config is `CONFIG_ETH_USE_OPENETH` for the QEMU self test | **premise absent** |
+
+## Change made (BUG-01)
+
+`src/usb_printer.c`:
+
+- new `closing` flag on the printer context;
+- `in_submit()` refuses to submit while `closing`;
+- `in_cb()` returns early while `closing`, so it cannot re-submit a transfer
+  the teardown is about to free;
+- `release_device()` sets `closing`, aborts a pending bulk IN when the device is
+  still present, waits up to 100 ms for `in_inflight` to drop, and — if it does
+  not — logs `bulk IN still in flight at release; device kept` and returns
+  without freeing anything or closing the device. Freeing a transfer the HCD may
+  still complete is a use-after-free; a quarantined device is the safer failure;
+- `open_device()` clears `closing` and `in_stopped` for the new attachment.
+
+No `usb_host_endpoint_abort`, no dynamic DMA allocation in a data path, no
+per-pixel PSRAM work.
+
+## Follow-up (BUG-05), not applied
+
+Pinning the raster transcode to Core 1 and replacing Floyd-Steinberg with a
+Bayer table would change the emitted bytes, so it needs the Gutenprint reference
+CRCs and the QEMU print comparison before it can land. Measured print time is
+dominated by USB full-speed bandwidth (12 Mbit/s) rather than the encoder, so
+the expected gain is small unless a page is CPU-bound; measure first.
+
+## Hardware verification checklist
+
+1. Print one page over IPP with the printer attached and confirm no
+   `bulk IN still in flight` warning appears in the log.
+2. Hot-unplug the printer during an idle period and during a print job: the
+   device must disappear without a panic, and re-plugging must enumerate again
+   (`new USB device at address N`).
+3. Trigger a printer power-cycle (Smart Install re-enumeration): the same two
+   checks, plus one successful print afterwards.
+4. Scan once (Canon/Brother) to confirm the shared client still reaps scan
+   transfers and the next print is unaffected.

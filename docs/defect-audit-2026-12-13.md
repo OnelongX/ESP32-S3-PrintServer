@@ -49,10 +49,16 @@ dithering, protocol encoding and USB writes therefore no longer share a core
 with the Wi-Fi/lwIP tasks (core 0). Output bytes are unchanged; the encoder is
 untouched.
 
-The second half of BUG-05 (replace Floyd-Steinberg with a Bayer/blue-noise table
-and integerise the colour conversion) is **not** applied: it changes emitted
-bytes and must be validated against the Gutenprint reference streams and the
-QEMU print comparison first.
+The second half of BUG-05 (ordered dithering instead of Floyd-Steinberg, with
+integer colour conversion) needs no change: it is already the implementation.
+
+- `bjl_dither_line()` (`components/canon_bjl/canon_bjl.c:165`) is a Bayer 8x8
+  ordered dither (`BAYER8[y & 7][k] * 4 + 2`) with an integer threshold table, a
+  word-wise "no ink in these eight pixels" fast path and a bit-packed output
+  byte, i.e. the exact shape the audit asks for, not error diffusion;
+- RGB -> CMY/K runs through 256-entry LUTs built once per job
+  (`bjl_render.c:75-79`); the only float in the render path is that init, not
+  per pixel. The per-pixel loop uses the LUT and the ordered dither.
 
 ## Host test note
 
@@ -75,7 +81,29 @@ Verification used here is therefore the firmware build (`build-n16r8.ps1`,
 exit 0 after each change); the host targets that do build are unaffected because
 neither changed file is part of their translation units (`airprint.c`'s change is
 inside `#ifdef ESP_PLATFORM`, `usb_printer.c` is firmware plus the stale test).
-## Hardware verification checklist
+## Host test repaired
+
+`host/usb_share_host` failed for two independent reasons, both fixed:
+
+- it could not compile with GCC 14 or later: under `ONEPRINT_USB_SHARE_TEST`
+  `usb_printer.c` includes the test HAL instead of `usb_printer.h`, so
+  `usb_printer_connected()` had no prototype (implicit declaration is now an
+  error) and its production body is outside the compiled region. The test now
+  declares the prototype before including the file and supplies the same body;
+- its expectations predated the 2 s restore grace in `share_poll()` (waiting for
+  the USB/IP session to free its DMA). Each scenario that asserts the restored
+  state now polls once, advances the simulated clock past the grace, then polls
+  again. No assertion was weakened.
+
+Result: `usb_share_host` builds and prints
+`USB local sharing: FIFO handoff, delayed DMA, timeout recovery, failed release,
+re-enumeration, detach and cancellation passed (fake USB)`.
+
+Note: this test exercises the FIFO/handoff state machine with a stub
+`release_device()`; the BUG-01 teardown waits live in the non-test region, so the
+firmware build remains the verification for them. The test's
+`usb_host_interface_release` stub still asserts `!s_p.in_inflight`, which is the
+invariant the BUG-01 change enforces.## Hardware verification checklist
 
 1. Print one page over IPP with the printer attached and confirm no
    `bulk IN still in flight` warning appears in the log.

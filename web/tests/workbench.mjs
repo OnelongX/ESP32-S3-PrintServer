@@ -268,7 +268,9 @@ try {
   await push(mode('wait_usb'));
   await usbIpCard.getByText('等待 USB 设备', {exact:true}).waitFor();
   await usbIpCard.getByText(/已监听/).waitFor();
-  await main.getByText('USB/IP 独占模式', {exact:true}).waitFor();
+  // The page-level "USB/IP 独占模式" banner is gone; the card owns that state.
+  // Keep asserting that the card is the visible USB affordance in this mode.
+  await main.getByRole('heading',{name:'虚拟 USB（USB/IP）'}).waitFor();
   assert.equal(await main.getByRole('heading',{name:'USB 自动识别'}).count(),0);
   await push(mode('ready'));
   await usbIpCard.getByText('等待电脑挂载', {exact:true}).waitFor();

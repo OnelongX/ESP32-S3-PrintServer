@@ -120,6 +120,30 @@ Run 'static resource budgets' {
     if ($esp -notmatch 'http_touches_flash' -or $esp -notmatch 'MALLOC_CAP_INTERNAL') {
         throw 'management/cloud flash paths are not dispatched to internal stacks'
     }
+    # The LAN setup form writes NVS; it must be in the flash-route list, or the
+    # write happens on the PSRAM connection stack and trips the cache assertion.
+    $flashFn = [regex]::Match($esp, 'static bool http_touches_flash\([^)]*\)\s*\{[^}]*\}')
+    if (-not $flashFn.Success -or $flashFn.Value -notmatch '/setup/connect') {
+        throw 'http_touches_flash() does not cover /setup/connect'
+    }
+    # Scope the order check to network_task: wifi_start() also appears elsewhere.
+    $mainSrc = Read-Utf8 (Join-Path $root 'src/main.c')
+    $task = $mainSrc.IndexOf('static void network_task(')
+    if ($task -lt 0) { throw 'network_task() not found in src/main.c' }
+    # Ignore // comments: the explanation above the call names wifi_start() too.
+    $code = (($mainSrc.Substring($task) -split "`n") | ForEach-Object { ($_ -replace '//.*$', '') }) -join "`n"
+    $managed = $code.IndexOf('management_init(')
+    $wifiStart = $code.IndexOf('wifi_start(')
+    if ($managed -lt 0 -or $wifiStart -lt 0 -or $managed -gt $wifiStart) {
+        throw 'management_init() must run before wifi_start() in network_task(): the setup portal needs admin state, CSRF and the saved names'
+    }
+    foreach ($src in @('src/main.c', 'src/wifi.c')) {
+        foreach ($line in (Read-Utf8 (Join-Path $root $src) -split "`n")) {
+            if ($line -match 'raw9100_start\(' -and $line -notmatch 'raw9100_configured' -and $line -notmatch '"dev"') {
+                throw "$src calls raw9100_start() without honouring RAW9100=0"
+            }
+        }
+    }
 
     if ($sdk -notmatch 'CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y') {
         throw 'CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY is not enabled'

@@ -135,6 +135,35 @@ test('automatic registration is private, unconditional, idempotent and revocable
     assert.equal(missing.status,409);
   }finally{await new Promise(r=>app.close(r));}
 });
+test('anonymous registration is rate limited across all clients',async()=>{
+  let time=1800000000000;
+  const app=control({allowLegacyAdmin:true,dbPath:':memory:',adminHash:hash(admin),now:()=>time,registrationsPerMin:3,maxDevices:100});
+  await new Promise(r=>app.listen(0,'127.0.0.1',r));
+  const base=`http://127.0.0.1:${app.address().port}/api/v1/control/register`;
+  const register=t=>fetch(base,{method:'POST',headers:{Authorization:`Bearer ${t}`,'Content-Type':'application/json'},body:'{}'});
+  try{
+    for(let i=0;i<3;i++)assert.equal((await register(hash('rate'+i))).status,200);
+    assert.equal((await register(hash('rate-over'))).status,429);
+    // The window is global and rolls over after a minute.
+    time+=60000;
+    assert.equal((await register(hash('rate-next'))).status,200);
+  }finally{await new Promise(r=>app.close(r));}
+});
+test('anonymous registration stops at the device ceiling',async()=>{
+  let time=1800000000000;
+  const app=control({allowLegacyAdmin:true,dbPath:':memory:',adminHash:hash(admin),now:()=>time,maxDevices:2,registrationsPerMin:100});
+  await new Promise(r=>app.listen(0,'127.0.0.1',r));
+  const base=`http://127.0.0.1:${app.address().port}/api/v1/control/register`;
+  const register=t=>fetch(base,{method:'POST',headers:{Authorization:`Bearer ${t}`,'Content-Type':'application/json'},body:'{}'});
+  try{
+    const first=hash('ceiling-0');
+    assert.equal((await register(first)).status,200);
+    assert.equal((await register(hash('ceiling-1'))).status,200);
+    assert.equal((await register(hash('ceiling-2'))).status,503);
+    // A device that already holds a credential is still served.
+    assert.equal((await register(first)).status,200);
+  }finally{await new Promise(r=>app.close(r));}
+});
 test('a published catalog is signed, downloadable once per version, and diagnostics round-trip',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'oneprint-control-'));
   let time=1800000000000;

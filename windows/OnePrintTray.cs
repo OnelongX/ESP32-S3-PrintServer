@@ -43,7 +43,9 @@ namespace OnePrintTray
 
         internal static int DiscoverCli()
         {
-            OnePrintTarget t = AirUsbDiscovery.Discover(3000, device);
+            // No hardcoded address: discovery only, so a machine without
+            // config.ini never probes somebody else's LAN.
+            OnePrintTarget t = AirUsbDiscovery.Discover(3000, "");
             string text = t == null || string.IsNullOrEmpty(t.Host)
                 ? "no OnePrint AirUSB device found (_usbip._tcp)"
                 : "host=" + t.Host + " port=" + t.Port + " busid=" + t.BusId + " model=" + (t.Model ?? "?");
@@ -116,7 +118,7 @@ namespace OnePrintTray
                 string o = p.StandardOutput.ReadToEnd();
                 string e = p.StandardError.ReadToEnd();
                 p.WaitForExit(30000);
-                OnePrintTarget t = AirUsbDiscovery.Discover(1500, device);
+                OnePrintTarget t = AirUsbDiscovery.Discover(1500, "");
                 string airusb = t == null ? "airusb=none"
                     : "airusb=" + t.Host + " port=" + t.Port + " busid=" + t.BusId + " model=" + (t.Model ?? "?");
                 File.WriteAllText(log, o + e + Environment.NewLine + airusb, Encoding.UTF8);

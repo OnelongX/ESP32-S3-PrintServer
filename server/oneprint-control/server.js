@@ -81,7 +81,7 @@ export function catalogBlob(version, entries) {
 }
 const CONTROL_VIEWS=new Set(['/control/','/control/overview','/control/devices','/control/updates','/control/drivers','/control/firmware','/control/conversion','/control/history','/control/account']);
 const ASSET_HASH=createHash('sha256').update(readFileSync(new URL('app.js',import.meta.url))).update(readFileSync(new URL('style.css',import.meta.url))).digest('hex').slice(0,12);
-export function control({dbPath, adminHash, dataDir, adminOrigin='https://oneprint.cloud', allowLegacyAdmin=false, otaKey=()=>trustAnchor('ota'), profileKey=()=>trustAnchor('adapter'), now=()=>Date.now(), validateOta=checkOta, references=()=>readReferences(process.env.CONTROL_CUPS_REFERENCE), convert=workerClient(process.env.CONTROL_CUPS_SOCKET)}) {
+export function control({dbPath, adminHash, dataDir, adminOrigin='https://oneprint.cloud', allowLegacyAdmin=false, otaKey=()=>trustAnchor('ota'), profileKey=()=>trustAnchor('adapter'), now=()=>Date.now(), validateOta=checkOta, references=()=>readReferences(process.env.CONTROL_CUPS_REFERENCE), convert=workerClient(process.env.CONTROL_CUPS_SOCKET), maxDevices=DEVICE_MAX, registrationsPerMin=REGISTRATIONS_PER_MIN}) {
   const catalogDir=join(dirname(dbPath),'catalog');
   const db=new DatabaseSync(dbPath); db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=3000;
     CREATE TABLE IF NOT EXISTS device(id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, revoked INTEGER DEFAULT 0, seen INTEGER DEFAULT 0, report TEXT);
@@ -131,10 +131,10 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
     const enrolled=db.prepare('SELECT revoked FROM device WHERE token_hash=?').get(digest);
     if(enrolled)return enrolled.revoked?410:200;
     prunePending();
-    if(db.prepare('SELECT COUNT(*) AS n FROM device').get().n>=DEVICE_MAX)return 503;
+    if(db.prepare('SELECT COUNT(*) AS n FROM device').get().n>=maxDevices)return 503;
     const at=now();
     if(at-regWindow.start>=60000){regWindow.start=at;regWindow.count=0;}
-    if(++regWindow.count>REGISTRATIONS_PER_MIN)return 429;
+    if(++regWindow.count>registrationsPerMin)return 429;
     const id=autoId(digest);
     if(db.prepare('SELECT 1 FROM device WHERE id=?').get(id))return 409;
     db.prepare('INSERT INTO device(id,token_hash,revoked,seen,report) VALUES(?,?,0,0,NULL)').run(id,digest);

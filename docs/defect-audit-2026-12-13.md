@@ -1,4 +1,4 @@
-﻿# Defect audit 2026-12-13 (BUG-01 .. BUG-06)
+# Defect audit 2026-12-13 (BUG-01 .. BUG-06)
 
 Scope: the external six-item audit against `oneprint-main-integration` at
 `2dd1c32` (0.4.43). Each item was checked in the code before any change; the
@@ -41,6 +41,26 @@ CRCs and the QEMU print comparison before it can land. Measured print time is
 dominated by USB full-speed bandwidth (12 Mbit/s) rather than the encoder, so
 the expected gain is small unless a page is CPU-bound; measure first.
 
+## Change made (BUG-05, first half)
+
+`components/airprint/airprint.c` (`listen_thread`, inside `#ifdef ESP_PLATFORM`):
+connection threads now set `pcfg.pin_to_core = 1`. A job's raster decode,
+dithering, protocol encoding and USB writes therefore no longer share a core
+with the Wi-Fi/lwIP tasks (core 0). Output bytes are unchanged; the encoder is
+untouched.
+
+The second half of BUG-05 (replace Floyd-Steinberg with a Bayer/blue-noise table
+and integerise the colour conversion) is **not** applied: it changes emitted
+bytes and must be validated against the Gutenprint reference streams and the
+QEMU print comparison first.
+
+## Host test note
+
+`host/usb_share_host` does not build in this MinGW environment: the checkout at
+`2dd1c32` fails with `implicit declaration of function 'usb_printer_connected'`
+before any change of this audit (confirmed in a detached worktree of that
+commit). The failure is a pre-existing platform issue of the test harness, not a
+regression; the firmware build is the verification used here.
 ## Hardware verification checklist
 
 1. Print one page over IPP with the printer attached and confirm no

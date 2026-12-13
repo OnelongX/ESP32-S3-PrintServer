@@ -2143,6 +2143,10 @@ static void *listen_thread(void *arg)
 
     esp_pthread_cfg_t pcfg = esp_pthread_get_default_config();
     pcfg.stack_alloc_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    // Keep the raster decode, dithering and protocol encoding of a job off the
+    // core that runs Wi-Fi and lwIP (core 0), so a slow page cannot starve the
+    // TCP receive path. Connection threads are the only ones that print.
+    pcfg.pin_to_core = 1;
     esp_pthread_set_cfg(&pcfg);
 #endif
     int port = (int)(intptr_t)arg;

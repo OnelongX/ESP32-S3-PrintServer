@@ -56,11 +56,25 @@ QEMU print comparison first.
 
 ## Host test note
 
-`host/usb_share_host` does not build in this MinGW environment: the checkout at
-`2dd1c32` fails with `implicit declaration of function 'usb_printer_connected'`
-before any change of this audit (confirmed in a detached worktree of that
-commit). The failure is a pre-existing platform issue of the test harness, not a
-regression; the firmware build is the verification used here.
+`host/usb_share_host` cannot serve as regression evidence on this checkout and
+it has nothing to do with the changes above:
+
+- it does not compile with a current GCC: `implicit declaration of function
+  'usb_printer_connected'`. Under `ONEPRINT_USB_SHARE_TEST` the file includes
+  the test HAL instead of `usb_printer.h`, so the prototype is missing, and
+  `-Werror=implicit-function-declaration` (GCC 14 and later) turns it into an
+  error. The same failure reproduces in a detached worktree of `2dd1c32`, before
+  any change of this audit;
+- with that prototype and a matching stub added by hand (test-only, reverted
+  here), the test builds but fails its own assertion
+  `s_p.dev && !s_share_owned && !s_jobs.owned && gate_returns == 1 && !s_p.generation`.
+  The identical assertion fails in the `2dd1c32` worktree, so the test was
+  already stale.
+
+Verification used here is therefore the firmware build (`build-n16r8.ps1`,
+exit 0 after each change); the host targets that do build are unaffected because
+neither changed file is part of their translation units (`airprint.c`'s change is
+inside `#ifdef ESP_PLATFORM`, `usb_printer.c` is firmware plus the stale test).
 ## Hardware verification checklist
 
 1. Print one page over IPP with the printer attached and confirm no

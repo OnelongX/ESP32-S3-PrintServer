@@ -21,9 +21,11 @@ await new Promise(resolve => listener.listen(0, '127.0.0.1', resolve));
 const origin = `http://127.0.0.1:${listener.address().port}`;
 app = control({ dbPath: ':memory:', adminOrigin: origin, adminHash: hash(bootstrap), now: () => now, references:()=>refs, convert:async()=>Buffer.from('synthetic invalid converter output') });
 await new Promise(resolve => app.listen(0, '127.0.0.1', resolve));
+// Registration has been unconditional since 0.4.x: the device is enrolled by its
+// first POST, so the answer is 200 (202 was the old "pending approval" reply).
 const register = async () => assert.equal((await fetch(`${origin}/api/v1/control/register`, {
   method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}',
-})).status, 202);
+})).status, 200);
 let browser;
 try {
   await register();

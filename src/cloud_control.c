@@ -971,6 +971,10 @@ static void worker(void *arg) {
 #ifndef PRINTSERVER_QEMU_SELFTEST
         else if(time(NULL)>1735689600) {
             poll_if_enabled();
+            // mbedTLS + flash writes run inside this poll: keep the remaining
+            // stack visible instead of guessing a larger task size.
+            UBaseType_t hw=uxTaskGetStackHighWaterMark(NULL);
+            if(hw<1536)ESP_LOGW("cloud","stack low: %u B left",(unsigned)hw);
             unsigned link=cloud_link;
             if(link==LINK_OK)wait_s=30;
             else if(link==LINK_UNREACHABLE||link==LINK_REJECTED)

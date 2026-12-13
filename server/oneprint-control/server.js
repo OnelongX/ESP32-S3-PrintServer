@@ -17,6 +17,10 @@ const taskId = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const hash = s => createHash('sha256').update(s).digest('hex');
 const autoId = digest => 'op-' + hash('OnePrint registration v1:' + digest).slice(0,24);
 const PENDING_MAX=100, PENDING_TTL=15*60*1000, PENDING_FRESH=90000;
+// Anonymous registration is unconditional, so the service needs its own ceiling
+// and a global rate window: a single host must not fill the SQLite file.
+const DEVICE_MAX=Number(process.env.ONEPRINT_MAX_DEVICES||2000);
+const REGISTRATIONS_PER_MIN=Number(process.env.ONEPRINT_MAX_REGISTRATIONS_PER_MIN||30);
 const keys = (o, expected) => o && typeof o === 'object' && !Array.isArray(o) && Object.keys(o).every(k=>expected.includes(k));
 const str = (s,n) => typeof s === 'string' && s.length <= n && /^[\x20-\x7e]*$/.test(s);
 const num = n => Number.isSafeInteger(n) && n>=0 && n<=0xffffffff;
@@ -92,6 +96,8 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
     CREATE TABLE IF NOT EXISTS cups_job_failure(job TEXT PRIMARY KEY, reason TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS catalog(version INTEGER PRIMARY KEY, sha256 TEXT NOT NULL, size INTEGER NOT NULL, created INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS diagnostic(id TEXT PRIMARY KEY, device TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_diagnostic_device_created ON diagnostic(device, created DESC);
+    CREATE INDEX IF NOT EXISTS idx_audit_at ON audit(at DESC);
     CREATE TRIGGER IF NOT EXISTS cups_job_remove_failure AFTER DELETE ON cups_job BEGIN
       DELETE FROM cups_job_failure WHERE job=OLD.id;
     END;
@@ -119,10 +125,16 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
   const prunePending=()=>db.prepare('DELETE FROM pending_device WHERE created<=?').run(now()-PENDING_TTL);
   // Unconditional registration: a device that presents its credential is
   // enrolled immediately; there is no administrator approval step.
+  // One rolling minute of anonymous registrations, shared by every client.
+  let regWindow={start:0,count:0};
   const register=digest=>transaction(()=>{
     const enrolled=db.prepare('SELECT revoked FROM device WHERE token_hash=?').get(digest);
     if(enrolled)return enrolled.revoked?410:200;
     prunePending();
+    if(db.prepare('SELECT COUNT(*) AS n FROM device').get().n>=DEVICE_MAX)return 503;
+    const at=now();
+    if(at-regWindow.start>=60000){regWindow.start=at;regWindow.count=0;}
+    if(++regWindow.count>REGISTRATIONS_PER_MIN)return 429;
     const id=autoId(digest);
     if(db.prepare('SELECT 1 FROM device WHERE id=?').get(id))return 409;
     db.prepare('INSERT INTO device(id,token_hash,revoked,seen,report) VALUES(?,?,0,0,NULL)').run(id,digest);
@@ -438,13 +450,19 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         db.prepare("DELETE FROM task WHERE state NOT IN ('queued','dispatched','rebooting') AND created<?").run(now()-30*86400000);
         db.prepare('DELETE FROM print_evidence WHERE at<?').run(now()-30*86400000);
         const refs=references();
+        // Latest diagnostic per device in one pass: the per-row lookup made this
+        // an N+1 query that scanned the diagnostic table for every device.
+        const latestDiagnostics=new Map(db.prepare(
+          'SELECT d.id,d.device,d.created FROM diagnostic d JOIN '+
+          '(SELECT device,MAX(created) AS created FROM diagnostic GROUP BY device) m '+
+          'ON m.device=d.device AND m.created=d.created').all().map(r=>[r.device,{id:r.id,created:r.created}]));
         const devices=db.prepare('SELECT d.id,d.revoked,d.seen,d.report,e.key,e.verdict,e.at AS verifiedAt FROM device d LEFT JOIN print_evidence e ON e.device=d.id ORDER BY d.id').all().map(({key,verdict,verifiedAt,...d})=>{
           const report=d.report?JSON.parse(d.report):null;
           const online=!d.revoked&&d.seen>0&&now()-d.seen<90000;
           const driverCheck=assess(report,refs,online?{device:d.id,key,verdict}:null);
           const adaptation=summarizeCheck(report,driverCheck,{online,revoked:d.revoked,cupsEnabled:!!convert,
             route:online&&convert&&report?cupsRoute(report,refs):null,verifiedAt});
-          return {...d,online,report,driverCheck,adaptation,diagnosis:report?diagnose(report):null,diagnostic:db.prepare('SELECT id,created FROM diagnostic WHERE device=? ORDER BY created DESC LIMIT 1').get(d.id)||null,proof:online&&canRecordPrint(driverCheck)?evidenceKey(d.id,report):null};
+          return {...d,online,report,driverCheck,adaptation,diagnosis:report?diagnose(report):null,diagnostic:latestDiagnostics.get(d.id)||null,proof:online&&canRecordPrint(driverCheck)?evidenceKey(d.id,report):null};
         });
         const at=now();
         const pending=db.prepare('SELECT id,seen FROM pending_device WHERE created>? ORDER BY seen DESC,id').all(at-PENDING_TTL)

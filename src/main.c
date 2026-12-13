@@ -404,10 +404,13 @@ static void network_task(void *arg)
     esp_pthread_cfg_t pcfg = esp_pthread_get_default_config();
     pcfg.stack_alloc_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
     esp_pthread_set_cfg(&pcfg);
+    // The setup portal can be reached before wifi_start() returns (on_ap_ready),
+    // so the admin state, CSRF token and settings hooks must exist first. They
+    // only need NVS, which is already initialised in app_main.
+    s_settings_hooks.access_setup_only = s_usbip_mode;
+    management_init(&s_settings_hooks);
     wifi_set_ap_ready_hook(on_ap_ready);
     if (wifi_start() == ESP_OK) {
-        s_settings_hooks.access_setup_only = s_usbip_mode;
-        management_init(&s_settings_hooks);
         if (!s_usbip_mode && strcmp(MODE, "dev") != 0)
             printer_fw_online_init();
         if (!strcmp(MODE, "normal")) {

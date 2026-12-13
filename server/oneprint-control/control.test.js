@@ -112,8 +112,12 @@ test('automatic registration is private, unconditional, idempotent and revocable
     assert.ok(!JSON.stringify(enrolled).includes(hash(device)));
     // No approval step: polling works immediately.
     time+=30000;
-    await poll(device);
-    assert.equal((await call('cups',device)).status,404);
+    assert.equal((await call('poll',device,report())).status,200);
+    // The CUPS probe answers 200 with "unavailable" for an enrolled device that
+    // has no reviewed conversion route; 404 would mean an unknown device.
+    const cups=await call('cups',device);
+    assert.equal(cups.status,200);
+    assert.equal(await cups.text(),'unavailable');
     assert.equal((await call('admin/devices',device)).status,403);
     assert.ok((await view()).devices[0].report);
     // Revocation still wins.

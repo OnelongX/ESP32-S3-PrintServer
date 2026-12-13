@@ -98,3 +98,8 @@ windows/dist/
 server/oneprint-control/tmp-cat-db*
 server/oneprint-control/local-cat-server.mjs
 host/*.o
+
+# Archived release bundles belong to GitHub Releases, not to the tree.
+/release-[0-9]*/
+/cloud-printers*.csv
+/web/*-preview.png

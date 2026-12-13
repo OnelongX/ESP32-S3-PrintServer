@@ -37,6 +37,7 @@
 #include "printer_fw_store.h"
 #include "printer_target.h"
 #include "raw9100.h"
+#include "raw9100_config.h"
 #include "recovery.h"
 #include "scan_service.h"
 #include "sdkconfig.h"
@@ -415,7 +416,7 @@ static void network_task(void *arg)
             cloud_set_usbip(s_usbip_mode);
             cloud_start(cloud_busy, device_maintenance_begin, device_maintenance_end);
         }
-        bool raw_ok = strcmp(MODE, "dev") == 0 || raw9100_start(NULL) == ESP_OK;
+        bool raw_ok = strcmp(MODE, "dev") == 0 || !raw9100_configured() || raw9100_start(NULL) == ESP_OK;
         bool usbip_ok = !s_usbip_mode;
         if (s_usbip_mode) {
             usbip_preferences_init();

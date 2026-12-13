@@ -5,10 +5,11 @@ param(
     [Parameter(Mandatory)][string]$Image,
     [Parameter(Mandatory)][string]$Out,
     [string]$Python = '',
-    [string]$Target = '192.168.3.151',
+    [string]$Target = '',
     [switch]$Upload
 )
 $ErrorActionPreference = 'Stop'
+if (-not $Target) { $Target = if ($env:ONEPRINT_DEVICE_HOST) { $env:ONEPRINT_DEVICE_HOST } else { 'oneprint.local' } }
 if (-not $Python) {
     if ($env:IDF_PYTHON_ENV_PATH) { $Python = Join-Path $env:IDF_PYTHON_ENV_PATH 'Scripts\python.exe' }
     else { $Python = 'python' }

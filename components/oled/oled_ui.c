@@ -202,9 +202,10 @@ static const char *source_label(const char *source)
 static void format_size(char *out, size_t n, unsigned long bytes)
 {
     if (bytes >= 1024 * 1024)
-        snprintf(out, n, "%lu.%lu MB", bytes / (1024 * 1024), bytes % (1024 * 1024) * 10 / (1024 * 1024));
+        snprintf(out, n, "%u.%u MB", (unsigned)(bytes / (1024 * 1024)),
+                 (unsigned)(bytes % (1024 * 1024) * 10 / (1024 * 1024)));
     else
-        snprintf(out, n, "%lu KB", (bytes + 1023) / 1024);
+        snprintf(out, n, "%u KB", (unsigned)((bytes + 1023) / 1024));
 }
 
 static bool has_reason(const airprint_status_t *st, const char *reason)

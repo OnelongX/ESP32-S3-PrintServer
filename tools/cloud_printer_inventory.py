@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Export the distinct printer identities the cloud has seen, for compatibility work.
 
 Reads the control database over SSH (read only) and writes CSV plus a console
@@ -59,7 +59,9 @@ def missing(driver):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", default="root@47.237.208.39")
+    # The source host is not part of this repository: pass --host or export
+    # ONEPRINT_SSH_HOST, so a clone never names the production origin.
+    parser.add_argument("--host", default=os.environ.get("ONEPRINT_SSH_HOST", ""))
     parser.add_argument("--db", default="/srv/oneprint-control/control.sqlite")
     parser.add_argument("--out", default="printers.csv")
     parser.add_argument("--missing", help="write the no-driver rows to this CSV")

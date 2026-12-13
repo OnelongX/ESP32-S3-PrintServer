@@ -43,7 +43,7 @@ namespace OnePrintTray
 
         internal static int DiscoverCli()
         {
-            OnePrintTarget t = AirUsbDiscovery.Discover(3000, "192.168.3.151");
+            OnePrintTarget t = AirUsbDiscovery.Discover(3000, device);
             string text = t == null || string.IsNullOrEmpty(t.Host)
                 ? "no OnePrint AirUSB device found (_usbip._tcp)"
                 : "host=" + t.Host + " port=" + t.Port + " busid=" + t.BusId + " model=" + (t.Model ?? "?");
@@ -116,7 +116,7 @@ namespace OnePrintTray
                 string o = p.StandardOutput.ReadToEnd();
                 string e = p.StandardError.ReadToEnd();
                 p.WaitForExit(30000);
-                OnePrintTarget t = AirUsbDiscovery.Discover(1500, "192.168.3.151");
+                OnePrintTarget t = AirUsbDiscovery.Discover(1500, device);
                 string airusb = t == null ? "airusb=none"
                     : "airusb=" + t.Host + " port=" + t.Port + " busid=" + t.BusId + " model=" + (t.Model ?? "?");
                 File.WriteAllText(log, o + e + Environment.NewLine + airusb, Encoding.UTF8);
@@ -182,7 +182,9 @@ namespace OnePrintTray
         private readonly object logLock = new object();
         private volatile bool busy;
         private volatile bool paused;
-        private string device = "192.168.3.151";
+        // Empty until config.ini or the tray dialog sets it; an unset address
+        // must never probe a developer's LAN.
+        private string device = "";
         private string busid = "1-1";
         private bool autostart;
         private State state = State.Disconnected;

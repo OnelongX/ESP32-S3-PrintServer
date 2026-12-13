@@ -329,9 +329,14 @@ static bool stage2_alive(void)
 
 static bool peer_allowed(session_t *s)
 {
-    return s->local.ss_family == AF_INET && s->peer.ss_family == AF_INET &&
-           wifi_ipv4_on_link(((const struct sockaddr_in *)&s->local)->sin_addr.s_addr,
-                             ((const struct sockaddr_in *)&s->peer)->sin_addr.s_addr) &&
+    if (s->local.ss_family != AF_INET || s->peer.ss_family != AF_INET)
+        return false;
+    // Copy instead of type-punning the sockaddr_storage: the cast form is
+    // undefined behaviour under -O2 and the compiler is free to reorder it.
+    struct sockaddr_in local, peer;
+    memcpy(&local, &s->local, sizeof(local));
+    memcpy(&peer, &s->peer, sizeof(peer));
+    return wifi_ipv4_on_link(local.sin_addr.s_addr, peer.sin_addr.s_addr) &&
            access_control_allows_usbip(&s->peer, &s->local);
 }
 
@@ -1204,9 +1209,11 @@ static bool initialize_import(handoff_t *h)
 static void serve(session_t *s)
 {
     uint8_t h[USBIP_DEVICE_SIZE];
+    struct sockaddr_in local, peer;
+    memcpy(&local, &s->local, sizeof(local));
+    memcpy(&peer, &s->peer, sizeof(peer));
     ESP_LOGW(TAG, "serve: local=%08x peer=%08x sta=%08x fam=%d/%d",
-             (unsigned)((struct sockaddr_in *)&s->local)->sin_addr.s_addr,
-             (unsigned)((struct sockaddr_in *)&s->peer)->sin_addr.s_addr,
+             (unsigned)local.sin_addr.s_addr, (unsigned)peer.sin_addr.s_addr,
              (unsigned)wifi_ipv4_address(), s->local.ss_family, s->peer.ss_family);
     if (!peer_allowed(s)) {
         ESP_LOGW(TAG, "serve: peer denied %d", atomic_load(&s_denial));
@@ -1505,8 +1512,6 @@ bool usbip_maintenance_begin(void)
     return atomic_compare_exchange_strong(&s_gate, &expected, MAINTENANCE);
 }
 void usbip_maintenance_end(void) { atomic_store(&s_gate, FREE); }
-
-
 
 
 

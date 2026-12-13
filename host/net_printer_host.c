@@ -2401,7 +2401,7 @@ static void *mock_escl_thread(void *arg)
             send(cfd, redir, sizeof(redir) - 1, 0);
         } else if (!strncmp(req, "POST /eSCL/ScanJobs ", 20)) {
             if (hend)
-                mem_write(&m->rx_post, hend + 4, strlen(hend + 4));
+                mem_write(&m->rx_post, (const uint8_t *)(hend + 4), strlen(hend + 4));
             static const char created[] =
                 "HTTP/1.1 201 Created\r\n"
                 "Location: http://127.0.0.1/eSCL/ScanJobs/job-42\r\n"

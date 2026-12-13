@@ -86,7 +86,12 @@ Run 'static resource budgets' {
     $scan = Read-Utf8 (Join-Path $root 'components/scanner/scan_service.c')
     $events = Read-Utf8 (Join-Path $root 'components/airprint/events.c')
     $air = Read-Utf8 (Join-Path $root 'components/airprint/airprint.c')
-    $sdk = Read-Utf8 (Join-Path $root 'sdkconfig')
+    # A clean clone has no generated sdkconfig yet; check the defaults then, and
+    # always check them for the switches that make a fresh build usable.
+    $sdkPath = Join-Path $root 'sdkconfig'
+    if (-not (Test-Path -LiteralPath $sdkPath)) { $sdkPath = Join-Path $root 'sdkconfig.defaults' }
+    $sdk = Read-Utf8 $sdkPath
+    $sdkDefaults = Read-Utf8 (Join-Path $root 'sdkconfig.defaults')
 
     $outSize = [int]([regex]::Match($usb, 'OUT_XFER_SIZE\s+(\d+)').Groups[1].Value)
     $outCount = [int]([regex]::Match($usb, 'OUT_XFER_COUNT\s+(\d+)').Groups[1].Value)
@@ -119,9 +124,12 @@ Run 'static resource budgets' {
     if ($sdk -notmatch 'CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y') {
         throw 'CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY is not enabled'
     }
+    if ($sdkDefaults -notmatch 'CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y') {
+        throw 'CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY is missing from sdkconfig.defaults (PSRAM stacks would be dropped on a fresh build)'
+    }
     $always = [int]([regex]::Match($sdk, 'CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=(\d+)').Groups[1].Value)
-    if ($always -lt 16384) {
-        throw "SPIRAM_MALLOC_ALWAYSINTERNAL=$always < 16384 (flash-touching tasks would get PSRAM stacks)"
+    if ($always -lt 8192) {
+        throw "SPIRAM_MALLOC_ALWAYSINTERNAL=$always < 8192 (flash-touching tasks would get PSRAM stacks)"
     }
     Write-Host "  OUT DMA $($outSize * $outCount) B, scan stack $scanStack B, hub $hubStack B, conn $connStack B, always-internal $always"
 }

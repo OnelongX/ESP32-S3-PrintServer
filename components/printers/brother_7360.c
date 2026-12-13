@@ -168,7 +168,9 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
         return NULL;
     j->io = *io;
     j->paper = paper;
-    // Brother DCP-7xxx class printers accept only the plain PCL job header;\n    // the MFC-7360 specific @PJL SET lines make them reject the job.\n    j->minimal = d == &generic_brlaser_driver;
+    // Brother DCP-7xxx class printers accept only the plain PCL job header;
+    // the MFC-7360 specific @PJL SET lines make them reject the job.
+    j->minimal = (d == &generic_brlaser_driver);
     j->scale = DOT_DPI / dpi;
     j->width = to_dots(d->papers[paper].width) - LEFT_DOTS - RIGHT_DOTS;
     j->height = to_dots(d->papers[paper].height) - TOP_DOTS - BOTTOM_DOTS;

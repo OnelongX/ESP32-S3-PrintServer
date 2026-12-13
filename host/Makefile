@@ -31,7 +31,7 @@ log_ring_host: log_ring_host.c ../components/logring/log_ring.c ../components/lo
 ml1915_qpdl_host: ml1915_qpdl_host.c ../components/printers/generic_spl2.c ../components/airprint/printer_driver.c
 	$(CC) $(CFLAGS) $(INC) ml1915_qpdl_host.c ../components/printers/generic_spl2.c ../components/airprint/printer_driver.c -lm -o $@
 catalog_host: catalog_host.c ../components/printers/catalog.c ../components/printers/catalog.h
-	$(CC) $(CFLAGS) $(INC) catalog_host.c ../components/printers/catalog.c -o $@
+	$(CC) $(CFLAGS) $(INC) -I../components/printers catalog_host.c ../components/printers/catalog.c -o $@
 
 capt_alloc.o: ../components/printers/canon_capt.c ../components/airprint/include/printer_driver.h
 	$(CC) $(CFLAGS) $(INC) -DCAPT_POLL_SLEEP_MS=0 -Dmalloc=capt_test_malloc -Dcalloc=capt_test_calloc -Dfree=capt_test_free -c $< -o $@

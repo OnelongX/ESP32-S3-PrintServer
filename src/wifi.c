@@ -198,6 +198,14 @@ esp_err_t wifi_scan_nearby(setup_networks_t *list)
 
 static esp_err_t provision(const wifi_setup_config_t *saved, bool configured, bool physical)
 {
+    // A brand-new board, a factory reset or an explicit setup request never runs
+    // the repeater branch below, so nothing has created the AP netif yet. The
+    // portal cannot start without it (esp_netif_get_ip_info(NULL) fails).
+    if (!s_ap_netif)
+        s_ap_netif = esp_netif_create_default_wifi_ap();
+    if (!s_ap_netif)
+        return ESP_ERR_NO_MEM;
+
     esp_err_t err = setup_ap();
     esp_netif_t *ap = s_ap_netif;
     if (err == ESP_OK && ap)

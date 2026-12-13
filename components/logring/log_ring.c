@@ -48,6 +48,13 @@ size_t log_ring_copy(char *out, size_t cap)
 {
     if (!out || !cap)
         return 0;
+    // No ring yet (PSRAM allocation failed, or nothing logged): the modulo
+    // below divides by ring_cap, so an empty ring must leave the caller with an
+    // empty string instead of trapping.
+    if (!ring || !ring_cap || !ring_len || cap == 1) {
+        out[0] = 0;
+        return 0;
+    }
     size_t n = ring_len < cap - 1 ? ring_len : cap - 1;
     size_t start = (ring_head + ring_cap - ring_len) % ring_cap;
     for (size_t i = 0; i < n; i++)

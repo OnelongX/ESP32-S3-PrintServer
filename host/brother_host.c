@@ -23,6 +23,50 @@ static int fail_write(void *ctx, const uint8_t *data, size_t len)
     return -1;
 }
 
+// Capture the job header a driver emits, so the minimal generic-brlaser header
+// cannot silently regress into the MFC-7360 one (or back into a comment).
+typedef struct {
+    char buf[4096];
+    size_t len;
+} header_capture_t;
+
+static int capture_write(void *ctx, const uint8_t *data, size_t len)
+{
+    header_capture_t *c = ctx;
+    // The encoder opens with 128 NUL wake bytes; keep the capture string-safe by
+    // dropping leading zeros so strstr can see the PJL text that follows.
+    while (len && data[0] == 0) {
+        data++;
+        len--;
+    }
+    size_t room = sizeof(c->buf) - 1 - c->len;
+    if (len > room)
+        len = room;
+    memcpy(c->buf + c->len, data, len);
+    c->len += len;
+    c->buf[c->len] = 0;
+    return 0;
+}
+
+static int capture_sync(void *ctx, const char *what)
+{
+    (void)ctx; (void)what;
+    return 0;
+}
+
+static void capture_header(const printer_driver_t *drv, header_capture_t *c)
+{
+    memset(c, 0, sizeof(*c));
+    const printer_io_t io = {.write = capture_write, .sync = capture_sync, .ctx = c};
+    void *job = drv->job_begin(drv, &io, 600, 0);
+    assert(job);
+    // The job header is written by page_begin, not by job_begin.
+    (void)drv->page_begin(job, 4961, 7016, 1);
+    (void)drv->page_end(job);
+    (void)drv->job_end(job);
+    assert(c->len > 0);
+}
+
 static void print_fixture(const printer_driver_t *drv, const char *dir, const char *name,
                           int dpi, int paper, bool blank)
 {
@@ -78,6 +122,25 @@ int main(int argc, char **argv)
     print_fixture(drv, argv[1], "brother-blank-300.prn", 300, 0, true);
     print_fixture(drv, argv[1], "brother-a4-600.prn", 600, 0, false);
     print_fixture(drv, argv[1], "brother-letter-300.prn", 300, 1, false);
+
+    // The MFC-7360 profile keeps its full header; the generic brlaser profile
+    // must send only the plain PCL one, or DCP-7xxx class printers reject it.
+    header_capture_t h;
+    capture_header(drv, &h);
+    assert(strstr(h.buf, "@PJL SET RAS1200MODE"));
+    assert(strstr(h.buf, "@PJL SET DENSITY"));
+
+    const printer_driver_t *minimal = printer_driver_find("generic-brlaser");
+    assert(minimal);
+    capture_header(minimal, &h);
+    static const char *const mfc_only[] = {
+        "@PJL SET RAS1200MODE", "@PJL SET RESOLUTION", "@PJL SET ECONOMODE",
+        "@PJL SET SOURCETRAY",  "@PJL SET MEDIATYPE",  "@PJL SET DENSITY",
+        "@PJL SET DEVBIASADJUST", "@PJL SET PAGEPROTECT", "@PJL SET ORIENTATION",
+    };
+    for (size_t i = 0; i < sizeof(mfc_only) / sizeof(mfc_only[0]); i++)
+        assert(!strstr(h.buf, mfc_only[i]));
+    assert(strstr(h.buf, "@PJL ENTER LANGUAGE = PCL"));
     puts("Brother encoder: fixtures generated and failed sink handled");
     return 0;
 }

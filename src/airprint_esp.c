@@ -532,8 +532,9 @@ static bool web_dispatch(airprint_http_t *h, const char *method, const char *pat
 // stack for the duration of the flash operation.
 static bool http_touches_flash(const char *path)
 {
-    return !strncmp(path, "/api/settings/", 14) ||
-           !strncmp(path, "/api/printer-target", 18) ||
+    return !strcmp(path, "/setup/connect") ||
+           !strncmp(path, "/api/settings/", 14) ||
+           !strncmp(path, "/api/printer-target", 19) ||
            !strncmp(path, "/api/scan-target", 16) ||
            !strncmp(path, "/api/printer-fw", 15) ||
            !strcmp(path, "/api/cups-print");

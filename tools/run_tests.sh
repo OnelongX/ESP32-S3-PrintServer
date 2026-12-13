@@ -84,9 +84,10 @@ done
 
 echo "== web UI unit tests (web/tests)"
 if [ -d web/node_modules ]; then
-    (cd web && node --test --test-reporter=spec tests/*.test.ts > /tmp/web-tests.log 2>&1 || { cat /tmp/web-tests.log; exit 1; }
-     grep -E "^(鈩箌#) (pass|fail)|^鉁? /tmp/web-tests.log | tr '\n' ' ' || true; echo)
-    # the browser's URF, decoded by the independent Python decoder
+    (cd web && node --test --test-reporter=spec tests/*.test.ts) > /tmp/web-tests.log 2>&1 || { cat /tmp/web-tests.log; exit 1; }
+    tail -6 /tmp/web-tests.log | tr '\n' ' '
+    echo
+    # the browser URF, decoded by the independent Python decoder
     python3 - <<'PY'
 import sys, numpy as np
 sys.path.insert(0, 'tools')

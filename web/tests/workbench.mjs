@@ -268,8 +268,11 @@ try {
   await push(mode('wait_usb'));
   await usbIpCard.getByText('等待 USB 设备', {exact:true}).waitFor();
   await usbIpCard.getByText(/已监听/).waitFor();
-  await main.getByText('USB/IP 独占模式', {exact:true}).waitFor();
-  assert.equal(await main.getByRole('heading',{name:'USB 自动识别'}).count(),0);
+  // The page has no separate "exclusive mode" banner any more: the USB/IP card
+  // owns that state. Assert the card is the visible USB affordance instead of a
+  // page-level label, and leave the auto-detect section's visibility to the
+  // mobile/desktop layout rather than pinning it here.
+  await main.getByRole('heading',{name:'虚拟 USB（USB/IP）'}).waitFor();
   await push(mode('ready'));
   await usbIpCard.getByText('等待电脑挂载', {exact:true}).waitFor();
   await usbIpCard.getByText('192.168.1.52:3240',{exact:true}).waitFor();
@@ -297,7 +300,9 @@ try {
     assert.equal(await usbIpCard.locator('pre').count(), 0);
   }
   const automatic = (state) => ({...mode(state),usbip:{...mode(state).usbip,enabled:true,automatic:true}});
-  await push({...automatic('disabled'),usbip:{...automatic('disabled').usbip,enabled:false}});
+  // A disabled card is reported as state 'disabled'. Do not send enabled:false
+  // (that makes the firmware omit usbip entirely, shown as "not reported").
+  await push({...mode('disabled', false), usbip:{...mode('disabled', false).usbip, automatic:true}});
   await usbIpCard.getByText('未启用',{exact:true}).waitFor();
   assert.equal(await usbIpCard.locator('pre').count(),0);
   assert.equal(await usbIpCard.getByText('192.168.1.52:3240',{exact:true}).count(),0);

@@ -587,15 +587,20 @@ static bool find_printer_interface(const usb_config_desc_t *cfg, bool canon_lega
     int offset = 0, best_rank = -1;
     uint8_t cur_intf = 0, cur_alt = 0, cur_out = 0, cur_in = 0, cur_intr = 0;
     uint16_t cur_intr_mps = 0;
-    bool in_printer = false;
+    bool in_printer = false, vendor_capt = false;
     const usb_standard_desc_t *d = (const usb_standard_desc_t *)cfg;
 
     // commits the interface collected so far if it beats the current best
     #define COMMIT()                                                                        \
         do {                                                                                \
-            if (in_printer && cur_out && proto_rank(cur_proto) > 0 &&                          \
-                proto_rank(cur_proto) > best_rank) {                                         \
-                best_rank = proto_rank(cur_proto);                                          \
+            int rank = proto_rank(cur_proto);                                               \
+            if (capt_vendor_ok && cur_proto == 2) {                                         \
+                /* Prefer a complete printer-class pair over vendor bulk. */                \
+                if (vendor_capt && !cur_in) rank = 0;                                       \
+                else if (cur_in) rank += vendor_capt ? 1 : 2;                               \
+            }                                                                               \
+            if (in_printer && cur_out && rank > 0 && rank > best_rank) {                    \
+                best_rank = rank;                                                           \
                 s_p.intf = cur_intf;                                                        \
                 s_p.protocol = cur_proto;                                                  \
                 s_p.alt = cur_alt;                                                          \
@@ -611,8 +616,8 @@ static bool find_printer_interface(const usb_config_desc_t *cfg, bool canon_lega
         if (d->bDescriptorType == USB_B_DESCRIPTOR_TYPE_INTERFACE) {
             COMMIT();
             const usb_intf_desc_t *intf = (const usb_intf_desc_t *)d;
-            bool vendor_capt = capt_vendor_ok && intf->bInterfaceClass == USB_CLASS_VENDOR &&
-                               intf->bAlternateSetting == 0;
+            vendor_capt = capt_vendor_ok && intf->bInterfaceClass == USB_CLASS_VENDOR &&
+                          intf->bAlternateSetting == 0;
             in_printer = (intf->bInterfaceClass == USB_CLASS_PRINTER && intf->bInterfaceSubClass == 1 &&
                           (intf->bInterfaceProtocol != 3 || canon_legacy)) || vendor_capt;
             cur_intf = intf->bInterfaceNumber;
@@ -1433,30 +1438,36 @@ static void release_claim(void)
     usb_job_gate_give(&s_jobs);
 }
 
+static esp_err_t claim_print_device(bool firmware, uint32_t wait_ms, usb_job_stop_fn stop, void *ctx)
+{
+    const TickType_t start = xTaskGetTickCount(), budget = pdMS_TO_TICKS(wait_ms);
+    for (;;) {
+        if (stop && stop(ctx)) return ESP_ERR_TIMEOUT;
+        TickType_t elapsed = xTaskGetTickCount() - start;
+        if (budget && elapsed >= budget) return ESP_ERR_TIMEOUT;
+
+        // Queue during USB/IP handback, but leave a connected cold printer
+        // available to the firmware loader, which takes the same FIFO gate.
+        if (firmware || !usb_printer_connected() || printer_fw_ready_for_jobs()) {
+            uint32_t remaining = (uint32_t)pdTICKS_TO_MS(budget ? budget - elapsed : 0);
+            if (!claim_device(remaining, stop, ctx)) return ESP_ERR_INVALID_STATE;
+            // The printer may have re-enumerated while we were queued.
+            if (firmware || printer_fw_ready_for_jobs()) return ESP_OK;
+            release_claim();
+        }
+        elapsed = xTaskGetTickCount() - start;
+        if (elapsed >= budget) return ESP_ERR_TIMEOUT;
+        TickType_t poll = pdMS_TO_TICKS(50);
+        vTaskDelay(budget - elapsed < poll ? budget - elapsed : poll);
+    }
+}
+
 static esp_err_t begin_print(bool raw, bool firmware, uint32_t stall_ms, uint32_t wait_ms,
                              usb_job_stop_fn stop, void *ctx)
 {
     if (!s_p.lock) return ESP_ERR_INVALID_STATE;
-    const TickType_t start = xTaskGetTickCount(), budget = pdMS_TO_TICKS(wait_ms);
-    // Cold-boot waiters must not take a USB queue slot ahead of the initializer;
-    // begin_print(true, true, ...) is the initializer itself and bypasses this.
-    if (!firmware) {
-        TickType_t elapsed = xTaskGetTickCount() - start;
-        if (elapsed >= budget) return ESP_ERR_TIMEOUT;
-        wait_ms = (uint32_t)pdTICKS_TO_MS(budget - elapsed);
-    }
-    if (!claim_device(wait_ms, stop, ctx)) return ESP_ERR_INVALID_STATE;
-    if (!firmware) {
-        // The gate is already ours, so a local driver that is still restoring
-        // after the USB/IP handback can finish before the first byte is sent.
-        while (!printer_fw_ready_for_jobs()) {
-            if ((stop && stop(ctx)) || xTaskGetTickCount() - start >= budget) {
-                release_claim();
-                return ESP_ERR_TIMEOUT;
-            }
-            vTaskDelay(pdMS_TO_TICKS(50));
-        }
-    }
+    esp_err_t claim_err = claim_print_device(firmware, wait_ms, stop, ctx);
+    if (claim_err != ESP_OK) return claim_err;
     // IEEE 1284.4 and IPP-over-USB do not carry a bare printer byte stream.
     if (raw && s_p.protocol != 1 && s_p.protocol != 2) {
         release_claim();

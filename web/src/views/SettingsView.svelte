@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import HealthCard from '../components/HealthCard.svelte';
   import CloudSupport from '../components/CloudSupport.svelte';
   import UsbIpSettings from '../components/UsbIpSettings.svelte';
   import RecoverySettings from '../components/RecoverySettings.svelte';
@@ -192,7 +193,9 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/x-espprint-settings' },
       });
-      if (!reply.ok) throw new Error('重启请求失败，请确认已登录管理员。');
+      if (reply.status === 409) throw new Error('设备正在处理任务，请在空闲后重试。');
+      if (reply.status === 503) throw new Error('设备无法启动重启任务，请稍后重试。');
+      if (!reply.ok) throw new Error('重启请求失败，请检查设备连接。');
       rebootNote = '设备正在重启，约 10 秒后恢复。';
     } catch (err) {
       rebootNote = err instanceof Error ? err.message : '重启失败，请重试。';
@@ -238,6 +241,7 @@
         <small class="muted">局域网网页仍使用 HTTP，请勿在公共网络输入密码。签名固件升级和现场恢复保留独立授权。</small>
       </section>
     {/if}
+    {#if !admin?.enabled || admin.authenticated}<HealthCard />{/if}
     <section class="card card-pad" aria-labelledby="reboot-heading">
       <h2 id="reboot-heading">重启设备</h2>
       <p class="muted small">设置保存后若未自动生效，可在此重启。重启期间打印、扫描和网页会短暂中断。</p>

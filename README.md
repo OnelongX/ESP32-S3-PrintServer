@@ -104,7 +104,7 @@ In normal mode, USB RAW, IPP and web/eSCL scans share a bounded FIFO (three wait
 
 ## Experimental virtual USB (USB/IP)
 
-Set `USBIP=1` and `MODE=normal` in the local build configuration and rebuild to export a directly attached USB printer over TCP 3240. This is an **exclusive USB mode**: the local USB AirPrint, RAW 9100 and web scan backends cannot use the exported device. Network printer/scanner targets, settings and OTA remain available. USB/IP is off by default. A client on the station IPv4 subnet must match an enabled allowlist rule granting **both print and scan**; change those rules in the physical setup hotspot, not the LAN workbench. Do not forward the port to the Internet. See [the USB/IP guide](docs/usbip.zh-CN.md) for the client commands and validation limits.
+Normal hardware firmware starts USB/IP on TCP 3240 by default. Use Device settings in the workbench to disable automatic sharing. The choice persists across reboots. The dedicated USB/IP build disables cloud CUPS fallback. USB/IP traffic is unencrypted. Use a trusted LAN, configure the access allowlist, and keep this port off the Internet. See [the USB/IP guide](docs/usbip.zh-CN.md) for client commands and validation limits.
 
 ## Workbench and network destinations
 

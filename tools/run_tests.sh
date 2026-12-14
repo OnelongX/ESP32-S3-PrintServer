@@ -53,6 +53,11 @@ host/usbip_wire_host
 host/usbip_session_host
 host/usb_share_host
 python3 tools/test_oneprint_usbip.py
+python3 tools/test_settings_pressure.py
+python3 tools/test_ota_status_pressure.py
+python3 tools/test_usb_selector.py
+python3 tools/test_usb_print_admission.py
+python3 tools/test_usb_maintenance.py
 python3 tools/test_usbip_airusb_harness.py
 python3 tools/test_gdi_zjstream_harness.py
 python3 tools/test_gdi_zjstream_corrupt.py

@@ -54,11 +54,12 @@ static const char *TAG = "main";
 #define OTA_PRESS_MS 3000
 #define SETUP_PRESS_MS 6000
 #define DOUBLE_PRESS_MS 400     // a second press within this is a double press
+static atomic_bool s_restart_requested;
 static atomic_bool s_busy;           // local test page task running
 static atomic_bool s_airprint_busy;  // IPP/scan job callback
 static atomic_bool s_services_up;
 static atomic_bool s_confirming;
-static bool s_usbip_mode;  // Set once at boot, before starting any task.
+static bool s_dedicated_usbip;  // Set once at boot, before starting any task.
 
 static bool print_jobs_active(void)
 {
@@ -73,11 +74,15 @@ static bool jobs_active(void)
 
 static bool device_maintenance_begin(void)
 {
-    if (!(s_usbip_mode ? usbip_maintenance_begin() : usb_printer_maintenance_begin()))
+    // Block new exports first, then local jobs, then network jobs.
+    if (!usbip_maintenance_begin()) return false;
+    if (!usb_printer_maintenance_begin()) {
+        usbip_maintenance_end();
         return false;
+    }
     if (!net_printer_maintenance_begin()) {
-        if (s_usbip_mode) usbip_maintenance_end();
-        else usb_printer_maintenance_end();
+        usb_printer_maintenance_end();
+        usbip_maintenance_end();
         return false;
     }
     return true;
@@ -86,8 +91,8 @@ static bool device_maintenance_begin(void)
 static void device_maintenance_end(void)
 {
     net_printer_maintenance_end();
-    if (s_usbip_mode) usbip_maintenance_end();
-    else usb_printer_maintenance_end();
+    usb_printer_maintenance_end();
+    usbip_maintenance_end();
 }
 
 static bool services_healthy(void)
@@ -98,6 +103,7 @@ static bool services_healthy(void)
 static void led_state_task(void *arg)
 {
     for (;;) {
+        if (atomic_load(&s_restart_requested)) esp_restart();
         bool web = airprint_web_listening();
         scan_info_t scan;
         if (web) scan_service_get_info(&scan);
@@ -110,7 +116,7 @@ static void led_state_task(void *arg)
             .error = status_led_recent_error() || scan_failed || (web && airprint_recent_failure(3)),
             .setup = wifi_setup_active(),
             .online = services_healthy(),
-            .printer = print_job_printer_ready() || (s_usbip_mode && usbip_attached()),
+            .printer = print_job_printer_ready() || usbip_attached(),
         }));
         vTaskDelay(pdMS_TO_TICKS(100));
     }
@@ -176,7 +182,7 @@ static void on_double_press(void)
         return;
     }
     bool dry_run = !print_job_printer_ready();
-    if (dry_run && (s_usbip_mode || !device_maintenance_begin())) return;
+    if (dry_run && (s_dedicated_usbip || !device_maintenance_begin())) return;
     if (dry_run)
         ESP_LOGI(TAG, "no printer attached: dry run (generate the job, discard it, log its CRC)");
     s_busy = true;
@@ -298,7 +304,7 @@ static void button_task(void *arg)
             if (jobs_active() && !web_ota_busy()) {
                 setup_blocked = true;
                 ESP_LOGW(TAG, "cancel requested");
-                if (s_usbip_mode) usbip_cancel();
+                if (usbip_active()) usbip_cancel();
                 else usb_printer_cancel();
                 net_printer_cancel();
                 scan_service_cancel();
@@ -338,6 +344,7 @@ static bool healthy(void)
 static void ota_confirm_task(void *arg)
 {
     debug_ota_confirm(healthy, 20, 180);
+    web_ota_refresh_status();
     s_confirming = false;
     vTaskDelete(NULL);
 }
@@ -367,7 +374,9 @@ static bool settings_enter_restart(void)
 static void settings_restart(void)
 {
     vTaskDelay(pdMS_TO_TICKS(1100)); // Let the browser receive the accepted response.
-    esp_restart();
+    // The existing internal-stack task handles reset even under heap pressure.
+    atomic_store(&s_restart_requested, true);
+    for (;;) vTaskDelay(portMAX_DELAY);
 }
 
 static management_hooks_t s_settings_hooks = {
@@ -407,21 +416,21 @@ static void network_task(void *arg)
     // The setup portal can be reached before wifi_start() returns (on_ap_ready),
     // so the admin state, CSRF token and settings hooks must exist first. They
     // only need NVS, which is already initialised in app_main.
-    s_settings_hooks.access_setup_only = s_usbip_mode;
+    s_settings_hooks.access_setup_only = s_dedicated_usbip;
     management_init(&s_settings_hooks);
     wifi_set_ap_ready_hook(on_ap_ready);
     if (wifi_start() == ESP_OK) {
         if (strcmp(MODE, "dev") != 0)
             printer_fw_online_init();
         if (!strcmp(MODE, "normal")) {
-            // USB/IP keeps the cloud link (catalog, diagnostics, OTA) but
+            // Dedicated USB/IP keeps the cloud link (catalog, diagnostics, OTA) but
             // never accepts cloud CUPS conversion or printer probes.
-            cloud_set_usbip(s_usbip_mode);
+            cloud_set_usbip(s_dedicated_usbip);
             cloud_start(cloud_busy, device_maintenance_begin, device_maintenance_end);
         }
         bool raw_ok = strcmp(MODE, "dev") == 0 || !raw9100_configured() || raw9100_start(NULL) == ESP_OK;
-        bool usbip_ok = !s_usbip_mode;
-        if (s_usbip_mode) {
+        bool usbip_ok = true;
+        if (!strcmp(MODE, "normal")) {
             usbip_preferences_init();
             usbip_scanner_export_enable(true);
             usbip_ok = usbip_start() == ESP_OK;
@@ -468,9 +477,9 @@ void app_main(void)
 #ifdef PRINTSERVER_USBIP
     _Static_assert(__builtin_strcmp(MODE, "normal") == 0,
                    "PRINTSERVER_USBIP requires MODE=normal");
-    s_usbip_mode = true;
+    s_dedicated_usbip = true;
 #else
-    s_usbip_mode = !strcmp(USBIP, "1") && !strcmp(MODE, "normal");
+    s_dedicated_usbip = !strcmp(USBIP, "1") && !strcmp(MODE, "normal");
 #endif
     bool debug = strcmp(MODE, "debug") == 0;
     if (debug)

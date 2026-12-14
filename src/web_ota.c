@@ -51,6 +51,22 @@ static const char *TAG = "web_ota";
 static bool (*s_enter)(void);
 static void (*s_leave)(void);
 static atomic_bool s_busy;
+static atomic_uint s_worker_failures;
+static atomic_int s_verify_state;
+static const char *s_slot;
+
+unsigned web_ota_worker_failures(void) { return atomic_load(&s_worker_failures); }
+
+// Only the internal-stack boot and confirmation tasks read OTA flash metadata.
+// Upload authorization still verifies the running partition independently.
+void web_ota_refresh_status(void)
+{
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    esp_ota_img_states_t state;
+    int value = ESP_OTA_IMG_UNDEFINED;
+    if (run && esp_ota_get_state_partition(run, &state) == ESP_OK) value = state;
+    atomic_store(&s_verify_state, value);
+}
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t s_code;
 static int64_t s_expires;
@@ -58,6 +74,9 @@ static unsigned s_attempts;
 
 void web_ota_init(bool (*enter)(void), void (*leave)(void))
 {
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    s_slot = run ? run->label : "unknown";
+    web_ota_refresh_status();
     s_enter = enter;
     s_leave = leave;
 }
@@ -128,16 +147,12 @@ static void reply(airprint_http_t *h, const char *status, const char *message)
 
 static void status(airprint_http_t *h)
 {
-    const esp_partition_t *run = esp_ota_get_running_partition();
-    esp_ota_img_states_t state;
-    const char *verify = "unknown";
-    if (run && esp_ota_get_state_partition(run, &state) == ESP_OK) {
-        if (state == ESP_OTA_IMG_PENDING_VERIFY) verify = "pending";
-        if (state == ESP_OTA_IMG_VALID) verify = "valid";
-    }
+    int state = atomic_load(&s_verify_state);
+    const char *verify = state == ESP_OTA_IMG_VALID ? "valid" :
+                         state == ESP_OTA_IMG_PENDING_VERIFY ? "pending" : "unknown";
     char body[96];
     snprintf(body, sizeof(body), "%.*s\n%s\n%s\n%s\n", (int)sizeof(esp_app_get_description()->version),
-             esp_app_get_description()->version, run ? run->label : "unknown", verify,
+             esp_app_get_description()->version, s_slot, verify,
              web_ota_busy() ? "uploading" : web_ota_armed() ? "armed" : "locked");
     reply(h, "200 OK", body);
 }
@@ -390,10 +405,6 @@ static void update_page(airprint_http_t *h)
 static bool web_ota_dispatch(airprint_http_t *h, const char *method, const char *path)
 {
     if (!s_enter) return false;
-    if (!strcmp(method, "GET") && !strcmp(path, "/update/status")) {
-        status(h);
-        return true;
-    }
     if ((!strcmp(method, "GET") || !strcmp(method, "HEAD")) && !strcmp(path, "/update")) {
         update_page(h);
         return true;
@@ -405,7 +416,7 @@ static bool web_ota_dispatch(airprint_http_t *h, const char *method, const char 
     return false;
 }
 
-// OTA status/upload touches flash (esp_ota_*). Run the endpoint body on an
+// OTA upload touches flash (esp_ota_*). Run the endpoint body on an
 // internal stack so a PSRAM connection thread never freezes the cache while
 // running on its own external-RAM stack.
 typedef struct {
@@ -425,19 +436,30 @@ static void *ota_dispatch_thread(void *arg)
 bool web_ota_http(airprint_http_t *h, const char *method, const char *path)
 {
     if (!s_enter) return false;
-    if (strcmp(path, "/update/status") && strcmp(path, "/update") && strcmp(path, "/update/signed"))
+    if (!strcmp(method, "GET") && !strcmp(path, "/update/status")) {
+        status(h);
+        return true;
+    }
+    if (strcmp(path, "/update") && strcmp(path, "/update/signed"))
         return false;
     esp_pthread_cfg_t cfg = esp_pthread_get_default_config();
     cfg.stack_alloc_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-    esp_pthread_set_cfg(&cfg);
     pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 8 * 1024);
+    if (esp_pthread_set_cfg(&cfg) != ESP_OK || pthread_attr_init(&attr) != 0)
+        goto unavailable;
     ota_dispatch_t d = {.h = h, .method = method, .path = path, .handled = false};
     pthread_t th;
-    bool created = pthread_create(&th, &attr, ota_dispatch_thread, &d) == 0;
+    bool created = pthread_attr_setstacksize(&attr, 8 * 1024) == 0 &&
+                   pthread_create(&th, &attr, ota_dispatch_thread, &d) == 0;
     pthread_attr_destroy(&attr);
-    if (!created) return false;
-    pthread_join(th, NULL);
-    return d.handled;
+    if (created) {
+        pthread_join(th, NULL);
+        return d.handled;
+    }
+unavailable:
+    atomic_fetch_add(&s_worker_failures, 1);
+    ESP_LOGW(TAG, "OTA worker unavailable, largest internal block %u",
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    reply(h, "503 Service Unavailable", "OTA worker unavailable");
+    return true;
 }

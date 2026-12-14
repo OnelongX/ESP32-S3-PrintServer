@@ -314,6 +314,14 @@ static void hp1020_coldboot_test(void) {
  printer_fw_poll();run_worker();
  CHECK(usb_bytes==126151 && probe_calls==8);
  CHECK(!strcmp(s_last_upload,"sent_unconfirmed") && !printer_fw_ready_for_jobs());
+ // Busy polls must not postpone the first available confirmation or resend RAM firmware.
+ busy=true;probe_ready_after=10;printer_fw_poll();CHECK(probe_calls==8);
+ busy=false;now+=2000000;printer_fw_poll();
+ CHECK(probe_calls==9 && !printer_fw_ready_for_jobs());
+ now+=2000000;printer_fw_poll();CHECK(probe_calls==9);
+ now+=8000000;printer_fw_poll();
+ CHECK(probe_calls==10 && printer_fw_ready_for_jobs());
+ CHECK(!strcmp(s_last_upload,"ready") && usb_bytes==126151 && !worker);
 }
 
 static void usb_tests(void) {

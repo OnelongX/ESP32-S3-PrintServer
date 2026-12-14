@@ -1,6 +1,6 @@
 # USB/IP 与局域网安全说明
 
-本文记录 OnePrint 在 USB/IP 模式下的安全边界与部署建议。USB/IP 是 **MODE=normal + USBIP=1** 的编译选项，不是独立模式。
+从 0.4.46 起，普通硬件固件在 MODE=normal 下默认启动 USB/IP，已保存的关闭设置会保留。可在工作台的设备设置中关闭虚拟 USB。旧的 USBIP=1 专用构建会禁用云端 CUPS 回退。
 
 ## 1. USB/IP 的信任模型
 

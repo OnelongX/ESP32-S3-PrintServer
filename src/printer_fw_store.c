@@ -733,10 +733,14 @@ static void maybe_probe(const usb_printer_info_t *info,uint32_t gen)
     int64_t now=esp_timer_get_time();
     portENTER_CRITICAL(&s_status_mux);
     bool probe=s_write_attempted && gen==s_attach_generation && now>=s_probe_next;
-    if (probe) s_probe_next=now+10*INT64_C(1000000);
     portEXIT_CRITICAL(&s_status_mux);
     if (!probe || system_busy() || !claim(PFW_USB)) return;
     if (attachment_matches(gen,info->vid,info->pid) && usb_printer_firmware_begin(1000)==ESP_OK) {
+        // Busy polls do not consume the confirmation interval.
+        now=esp_timer_get_time();
+        portENTER_CRITICAL(&s_status_mux);
+        if (gen==s_attach_generation) s_probe_next=now+10*INT64_C(1000000);
+        portEXIT_CRITICAL(&s_status_mux);
         if (attachment_matches(gen,info->vid,info->pid) && usb_printer_refresh_device_id()==ESP_OK &&
             attachment_matches(gen,info->vid,info->pid) && printer_fw_ready_for_jobs()) {
             set_upload_state_for(gen,"ready", "");

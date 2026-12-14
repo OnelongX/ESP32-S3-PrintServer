@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <errno.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -574,15 +575,26 @@ static bool web_http(airprint_http_t *h, const char *method, const char *path)
         return web_dispatch(h, method, path);
     esp_pthread_cfg_t cfg = esp_pthread_get_default_config();
     cfg.stack_alloc_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-    esp_pthread_set_cfg(&cfg);
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 12 * 1024);
     internal_http_t job = {.h = h, .method = method, .path = path, .handled = false};
     pthread_t th;
-    bool created = pthread_create(&th, &attr, internal_http_thread, &job) == 0;
-    pthread_attr_destroy(&attr);
+    pthread_attr_t attr;
+    bool created = false;
+    bool settings = !strncmp(path, "/api/settings/", 14);
+    if (esp_pthread_set_cfg(&cfg) == ESP_OK && pthread_attr_init(&attr) == 0) {
+        if (pthread_attr_setstacksize(&attr, 12 * 1024) == 0) {
+            // Wait only for a worker slot, never replay a settings write.
+            for (unsigned n = 0; ; ++n) {
+                int err = pthread_create(&th, &attr, internal_http_thread, &job);
+                if (!err) { created = true; break; }
+                if (!settings || n == 8 || (err != ENOMEM && err != EAGAIN)) break;
+                vTaskDelay(pdMS_TO_TICKS(200));
+                if (airprint_http_peer_closed(h)) break;
+            }
+        }
+        pthread_attr_destroy(&attr);
+    }
     if (!created) {
+        if (settings) management_note_worker_failure();
         static const char busy[] = "{\"error\":\"busy\"}";
         airprint_http_send_ex(h, "503 Service Unavailable", "application/json",
                               "Cache-Control: no-store\r\n", busy, sizeof(busy) - 1);

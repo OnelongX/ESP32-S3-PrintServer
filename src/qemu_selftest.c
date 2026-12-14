@@ -586,6 +586,7 @@ static bool net_up(void)
 static void ota_confirm_task(void *arg)
 {
     debug_ota_confirm(net_up, 30, 300);
+    web_ota_refresh_status();
     vTaskDelete(NULL);
 }
 

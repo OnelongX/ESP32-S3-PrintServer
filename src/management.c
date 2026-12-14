@@ -1,4 +1,7 @@
 #include "management.h"
+#include "esp_heap_caps.h"
+#include "esp_timer.h"
+#include "web_ota.h"
 #include "cloud_control.h"
 #include "admin_auth.h"
 #include "recovery.h"
@@ -22,6 +25,7 @@
 #define NETWORK_PATH "/api/settings/network"
 #define USBIP_PATH "/api/settings/usbip"
 #define ACCESS_PATH "/api/settings/access"
+#define HEALTH_PATH "/api/settings/health"
 #define REBOOT_PATH "/api/reboot"
 #define SETTINGS_TYPE "application/x-espprint-settings"
 #define JSON_HEADERS "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
@@ -30,6 +34,12 @@ static const management_hooks_t *s_hooks;
 static char s_csrf[WIFI_SETUP_TOKEN_BYTES + 1];
 static char s_login_csrf[WIFI_SETUP_TOKEN_BYTES + 1];
 static atomic_bool s_restarting;
+static atomic_uint s_settings_failures;
+
+void management_note_worker_failure(void)
+{
+    atomic_fetch_add(&s_settings_failures, 1);
+}
 
 void management_init(const management_hooks_t *hooks)
 {
@@ -55,11 +65,22 @@ static void json(airprint_http_t *h, const char *status, const char *body)
     airprint_http_send_ex(h, status, "application/json", JSON_HEADERS, body, strlen(body));
 }
 
-static void reboot_task(void *arg)
+static void get_health(airprint_http_t *h)
 {
-    (void)arg;
-    vTaskDelay(pdMS_TO_TICKS(500));
-    esp_restart();
+    multi_heap_info_t ram, ps;
+    heap_caps_get_info(&ram, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    heap_caps_get_info(&ps, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    char body[384];
+    snprintf(body, sizeof body,
+             "{\"uptime\":%u,\"reset\":%u,\"otaFailures\":%u,\"settingsFailures\":%u,"
+             "\"internal\":{\"free\":%u,\"minimum\":%u,\"largest\":%u},"
+             "\"psram\":{\"free\":%u,\"minimum\":%u,\"largest\":%u}}",
+             (unsigned)(esp_timer_get_time() / 1000000), (unsigned)esp_reset_reason(),
+             web_ota_worker_failures(), atomic_load(&s_settings_failures), (unsigned)ram.total_free_bytes,
+             (unsigned)ram.minimum_free_bytes, (unsigned)ram.largest_free_block,
+             (unsigned)ps.total_free_bytes, (unsigned)ps.minimum_free_bytes,
+             (unsigned)ps.largest_free_block);
+    json(h, "200 OK", body);
 }
 
 static void get_network(airprint_http_t *h)
@@ -241,13 +262,6 @@ static void get_usbip(airprint_http_t *h)
     json(h, "200 OK", body);
 }
 
-static void usbip_restart_task(void *arg)
-{
-    (void)arg;
-    vTaskDelay(pdMS_TO_TICKS(500));
-    esp_restart();
-}
-
 static void save_usbip(airprint_http_t *h, const char *body, size_t len)
 {
     char enabled[2];
@@ -263,16 +277,14 @@ static void save_usbip(airprint_http_t *h, const char *body, size_t len)
     }
     events_poke();
     get_usbip(h);
-    // The USB/IP export claims the USB at boot. Restart so the new toggle
-    // takes effect and the local USB driver owns the printer again.
-    xTaskCreate(usbip_restart_task, "usbip_reboot", 2048, NULL, 5, NULL);
+    // usbip_set_enabled applies the preference immediately.
 }
 
 static bool admin_route(const char *method, const char *path)
 {
     bool read = !strcmp(method, "GET") || !strcmp(method, "HEAD");
     size_t n = strcspn(path, "?#");
-    if (!strcmp(path, NETWORK_PATH) || !strcmp(path, USBIP_PATH) || !strcmp(path, ACCESS_PATH) ||
+    if (!strcmp(path, HEALTH_PATH) || !strcmp(path, NETWORK_PATH) || !strcmp(path, USBIP_PATH) || !strcmp(path, ACCESS_PATH) ||
         !strcmp(path, "/api/settings/cloud") || !strcmp(path, "/api/usb-diagnostics")) return true;
     if (read) return false;
     return !strcmp(path, "/api/settings/printer-queues") ||
@@ -397,6 +409,10 @@ bool management_http(airprint_http_t *h, const char *method, const char *path)
             return true;
         }
     }
+    if (!strcmp(path, HEALTH_PATH) && !strcmp(method, "GET")) {
+        get_health(h);
+        return true;
+    }
     bool cups = !strcmp(path, "/api/cups-print");
     bool cloud = !strcmp(path, "/api/settings/cloud");
     bool usbip = !strcmp(path, USBIP_PATH);
@@ -412,8 +428,20 @@ bool management_http(airprint_http_t *h, const char *method, const char *path)
             json(h, "403 Forbidden", "{\"error\":\"invalid_request\"}");
             return true;
         }
-        xTaskCreate(reboot_task, "reboot", 2048, NULL, 5, NULL);
+        if (!s_hooks || atomic_exchange(&s_restarting, true)) {
+            json(h, "409 Conflict", "{\"error\":\"busy\"}");
+            return true;
+        }
+        if (!s_hooks->enter_restart()) {
+            atomic_store(&s_restarting, false);
+            json(h, "409 Conflict", "{\"error\":\"busy\"}");
+            return true;
+        }
+        airprint_http_close_after_response(h);
         json(h, "202 Accepted", "{\"rebooting\":true}");
+        s_hooks->restart();
+        s_hooks->leave_restart();
+        atomic_store(&s_restarting, false);
         return true;
     }
     bool network = !strcmp(path, NETWORK_PATH);

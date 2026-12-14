@@ -411,7 +411,7 @@ static void network_task(void *arg)
     management_init(&s_settings_hooks);
     wifi_set_ap_ready_hook(on_ap_ready);
     if (wifi_start() == ESP_OK) {
-        if (!s_usbip_mode && strcmp(MODE, "dev") != 0)
+        if (strcmp(MODE, "dev") != 0)
             printer_fw_online_init();
         if (!strcmp(MODE, "normal")) {
             // USB/IP keeps the cloud link (catalog, diagnostics, OTA) but

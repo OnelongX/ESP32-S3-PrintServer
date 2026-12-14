@@ -576,8 +576,13 @@ static int proto_rank(int proto)
     return proto == 2 ? 3 : proto == 1 ? 2 : proto == 3 ? 1 : 0;
 }
 
+static bool canon_capt_pid(uint16_t pid)
+{
+    return pid == 0x2676 || pid == 0x266a || pid == 0x26da || pid == 0x26db || pid == 0x271a;
+}
+
 // Finds the printer-class interface, preferring the bidirectional protocol.
-static bool find_printer_interface(const usb_config_desc_t *cfg, bool canon_legacy)
+static bool find_printer_interface(const usb_config_desc_t *cfg, bool canon_legacy, bool capt_vendor_ok)
 {
     int offset = 0, best_rank = -1;
     uint8_t cur_intf = 0, cur_alt = 0, cur_out = 0, cur_in = 0, cur_intr = 0;
@@ -606,11 +611,16 @@ static bool find_printer_interface(const usb_config_desc_t *cfg, bool canon_lega
         if (d->bDescriptorType == USB_B_DESCRIPTOR_TYPE_INTERFACE) {
             COMMIT();
             const usb_intf_desc_t *intf = (const usb_intf_desc_t *)d;
-            in_printer = intf->bInterfaceClass == USB_CLASS_PRINTER && intf->bInterfaceSubClass == 1 &&
-                         (intf->bInterfaceProtocol != 3 || canon_legacy);
+            bool vendor_capt = capt_vendor_ok && intf->bInterfaceClass == USB_CLASS_VENDOR &&
+                               intf->bAlternateSetting == 0;
+            in_printer = (intf->bInterfaceClass == USB_CLASS_PRINTER && intf->bInterfaceSubClass == 1 &&
+                          (intf->bInterfaceProtocol != 3 || canon_legacy)) || vendor_capt;
             cur_intf = intf->bInterfaceNumber;
             cur_alt = intf->bAlternateSetting;
-            cur_proto = intf->bInterfaceProtocol;
+            // CAPT devices can expose a vendor-specific bulk interface with
+            // protocol 0. Treat it as bidirectional after endpoint discovery
+            // so the existing CAPT transport can use the same job path.
+            cur_proto = vendor_capt ? 2 : intf->bInterfaceProtocol;
             cur_out = cur_in = cur_intr = 0;
             cur_intr_mps = 0;
         } else if (in_printer && d->bDescriptorType == USB_B_DESCRIPTOR_TYPE_ENDPOINT) {
@@ -815,7 +825,8 @@ static void open_device(uint8_t addr)
              info.serial);
 
     log_interfaces(cfg);
-    bool has_std = find_printer_interface(cfg, info.vid == CANON_VID);
+    bool has_std = find_printer_interface(cfg, info.vid == CANON_VID,
+                                          info.vid == CANON_VID && canon_capt_pid(info.pid));
     uint8_t ipp_intf = 0, ipp_alt = 0, ipp_out = 0, ipp_in = 0;
     bool has_ipp = find_ipp_usb_interface(cfg, &ipp_intf, &ipp_alt, &ipp_out, &ipp_in);
     if (!has_std && !has_ipp) {

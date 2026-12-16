@@ -47,6 +47,12 @@ driver ABI; no HPLIP runtime or binary is included.
   CRD resolution bytes, exactly 6602 `Esc*b<n>W` rows, non-empty Mode 10 data,
   page footer and end-of-job reset. It also checks the observed IEEE 1284
   identity selects `hp-deskjet1110`.
+- A temporary oracle harness compiled HPLIP 3.26.4's original `Mode10.cpp`,
+  `Compressor.cpp` and `Processor.cpp` with stub CUPS headers. On 18 rows
+  (white, black, gradients, repeated seed rows, >255-pixel runs and random
+  RGB) its compressed output matched this driver's Mode 10 rows byte-for-byte
+  with zero mismatches. This validates the compressor port, not HPLIP's
+  ErnieFilter or a physical printer.
 - The structural check is not an independent Mode 10 decoder and not a
   physical print. The first real-device validation must confirm page
   orientation, margins, colours and normal/photo quality selection.

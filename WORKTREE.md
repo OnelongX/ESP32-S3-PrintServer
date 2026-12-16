@@ -349,7 +349,10 @@ effective.
   `tools/test_hp_1110_1136.py` 4/4; `tools/test_dell_b1163.py` 3/3; web 52/52.
   HP1136 synthetic fixture decodes to 1200 dpi QPDL v3, 9728-pixel bands and
   the expected 44,800 black dots in two bands per page. HP1110 test page has
-  the PCL3GUI2 header and 6602 `Esc*b<n>W` rows. N16R8 build version `0.4.54`,
+  the PCL3GUI2 header and 6602 `Esc*b<n>W` rows. A temporary oracle compiled
+  HPLIP 3.26.4's original Mode10/Compressor/Processor sources and matched our
+  Mode 10 output byte-for-byte over 18 varied synthetic rows (0 mismatches).
+  N16R8 build version `0.4.54`,
   app `0x22c0b0` bytes (2,277,552), 46% app slot free. QEMU boot smoke
   `QEMU_SELFTEST ipp ready`. No sanitizer run (toolchain lacks runtime).
 - No release/signing/publication, no device flash or reboot, no git tag or

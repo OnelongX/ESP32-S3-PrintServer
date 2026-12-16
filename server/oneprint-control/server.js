@@ -37,7 +37,9 @@ function validSnapshot(r){
     Array.isArray(r.ports)&&r.ports.length===4&&r.ports.every((p,i)=>
       keys(p,['usb','raw','listening','owner','waiting'])&&p.usb===i+1&&p.raw===(i?9110+i:9100)&&bit(p.listening)&&num(p.owner)&&p.owner<=3&&num(p.waiting)) &&
     Array.isArray(r.jobs)&&r.jobs.length<=12&&r.jobs.every(j=>
-      keys(j,['s','usb','source','result','bytes'])&&slot(j.usb)&&num(j.s)&&num(j.bytes)&&num(j.result)&&j.result<=(j.source==='RAW'?13:12)&&['RAW','IPP'].includes(j.source)) &&
+      (keys(j,['s','usb','source','result','bytes']) ||
+       (keys(j,['s','usb','source','result','bytes','seq','path','rx','waitMs','response']) &&
+        num(j.seq)&&num(j.path)&&j.path<=2&&num(j.response)&&j.response<=4&&num(j.rx)&&num(j.waitMs)))&&slot(j.usb)&&num(j.s)&&num(j.bytes)&&num(j.result)&&j.result<=(j.source==='RAW'?13:12)&&['RAW','IPP'].includes(j.source)) &&
     Array.isArray(r.scans)&&r.scans.length<=6&&r.scans.every(t=>
       keys(t,['s','usb','reason','waitMs','workMs','exit'])&&slot(t.usb)&&num(t.s)&&signed(t.exit)&&num(t.waitMs)&&num(t.workMs)&&
       ['selection','offline','changed','storage','ok','cancelled','deadline','output','device_timeout','device','empty','rebind','usb','read_end','scanimage'].includes(t.reason));

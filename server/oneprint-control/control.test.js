@@ -235,9 +235,12 @@ test('a published catalog is signed, downloadable once per version, and diagnost
     const fixture=JSON.parse(await (await import('node:fs/promises')).readFile(new URL('./r6830-sample.json',import.meta.url),'utf8'));
     fixture.id=cmd.slice(5);
     const timeout={s:1,usb:1,source:'RAW',bytes:0,result:13};
-    for(const job of [{...timeout,source:'IPP'},{...timeout,result:14}])
+    const detailed={...timeout,result:0,seq:7,path:2,rx:2048,waitMs:150,response:2,bytes:2048};
+    for(const job of [{...timeout,source:'IPP'},{...timeout,result:14},
+        {...timeout,seq:1},{...detailed,path:3},{...detailed,response:5},
+        {...detailed,waitMs:-1},{...detailed,rx:1.5},{...detailed,document:'forbidden'}])
       assert.equal((await call('diagnostics',device,{...fixture,jobs:[job]})).status,400);
-    fixture.jobs=[timeout,...fixture.jobs.slice(0,11)];
+    fixture.jobs=[timeout,detailed,{...detailed,source:'IPP',seq:8,path:1,response:1},...fixture.jobs.slice(0,9)];
     assert.equal((await call('diagnostics',device,{...fixture,document:'forbidden'})).status,400);
     assert.equal((await call('diagnostics',device,fixture)).status,200);
     const saved=await (await call('admin/diagnostic?id='+fixture.id,admin)).json();

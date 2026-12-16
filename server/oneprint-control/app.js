@@ -138,6 +138,12 @@ function refreshView(){
   if(view==='account'||view==='devices')return;
   void refresh(view==='conversion'?'cups':'devices');
 }
+function printAdvice(j){
+  const device=['设备状态未知','打印机在线，出纸未确认','缺纸，请补纸并检查纸盒','设备未选中或离线，请检查电源和连接','设备报错，请查看面板'][j.response];
+  const next=['无出纸时核对机型、驱动语言和冷启动固件','检查源文件与打印格式','检查 USB/IP 挂载或扫描占用','检查客户端连接','检查 USB 线缆和打印机面板','任务已取消','核对编码器和可用内存','检查设备回传','核对驱动格式','检查排队和独占客户端','重新连接打印机','检查接口绑定','检查队列容量','检查电脑打印后台服务'][j.result];
+  const detail=j.seq==null?'':' · #'+j.seq+' · 接收 '+j.rx+' B · '+['转换状态未知','服务端编码','数据直通'][j.path]+(j.source==='RAW'?' · 等待 '+j.waitMs+' ms':'')+' · '+device;
+  return detail+(j.response>=2?'':' · '+next);
+}
 function jobResult(raw,n){const results=['USB 写入完成，出纸未确认',raw?'空任务':'文档解析失败','设备不可用或被占用','接收中断','USB 写入失败','已取消','编码或资源错误','输出收尾失败','未输出数据','RAW 排队超时','打印机已断开','打印接口恢复失败','队列未接收','等待首字节超时'];return results[n]||'未知';}
 function snapshotView(r){
   const box=el('section');
@@ -146,7 +152,7 @@ function snapshotView(r){
   box.append(el('h3','OnePrint · '+r.version),el('p','USB/IP '+state(r.usbip)+' · IPP '+state(r.ipp)+' · 扫描仪'+(r.scanner?'已识别':'未就绪')+(r.scanning?' · 扫描中':'')+(r.printing?' · 主机打印中':'')));
   for(const p of r.ports)box.append(el('p','USB '+p.usb+' · RAW '+p.raw+' '+state(p.listening)+' · '+['空闲','RAW 占用','本地服务占用','USB/IP 已挂载'][p.owner]+' · 排队 '+p.waiting));
   box.append(el('h3','最近打印 · '+r.jobs.length+' 条'));
-  for(const j of r.jobs)box.append(el('p',ago(j.s)+' · USB '+j.usb+' · '+j.source+' · '+jobResult(j.source==='RAW',j.result)+' · '+j.bytes+' 字节'));
+  for(const j of r.jobs)box.append(el('p',ago(j.s)+' · USB '+j.usb+' · '+j.source+' · '+jobResult(j.source==='RAW',j.result)+' · '+j.bytes+' 字节'+printAdvice(j)));
   const reasons={selection:'未选择目标',offline:'设备离线',changed:'设备已更换',storage:'临时空间不可用',ok:'完成',cancelled:'取消',deadline:'超时',output:'输出失败',device_timeout:'设备超时',device:'设备错误',empty:'图像为空',rebind:'接口恢复失败',usb:'USB 错误',read_end:'读取中断',scanimage:'扫描后端异常'};
   box.append(el('h3','最近扫描 · '+r.scans.length+' 条'));
   for(const t of r.scans)box.append(el('p',ago(t.s)+' · USB '+t.usb+' · '+reasons[t.reason]+' · 等待 '+t.waitMs+' ms · 采集 '+t.workMs+' ms · 退出码 '+t.exit));

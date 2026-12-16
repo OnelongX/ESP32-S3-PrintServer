@@ -187,15 +187,31 @@ function renderDevices(data){
     const r=d.report;
     if(r){
       const events=r.diagnostics?.events||[];
-      const driver=events.find(e=>e.kind==='driver');
+      const driver=events.find(e=>e.kind==='driver' && !/^(qpdl_|brother_)/.test(e.label));
       if(r.version.includes('r6830') && driver){
         const states={offline:'未连接',unmatched:'未匹配',pending:'待加载',selected:'已选择，按任务加载',loaded:'已加载'};
         a.append(el('p','USB '+driver.a+' · '+(driver.b?'规则 v'+driver.b:'无云端规则')+' · 编码器'+(states[driver.label]||'未知')));
-        const job=events.find(e=>/^(raw|ipp)-usb[1-4]$/.test(e.label));
+        const builtin=events.find(e=>e.kind==='driver' && e.a===driver.a && /^brother_(pass|fail|pending|running)$/.test(e.label));
+        if(builtin){
+          const checks={brother_pass:'离线自检通过，实际出纸待验证',brother_fail:'离线自检失败，请核查设备资源和固件',brother_pending:'等待空闲时自检',brother_running:'自检中'};
+          a.append(el('p','Brother 内置编码器 · '+builtin.b+' dpi · '+checks[builtin.label]));
+        }
+        const reject=events.find(e=>e.kind==='driver' && e.a===driver.a && e.label==='qpdl_reject');
+        if(reject)a.append(el('p','新规则 v'+reject.b+' 离线渲染失败，未覆盖原配置。'));
+        const check=events.find(e=>e.kind==='driver' && e.a===driver.a && e.b===driver.b && ['qpdl_pass','qpdl_fail'].includes(e.label));
+        if(check && driver.b)a.append(el('p',check.label==='qpdl_pass'?'SPL2 离线渲染通过 · 600 dpi · 仍需实机确认出纸':'离线渲染失败，缓存规则未启用，已回退内置驱动。'));
+        const job=events.find(e=>(e.kind==='raw_result' && e.label==='raw-usb'+driver.a)||(e.kind==='host' && e.label==='ipp-usb'+driver.a));
         if(job){
           const raw=job.kind==='raw_result';
           
-          a.append(el('p','该端口最近一次 '+(raw?'RAW 直通':'IPP')+' · '+jobResult(raw,job.a)+' · '+job.b+' 字节 · 上报前约 '+Math.max(0,r.uptime-job.s)+' 秒'));
+          const trace=events.find(e=>e.kind==='transfer' && e.s===job.s &&
+            (raw?e.label==='raw-usb'+driver.a:['direct-usb'+driver.a,'render-usb'+driver.a].includes(e.label)));
+          const route=raw?'RAW 直通':trace?.label.startsWith('render-')?'IPP 编码器转换':trace?'IPP 打印数据直通':'IPP';
+          a.append(el('p','该端口最近一次 '+route+' · '+jobResult(raw,job.a)+' · 上报前约 '+Math.max(0,r.uptime-job.s)+' 秒'));
+          a.append(el('p',(trace?'接收 '+trace.a+' 字节 · ':'')+'USB 写入 '+job.b+' 字节'+(trace&&raw?' · 排队 '+trace.b+' ms':'')));
+          if(raw && job.a===13)a.append(el('p','连接后 60 秒无数据，请检查电脑打印队列和端口设置。'));
+          else if(raw || trace?.label.startsWith('direct-'))a.append(el('p','该任务使用电脑生成的打印数据，未经过设备端编码器。'));
+          else if(trace && job.a===0 && job.b>0)a.append(el('p','该任务已完成转换和写入。是否实际出纸需现场核实。'));
         }else a.append(el('p','本次服务启动后该端口暂无 RAW / IPP 结果'));
       }
       a.append(el('p',`固件 ${r.version}（${r.otaValid?'已确认':'未确认'}） | ${r.printer.vid.toString(16).padStart(4,'0')}:${r.printer.pid.toString(16).padStart(4,'0')} ${r.printer.mdl} | ${r.printer.driver||'未匹配'}`));

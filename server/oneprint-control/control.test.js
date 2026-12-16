@@ -234,6 +234,10 @@ test('a published catalog is signed, downloadable once per version, and diagnost
     assert.match(cmd,/^diag /);
     const fixture=JSON.parse(await (await import('node:fs/promises')).readFile(new URL('./r6830-sample.json',import.meta.url),'utf8'));
     fixture.id=cmd.slice(5);
+    const timeout={s:1,usb:1,source:'RAW',bytes:0,result:13};
+    for(const job of [{...timeout,source:'IPP'},{...timeout,result:14}])
+      assert.equal((await call('diagnostics',device,{...fixture,jobs:[job]})).status,400);
+    fixture.jobs=[timeout,...fixture.jobs.slice(0,11)];
     assert.equal((await call('diagnostics',device,{...fixture,document:'forbidden'})).status,400);
     assert.equal((await call('diagnostics',device,fixture)).status,200);
     const saved=await (await call('admin/diagnostic?id='+fixture.id,admin)).json();
@@ -302,4 +306,18 @@ test('LAN sharing follows approved device without adding a printer',async()=>{
       assert.equal(d.lanIp,['192.168.2.31','10.0.0.4'].includes(ip)?ip:null);
     }
   }finally{await new Promise(r=>app.close(r));await rm(dir,{recursive:true,force:true});}
+});
+
+test('R6830 print path telemetry keeps job and transfer details separate',()=>{
+  const r=report();
+  r.version='3.4.3-r6830-lite-20261216.8.20';
+  r.diagnostics.capacity=3;
+  r.diagnostics.events=[
+    {s:12,kind:'driver',a:1,b:3,label:'loaded'},
+    {s:11,kind:'raw_result',a:9,b:0,label:'raw-usb1'},
+    {s:11,kind:'transfer',a:4096,b:180000,label:'raw-usb1'}
+  ];
+  assert.ok(validReport(r));
+  r.diagnostics.events[2].document='not allowed';
+  assert.equal(validReport(r),false);
 });

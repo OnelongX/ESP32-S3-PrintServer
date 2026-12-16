@@ -8,6 +8,6 @@ bool brother_brlaser_model(const char *name);
 // Gutenprint's model=6 (LaserJet 4/5/6-class PCL) Brother entries. Used only
 // after the device's own command-set matching fails, so a PCL-XL or
 // PostScript advertisement keeps its more specific driver.
-bool brother_gutenprint_pcl_model(const char *name);
+bool brother_gutenprint_pcl6_model(const char *name);
 bool brother_gutenprint_pcl2_model(const char *name);
 bool brother_gutenprint_pcl3_model(const char *name);

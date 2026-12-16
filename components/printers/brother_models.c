@@ -24,11 +24,12 @@ static const char *const models[] = {
     "MFC-L5800DW",
 };
 
-// Gutenprint src/xml/printers.xml entries with manufacturer Brother and
+// Gutenprint src/xml/printers.xml (koenkooi/gutenprint
+// 5d59f49f36307d1cb0896c261ead96858fa7206a) entries with manufacturer Brother and
 // model="6" (the LaserJet 4/5/6 PCL capability class). Only the older models
 // outside the brlaser table are useful as a fallback; keeping the complete
 // list makes the source mapping auditable.
-static const char *const gutenprint_pcl_models[] = {
+static const char *const gutenprint_pcl6_models[] = {
     "DCP-8045D", "HL-1050", "HL-1060", "HL-1070", "HL-10h", "HL-1250", "HL-1260", "HL-1270N",
     "HL-1430", "HL-1440", "HL-1450", "HL-1470N", "HL-1650", "HL-1660e", "HL-1670N", "HL-1850",
     "HL-1870N", "HL-2030", "HL-2035", "HL-2060", "HL-2460", "HL-2460N", "HL-5030", "HL-5040",
@@ -68,12 +69,12 @@ bool brother_brlaser_model(const char *name)
     return false;
 }
 
-bool brother_gutenprint_pcl_model(const char *name)
+bool brother_gutenprint_pcl6_model(const char *name)
 {
     if (!name)
         return false;
-    for (size_t i = 0; i < sizeof gutenprint_pcl_models / sizeof *gutenprint_pcl_models; i++)
-        if (same_model(name, gutenprint_pcl_models[i]))
+    for (size_t i = 0; i < sizeof gutenprint_pcl6_models / sizeof *gutenprint_pcl6_models; i++)
+        if (same_model(name, gutenprint_pcl6_models[i]))
             return true;
     return false;
 }

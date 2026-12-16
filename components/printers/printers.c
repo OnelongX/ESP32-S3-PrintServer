@@ -18,7 +18,7 @@ extern const printer_driver_t canon_g3010_driver, canon_mg2500_driver, canon_mg2
 extern const printer_driver_t brother_7360_driver, brother_7380_driver, brother_7080_driver,
     brother_brlaser_driver, generic_brlaser_driver, brother_7470d_driver,
     canon_capt_driver, canon_capt_lbp3000_driver, canon_capt_v3_driver, canon_capt_lbp6000_driver,
-    generic_pcl2_driver, generic_pcl3_driver, generic_pcl5e_driver, generic_pclxl_driver,
+    generic_pcl2_driver, generic_pcl3_driver, generic_pcl5e_driver, generic_pcl6_driver, generic_pclxl_driver,
     generic_pclxl_color_driver, generic_ps_driver, generic_pclm_driver,
     hp_m153_m154_driver, hp_m125_m126_driver, generic_ipp_pwg_driver, epson_escpr_driver, epson_lq630k_driver, generic_spl2_driver, hp_zjstream_driver, hp_zjstream_pro_driver,
     samsung_ml1915_driver, samsung_ml191x_252x_driver, dell_b1163_driver, xerox_phaser_3140_driver,
@@ -33,7 +33,7 @@ const printer_driver_t *const printer_drivers[] = {
     &canon_capt_v3_driver, &canon_capt_lbp6000_driver,
     &brother_7360_driver, &brother_7380_driver, &brother_7080_driver, &brother_brlaser_driver,
     &generic_brlaser_driver, &brother_7470d_driver,
-    &generic_pcl2_driver, &generic_pcl3_driver, &generic_pcl5e_driver, &generic_pclxl_driver,
+    &generic_pcl2_driver, &generic_pcl3_driver, &generic_pcl5e_driver, &generic_pcl6_driver, &generic_pclxl_driver,
     &generic_pclxl_color_driver, &generic_ps_driver,
     &generic_pclm_driver, &hp_m153_m154_driver, &hp_m125_m126_driver, &generic_ipp_pwg_driver, &epson_escpr_driver, &epson_lq630k_driver, &generic_spl2_driver,
     &samsung_ml1915_driver, &samsung_ml191x_252x_driver, &dell_b1163_driver, &xerox_phaser_3140_driver,
@@ -630,8 +630,8 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
             return &generic_pcl3_driver;
         if (brother_gutenprint_pcl2_model(name))
             return &generic_pcl2_driver;
-        if (brother_gutenprint_pcl_model(name))
-            return &generic_pcl5e_driver;
+        if (brother_gutenprint_pcl6_model(name))
+            return &generic_pcl6_driver;
     }
     return NULL;
 }

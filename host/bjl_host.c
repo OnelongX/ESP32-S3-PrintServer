@@ -676,9 +676,9 @@ static int cmd_selftest(void)
             {0x04f9, 0, "MFG:Other;CMD:PJL,HBP;MDL:DCP-7055;", NULL},
             {0x04f9, 0, "MFG:Brother;CMD:PJL,HBP;MDL:HL-1208;", "generic-brlaser"},
             // Older Gutenprint Brother model=6 (LaserJet 4/5/6 PCL) entries.
-            {0x04f9, 0, "MFG:Brother;MDL:HL-1450;", "generic-pcl5e"},
-            {0x04f9, 0, "MFG:Brother;MDL:Brother HL-1450 series;", "generic-pcl5e"},
-            {0x04f9, 0, "MFG:Brother;MDL:HL-1440 series;CMD:PCL4,PJL;", "generic-pcl5e"},
+            {0x04f9, 0, "MFG:Brother;MDL:HL-1450;", "generic-pcl6"},
+            {0x04f9, 0, "MFG:Brother;MDL:Brother HL-1450 series;", "generic-pcl6"},
+            {0x04f9, 0, "MFG:Brother;MDL:HL-1440 series;CMD:PCL4,PJL;", "generic-pcl6"},
             {0x04f9, 0, "MFG:Brother;MDL:HL-1240 series;CMD:PCL4,PJL;", "generic-pcl2"},
             {0x04f9, 0, "MFG:Brother;MDL:HL-1030 series;CMD:PCL4,PJL;", "generic-pcl2"},
             {0x04f9, 0, "MFG:Brother;MDL:HL-1040;", "generic-pcl2"},
@@ -953,7 +953,7 @@ static int cmd_selftest(void)
         }
     }
 
-    // Gutenprint-derived legacy PCL profiles: exercise their 300 dpi path.
+    // Gutenprint-derived legacy PCL profiles: exercise their output paths.
     {
         static const char *const legacy_ids[] = {"generic-pcl2", "generic-pcl3"};
         for (size_t i = 0; i < sizeof legacy_ids / sizeof legacy_ids[0]; i++) {
@@ -966,6 +966,17 @@ static int cmd_selftest(void)
             CHECK(d->test_page(d, &io, 300, "REF") == 0, "%s: 300 dpi test page", legacy_ids[i]);
             CHECK(got != 0, "%s: legacy stream content", legacy_ids[i]);
             CHECK(d->test_page(d, &io, 600, "REF") < 0, "%s: 600 dpi rejection", legacy_ids[i]);
+        }
+        const printer_driver_t *pcl6 = printer_driver_find("generic-pcl6");
+        CHECK(pcl6 && pcl6->test_page, "generic-pcl6: test page");
+        if (pcl6 && pcl6->test_page) {
+            uint32_t got = 0;
+            printer_io_t io = {.write = crc_write, .ctx = &got};
+            CHECK(pcl6->test_page(pcl6, &io, 300, "REF") == 0, "generic-pcl6: 300 dpi test page");
+            CHECK(got != 0, "generic-pcl6: 300 dpi stream content");
+            got = 0;
+            CHECK(pcl6->test_page(pcl6, &io, 600, "REF") == 0, "generic-pcl6: 600 dpi test page");
+            CHECK(got != 0, "generic-pcl6: 600 dpi stream content");
         }
     }
 

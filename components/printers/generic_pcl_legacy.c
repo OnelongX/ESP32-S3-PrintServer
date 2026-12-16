@@ -1,7 +1,7 @@
-// Legacy generic PCL monochrome laser driver for Gutenprint's LaserJet II/III
+// Generic PCL monochrome laser driver for Gutenprint's LaserJet II/III/4-6
 // capability classes. PCL2 has no TIFF compression or blank-line removal;
-// PCL3 supports both. Both end raster graphics with ESC*rB rather than the
-// ESC*rC used by the newer PCL5e path.
+// PCL3 and the model-6 class support both. PCL2/PCL3 end raster graphics with
+// ESC*rB, while the model-6 class uses ESC*rC.
 #include "printer_driver.h"
 
 #include <stdio.h>
@@ -13,7 +13,7 @@
 #define MARGIN_HMM 423
 #define UEL "\033%-12345X"
 
-extern const printer_driver_t generic_pcl2_driver, generic_pcl3_driver;
+extern const printer_driver_t generic_pcl2_driver, generic_pcl3_driver, generic_pcl6_driver;
 
 static const printer_paper_t papers[] = {
     {"A4", "iso_a4_210x297mm", 21000, 29700},
@@ -25,7 +25,7 @@ typedef struct {
     printer_io_t io;
     int dpi, paper, margin, width, height, stride;
     int src_w, src_h, bpp, next_y, blank_run;
-    bool open, failed, tiff, blankline;
+    bool open, failed, tiff, blankline, new_erg;
     uint8_t row[MAX_ROW_BYTES];
     uint8_t comp[MAX_ROW_BYTES + 64];
     uint8_t buf[4096];
@@ -120,18 +120,20 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     j->io = *io;
     j->dpi = dpi;
     j->paper = paper;
-    j->tiff = d == &generic_pcl3_driver;
+    j->tiff = d == &generic_pcl3_driver || d == &generic_pcl6_driver;
     j->blankline = j->tiff;
+    j->new_erg = d == &generic_pcl6_driver;
     j->margin = MARGIN_PT * dpi / 72;
     j->width = dots(d->papers[paper].width, dpi) - 2 * j->margin;
     j->height = dots(d->papers[paper].height, dpi) - 2 * j->margin;
     j->stride = (j->width + 7) / 8;
+    int page_lines = (d->papers[paper].height * 72) / (2540 * 12);
     char hdr[320];
     int n = snprintf(hdr, sizeof(hdr),
                      "%s@PJL JOB NAME=\"ESP32 Print Bridge\"\r\n"
                      "@PJL ENTER LANGUAGE = PCL\r\n"
-                     "\033E\033&l6D\033&k12H\033&l0O\033&l%dA\033&l0L\033&l0E",
-                     UEL, pcl_paper_codes[paper]);
+                     "\033E\033&l6D\033&k12H\033&l0O\033&l%dA\033&l%dP\033&l0L\033&l0E",
+                     UEL, pcl_paper_codes[paper], page_lines);
     if (j->height < 1 || j->stride < 1 || j->stride > MAX_ROW_BYTES || n < 0 || (size_t)n >= sizeof(hdr) ||
         append(j, hdr, (size_t)n)) {
         free(j);
@@ -203,7 +205,7 @@ static int page_end(void *job)
     if (!j->open || j->failed)
         return -1;
     j->open = false;
-    return text(j, "\033*rB\033&l0H");
+    return text(j, j->new_erg ? "\033*rC\033&l0H" : "\033*rB\033&l0H");
 }
 
 static int job_end(void *job)
@@ -292,6 +294,33 @@ const printer_driver_t generic_pcl3_driver = {
     .scanner = false,
     .resolutions = {300},
     .nresolutions = 1,
+    .papers = papers,
+    .npapers = 2,
+    .margin_left = MARGIN_HMM,
+    .margin_right = MARGIN_HMM,
+    .margin_top = MARGIN_HMM,
+    .margin_bottom = MARGIN_HMM,
+    .job_begin = job_begin,
+    .page_begin = page_begin,
+    .page_line = page_line,
+    .page_end = page_end,
+    .job_end = job_end,
+    .test_page = test_page,
+};
+
+// Gutenprint model="6" (LaserJet 4/5/6 class) monochrome path: PCL with
+// TIFF/PackBits and blank-line removal, but old ESC&a positioning and
+// new-style ESC*rC raster termination. This is deliberately separate from
+// generic-pcl5e, which uses PCL5e positioning commands.
+const printer_driver_t generic_pcl6_driver = {
+    .id = "generic-pcl6",
+    .make_model = "Generic PCL6-class Laser (legacy)",
+    .usb_mfg = "Generic",
+    .usb_mdl = "PCL6 Legacy Laser",
+    .color = false,
+    .scanner = false,
+    .resolutions = {300, 600},
+    .nresolutions = 2,
     .papers = papers,
     .npapers = 2,
     .margin_left = MARGIN_HMM,

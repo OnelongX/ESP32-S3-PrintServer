@@ -85,7 +85,7 @@ OnePrint 优先由 **ESP32-S3 在本地转换**打印协议；匹配内置驱动
 | **Brother MFC-7360 / 7360N** | HBP 黑白单面；平板网页扫描 | 7360 有下文限定的历史实机记录；7360N 及完整分辨率/客户端矩阵待验收（[打印](docs/brother-mfc7360.md)、[扫描](docs/brother-web-scan.md)） |
 | **Brother MFC-7470D** | BR-Script3 / PostScript 黑白单面；平板网页扫描 | 部分宿主机/仿真检查，不是实机打印或扫描验收 |
 | **Brother brlaser 系列** | Owl-Maintain brlaser 表中的 101 款黑白 HBP/PCL/PJL 机型；600 dpi 单面 | 匹配与样张对照上游，逐机型实机出纸未验证（[说明](docs/brother-brlaser.md)） |
-| **较老的 Brother PCL 机型** | command-set 匹配失败时，Gutenprint model=2/3/6 表项分别回退到通用 PCL2/PCL3/PCL5e | 回退 profile 仍属试验性；不覆盖 Ghostscript HL-720/730 的 HBP/GDI 协议（[说明](docs/brother-brlaser.md)） |
+| **较老的 Brother PCL 机型** | command-set 匹配失败时，Gutenprint model=2/3/6 表项分别回退到通用 PCL2/PCL3/PCL6 | 回退 profile 仍属试验性；不覆盖 Ghostscript HL-720/730 的 HBP/GDI 协议（[说明](docs/brother-brlaser.md)） |
 | **Canon CAPT LBP 系列** | 独立双向 USB CAPT v2/v3 驱动 | 合成协议与回归测试覆盖，逐款实机验收待完成（[记录](docs/capt-validation.md)） |
 | **HP 主机驱动型激光打印机** | ZjStream / ZjStream Pro / XQX 编码器 | 逐型号实验性支持；冷启动文件仅准入 1018/1020（[说明](#hp-冷启动固件)） |
 | **标准协议 / 热敏标签机** | PCL5e、PCL-XL、PostScript L2、PCLm、IPP/PWG、Brother HBP、ESC/P-R、SPL2、ESC/POS、TSPL、ZPL II | 协议或型号匹配不是逐款实机验证（[审计](docs/printer-compatibility.md)） |

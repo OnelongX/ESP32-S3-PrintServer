@@ -19,12 +19,13 @@ multi-edit HBP encoder used by the maintained fork.
   `hbp_encode()` matches the Owl-Maintain reference streams.
 - Ghostscript `devices/gdevhl7x.c` and `contrib/gdevhl12.c`: separate older
   Brother protocols. `gdevhl7x` uses `@PJL ENTER LANGUAGE = HBP` and `@L/@G`
-  commands for HL-720/730; `gdevhl12` covers HL-1030/1040/1050/1070/1240/1250/
+  commands for HL-720/730; `gdevhl12` covers HL-1030/1240/1050/1070/1250/
   1270-class devices with standard PCL plus the special 1200x600 mode 1027.
-  These are not brlaser models and are not part of this pass.
-- Gutenprint's Brother listings use PCL/PostScript profiles (for example
-  HL-1250 is assigned a LaserJet 4/PCL profile); no separate HBP encoder was
-  found there.
+  The standard-PCL gdevhl12 models are covered through the PCL legacy tables
+  below (HL-1030 explicitly); the gdevhl7x HL-720/730 protocol is not.
+- Gutenprint's [`src/xml/printers.xml`](https://github.com/koenkooi/gutenprint/blob/5d59f49f36307d1cb0896c261ead96858fa7206a/src/xml/printers.xml)
+  Brother listings use PCL profiles (for example HL-1250 is assigned a
+  LaserJet 4/PCL class model); no separate HBP encoder was found there.
 - The Brother official Linux driver is binary/proprietary LPR/CUPS material.
   It is useful as an external output oracle, not as importable source. No
   vendor binary is embedded here.
@@ -64,17 +65,20 @@ multi-edit HBP encoder used by the maintained fork.
 
 - `host/bjl_host selftest`: `OK (0 failures)`.
 - All 101 Owl-Maintain model identities were matched through the host matcher
-  (dedicated profiles for the four exceptions, `brother-brlaser` for the rest).
+  (the table's two dedicated-profile names MFC-7360N and DCP-7080 keep their
+  existing profiles; the other 99 go to `brother-brlaser`).
 - All 44 Brother entries in Gutenprint's `printers.xml` now match via
-  `generic-pcl5e` (23), `generic-pcl2` (8), `generic-pclxl` (6),
+  `generic-pcl6` (23), `generic-pcl2` (8), `generic-pclxl` (6),
   `brother-brlaser` (5) or `generic-pcl3` (2); Ghostscript's extra HL-1030 is
   the ninth `generic-pcl2` model.
 - `host/brother_host` plus `tools/check_brother_print.py`: the new
   `brlaser-300`, `brlaser-600` and `brlaser-dense` fixtures match the
   Owl-Maintain/brlaser reference hashes and decode row for row.
-- The legacy PCL2/PCL3 test pages run at 300 dpi; the PCL2 stream uses
-  `ESC*b0M` and both use `ESC*rB` (no `ESC*rC`). This is a structure check,
-  not a Gutenprint or physical-printer output comparison.
+- The legacy PCL2/PCL3 test pages run at 300 dpi; PCL2 uses `ESC*b0M` and
+  `ESC*rB`, PCL3 uses `ESC*b2M` and `ESC*rB`. The Gutenprint model-6 path,
+  `generic-pcl6`, runs at both 300 and 600 dpi and uses `ESC*b2M` with
+  `ESC*rC`. These are structure checks, not Gutenprint or physical-printer
+  output comparisons.
 - Firmware build and QEMU boot smoke are recorded in the session report.
 
 ## Gutenprint legacy PCL fallback
@@ -82,11 +86,14 @@ multi-edit HBP encoder used by the maintained fork.
 Gutenprint's `src/xml/printers.xml` marks 34 Brother laser entries with
 `model="6"` (LaserJet 4/5/6-class PCL). For those entries, if the device's own
 command-set match did not choose a more specific driver, the matcher now falls
-back to `generic-pcl5e`. This adds older models such as HL-1440, HL-1450,
-HL-1470N, HL-1650, HL-1670N, HL-1850, HL-1870N, HL-2460, HL-5050, HL-5070N,
-HL-7050 and DCP-8045D. Models whose command set advertises PCL-XL, PostScript
-or HBP keep that existing choice; models already in the brlaser table keep
-their brlaser/brlaser-dedicated profile.
+back to **`generic-pcl6`**. This follows Gutenprint's monochrome model-6 path
+more closely than the existing PCL5e HP-oriented driver: `ESC&a` cursor
+positioning, TIFF/PackBits, blank-line removal, and `ESC*rC` raster end at
+300 or 600 dpi. This adds older models such as HL-1440, HL-1450, HL-1470N,
+HL-1650, HL-1670N, HL-1850, HL-1870N, HL-2460, HL-5050, HL-5070N, HL-7050 and
+DCP-8045D. Models whose command set advertises PCL-XL, PostScript or HBP keep
+that existing choice; models already in the brlaser table keep their
+brlaser/brlaser-dedicated profile.
 
 Gutenprint `model="2"` entries (DCP-1200, HL-1040, HL-1240, HL-4Ve, HL-630,
 MFC-6550MC, MFC-9500, MFC-9600), Ghostscript's HL-1030 (same PCL path as

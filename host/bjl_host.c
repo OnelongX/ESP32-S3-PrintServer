@@ -687,6 +687,12 @@ static int cmd_selftest(void)
             {0x04f9, 0, "MFG:Brother;MDL:MFC-8300;", "generic-pcl3"},
             {0x04f9, 0, "MFG:Brother;MDL:HL-720;", "brother-hl7x0"},
             {0x04f9, 0, "MFG:Brother;MDL:HL-730 series;", "brother-hl7x0"},
+            {0x04f9, 0, "MFG:Brother;MDL:HL-5340D;", "generic-pcl6"},
+            {0x04f9, 0, "MFG:Brother;MDL:HL-5340D series;CMD:PJL,PCL,PCLXL;", "generic-pclxl"},
+            {0x04f9, 0, "MFG:Brother;MDL:HL-4040CN;", "generic-pcl-color"},
+            {0x04f9, 0, "MFG:Brother;MDL:HL-4040CN;CMD:PCL5,PCLXL,POSTSCRIPT;", "generic-pcl-color"},
+            {0x04f9, 0, "MFG:Brother;MDL:HL-2400CeN;", "generic-pcl-color"},
+            {0x04f9, 0, "MFG:Other;MDL:HL-4040CN;", NULL},
             {0x04f9, 0, "MFG:Brother;MDL:HL-1050 series;CMD:PCL5,PJL,PCLXL;", "generic-pclxl"},
             {0x04f9, 0, "MFG:Other;MDL:HL-1450;", NULL},
             {0x03f0, 0x1111, "MFG:HP;CMD:PJL,MLC,BIDI-ECP,PCLXL,PCL,PDF,POSTSCRIPT;MDL:LaserJet Pro M402;",
@@ -989,6 +995,17 @@ static int cmd_selftest(void)
             CHECK(hl7x0->test_page(hl7x0, &io, 600, "REF") == 0, "brother-hl7x0: 600 dpi test page");
             CHECK(got != 0, "brother-hl7x0: 600 dpi stream content");
             CHECK(hl7x0->test_page(hl7x0, &io, 150, "REF") < 0, "brother-hl7x0: 150 dpi rejection");
+        }
+        const printer_driver_t *pcolor = printer_driver_find("generic-pcl-color");
+        CHECK(pcolor && pcolor->test_page && pcolor->color, "generic-pcl-color: test page");
+        if (pcolor && pcolor->test_page) {
+            uint32_t got = 0;
+            printer_io_t io = {.write = crc_write, .ctx = &got};
+            CHECK(pcolor->test_page(pcolor, &io, 300, "REF") == 0, "generic-pcl-color: 300 dpi test page");
+            CHECK(got != 0, "generic-pcl-color: 300 dpi stream content");
+            got = 0;
+            CHECK(pcolor->test_page(pcolor, &io, 600, "REF") == 0, "generic-pcl-color: 600 dpi test page");
+            CHECK(got != 0, "generic-pcl-color: 600 dpi stream content");
         }
     }
 

@@ -27,7 +27,7 @@ typedef struct {
     int src_w, src_h, bpp, next_y, blank_run;
     bool open, failed, tiff, blankline, new_erg;
     uint8_t row[MAX_ROW_BYTES];
-    uint8_t comp[MAX_ROW_BYTES + 64];
+    uint8_t comp[MAX_ROW_BYTES * 4 / 3 + 64];
     uint8_t buf[4096];
     size_t used;
 } pcl_legacy_job_t;
@@ -102,6 +102,8 @@ static size_t packbits_row(const uint8_t *src, unsigned n, uint8_t *dst)
 static int emit_row(pcl_legacy_job_t *j)
 {
     size_t len = j->tiff ? packbits_row(j->row, (unsigned)j->stride, j->comp) : (size_t)j->stride;
+    if (len > sizeof(j->comp))
+        return -1;
     const uint8_t *data = j->tiff ? j->comp : j->row;
     char xfer[24];
     int n = snprintf(xfer, sizeof(xfer), "\033*b%uW", (unsigned)len);

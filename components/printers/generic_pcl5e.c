@@ -24,7 +24,7 @@ typedef struct {
     int src_w, src_h, bpp, next_y, lines, blank_run;
     bool open, failed;
     uint8_t row[MAX_ROW_BYTES];
-    uint8_t comp[MAX_ROW_BYTES + 64];
+    uint8_t comp[MAX_ROW_BYTES * 4 / 3 + 64];
     uint8_t buf[4096];
     size_t used;
 } pcl5e_job_t;
@@ -180,6 +180,8 @@ static int page_line(void *job, int y, const uint8_t *px)
         j->blank_run = 0;
     }
     size_t clen = packbits_row(j->row, (unsigned)j->stride, j->comp);
+    if (clen > sizeof(j->comp))
+        return -1;
     char xfer[24];
     int xn = snprintf(xfer, sizeof(xfer), "\033*b%uW", (unsigned)clen);
     if (xn < 0 || (size_t)xn >= sizeof(xfer) || append(j, xfer, (size_t)xn) || append(j, j->comp, clen))

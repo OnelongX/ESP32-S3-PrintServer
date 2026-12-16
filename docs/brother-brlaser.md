@@ -29,6 +29,9 @@ multi-edit HBP encoder used by the maintained fork.
 - Gutenprint's [`src/xml/printers.xml`](https://github.com/koenkooi/gutenprint/blob/5d59f49f36307d1cb0896c261ead96858fa7206a/src/xml/printers.xml)
   Brother listings use PCL profiles (for example HL-1250 is assigned a
   LaserJet 4/PCL class model); no separate HBP encoder was found there.
+  The current Gutenprint 5.3.6 source (`src/xml/printers/pcl.xml`,
+  Debian 2026-02-01 snapshot) adds the color-laser models and HL-5340D
+  described below.
 - The Brother official Linux driver is binary/proprietary LPR/CUPS material.
   It is useful as an external output oracle, not as importable source. No
   vendor binary is embedded here.
@@ -73,6 +76,9 @@ multi-edit HBP encoder used by the maintained fork.
   the newer brlaser codec rather than gdevhl7x's older encoder; decoded rows
   match, but Ghostscript output was not byte-compared and no HL-720/730
   hardware was available.
+- The color-laser path is RGB PCL color (Gutenprint model 50001/50002), not
+  PCL-XL color; its palette initialization and RGB rows are based on
+  Gutenprint's color-laser sequence. No color printer was available to test.
 
 ## Verification
 
@@ -98,6 +104,12 @@ multi-edit HBP encoder used by the maintained fork.
   rows match the expected raster exactly (14 / 16 blocks at 300 / 600 dpi).
 - Unique adapted Brother model names now total 143 (the 141 from the brlaser,
   Gutenprint and HL-1030 set plus HL-720 and HL-730).
+- Gutenprint 5.3.6 `pcl.xml` has 48 Brother entries; all 48 match the current
+  host matcher: `generic-pcl6` 22, `generic-pcl2` 8, `generic-pclxl` 7,
+  `generic-pcl-color` 5, `brother-brlaser` 4, `generic-pcl3` 2. The new
+  names relative to the earlier union are HL-5340D and five color models.
+- Unique adapted Brother model names now total 149 (143 previous plus
+  HL-5340D, HL-2400CeN, HL-2600CN, HL-3400CN, HL-3450CN and HL-4040CN).
 
 ## Gutenprint legacy PCL fallback
 
@@ -123,3 +135,24 @@ are Gutenprint-derived profiles and still need physical output checks.
 
 Ghostscript's HL-720/730 `gdevhl7x` models now use `brother-hl7x0`. Its
 protocol is experimental and still needs physical printer testing.
+
+## Gutenprint 5.3.6 additions
+
+`HL-5340D` was added to the monochrome `generic-pcl6` fallback list (the
+current Gutenprint class-62 path; a device advertising PCL-XL still keeps the
+existing `generic-pclxl` choice).
+
+Five color-laser models were added: HL-2400CeN, HL-2600CN, HL-3400CN,
+HL-3450CN and HL-4040CN. They are matched by exact model before generic
+command-set selection and use the new **`generic-pcl-color`** driver. It
+follows Gutenprint's model-50001/50002 color-laser path: RGB rows (3 bytes per
+pixel), the color-laser palette initialization sequence, `ESC&a` positioning,
+TIFF/PackBits, blank-line removal and `ESC*rC` raster end at 300 or 600 dpi.
+The synthetic 600 dpi test page was decoded row by row: all 3508 non-blank
+rows matched the expected RGB raster.
+
+The color test exposed a latent buffer-size issue in the packbits row
+encoders: some literal/repeat mixes can exceed `row_bytes + row_bytes/128`.
+The monochrome PCL5e, PCL2/PCL3 and color row buffers were enlarged to
+`row_bytes * 4 / 3 + margin` (Gutenprint's color output also uses this path);
+host fixtures remain byte-identical for the mono drivers.

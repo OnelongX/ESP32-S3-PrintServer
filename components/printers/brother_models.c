@@ -34,7 +34,7 @@ static const char *const gutenprint_pcl6_models[] = {
     "HL-1430", "HL-1440", "HL-1450", "HL-1470N", "HL-1650", "HL-1660e", "HL-1670N", "HL-1850",
     "HL-1870N", "HL-2030", "HL-2035", "HL-2060", "HL-2460", "HL-2460N", "HL-5030", "HL-5040",
     "HL-5050", "HL-5070N", "HL-5140", "HL-5150D", "HL-5170DN", "HL-660", "HL-7050", "HL-7050N",
-    "HL-760", "HL-960",
+    "HL-760", "HL-960", "HL-5340D",
 };
 
 // Gutenprint model=2 (LaserJet II class: PCL2, no TIFF/blank-line removal),
@@ -52,6 +52,11 @@ static const char *const gutenprint_pcl3_models[] = {
 // Ghostscript devices/gdevhl7x.c model names (HL-730 uses the same protocol).
 static const char *const hl7x0_models[] = {
     "HL-720", "HL-730",
+};
+
+// Gutenprint 5.3.6 pcl.xml model=50001/50002 color PCL lasers.
+static const char *const gutenprint_pcl_color_models[] = {
+    "HL-2400CeN", "HL-2600CN", "HL-3400CN", "HL-3450CN", "HL-4040CN",
 };
 
 static bool same_model(const char *a, const char *b)
@@ -107,4 +112,10 @@ bool brother_gutenprint_pcl3_model(const char *name)
 bool brother_hl7x0_model(const char *name)
 {
     return name && model_in_table(name, hl7x0_models, sizeof hl7x0_models / sizeof *hl7x0_models);
+}
+
+bool brother_gutenprint_pcl_color_model(const char *name)
+{
+    return name && model_in_table(name, gutenprint_pcl_color_models,
+                                  sizeof gutenprint_pcl_color_models / sizeof *gutenprint_pcl_color_models);
 }

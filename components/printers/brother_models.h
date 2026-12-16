@@ -14,3 +14,6 @@ bool brother_gutenprint_pcl3_model(const char *name);
 
 // Ghostscript gdevhl7x models (Brother HL-720 / HL-730).
 bool brother_hl7x0_model(const char *name);
+
+// Gutenprint 5.3.6 PCL color-laser entries (model 50001/50002).
+bool brother_gutenprint_pcl_color_model(const char *name);

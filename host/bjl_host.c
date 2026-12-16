@@ -675,6 +675,20 @@ static int cmd_selftest(void)
             {0x04f9, 0, "MFG:Lenovo;CMD:PJL,PCL,PCLXL;MDL:LJ2650DN;", "brother-brlaser"},
             {0x04f9, 0, "MFG:Other;CMD:PJL,HBP;MDL:DCP-7055;", NULL},
             {0x04f9, 0, "MFG:Brother;CMD:PJL,HBP;MDL:HL-1208;", "generic-brlaser"},
+            // Older Gutenprint Brother model=6 (LaserJet 4/5/6 PCL) entries.
+            {0x04f9, 0, "MFG:Brother;MDL:HL-1450;", "generic-pcl5e"},
+            {0x04f9, 0, "MFG:Brother;MDL:Brother HL-1450 series;", "generic-pcl5e"},
+            {0x04f9, 0, "MFG:Brother;MDL:HL-1440 series;CMD:PCL4,PJL;", "generic-pcl5e"},
+            {0x04f9, 0, "MFG:Brother;MDL:HL-1240 series;CMD:PCL4,PJL;", "generic-pcl2"},
+            {0x04f9, 0, "MFG:Brother;MDL:HL-1030 series;CMD:PCL4,PJL;", "generic-pcl2"},
+            {0x04f9, 0, "MFG:Brother;MDL:HL-1040;", "generic-pcl2"},
+            {0x04f9, 0, "MFG:Brother;MDL:MFC-6550MC;CMD:PCL4,PJL;", "generic-pcl2"},
+            {0x04f9, 0, "MFG:Brother;MDL:HL-10V;", "generic-pcl3"},
+            {0x04f9, 0, "MFG:Brother;MDL:MFC-8300;", "generic-pcl3"},
+            {0x04f9, 0, "MFG:Brother;MDL:HL-720;", NULL},
+            {0x04f9, 0, "MFG:Brother;MDL:HL-730;", NULL},
+            {0x04f9, 0, "MFG:Brother;MDL:HL-1050 series;CMD:PCL5,PJL,PCLXL;", "generic-pclxl"},
+            {0x04f9, 0, "MFG:Other;MDL:HL-1450;", NULL},
             {0x03f0, 0x1111, "MFG:HP;CMD:PJL,MLC,BIDI-ECP,PCLXL,PCL,PDF,POSTSCRIPT;MDL:LaserJet Pro M402;",
              "generic-pclxl"},
             {0x03f0, 0x222a, "", "hp-laserjet-m125-m126"},
@@ -936,6 +950,22 @@ static int cmd_selftest(void)
             CHECK(printer_driver_match(0, 0, id) == d, "%s: match by \"%s\"", d->id, id);
             if (d->usb_vid && d != ivec)
                 CHECK(printer_driver_match(d->usb_vid, d->usb_pid, "") == d, "%s: match by USB id", d->id);
+        }
+    }
+
+    // Gutenprint-derived legacy PCL profiles: exercise their 300 dpi path.
+    {
+        static const char *const legacy_ids[] = {"generic-pcl2", "generic-pcl3"};
+        for (size_t i = 0; i < sizeof legacy_ids / sizeof legacy_ids[0]; i++) {
+            const printer_driver_t *d = printer_driver_find(legacy_ids[i]);
+            CHECK(d && d->test_page, "%s: test page", legacy_ids[i]);
+            if (!d || !d->test_page)
+                continue;
+            uint32_t got = 0;
+            printer_io_t io = {.write = crc_write, .ctx = &got};
+            CHECK(d->test_page(d, &io, 300, "REF") == 0, "%s: 300 dpi test page", legacy_ids[i]);
+            CHECK(got != 0, "%s: legacy stream content", legacy_ids[i]);
+            CHECK(d->test_page(d, &io, 600, "REF") < 0, "%s: 600 dpi rejection", legacy_ids[i]);
         }
     }
 

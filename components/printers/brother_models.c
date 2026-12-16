@@ -24,6 +24,30 @@ static const char *const models[] = {
     "MFC-L5800DW",
 };
 
+// Gutenprint src/xml/printers.xml entries with manufacturer Brother and
+// model="6" (the LaserJet 4/5/6 PCL capability class). Only the older models
+// outside the brlaser table are useful as a fallback; keeping the complete
+// list makes the source mapping auditable.
+static const char *const gutenprint_pcl_models[] = {
+    "DCP-8045D", "HL-1050", "HL-1060", "HL-1070", "HL-10h", "HL-1250", "HL-1260", "HL-1270N",
+    "HL-1430", "HL-1440", "HL-1450", "HL-1470N", "HL-1650", "HL-1660e", "HL-1670N", "HL-1850",
+    "HL-1870N", "HL-2030", "HL-2035", "HL-2060", "HL-2460", "HL-2460N", "HL-5030", "HL-5040",
+    "HL-5050", "HL-5070N", "HL-5140", "HL-5150D", "HL-5170DN", "HL-660", "HL-7050", "HL-7050N",
+    "HL-760", "HL-960",
+};
+
+// Gutenprint model=2 (LaserJet II class: PCL2, no TIFF/blank-line removal),
+// plus HL-1030 from Ghostscript gdevhl12 (HL-1030/1240 use the same PCL path).
+static const char *const gutenprint_pcl2_models[] = {
+    "DCP-1200", "HL-1030", "HL-1040", "HL-1240", "HL-4Ve", "HL-630", "MFC-6550MC", "MFC-9500",
+    "MFC-9600",
+};
+
+// Gutenprint model=3 (LaserJet III class: TIFF/blank-line removal, old ERG end).
+static const char *const gutenprint_pcl3_models[] = {
+    "HL-10V", "MFC-8300",
+};
+
 static bool same_model(const char *a, const char *b)
 {
     size_t la = strlen(a), lb = strlen(b);
@@ -42,4 +66,34 @@ bool brother_brlaser_model(const char *name)
         if (same_model(name, models[i]))
             return true;
     return false;
+}
+
+bool brother_gutenprint_pcl_model(const char *name)
+{
+    if (!name)
+        return false;
+    for (size_t i = 0; i < sizeof gutenprint_pcl_models / sizeof *gutenprint_pcl_models; i++)
+        if (same_model(name, gutenprint_pcl_models[i]))
+            return true;
+    return false;
+}
+
+static bool model_in_table(const char *name, const char *const *table, size_t count)
+{
+    for (size_t i = 0; i < count; i++)
+        if (same_model(name, table[i]))
+            return true;
+    return false;
+}
+
+bool brother_gutenprint_pcl2_model(const char *name)
+{
+    return name && model_in_table(name, gutenprint_pcl2_models,
+                                  sizeof gutenprint_pcl2_models / sizeof *gutenprint_pcl2_models);
+}
+
+bool brother_gutenprint_pcl3_model(const char *name)
+{
+    return name && model_in_table(name, gutenprint_pcl3_models,
+                                  sizeof gutenprint_pcl3_models / sizeof *gutenprint_pcl3_models);
 }

@@ -30,6 +30,8 @@ export interface ScanTargetProbeResult {
 
 export const DEFAULT_TARGET_DRIVERS: TargetDriver[] = [
   { id: 'generic-pcl5e', model: 'Generic PCL5e Laser', color: false },
+  { id: 'generic-pcl2', model: 'Generic PCL2 Laser', color: false },
+  { id: 'generic-pcl3', model: 'Generic PCL3 Laser', color: false },
   { id: 'generic-pclxl', model: 'Generic PCL 6 Laser', color: false },
   { id: 'generic-pclxl-color', model: 'Generic PCL 6 Color Laser', color: true },
   { id: 'generic-ps', model: 'Generic PostScript Printer', color: true },
@@ -63,6 +65,8 @@ export const DEFAULT_TARGET_DRIVERS: TargetDriver[] = [
 const DRIVER_LABELS: Record<string, string> = {
   'canon-g3010-ivec': '佳能 G3010 系列 / G3810（IVEC 彩色，待实机验证）',
   'generic-pcl5e': '通用黑白激光（PCL5e · 推荐多数网口机）',
+  'generic-pcl2': '通用老式黑白激光（PCL2 / LaserJet II 类）',
+  'generic-pcl3': '通用老式黑白激光（PCL3 / LaserJet III 类）',
   'generic-pclxl': '通用黑白激光（PCL 6 / PCL-XL · 新款激光机）',
   'hp-laserjet-m125-m126': 'HP LaserJet Pro M125/M126（黑白 PCLmS）',
   'hp-color-laserjet-m153-m154': 'HP Color LaserJet M153-M154（彩色 PCL 6）',

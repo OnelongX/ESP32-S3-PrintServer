@@ -65,7 +65,37 @@ multi-edit HBP encoder used by the maintained fork.
 - `host/bjl_host selftest`: `OK (0 failures)`.
 - All 101 Owl-Maintain model identities were matched through the host matcher
   (dedicated profiles for the four exceptions, `brother-brlaser` for the rest).
+- All 44 Brother entries in Gutenprint's `printers.xml` now match via
+  `generic-pcl5e` (23), `generic-pcl2` (8), `generic-pclxl` (6),
+  `brother-brlaser` (5) or `generic-pcl3` (2); Ghostscript's extra HL-1030 is
+  the ninth `generic-pcl2` model.
 - `host/brother_host` plus `tools/check_brother_print.py`: the new
   `brlaser-300`, `brlaser-600` and `brlaser-dense` fixtures match the
   Owl-Maintain/brlaser reference hashes and decode row for row.
+- The legacy PCL2/PCL3 test pages run at 300 dpi; the PCL2 stream uses
+  `ESC*b0M` and both use `ESC*rB` (no `ESC*rC`). This is a structure check,
+  not a Gutenprint or physical-printer output comparison.
 - Firmware build and QEMU boot smoke are recorded in the session report.
+
+## Gutenprint legacy PCL fallback
+
+Gutenprint's `src/xml/printers.xml` marks 34 Brother laser entries with
+`model="6"` (LaserJet 4/5/6-class PCL). For those entries, if the device's own
+command-set match did not choose a more specific driver, the matcher now falls
+back to `generic-pcl5e`. This adds older models such as HL-1440, HL-1450,
+HL-1470N, HL-1650, HL-1670N, HL-1850, HL-1870N, HL-2460, HL-5050, HL-5070N,
+HL-7050 and DCP-8045D. Models whose command set advertises PCL-XL, PostScript
+or HBP keep that existing choice; models already in the brlaser table keep
+their brlaser/brlaser-dedicated profile.
+
+Gutenprint `model="2"` entries (DCP-1200, HL-1040, HL-1240, HL-4Ve, HL-630,
+MFC-6550MC, MFC-9500, MFC-9600), Ghostscript's HL-1030 (same PCL path as
+HL-1240 in `gdevhl12`), and `model="3"` entries (HL-10V, MFC-8300) use
+older PCL capability classes. They fall back to new `generic-pcl2` and
+`generic-pcl3` profiles: 300 dpi, `ESC*rB` raster end, PCL2 mode-0 rows with
+no blank-line removal, or PCL3 TIFF/PackBits plus blank-line removal. These
+are Gutenprint-derived profiles and still need physical output checks.
+
+Ghostscript's HL-720/730 `gdevhl7x` models use the separate
+`@PJL ENTER LANGUAGE = HBP` / `@L/@G` protocol and remain outside this pass;
+they need a dedicated encoder before physical testing.

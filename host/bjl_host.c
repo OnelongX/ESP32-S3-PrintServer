@@ -657,11 +657,24 @@ static int cmd_selftest(void)
             {0x03f0, 0, "MFG:Brother;MDL:MFC-7470D;", NULL},
             {0x04f9, 0, "MFG:Brother;CMD:PJL,HBP;MDL:MFC-7360N;", "brother-mfc7360"},
             {0x04f9, 0, "MFG:Brother;MDL:MFC-7360;", "brother-mfc7360"},
-            {0x04f9, 0, "MFG:Brother;MDL:MFC-7365DN;", NULL},
+            {0x04f9, 0, "MFG:Brother;MDL:MFC-7365DN;", "brother-brlaser"},
             {0x03f0, 0, "MFG:Brother;MDL:MFC-7360;", NULL},
             // IEEE 1284 CMD: / COMMAND SET: automatic fallback
             {0x04f9, 0x0056, "MFG:Brother;CMD:PJL,HBP;MDL:HL-1208;", "generic-brlaser"},
-            {0x04f9, 0x0273, "MFG:Brother;CMD:PJL,HBP,HL;MDL:DCP-7055;", "generic-brlaser"},
+            {0x04f9, 0x0273, "MFG:Brother;CMD:PJL,HBP,HL;MDL:DCP-7055;", "brother-brlaser"},
+            // Owl-Maintain/brlaser model table, including XL2HB and PJL-only models.
+            {0x04f9, 0, "MFG:Brother;CMD:PJL,XL2HB;MDL:DCP-1510 series;", "brother-brlaser"},
+            {0x04f9, 0, "MFG:Brother;CMD:PJL,XL2HB;MDL:DCP-1600 series;", "brother-brlaser"},
+            {0x04f9, 0, "MFG:Brother;CMD:PJL,XL2HB;MDL:MFC-1810 series;", "brother-brlaser"},
+            {0x04f9, 0, "MFG:Brother;CMD:PJL;MDL:HL-1430 series;", "brother-brlaser"},
+            {0x04f9, 0, "MFG:Brother;MDL:DCP-7055;", "brother-brlaser"},
+            {0x04f9, 0, "MFG:Brother;CMD:PJL,PCL,PCLXL;MDL:DCP-7070DW;", "brother-brlaser"},
+            {0x04f9, 0, "MFG:Brother;CMD:PJL,PCL,PCLXL,POSTSCRIPT;MDL:HL-5250DN series;", "brother-brlaser"},
+            {0x04f9, 0, "MFG:Brother;CMD:PJL,HBP;MDL:DCP-7080D;", "brother-brlaser"},
+            {0x04f9, 0, "MFG:FX;CMD:PJL,PCL,PCLXL,URF;MDL:DocuPrint P265 dw;", "brother-brlaser"},
+            {0x04f9, 0, "MFG:Lenovo;CMD:PJL,PCL,PCLXL;MDL:LJ2650DN;", "brother-brlaser"},
+            {0x04f9, 0, "MFG:Other;CMD:PJL,HBP;MDL:DCP-7055;", NULL},
+            {0x04f9, 0, "MFG:Brother;CMD:PJL,HBP;MDL:HL-1208;", "generic-brlaser"},
             {0x03f0, 0x1111, "MFG:HP;CMD:PJL,MLC,BIDI-ECP,PCLXL,PCL,PDF,POSTSCRIPT;MDL:LaserJet Pro M402;",
              "generic-pclxl"},
             {0x03f0, 0x222a, "", "hp-laserjet-m125-m126"},
@@ -837,7 +850,9 @@ static int cmd_selftest(void)
         const printer_driver_t *b = printer_driver_find("brother-mfc7360");
         CHECK(b && printer_driver_match_usb(0x04f9, 0, "", "Brother MFC-7360") == b, "Brother USB product fallback");
         CHECK(!printer_driver_match_usb(0x03f0, 0, "", "Brother MFC-7360"), "foreign VID is never a Brother");
-        CHECK(!printer_driver_match_usb(0x04f9, 0, "MDL:MFC-7365DN;", "Brother MFC-7360"), "conflicting USB identity");
+        CHECK(printer_driver_match_usb(0x04f9, 0, "MDL:MFC-7365DN;", "Brother MFC-7360") ==
+                  printer_driver_find("brother-brlaser"),
+              "conflicting USB product does not override the brlaser model");
         const printer_driver_t *c = printer_driver_find("canon-mg2500");
         CHECK(c && c->scanner && c->color && printer_driver_match_usb(0x04a9, 0, "", "Canon PIXMA MG2580S") == c,
               "MG2580S falls back to the Canon MG2500 print + scan profile");
@@ -900,6 +915,20 @@ static int cmd_selftest(void)
                 CHECK(!printer_driver_match(0x04b8, 0x003e, "MDL:LQ-630K;CMD:ESCPR;"), "conflicting inkjet");
                 CHECK(!printer_driver_match(0x04b8, 0x003e, "MDL:LQ-630KII;CMD:ESCPL2K;"), "other model");
                 CHECK(!printer_driver_match(0x1234, 0x003e, "MDL:LQ-630K;CMD:ESCPL2K;"), "other vendor");
+                continue;
+            }
+            if (!strcmp(d->id, "brother-brlaser")) {
+                CHECK(printer_driver_match(0x04f9, 0,
+                      "MFG:Brother;CMD:PJL,XL2HB;MDL:DCP-1510 series;") == d, "brlaser XL2HB");
+                CHECK(printer_driver_match(0x04f9, 0, "MFG:Brother;CMD:PJL;MDL:HL-1430 series;") == d,
+                      "brlaser PJL-only model");
+                CHECK(printer_driver_match(0x04f9, 0,
+                      "MFG:FX;CMD:PJL,PCL,PCLXL,URF;MDL:DocuPrint P265 dw;") == d, "brlaser FX rebadge");
+                CHECK(printer_driver_match(0x04f9, 0,
+                      "MFG:Lenovo;CMD:PJL,PCL,PCLXL;MDL:LJ2650DN;") == d, "brlaser Lenovo rebadge");
+                CHECK(printer_driver_match(0x03f0, 0, "MFG:HP;CMD:PJL,PCL,PCLXL;MDL:HL-5250DN;") ==
+                          printer_driver_find("generic-pclxl"),
+                      "foreign vendor keeps the protocol fallback");
                 continue;
             }
             char id[96];

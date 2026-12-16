@@ -151,7 +151,9 @@ int main(int argc, char **argv)
         "MFG:Brother;CMD:PJL,HBP;MDL:DCP-7080;CLS:PRINTER;CID:Brother Laser Type1;");
     assert(dcp && !strcmp(dcp->id,"brother-dcp7080") && !dcp->scanner);
     assert(printer_driver_match_usb(0x04f9,0,"CMD:PJL,HBP;","Brother DCP-7080 series")==dcp);
-    assert(printer_driver_match(0x04f9,0,"MDL:DCP-7080D;CMD:PJL,HBP;")==minimal);
+    const printer_driver_t *brlaser = printer_driver_find("brother-brlaser");
+    assert(brlaser);
+    assert(printer_driver_match(0x04f9,0,"MDL:DCP-7080D;CMD:PJL,HBP;")==brlaser);
     assert(!printer_driver_match(0x04f9,0,"MDL:DCP-7080;CMD:GDI;"));
     assert(!printer_driver_match(0x04f9,0,"MDL:DCP-7080;CMD:HBP2;"));
     assert(!printer_driver_match(0x04f9,0,"MDL:DCP-7080;"));
@@ -159,6 +161,9 @@ int main(int argc, char **argv)
     print_fixture(dcp, argv[1], "brother-7080-dense.prn",600,0,false);
     print_fixture(dcp, argv[1], "brother-7080-600.prn",600,0,false);
     print_fixture(dcp, argv[1], "brother-7080-300.prn",300,0,false);
+    print_fixture(brlaser, argv[1], "brother-brlaser-dense.prn",600,0,false);
+    print_fixture(brlaser, argv[1], "brother-brlaser-600.prn",600,0,false);
+    print_fixture(brlaser, argv[1], "brother-brlaser-300.prn",300,0,false);
     assert(minimal);
     capture_header(minimal, &h);
     static const char *const mfc_only[] = {

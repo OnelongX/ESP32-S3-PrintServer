@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "brother_models.h"
 #include "printer_driver.h"
 
 extern const printer_driver_t canon_g3010_driver, canon_mg2500_driver, canon_mg2400_driver, canon_p200_driver, canon_mg2900_driver,
@@ -14,7 +15,8 @@ extern const printer_driver_t canon_g3010_driver, canon_mg2500_driver, canon_mg2
     canon_mp280_driver, canon_mp490_driver, canon_mp493_driver, canon_mp495_driver, canon_mx340_driver,
     canon_mx350_driver, canon_mx360_driver, canon_mx410_driver, canon_mx420_driver, canon_g1010_driver;
 
-extern const printer_driver_t brother_7360_driver, brother_7380_driver, brother_7080_driver, generic_brlaser_driver, brother_7470d_driver,
+extern const printer_driver_t brother_7360_driver, brother_7380_driver, brother_7080_driver,
+    brother_brlaser_driver, generic_brlaser_driver, brother_7470d_driver,
     canon_capt_driver, canon_capt_lbp3000_driver, canon_capt_v3_driver, canon_capt_lbp6000_driver,
     generic_pcl5e_driver, generic_pclxl_driver, generic_pclxl_color_driver, generic_ps_driver, generic_pclm_driver,
     hp_m153_m154_driver, hp_m125_m126_driver, generic_ipp_pwg_driver, epson_escpr_driver, epson_lq630k_driver, generic_spl2_driver, hp_zjstream_driver, hp_zjstream_pro_driver,
@@ -28,7 +30,8 @@ const printer_driver_t *const printer_drivers[] = {
     &canon_mp490_driver, &canon_mp493_driver, &canon_mp495_driver, &canon_mx340_driver, &canon_mx350_driver,
     &canon_mx360_driver, &canon_mx410_driver, &canon_mx420_driver, &canon_capt_driver, &canon_capt_lbp3000_driver,
     &canon_capt_v3_driver, &canon_capt_lbp6000_driver,
-    &brother_7360_driver, &brother_7380_driver, &brother_7080_driver, &generic_brlaser_driver, &brother_7470d_driver,
+    &brother_7360_driver, &brother_7380_driver, &brother_7080_driver, &brother_brlaser_driver,
+    &generic_brlaser_driver, &brother_7470d_driver,
     &generic_pcl5e_driver, &generic_pclxl_driver, &generic_pclxl_color_driver, &generic_ps_driver,
     &generic_pclm_driver, &hp_m153_m154_driver, &hp_m125_m126_driver, &generic_ipp_pwg_driver, &epson_escpr_driver, &epson_lq630k_driver, &generic_spl2_driver,
     &samsung_ml1915_driver, &samsung_ml191x_252x_driver, &dell_b1163_driver, &xerox_phaser_3140_driver,
@@ -452,6 +455,29 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
             return brother;
         if (same_model(name, brother_ps->usb_mdl))
             return brother_ps;
+        if (brother_brlaser_model(name)) {
+            char cmd[128];
+            if (!device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof cmd))
+                return NULL;
+            return &brother_brlaser_driver;
+        }
+    }
+    // brlaser also covers these two re-badged models with MFG:FX / MFG:Lenovo.
+    bool fx_mfg = mfg[0] && (!strcasecmp(mfg, "FX") || !strcasecmp(mfg, "Fuji Xerox"));
+    bool lenovo_mfg = mfg[0] && !strcasecmp(mfg, "Lenovo");
+    if (fx_mfg || lenovo_mfg) {
+        const char *name = mdl[0] ? mdl : usb_product ? usb_product : "";
+        name = without_prefix(name, "Fuji Xerox ");
+        name = without_prefix(name, "FX ");
+        name = without_prefix(name, "Lenovo ");
+        if (brother_brlaser_model(name) &&
+            ((fx_mfg && same_model(name, "DocuPrint P265 dw")) ||
+             (lenovo_mfg && same_model(name, "LJ2650DN")))) {
+            char cmd[128];
+            if (!device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof cmd))
+                return NULL;
+            return &brother_brlaser_driver;
+        }
     }
     bool canon_mfg = mfg[0] && !strcasecmp(mfg, canon->usb_mfg);
     if ((vid == canon->usb_vid && (!mfg[0] || canon_mfg)) || (!vid && canon_mfg)) {
@@ -577,7 +603,8 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
         uint16_t expected_vid = d->usb_vid;
         if (!expected_vid && d->usb_mfg && !strcasecmp(d->usb_mfg, canon->usb_mfg))
             expected_vid = canon->usb_vid;
-        if (d != &brother_7080_driver && d != m7380 && d != lq && d != brother && d != brother_ps && d != canon && d != &canon_g1010_driver &&
+        if (d != &brother_brlaser_driver && d != &brother_7080_driver && d != m7380 && d != lq &&
+            d != brother && d != brother_ps && d != canon && d != &canon_g1010_driver &&
             d != hp_color && d != hp_mono && d != &samsung_ml1915_driver && d != &samsung_ml191x_252x_driver &&
             d != &dell_b1163_driver && d != &xerox_phaser_3140_driver && d->usb_mdl &&
             (!vid || !expected_vid || expected_vid == vid) && same_model(d->usb_mdl, mdl) &&

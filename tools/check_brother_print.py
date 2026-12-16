@@ -82,6 +82,7 @@ REFERENCE = {
 
 
 REFERENCE.update({k.replace('7380-', '7080-'): v for k, v in REFERENCE.items()})
+REFERENCE.update({k.replace('7380-', 'brlaser-'): v for k, v in REFERENCE.items() if k.startswith('7380-')})
 
 
 def check(directory):
@@ -90,6 +91,9 @@ def check(directory):
         ('7080-dense', 'A4', 4827, 6816, 1, 1, False),
         ('7080-300', 'A4', 4827, 6816, 2, 1, False),
         ('7080-600', 'A4', 4827, 6816, 1, 2, False),
+        ('brlaser-dense', 'A4', 4827, 6816, 1, 1, False),
+        ('brlaser-300', 'A4', 4827, 6816, 2, 1, False),
+        ('brlaser-600', 'A4', 4827, 6816, 1, 2, False),
         ('7380-dense', 'A4', 4827, 6816, 1, 1, False),
         ('7380-300', 'A4', 4827, 6816, 2, 1, False),
         ('7380-600', 'A4', 4827, 6816, 1, 2, False),

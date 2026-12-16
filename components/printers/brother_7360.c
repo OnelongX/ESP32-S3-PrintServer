@@ -22,7 +22,8 @@ static const printer_paper_t papers[] = {
     {"Letter", "na_letter_8.5x11in", 21590, 27940},
 };
 
-extern const printer_driver_t generic_brlaser_driver, brother_7380_driver, brother_7080_driver;
+extern const printer_driver_t generic_brlaser_driver, brother_7380_driver, brother_7080_driver,
+    brother_brlaser_driver;
 #define HBP_LIMIT 16350
 #define HBP_SCRATCH (3 * MAX_ROW_BYTES + 16)
 static const char uel[] = "\033%-12345X";
@@ -241,7 +242,7 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
 {
     if (!io || !io->write || !printer_driver_has_dpi(d, dpi) || paper < 0 || paper >= d->npapers)
         return NULL;
-    bool extended_hbp = d == &brother_7380_driver || d == &brother_7080_driver;
+    bool extended_hbp = d == &brother_7380_driver || d == &brother_7080_driver || d == &brother_brlaser_driver;
     brother_t *j = calloc(1, sizeof(*j) + (extended_hbp ? HBP_LIMIT + HBP_SCRATCH : BAND_BYTES));
     if (!j)
         return NULL;
@@ -438,6 +439,21 @@ const printer_driver_t brother_7080_driver = {
     .usb_mdl = "DCP-7080",
     .color = false, .scanner = false,
     .resolutions = {300, DOT_DPI}, .nresolutions = 2,  // 300 dpi input doubles to native 600 dpi
+    .papers = papers, .npapers = 2,
+    .margin_left = 282, .margin_right = 282, .margin_top = 564, .margin_bottom = 282,
+    .job_begin = job_begin, .page_begin = page_begin, .page_line = page_line, .page_end = page_end, .job_end = job_end,
+    .test_page = test_page,
+};
+
+// Generic profile for the remaining Owl-Maintain/brlaser model table:
+// full PJL page header and the multi-edit 64-line HBP encoder.
+const printer_driver_t brother_brlaser_driver = {
+    .id = "brother-brlaser",
+    .make_model = "Brother Laser (brlaser HBP)",
+    .usb_mfg = "Brother",
+    .usb_mdl = "brlaser HBP",
+    .color = false, .scanner = false,
+    .resolutions = {300, DOT_DPI}, .nresolutions = 2,
     .papers = papers, .npapers = 2,
     .margin_left = 282, .margin_right = 282, .margin_top = 564, .margin_bottom = 282,
     .job_begin = job_begin, .page_begin = page_begin, .page_line = page_line, .page_end = page_end, .job_end = job_end,

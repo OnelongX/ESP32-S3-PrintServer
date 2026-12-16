@@ -84,6 +84,7 @@ For a USB printer, power it on and plug it into the bridge?s USB Host port. The 
 | **Canon G1010 / G1810** | Experimental `canon-g1010` profile, 300/600 dpi | Reference-stream tests only; G1810 physical output unverified ([notes](docs/canon-g1010-experimental.md)) |
 | **Brother MFC-7360 / 7360N** | HBP, monochrome simplex; flatbed web scan | MFC-7360 has limited historical physical evidence below; 7360N and full DPI/client matrix remain unverified ([print](docs/brother-mfc7360.md), [scan](docs/brother-web-scan.md)) |
 | **Brother MFC-7470D** | BR-Script3 / PostScript, monochrome simplex; flatbed web scan | Selected host/emulator checks, not physical print/scan acceptance |
+| **Brother brlaser family** | 101 monochrome HBP/PCL/PJL models from the Owl-Maintain brlaser table; 600 dpi simplex | Model matching and fixtures match upstream; physical output per model unverified ([notes](docs/brother-brlaser.md)) |
 | **Canon CAPT LBP series** | Separate bidirectional USB CAPT v2/v3 drivers | Synthetic protocol/regression coverage; physical acceptance pending ([validation](docs/capt-validation.md)) |
 | **HP host-based lasers** | ZjStream / ZjStream Pro / XQX encoders | Model-specific and experimental; cold-boot file admission is restricted to 1018/1020 ([HP firmware](#hp-cold-boot-firmware)) |
 | **Standard-protocol / thermal printers** | PCL5e, PCL-XL, PostScript L2, PCLm, IPP/PWG, Brother HBP, ESC/P-R, SPL2, ESC/POS, TSPL, ZPL II | Protocol/profile matching is not per-model physical validation ([audit](docs/printer-compatibility.md)) |

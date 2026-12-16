@@ -298,3 +298,27 @@ effective.
 - No device was flashed. Physical printing for the new associations, the
   HP Color Laser MFP 178/179 IPP-over-USB path, and per-model margins remain
   unverified.
+
+## OnePrint 0.4.53 publication (2026-12-17)
+
+- Version `0.4.53`, N16R8 normal build; app `0x22ad70` bytes (2,272,624),
+  46% app slot free. Stable 0.4.50 was superseded; `0.4.51-rc3` and
+  `0.4.52-rc2` candidate artifacts already existed, so 0.4.53 keeps ordering
+  unambiguous.
+- Changes: 101-model Owl-Maintain brlaser table and `brother-brlaser`;
+  Gutenprint model-2/3/6 legacy PCL fallbacks; experimental HL-720/730
+  `brother-hl7x0`; Gutenprint 5.3.6 color PCL models plus HL-5340D; PackBits
+  compression-buffer fix.
+- Verification: `host/bjl_host selftest` OK (0 failures), Gutenprint 5.3.6
+  48/48 and Owl brlaser 101/101 host matches, `host/brother_host` reference
+  hashes intact, synthetic HL7x0/color streams decoded, N16R8 build version
+  `0.4.53`, QEMU boot smoke `QEMU_SELFTEST ipp ready`.
+- Signed package `release-0.4.53/ota/OnePrint-0.4.53.espota` (2,272,764
+  bytes), SHA-256 `b0905f0cfbdbdfbc61dbf633c7920863dfe7797a0cb01c4a58cfbaca49a4d19f`,
+  published to `https://oneprint.cloud/api/v1/ota/esp32s3-n16r8/stable.json`
+  through the production publisher. Previous index backed up as
+  `stable.json.bak-20261217-011410`. Fresh public HTTPS download matches the
+  published size and SHA-256. See `docs/release-0.4.53.md`.
+- No device was flashed, rebooted or pushed to. Physical printing for the new
+  model associations, legacy PCL, HL-720/730 and color profiles remains
+  unverified. No git tag was created and the branch was not pushed.

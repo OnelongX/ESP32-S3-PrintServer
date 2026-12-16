@@ -43,22 +43,39 @@ The list comes from the pinned SpliX model tables:
   usb_mdl" fallback, so an explicit conflicting protocol is not overridden by
   the model name.
 
+## HP 1136-1139 / 1188 special-bandwidth profile (0.4.54 candidate)
+
+The observed `03f0:079e` / `MDL:HP Laser MFP 1136-1139 1188` identity is in
+SpliX's newer QPDL v3 `SpecialBandWidth` group (`hp.drv.in`, 12.5 pt
+`HWMargins`, 1200 dpi, A4 band width 1216 bytes / Letter 1248 bytes). It is
+not a 600 dpi ML-1915 lookalike: selecting `generic-spl2` was wrong.
+
+`hp-laser-mfp-1136-1188` is a new profile in the same `generic_spl2.c`
+encoder. It uses 1200 dpi, 128-row bands, the special-width table, 12.5 pt
+left/top margins (byte-aligned left crop 216 px, top crop 209 px) and blank-band
+skipping, with a 3509 px (A4) / 3300 px (Letter) page header at the QPDL
+300-dpi grid. The matching rule requires the model name plus an SPL/QPDL
+command token, or the bare 03f0:079e pair when no model/command is reported.
+It also accepts `Laser MFP 1136-1139/1188`.
+
 ## Not included yet
 
-This change deliberately does not cover the newer SpliX special-margin group:
-Samsung ML-2165, M2020 Series, ML-1865W Series, M2070 Series, M262x 282x
-Series, M267x 287x Series, M283x Series, and the Xerox Phaser 3020 / 3052 /
-3260 / WorkCentre 3025 / 3215 / 3225 rebadges. SpliX gives those models
-different `HWMargins`, 512-byte packets and `SpecialBandWidth`, so reusing the
-ML-1915 geometry for them needs its own profile and physical check. HP Laser
-10x / Laser MFP 130 rebadges are in the same newer group.
+This change deliberately does not cover the remaining models in the newer
+SpliX special-margin group: Samsung ML-2165, M2020 Series, ML-1865W Series,
+M2070 Series, M262x 282x Series, M267x 287x Series, M283x Series, the Xerox
+Phaser 3020 / 3052 / 3260 / WorkCentre 3025 / 3215 / 3225 rebadges and the
+other HP special-group names (Laser 10x, Laser MFP 13x, Laser 1003-1008,
+LaserJet MFP M433/M436). SpliX gives those models different `HWMargins` and
+band geometry, so reusing the ML-1915 or HP-1136 geometry for them needs its
+own profile and physical check.
 
 ## Encoder and geometry
 
-All three driver IDs reuse `components/printers/generic_spl2.c`: QPDL v3 page
-header, 600 dpi, 128-row `0x11` bands, ML-1915 margins and blank-band skipping.
-Only the driver selection changes. The existing Dell B1163 and Samsung family
-fixtures are byte-identical before and after this change.
+The classic Samsung / Xerox / Dell driver IDs reuse `components/printers/generic_spl2.c`:
+QPDL v3 page header, 600 dpi, 128-row `0x11` bands, ML-1915 margins and
+blank-band skipping. The HP 1136 profile uses the same encoder with the
+special-width geometry above. The existing Dell B1163 and Samsung family
+fixtures remain unchanged.
 
 ## Verification
 
@@ -73,3 +90,8 @@ fixtures are byte-identical before and after this change.
   verified. No device was flashed. Firmware `0.4.49` containing this association
   was published to the stable channel on 2026-12-16; see
   [`release-0.4.49.md`](release-0.4.49.md).
+- `host/ml1915_qpdl_host out.bin hp1136` plus
+  `tools/ml1915_qpdl_verify.py` now decodes two synthetic 1200 dpi pages:
+  9728-pixel bands, two non-blank bands each and 44,800 black dots with the
+  expected boxes. This is a synthetic encoder check, not physical acceptance;
+  the candidate is 0.4.54 and has not been published at the time of writing.

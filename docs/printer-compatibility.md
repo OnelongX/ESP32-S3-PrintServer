@@ -142,6 +142,9 @@ direction with CAPT priority on 2026-12-05. The written scope is in
   PCL3GUI/PCL3 inkjets, XPS-only inputs and SPL-C/SPLC color devices remain
   unmatched by these monochrome fallbacks; see
   [`splc-color.md`](splc-color.md) for the 2026-12-16 SPLC correction.
+  A separate HP DeskJet 1110 PCL3GUI2 colour profile was added on 2026-12-17;
+  it does not make generic PCL3GUI inkjets match those laser fallbacks. See
+  [`hp-deskjet1110-pcl3gui2.md`](hp-deskjet1110-pcl3gui2.md).
 - CAPT/LBP3000 already has a `04a9:266a` mapping. This pass does not repair its
   USB handshake or the OUT-only RAW9100 transport. Those remain a separate
   investigation; an app's successful encoded RAW job is not a firmware encoder

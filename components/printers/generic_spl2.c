@@ -26,13 +26,18 @@ static const uint16_t ml1915_w600[] = {4959, 5100}; // before byte alignment
 static const uint16_t ml1915_h600[] = {7017, 6600};
 enum { ML1915_MARGIN_HMM = 441, ML1915_LEFT = 112, ML1915_TOP = 105 };
 extern const printer_driver_t samsung_ml1915_driver, samsung_ml191x_252x_driver, dell_b1163_driver,
-    xerox_phaser_3140_driver;
+    xerox_phaser_3140_driver, hp_laser_mfp_1136_driver;
+
+// SpliX hp.drv.in special-bandwidth QPDL v3 group: 1200 dpi, 12.5 pt margins
+// and the 2020-series band-width table (A4 1216 bytes, Letter 1248 bytes).
+enum { HP1136_LEFT = 216, HP1136_TOP = 209 };
+static const uint16_t hp1136_band_w1200[] = {1216 * 8, 1248 * 8};
 
 typedef struct {
     printer_io_t io;
     int dpi, paper, width, height, row_bytes, band_nr, band_y, pages;
     int src_w, src_h, bpp, next_y;
-    bool open, failed, ml1915, band_has_ink;
+    bool open, failed, ml1915, hp1136, band_has_ink;
     size_t band_bytes, out_cap;
     uint8_t *col_buf;
     uint8_t *out_buf;
@@ -187,7 +192,7 @@ static int flush_band(spl2_job_t *j)
     if (j->band_nr >= 256)
         return -1;
     // SpliX emits only non-white bands, with their original sequence index.
-    if (j->ml1915 && !j->band_has_ink) {
+    if ((j->ml1915 || j->hp1136) && !j->band_has_ink) {
         j->band_nr++;
         j->band_y = 0;
         return 0;
@@ -232,8 +237,14 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     j->paper = paper;
     j->ml1915 = d == &samsung_ml1915_driver || d == &samsung_ml191x_252x_driver || d == &dell_b1163_driver ||
                 d == &xerox_phaser_3140_driver;
-    j->width = j->ml1915 ? (ml1915_w600[paper] + 7) & ~7 : (dots(d->papers[paper].width, dpi) + 31) & ~31;
-    j->height = j->ml1915 ? ml1915_h600[paper] : dots(d->papers[paper].height, dpi);
+    j->hp1136 = d == &hp_laser_mfp_1136_driver;
+    if (j->hp1136) {
+        j->width = hp1136_band_w1200[paper];
+        j->height = dots(d->papers[paper].height, dpi);
+    } else {
+        j->width = j->ml1915 ? (ml1915_w600[paper] + 7) & ~7 : (dots(d->papers[paper].width, dpi) + 31) & ~31;
+        j->height = j->ml1915 ? ml1915_h600[paper] : dots(d->papers[paper].height, dpi);
+    }
     j->row_bytes = j->width / 8;
     j->band_bytes = (size_t)j->row_bytes * BAND_H;
     j->out_cap = 4u + 128u + 1u + j->band_bytes + j->band_bytes / 128u + 32u;
@@ -273,7 +284,8 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
             "@PJL SET RET=NORMAL\n"
             "@PJL ENTER LANGUAGE = QPDL\n";
     // Avoid printer-wide @PJL DEFAULT changes in the model-specific path.
-    if (raw_write(j, j->ml1915 ? pjl_ml1915 : pjl, j->ml1915 ? sizeof(pjl_ml1915) - 1 : sizeof(pjl) - 1)) {
+    bool safe_pjl = j->ml1915 || j->hp1136;
+    if (raw_write(j, safe_pjl ? pjl_ml1915 : pjl, safe_pjl ? sizeof(pjl_ml1915) - 1 : sizeof(pjl) - 1)) {
         free(j->col_buf);
         free(j->out_buf);
         free(j->err_cur);
@@ -295,11 +307,11 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
     put_be16(phdr + 2, 1);
     phdr[4] = qpdl_paper_code[j->paper];
     put_be16(phdr + 5, qpdl_w300[j->paper]);
-    put_be16(phdr + 7, (j->ml1915 ? ml1915_h300 : qpdl_h300)[j->paper]);
+    put_be16(phdr + 7, ((j->ml1915 || j->hp1136) ? ml1915_h300 : qpdl_h300)[j->paper]);
     phdr[9] = 1;  // Auto paper source
     phdr[11] = 1; // Simplex
-    phdr[14] = j->ml1915 ? 3 : 2;
-    phdr[15] = j->ml1915 ? 1 : 0;
+    phdr[14] = (j->ml1915 || j->hp1136) ? 3 : 2;
+    phdr[15] = (j->ml1915 || j->hp1136) ? 1 : 0;
     phdr[16] = (uint8_t)(j->dpi / 100);
     if (raw_write(j, phdr, sizeof(phdr)))
         return -1;
@@ -307,6 +319,8 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
     j->open = true;
     j->src_w = src_w;
     j->src_h = src_h;
+    if (j->hp1136)
+        j->height = src_h;
     j->bpp = bpp;
     j->next_y = 0;
     j->band_nr = 0;
@@ -326,13 +340,16 @@ static int page_line(void *job, int y, const uint8_t *px)
     j->next_y++;
     // IPP supplies full-sheet pixels. SpliX's 0x11 band starts at the
     // hardware origin (byte-aligned left crop and rounded top crop).
-    const int left = j->ml1915 ? ML1915_LEFT : 0;
-    const int top = j->ml1915 ? ML1915_TOP : 0;
-    if (y < top || y >= j->height - top)
+    const int left = j->ml1915 ? ML1915_LEFT : (j->hp1136 ? HP1136_LEFT : 0);
+    const int top = j->ml1915 ? ML1915_TOP : (j->hp1136 ? HP1136_TOP : 0);
+    if (j->hp1136) {
+        if (y < top || y >= j->height)
+            return 0;
+    } else if (y < top || y >= j->height - top)
         return 0;
 
     if (px && j->src_w > left) {
-        int max_x = j->ml1915 ? ml1915_w600[j->paper] - left : j->width;
+        int max_x = j->hp1136 ? j->width + left : (j->ml1915 ? ml1915_w600[j->paper] - left : j->width);
         int limit = (j->src_w < max_x ? j->src_w : max_x) - left;
         memset(j->err_nxt, 0, (size_t)(j->width + 2) * sizeof(int16_t));
         uint8_t acc = 0;
@@ -355,7 +372,7 @@ static int page_line(void *job, int y, const uint8_t *px)
             j->err_nxt[x + 2] += (int16_t)(qerr / 16);
             if (black && (!j->ml1915 || x < limit)) {
                 acc |= (uint8_t)(0x80u >> (x & 7));
-                if (j->ml1915)
+                if (j->ml1915 || j->hp1136)
                     j->band_has_ink = true;
             }
             if ((x & 7) == 7) {
@@ -537,6 +554,33 @@ const printer_driver_t xerox_phaser_3140_driver = {
     .color = false,
     .scanner = false,
     .resolutions = {600},
+    .nresolutions = 1,
+    .papers = papers,
+    .npapers = 2,
+    .margin_left = ML1915_MARGIN_HMM,
+    .margin_right = ML1915_MARGIN_HMM,
+    .margin_top = ML1915_MARGIN_HMM,
+    .margin_bottom = ML1915_MARGIN_HMM,
+    .job_begin = job_begin,
+    .page_begin = page_begin,
+    .page_line = page_line,
+    .page_end = page_end,
+    .job_end = job_end,
+    .test_page = test_page,
+};
+// HP Laser MFP 1136-1139 / 1188, HP Laser 10x/13x/1003-1008 and
+// LaserJet MFP M433/M436 share the newer SpliX QPDL v3 special-bandwidth
+// group. This profile is pinned to the observed 03f0:079e model name.
+const printer_driver_t hp_laser_mfp_1136_driver = {
+    .id = "hp-laser-mfp-1136-1188",
+    .make_model = "HP Laser MFP 1136-1139 / 1188 (QPDL v3)",
+    .usb_mfg = "HP",
+    .usb_mdl = "HP Laser MFP 1136-1139 1188",
+    .usb_vid = 0x03f0,
+    .usb_pid = 0x079e,
+    .color = false,
+    .scanner = false,
+    .resolutions = {1200},
     .nresolutions = 1,
     .papers = papers,
     .npapers = 2,

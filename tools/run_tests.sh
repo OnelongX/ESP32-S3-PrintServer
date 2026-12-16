@@ -36,6 +36,9 @@ host/capt_sim 1 0 2 "$OUT/capt-sim-lbp3000.capt"
 python3 tools/test_capt_sim.py
 host/ml1915_qpdl_host "$OUT/b1163-a4.bin" b1163
 python3 tools/test_dell_b1163.py
+host/ml1915_qpdl_host "$OUT/hp1136-a4.bin" hp1136
+host/hp1110_host "$OUT/hp1110-test.prn"
+python3 tools/test_hp_1110_1136.py
 host/printer_fw_host
 host/printer_fw_online_host
 host/printer_fw_manifest_host
@@ -326,4 +329,3 @@ if [ -z "${SKIP_FIRMWARE_BUILD:-}" ] && command -v pio >/dev/null 2>&1; then
     pio run -e esp32s3 | grep -E "RAM:|Flash:|SUCCESS|FAILED"
     python3 tools/gen_symbols.py check .pio/build/esp32s3/firmware.elf .pio/build/esp32s3/firmware.bin
 fi
-

@@ -21,7 +21,8 @@ extern const printer_driver_t brother_7360_driver, brother_7380_driver, brother_
     generic_pcl2_driver, generic_pcl3_driver, generic_pcl5e_driver, generic_pcl6_driver, generic_pcl_color_driver,
     generic_pclxl_driver,
     generic_pclxl_color_driver, generic_ps_driver, generic_pclm_driver,
-    hp_m153_m154_driver, hp_m125_m126_driver, generic_ipp_pwg_driver, epson_escpr_driver, epson_lq630k_driver, generic_spl2_driver, hp_zjstream_driver, hp_zjstream_pro_driver,
+    hp_m153_m154_driver, hp_m125_m126_driver, generic_ipp_pwg_driver, epson_escpr_driver, epson_lq630k_driver, generic_spl2_driver,
+    hp_laser_mfp_1136_driver, hp_deskjet1110_driver, hp_zjstream_driver, hp_zjstream_pro_driver,
     samsung_ml1915_driver, samsung_ml191x_252x_driver, dell_b1163_driver, xerox_phaser_3140_driver,
     hp_xqx_driver, thermal_escpos_80_driver, thermal_escpos_58_driver, thermal_tspl_driver, thermal_zpl_driver;
 
@@ -39,6 +40,7 @@ const printer_driver_t *const printer_drivers[] = {
     &generic_pclxl_driver,
     &generic_pclxl_color_driver, &generic_ps_driver,
     &generic_pclm_driver, &hp_m153_m154_driver, &hp_m125_m126_driver, &generic_ipp_pwg_driver, &epson_escpr_driver, &epson_lq630k_driver, &generic_spl2_driver,
+    &hp_laser_mfp_1136_driver, &hp_deskjet1110_driver,
     &samsung_ml1915_driver, &samsung_ml191x_252x_driver, &dell_b1163_driver, &xerox_phaser_3140_driver,
     &hp_zjstream_driver, &hp_zjstream_pro_driver, &hp_xqx_driver, &thermal_escpos_80_driver,
     &thermal_escpos_58_driver, &thermal_tspl_driver, &thermal_zpl_driver,
@@ -242,6 +244,11 @@ static bool is_pclm_tok(const char *t, size_t len)
     return tok_eq(t, len, "PCLM") || tok_eq(t, len, "PCL-M") || tok_eq(t, len, "PCLMS");
 }
 
+static bool is_pcl3gui_tok(const char *t, size_t len)
+{
+    return tok_eq(t, len, "PCL3GUI") || tok_eq(t, len, "PCL3GUI2");
+}
+
 static bool is_hp_pclms_tok(const char *t, size_t len)
 {
     return is_pclm_tok(t, len) || tok_eq(t, len, "HBPL1");
@@ -438,6 +445,7 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
     }
     for (int i = 0; printer_drivers[i]; i++)
         if (printer_drivers[i] != lq && printer_drivers[i] != &hp_m153_m154_driver && printer_drivers[i] != &hp_m125_m126_driver &&
+            printer_drivers[i] != &hp_laser_mfp_1136_driver && printer_drivers[i] != &hp_deskjet1110_driver &&
             printer_drivers[i]->usb_vid &&
             printer_drivers[i]->usb_vid == vid && printer_drivers[i]->usb_pid == pid)
             return printer_drivers[i];
@@ -613,6 +621,39 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
             has_substr_ci(name, "LaserJet 1005") || has_substr_ci(name, "M1319"))
             return &hp_zjstream_driver;
     }
+    // The newer SpliX hp.drv.in QPDL v3 special-bandwidth profile for the
+    // observed HP Laser MFP 1136-1139 / 1188 series. Require the model name
+    // and the declared QPDL/SPL command set; older generic-SPL2 matching is
+    // wrong for this 1200 dpi, 12.5 pt special-margin family.
+    if ((vid == 0x03f0 && pid == 0x079e && (!mfg[0] || hp_mfg)) || (!vid && hp_mfg)) {
+        const char *name = mdl[0] ? mdl : vid == 0x03f0 && usb_product ? usb_product : "";
+        name = without_prefix(without_prefix(name, "HP "), "Hewlett-Packard ");
+        if (!name[0] || same_model(name, "Laser MFP 1136-1139 1188") ||
+            same_model(name, "Laser MFP 1136-1139/1188")) {
+            char cmd[128];
+            if (!device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof(cmd)))
+                return NULL;
+            if (!cmd[0] || cmd_has_token(cmd, is_spl_tok))
+                return &hp_laser_mfp_1136_driver;
+        }
+    }
+    // HP DeskJet 1110 series: HPLIP PyramidRefresh15, PCL3GUI2 colour at
+    // 600 dpi, USB 03f0:df11. The six names share this PID in HPLIP models.dat.
+    static const char *const hp1110_models[] = {
+        "DeskJet 1110", "DeskJet 1111", "DeskJet 1112",
+        "DeskJet Ink Advantage 1110", "DeskJet Ink Advantage 1115", "DeskJet Ink Advantage 1118",
+    };
+    if ((vid == 0x03f0 && pid == 0xdf11 && (!mfg[0] || hp_mfg)) || (!vid && !pid && hp_mfg)) {
+        const char *name = mdl[0] ? mdl : vid == 0x03f0 && usb_product ? usb_product : "";
+        name = without_prefix(without_prefix(name, "HP "), "Hewlett-Packard ");
+        if (!name[0] || same_model_list(name, hp1110_models, sizeof(hp1110_models) / sizeof(*hp1110_models))) {
+            char cmd[128];
+            if (!device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof(cmd)))
+                return NULL;
+            if (!cmd[0] || cmd_has_token(cmd, is_pcl3gui_tok))
+                return &hp_deskjet1110_driver;
+        }
+    }
     for (int i = 0; printer_drivers[i] && mdl[0]; i++) {
         const printer_driver_t *d = printer_drivers[i];
         // Canon's model-only profiles have an unknown PID and thus usb_vid=0,
@@ -623,7 +664,8 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
         if (d != &brother_brlaser_driver && d != &brother_7080_driver && d != m7380 && d != lq &&
             d != brother && d != brother_ps && d != canon && d != &canon_g1010_driver &&
             d != hp_color && d != hp_mono && d != &samsung_ml1915_driver && d != &samsung_ml191x_252x_driver &&
-            d != &dell_b1163_driver && d != &xerox_phaser_3140_driver && d->usb_mdl &&
+            d != &dell_b1163_driver && d != &xerox_phaser_3140_driver &&
+            d != &hp_laser_mfp_1136_driver && d != &hp_deskjet1110_driver && d->usb_mdl &&
             (!vid || !expected_vid || expected_vid == vid) && same_model(d->usb_mdl, mdl) &&
             (!mfg[0] || !d->usb_mfg || !strcasecmp(d->usb_mfg, mfg)))
             return d;

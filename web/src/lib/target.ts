@@ -48,6 +48,8 @@ export const DEFAULT_TARGET_DRIVERS: TargetDriver[] = [
   { id: 'hp-zjstream', model: 'HP LaserJet 1020 / ZjStream', color: false },
   { id: 'hp-zjstream-pro', model: 'HP LaserJet Pro P1102 / M1132 / ZjStream', color: false },
   { id: 'hp-xqx', model: 'HP LaserJet P1005 / XQX', color: false },
+  { id: 'hp-deskjet1110', model: 'HP DeskJet 1110 series (PCL3GUI2 colour)', color: true },
+  { id: 'hp-laser-mfp-1136-1188', model: 'HP Laser MFP 1136-1139 / 1188 (QPDL v3)', color: false },
   { id: 'canon-capt', model: 'Canon LBP2900 / CAPT', color: false },
   { id: 'canon-capt-lbp3000', model: 'Canon LBP3000 / CAPT', color: false },
   { id: 'canon-capt-v3', model: 'Canon LBP3010 / 3100 CAPT v3', color: false },

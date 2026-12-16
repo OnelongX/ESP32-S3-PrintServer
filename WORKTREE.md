@@ -322,3 +322,35 @@ effective.
 - No device was flashed, rebooted or pushed to. Physical printing for the new
   model associations, legacy PCL, HL-720/730 and color profiles remains
   unverified. No git tag was created and the branch was not pushed.
+
+## OnePrint 0.4.54 candidate (2026-12-17, not published)
+
+- Follow-up from the 0.4.53 cloud-log review. The `op-ae649b…` HP DeskJet
+  1110 series reported driver `hp-deskjet1110` on custom 0.4.48, but that id
+  was absent from `main` and the published 0.4.53 image. Added
+  `components/printers/hp_deskjet1110.c`, a print-only 600 dpi RGB
+  PCL3GUI2/Mode10 profile derived from HPLIP 3.26.4 (`PyramidRefresh15`,
+  `03f0:df11`). It accepts the six HPLIP DeskJet 1110-family names and recalls
+  the missing `hp-deskjet1110` id. The HPLIP ErnieFilter quality filter is not
+  ported; draft/photo/duplex/borderless modes are not offered.
+- The observed `03f0:079e` HP Laser MFP 1136-1139 1188 now selects new
+  `hp-laser-mfp-1136-1188` (SpliX special-bandwidth QPDL v3: 1200 dpi,
+  12.5 pt margins, A4 1216-byte / Letter 1248-byte bands) instead of
+  `generic-spl2`. The rest of the newer SpliX special-margin group is still
+  deliberately unmatched. Updated `docs/qpdl-v3-family.md` and added
+  `docs/hp-deskjet1110-pcl3gui2.md`.
+- The logged unknown `8866:0100` is the Jiabo GP-L80180I ESC/POS 80 mm
+  receipt printer. Commit `2dd1c32` (in 0.4.53) already binds that pair to
+  `thermal-escpos-80`; the old 0.4.42 report predates the binding. The
+  logged EPSON LQ-630K, Brother MFC-7380 and HP 1020/178 fixes likewise
+  belong to releases already before 0.4.54; no new code was needed for them.
+  HP Color Laser MFP 178/179 still depends on its IPP-over-USB 7/1/4 path.
+- Verification: `host/bjl_host selftest` OK (0 failures); new
+  `tools/test_hp_1110_1136.py` 4/4; `tools/test_dell_b1163.py` 3/3; web 52/52.
+  HP1136 synthetic fixture decodes to 1200 dpi QPDL v3, 9728-pixel bands and
+  the expected 44,800 black dots in two bands per page. HP1110 test page has
+  the PCL3GUI2 header and 6602 `Esc*b<n>W` rows. N16R8 build version `0.4.54`,
+  app `0x22c0b0` bytes (2,277,552), 46% app slot free. QEMU boot smoke
+  `QEMU_SELFTEST ipp ready`. No sanitizer run (toolchain lacks runtime).
+- No release/signing/publication, no device flash or reboot, no git tag or
+  push. Physical printing for both new HP profiles remains unverified.

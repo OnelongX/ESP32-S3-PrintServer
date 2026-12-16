@@ -5,7 +5,7 @@ CFLAGS += -ffp-contract=off
 BJL = ../components/canon_bjl/canon_bjl.c ../components/canon_bjl/testpage.c ../components/canon_bjl/bjl_render.c
 AIRPRINT = ../components/airprint/airprint.c ../components/airprint/ipp.c ../components/airprint/raster.c \
            ../components/airprint/events.c ../components/airprint/printer_driver.c ../components/airprint/printer_target.c
-PRINTERS = ../components/printers/printers.c ../components/printers/canon_pixma.c ../components/printers/canon_g3010.c ../components/printers/canon_capt.c ../components/printers/brother_7360.c ../components/printers/brother_7470d.c ../components/printers/brother_hl7x0.c ../components/printers/brother_models.c ../components/printers/generic_pcl5e.c ../components/printers/generic_pcl_legacy.c ../components/printers/generic_pcl_color.c ../components/printers/generic_pclxl.c ../components/printers/generic_ps.c ../components/printers/generic_pclm.c ../components/printers/hp_m125_m126.c ../components/printers/generic_ipp_pwg.c ../components/printers/epson_escpr.c ../components/printers/epson_lq630k.c ../components/printers/generic_spl2.c ../components/printers/jbig1_enc.c ../components/printers/hp_zjstream.c ../components/printers/hp_xqx.c ../components/printers/thermal_escpos.c ../components/printers/thermal_tspl.c ../components/printers/thermal_zpl.c ../components/printers/catalog.c
+PRINTERS = ../components/printers/printers.c ../components/printers/canon_pixma.c ../components/printers/canon_g3010.c ../components/printers/canon_capt.c ../components/printers/brother_7360.c ../components/printers/brother_7470d.c ../components/printers/brother_hl7x0.c ../components/printers/brother_models.c ../components/printers/generic_pcl5e.c ../components/printers/generic_pcl_legacy.c ../components/printers/generic_pcl_color.c ../components/printers/generic_pclxl.c ../components/printers/generic_ps.c ../components/printers/generic_pclm.c ../components/printers/hp_m125_m126.c ../components/printers/hp_deskjet1110.c ../components/printers/generic_ipp_pwg.c ../components/printers/epson_escpr.c ../components/printers/epson_lq630k.c ../components/printers/generic_spl2.c ../components/printers/jbig1_enc.c ../components/printers/hp_zjstream.c ../components/printers/hp_xqx.c ../components/printers/thermal_escpos.c ../components/printers/thermal_tspl.c ../components/printers/thermal_zpl.c ../components/printers/catalog.c
 JPEG_ENC = ../components/scanner/jpeg_enc.c
 WEBUI = ../components/webui/webui.c ../components/webui/web_assets.c
 SCAN_CORE = ../components/scanner/pixma_scan.c $(JPEG_ENC) ../components/scanner/fake_scanner.c
@@ -15,7 +15,7 @@ INC = -I../components/canon_bjl/include -I../components/airprint/include -I../co
       -I../components/scanner/include -I../components/scanner -I../components/webui/include \
       -I../components/oled/include
 
-all: ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host capt_host capt_sim bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host ml1915_qpdl_host
+all: ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host capt_host capt_sim bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host ml1915_qpdl_host hp1110_host
 
 bjl_host: bjl_host.c $(BJL) $(PRINTERS) $(JPEG_ENC) ../components/airprint/printer_driver.c ../components/canon_bjl/include/*.h \
           ../components/airprint/include/printer_driver.h
@@ -30,6 +30,10 @@ log_ring_host: log_ring_host.c ../components/logring/log_ring.c ../components/lo
 # tools/ml1915_qpdl_verify.py (no printer and no USB involved).
 ml1915_qpdl_host: ml1915_qpdl_host.c ../components/printers/generic_spl2.c ../components/airprint/printer_driver.c
 	$(CC) $(CFLAGS) $(INC) ml1915_qpdl_host.c ../components/printers/generic_spl2.c ../components/airprint/printer_driver.c -lm -o $@
+
+# Offline PCL3GUI2 colour fixture for the HP DeskJet 1110 encoder.
+hp1110_host: hp1110_host.c ../components/printers/hp_deskjet1110.c ../components/airprint/printer_driver.c
+	$(CC) $(CFLAGS) $(INC) hp1110_host.c ../components/printers/hp_deskjet1110.c ../components/airprint/printer_driver.c -lm -o $@
 catalog_host: catalog_host.c ../components/printers/catalog.c ../components/printers/catalog.h
 	$(CC) $(CFLAGS) $(INC) -I../components/printers catalog_host.c ../components/printers/catalog.c -o $@
 

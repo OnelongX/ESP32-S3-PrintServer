@@ -706,12 +706,42 @@ static int cmd_selftest(void)
             {0x04e8, 0x3297, "MFG:Samsung;MDL:ML-191x Series;CMD:GDI;", "samsung-ml191x-252x"},
             {0x04e8, 0x3297, "MFG:Samsung;MDL:ML-252x Series;CMD:QPDL;", "samsung-ml191x-252x"},
             {0x04e8, 0x3297, "MFG:Samsung;MDL:ML-191x/ML-252x Series;CMD:SPL;", "samsung-ml191x-252x"},
-            {0x04e8, 0x3297, "MFG:Samsung;MDL:ML-1660;CMD:SPL;", "generic-spl2"},
+            {0x04e8, 0x3297, "MFG:Samsung;MDL:ML-1660;CMD:SPL;", "samsung-ml191x-252x"},
             {0x04e8, 0x3297, "MFG:Samsung;CMD:PCL6;", "generic-pclxl"},
             {0x04e8, 0x3297, "MFG:Other;", NULL},
             {0x03f0, 0x3297, "MFG:HP;MDL:Laser MFP 130;CMD:SPL;", "generic-spl2"},
-            {0x04e8, 0x3292, "MFG:Samsung;CMD:SPL,FWV;MDL:ML-1660;", "generic-spl2"},
-            {0x04e8, 0x3301, "MFG:Samsung;CMD:GDI;MDL:ML-2160;", "generic-spl2"},
+            // SPL-C / SPLC is the color family, not the monochrome generic-spl2
+            // path. The observed HP Color Laser MFP 178/179 identity stays
+            // unmatched so the IPP-over-USB fallback can use URF/PWG.
+            {0x03f0, 0xeb2a, "MFG:HP;MDL:HP Color Laser MFP 178 179;CMD:SPLC,URF,FWV,PIC,RDS,AMPV,PWGRaster,EXT,JPEG;", NULL},
+            {0x04e8, 0x9991, "MFG:Samsung;CMD:SPLC,FWV;MDL:CLP-310;", NULL},
+            {0x03f0, 0xeb2a, "MFG:HP;MDL:HP Color Laser MFP 178 179;CMD:SPLC,PCLXL;", "generic-pclxl"},
+            {0x04e8, 0x3292, "MFG:Samsung;CMD:SPL,FWV;MDL:ML-1660;", "samsung-ml191x-252x"},
+            {0x04e8, 0x3301, "MFG:Samsung;CMD:GDI;MDL:ML-2160;", "samsung-ml191x-252x"},
+            // The wider QPDL v3 family shares the ML-191x / ML-252x encoder.
+            {0x04e8, 0x9991, "MFG:Samsung;CMD:SPL;MDL:ML-2525W Series;", "samsung-ml191x-252x"},
+            {0x04e8, 0x9992, "MFG:Samsung;CMD:SPL;MDL:ML-2580;", "samsung-ml191x-252x"},
+            {0x04e8, 0x9993, "MFG:Samsung;CMD:SPL;MDL:ML-3050;", "samsung-ml191x-252x"},
+            {0x04e8, 0x9994, "MFG:Samsung;CMD:SPL;MDL:ML-3310ND;", "samsung-ml191x-252x"},
+            {0x04e8, 0x9995, "MFG:Samsung;CMD:SPL;MDL:SCX-3200;", "samsung-ml191x-252x"},
+            {0x04e8, 0x9996, "MFG:Samsung;CMD:SPL;MDL:SCX-3400;", "samsung-ml191x-252x"},
+            {0x04e8, 0x9997, "MFG:Samsung;CMD:SPL;MDL:SCX-4600;", "samsung-ml191x-252x"},
+            {0x04e8, 0x9998, "MFG:Samsung;CMD:SPL;MDL:SCX-4623F;", "samsung-ml191x-252x"},
+            {0x04e8, 0x9999, "MFG:Samsung;CMD:SPL;MDL:SCX-5530FN;", "samsung-ml191x-252x"},
+            // QPDL v2 siblings must stay on generic-spl2.
+            {0x04e8, 0x3297, "MFG:Samsung;CMD:SPL;MDL:ML-1640;", "generic-spl2"},
+            {0x04e8, 0x3297, "MFG:Samsung;CMD:SPL;MDL:ML-2010;", "generic-spl2"},
+            // Xerox QPDL v3 rebadges use the same encoder; like-brand names
+            // with another protocol keep the protocol-based choice.
+            {0x0924, 0x9991, "MFG:Xerox;CMD:SPL;MDL:Phaser 3140;", "xerox-phaser-3140"},
+            {0x0924, 0x9992, "MFG:Xerox;CMD:QPDL;MDL:Phaser 3155 Series;", "xerox-phaser-3140"},
+            {0x0924, 0x4200, "MFG:Xerox;CMD:POSTSCRIPT,PCL5;MDL:Phaser 3140;", "generic-ps"},
+            {0x03f0, 0x9991, "MFG:Xerox;CMD:SPL;MDL:Phaser 3140;", "generic-spl2"},
+            // Dell B1160 / B1163 / B1165 are ML-2160 / SCX-3400 rebadges.
+            {0x413c, 0x523c, "MFG:Dell;CMD:SPL;MDL:B1165nfw Mono MFP;", "dell-b1163"},
+            {0x413c, 0x523d, "MFG:Dell;CMD:SPL;MDL:B1163w Mono MFP;", "dell-b1163"},
+            {0x413c, 0x9991, "MFG:Dell;CMD:SPL;MDL:B1160 Mono Laser Printer;", "dell-b1163"},
+            {0x413c, 0x9992, "MFG:Dell;CMD:PCL6;MDL:B1163 Mono MFP;", "generic-pclxl"},
             {0x0924, 0x4201, "MFG:Xerox;CMD:QPDL;MDL:Phaser 3020;", "generic-spl2"},
             {0x04e8, 0x3441, "MFG:Samsung;CMD:PCL6,SPL,FWV;MDL:SL-M2870;", "generic-pclxl"},
             {0x03f0, 0x2b17, "", "hp-zjstream"},
@@ -801,7 +831,7 @@ static int cmd_selftest(void)
         const printer_driver_t *family = printer_driver_find("samsung-ml191x-252x");
         CHECK(family && !family->scanner && printer_driver_match_usb(0x04e8, 0x3297, "", "Samsung ML-191x Series") == family,
               "Samsung family USB product fallback");
-        CHECK(printer_driver_match_usb(0x04e8, 0x3297, "MDL:ML-1660;CMD:SPL;", "Samsung ML-191x Series") == printer_driver_find("generic-spl2"),
+        CHECK(printer_driver_match_usb(0x04e8, 0x3297, "MDL:ML-1640;CMD:SPL;", "Samsung ML-191x Series") == printer_driver_find("generic-spl2"),
               "explicit conflicting model takes priority over family USB product");
         CHECK(!printer_driver_match_usb(0x03f0, 0x3297, "", "Samsung ML-191x Series"), "foreign VID is never Samsung family");
         const printer_driver_t *b = printer_driver_find("brother-mfc7360");

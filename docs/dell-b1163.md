@@ -102,3 +102,12 @@ A physical test only needs the printer on the USB-A port; the firmware selects
 `dell-b1163` from `MDL:B1163` with no settings change. If it prints garbage or
 nothing, capture the printer's IEEE 1284 ID and compare the QPDL header against
 the SpliX ML-2160/SCX-3400 reference before changing the encoder.
+
+## Family extension (2026-12-16)
+
+The same profile now also matches the B1160 / B1165 model prefixes and the
+shared QPDL v3 Samsung and Xerox models. The driver display name is
+`Dell B1160 / B1163 / B1165 (SPL, QPDL v3)`. Only the selection changed; the
+QPDL v3 encoder output for the existing B1163 fixture is byte-identical.
+Physical B1160/B1165 output and margins are still unverified. See
+[`qpdl-v3-family.md`](qpdl-v3-family.md).

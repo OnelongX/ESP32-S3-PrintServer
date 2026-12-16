@@ -139,7 +139,9 @@ direction with CAPT priority on 2026-12-05. The written scope is in
 - The screenshot appeared to show `04b8:003b`. That PID is absent under vendor
   `04b8` in the fetched USB IDs snapshot. This is not enough to identify a model
   or assign ESC/P-R. Unknown IDs still return no match. ESCPL2-only Epson,
-  PCL3GUI/PCL3 inkjets and XPS-only inputs remain unmatched by these fallbacks.
+  PCL3GUI/PCL3 inkjets, XPS-only inputs and SPL-C/SPLC color devices remain
+  unmatched by these monochrome fallbacks; see
+  [`splc-color.md`](splc-color.md) for the 2026-12-16 SPLC correction.
 - CAPT/LBP3000 already has a `04a9:266a` mapping. This pass does not repair its
   USB handshake or the OUT-only RAW9100 transport. Those remain a separate
   investigation; an app's successful encoded RAW job is not a firmware encoder

@@ -281,3 +281,20 @@ Windows host test runner; it does not include the unrelated cloud/CA snapshot.
 A lock whose owner process is gone, or older than 120 minutes, is treated as
 stale. The lock is a convention; the other session must also use it to be
 effective.
+
+## OnePrint 0.4.49 publication (2026-12-16)
+
+- Version `0.4.49`, N16R8 normal build; app `0x2266c0` bytes. Changes:
+  24-model QPDL v3 association and SPLC/SPL-C color devices no longer
+  select the monochrome `generic-spl2` driver.
+- Verification: host matcher selftest `OK (0 failures)`, QEMU boot smoke
+  `QEMU_SELFTEST ipp ready`, OTA signature/digest verified locally.
+- Signed package
+  `release-0.4.49/ota/OnePrint-0.4.49.espota` (2,254,668 bytes), SHA-256
+  `1bc54f52fe2483905dece23c00ee7ab103eb934be28103019d01e932803ea2e1`,
+  published to `https://oneprint.cloud/api/v1/ota/esp32s3-n16r8/stable.json`.
+  The public HTTPS download matches size and SHA-256. See
+  `docs/release-0.4.49.md`.
+- No device was flashed. Physical printing for the new associations, the
+  HP Color Laser MFP 178/179 IPP-over-USB path, and per-model margins remain
+  unverified.

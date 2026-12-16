@@ -18,7 +18,8 @@ extern const printer_driver_t brother_7360_driver, generic_brlaser_driver, broth
     canon_capt_driver, canon_capt_lbp3000_driver, canon_capt_v3_driver, canon_capt_lbp6000_driver,
     generic_pcl5e_driver, generic_pclxl_driver, generic_pclxl_color_driver, generic_ps_driver, generic_pclm_driver,
     hp_m153_m154_driver, hp_m125_m126_driver, generic_ipp_pwg_driver, epson_escpr_driver, generic_spl2_driver, hp_zjstream_driver, hp_zjstream_pro_driver,
-    samsung_ml1915_driver, samsung_ml191x_252x_driver, dell_b1163_driver, hp_xqx_driver, thermal_escpos_80_driver, thermal_escpos_58_driver, thermal_tspl_driver, thermal_zpl_driver;
+    samsung_ml1915_driver, samsung_ml191x_252x_driver, dell_b1163_driver, xerox_phaser_3140_driver,
+    hp_xqx_driver, thermal_escpos_80_driver, thermal_escpos_58_driver, thermal_tspl_driver, thermal_zpl_driver;
 
 const printer_driver_t *const printer_drivers[] = {
     &canon_mg2500_driver, &canon_g1010_driver, &canon_g3010_driver, &canon_mg2400_driver, &canon_p200_driver, &canon_mg2900_driver, &canon_mg3000_driver,
@@ -30,7 +31,8 @@ const printer_driver_t *const printer_drivers[] = {
     &brother_7360_driver, &generic_brlaser_driver, &brother_7470d_driver,
     &generic_pcl5e_driver, &generic_pclxl_driver, &generic_pclxl_color_driver, &generic_ps_driver,
     &generic_pclm_driver, &hp_m153_m154_driver, &hp_m125_m126_driver, &generic_ipp_pwg_driver, &epson_escpr_driver, &generic_spl2_driver,
-    &samsung_ml1915_driver, &samsung_ml191x_252x_driver, &dell_b1163_driver, &hp_zjstream_driver, &hp_zjstream_pro_driver, &hp_xqx_driver, &thermal_escpos_80_driver,
+    &samsung_ml1915_driver, &samsung_ml191x_252x_driver, &dell_b1163_driver, &xerox_phaser_3140_driver,
+    &hp_zjstream_driver, &hp_zjstream_pro_driver, &hp_xqx_driver, &thermal_escpos_80_driver,
     &thermal_escpos_58_driver, &thermal_tspl_driver, &thermal_zpl_driver,
     NULL,
 };
@@ -94,6 +96,33 @@ static bool same_model(const char *a, const char *b)
         lb -= 7;
     return la && la == lb && !strncasecmp(a, b, la);
 }
+
+static bool same_model_list(const char *name, const char *const *models, size_t count)
+{
+    for (size_t i = 0; i < count; i++)
+        if (same_model(name, models[i]))
+            return true;
+    return false;
+}
+
+static bool model_starts_with(const char *name, const char *prefix)
+{
+    size_t n = strlen(prefix);
+    return n && !strncasecmp(name, prefix, n);
+}
+
+// SpliX ppd/samsung.drv.in "QPDL Version 3" monochrome models. They share the
+// QPDL v3 wire path used by the ML-191x / ML-252x family. The newer
+// ML-2165/M2020/M2070/M26x/M28x group has different margins and band handling
+// and is deliberately not in this list.
+static const char *const samsung_qpdl_v3_models[] = {
+    "ML-1660", "ML-1910", "ML-2525", "ML-2525W", "ML-2580", "ML-2580N", "ML-3050", "ML-3051",
+    "ML-3051ND", "ML-3310", "ML-3310ND", "SCX-3200", "SCX-3400", "SCX-4600", "SCX-4623F",
+    "SCX-4623FW", "SCX-5330N", "SCX-5530FN", "ML-2160",
+};
+
+// SpliX ppd/xerox.drv.in "QPDL Version 3" rebadges of the same engine.
+static const char *const xerox_qpdl_v3_models[] = {"Phaser 3140", "Phaser 3155"};
 
 static const char *without_prefix(const char *name, const char *prefix)
 {
@@ -223,8 +252,10 @@ static bool is_escpr_tok(const char *t, size_t len)
 
 static bool is_spl_tok(const char *t, size_t len)
 {
-    return tok_eq(t, len, "SPL") || tok_eq(t, len, "SPL2") || tok_eq(t, len, "SPL3") || tok_eq(t, len, "QPDL") ||
-           tok_eq(t, len, "SPL-C") || tok_pfx(t, len, "SPL");
+    // SPL-C / SPLC are the color family and are not the monochrome QPDL
+    // stream emitted by generic-spl2. Do not let the old SPL prefix rule
+    // make a color SPLC printer claim the monochrome driver.
+    return tok_eq(t, len, "SPL") || tok_eq(t, len, "SPL2") || tok_eq(t, len, "SPL3") || tok_eq(t, len, "QPDL");
 }
 
 static bool is_gdi_tok(const char *t, size_t len)
@@ -421,6 +452,38 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
                     same_model(name, "ML-191x/252x") || same_model(name, "ML-191x/ML-252x Laser Printer") ||
                     (vid == 0x04e8 && pid == 0x3297 && !mdl[0] && !*name)))
             return &samsung_ml191x_252x_driver;
+        if (spl && same_model_list(name, samsung_qpdl_v3_models,
+                                   sizeof samsung_qpdl_v3_models / sizeof *samsung_qpdl_v3_models))
+            return &samsung_ml191x_252x_driver;
+    }
+    // Xerox Phaser 3140 / 3155 are Samsung QPDL v3 engines. Model name first;
+    // the vendor guard keeps another maker's same model name out.
+    bool xerox_mfg = mfg[0] && !strcasecmp(mfg, "Xerox");
+    if ((vid == 0x0924 && (!mfg[0] || xerox_mfg)) || (!vid && xerox_mfg)) {
+        const char *name = mdl[0] ? mdl : vid == 0x0924 && usb_product ? usb_product : "";
+        name = without_prefix(name, "Xerox ");
+        char cmd[128];
+        if (!device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof(cmd)))
+            return NULL;
+        bool spl = !cmd[0] || cmd_has_token(cmd, is_spl_tok) || cmd_has_token(cmd, is_gdi_tok);
+        if (spl && same_model_list(name, xerox_qpdl_v3_models,
+                                   sizeof xerox_qpdl_v3_models / sizeof *xerox_qpdl_v3_models))
+            return &xerox_phaser_3140_driver;
+    }
+    // Dell B1160 / B1163 / B1165 are Samsung ML-2160 / SCX-3400 engines.
+    // The observed B1163 MDL is "B1163 Mono MFP", so accept the family prefix
+    // instead of only the exact string.
+    bool dell_mfg = mfg[0] && !strcasecmp(mfg, "Dell");
+    if ((vid == 0x413c && (!mfg[0] || dell_mfg)) || (!vid && dell_mfg)) {
+        const char *name = mdl[0] ? mdl : vid == 0x413c && usb_product ? usb_product : "";
+        name = without_prefix(name, "Dell ");
+        char cmd[128];
+        if (!device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof(cmd)))
+            return NULL;
+        bool spl = !cmd[0] || cmd_has_token(cmd, is_spl_tok) || cmd_has_token(cmd, is_gdi_tok);
+        if (spl && (model_starts_with(name, "B1160") || model_starts_with(name, "B1163") ||
+                    model_starts_with(name, "B1165")))
+            return &dell_b1163_driver;
     }
     // HP HPLIP maps 03f0:222a to eight M125/M126 variants. No retail
     // suffix inferred from PID; an explicit conflicting identity wins.
@@ -476,7 +539,9 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
         if (!expected_vid && d->usb_mfg && !strcasecmp(d->usb_mfg, canon->usb_mfg))
             expected_vid = canon->usb_vid;
         if (d != brother && d != brother_ps && d != canon && d != &canon_g1010_driver &&
-            d != hp_color && d != hp_mono && d != &samsung_ml1915_driver && d != &samsung_ml191x_252x_driver && d->usb_mdl && (!vid || !expected_vid || expected_vid == vid) && same_model(d->usb_mdl, mdl) &&
+            d != hp_color && d != hp_mono && d != &samsung_ml1915_driver && d != &samsung_ml191x_252x_driver &&
+            d != &dell_b1163_driver && d != &xerox_phaser_3140_driver && d->usb_mdl &&
+            (!vid || !expected_vid || expected_vid == vid) && same_model(d->usb_mdl, mdl) &&
             (!mfg[0] || !d->usb_mfg || !strcasecmp(d->usb_mfg, mfg)))
             return d;
     }

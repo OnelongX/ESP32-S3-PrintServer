@@ -25,7 +25,8 @@ static const uint16_t ml1915_h300[] = {3509, 3300};
 static const uint16_t ml1915_w600[] = {4959, 5100}; // before byte alignment
 static const uint16_t ml1915_h600[] = {7017, 6600};
 enum { ML1915_MARGIN_HMM = 441, ML1915_LEFT = 112, ML1915_TOP = 105 };
-extern const printer_driver_t samsung_ml1915_driver, samsung_ml191x_252x_driver, dell_b1163_driver;
+extern const printer_driver_t samsung_ml1915_driver, samsung_ml191x_252x_driver, dell_b1163_driver,
+    xerox_phaser_3140_driver;
 
 typedef struct {
     printer_io_t io;
@@ -229,7 +230,8 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     j->io = *io;
     j->dpi = dpi;
     j->paper = paper;
-    j->ml1915 = d == &samsung_ml1915_driver || d == &samsung_ml191x_252x_driver || d == &dell_b1163_driver;
+    j->ml1915 = d == &samsung_ml1915_driver || d == &samsung_ml191x_252x_driver || d == &dell_b1163_driver ||
+                d == &xerox_phaser_3140_driver;
     j->width = j->ml1915 ? (ml1915_w600[paper] + 7) & ~7 : (dots(d->papers[paper].width, dpi) + 31) & ~31;
     j->height = j->ml1915 ? ml1915_h600[paper] : dots(d->papers[paper].height, dpi);
     j->row_bytes = j->width / 8;
@@ -497,16 +499,41 @@ const printer_driver_t samsung_ml191x_252x_driver = {
     .test_page = test_page,
 };
 
-// Dell B1163 / B1163w: the Samsung ML-2160 / SCX-3400 engine, so the same
-// QPDL v3 (ml1915) wire path. The exact USB pid is not established; only the
-// IEEE 1284 model name selects this profile.
+// Dell B1160 / B1163 / B1165: the Samsung ML-2160 / SCX-3400 engine, so the
+// same QPDL v3 (ml1915) wire path. B1163 was observed as 413c:523e with
+// MDL "B1163 Mono MFP"; B1163w and B1165nfw use 413c:523d / 413c:523c.
 const printer_driver_t dell_b1163_driver = {
     .id = "dell-b1163",
-    .make_model = "Dell B1163 (QPDL v3)",
+    .make_model = "Dell B1160 / B1163 / B1165 (SPL, QPDL v3)",
     .usb_mfg = "Dell",
     .usb_mdl = "B1163 Mono MFP",
     .usb_vid = 0x413c,  // Dell, observed from the cloud report (413c:523e)
     .usb_pid = 0x523e,
+    .color = false,
+    .scanner = false,
+    .resolutions = {600},
+    .nresolutions = 1,
+    .papers = papers,
+    .npapers = 2,
+    .margin_left = ML1915_MARGIN_HMM,
+    .margin_right = ML1915_MARGIN_HMM,
+    .margin_top = ML1915_MARGIN_HMM,
+    .margin_bottom = ML1915_MARGIN_HMM,
+    .job_begin = job_begin,
+    .page_begin = page_begin,
+    .page_line = page_line,
+    .page_end = page_end,
+    .job_end = job_end,
+    .test_page = test_page,
+};
+// Xerox Phaser 3140 / 3155: Samsung QPDL v3 rebadges (SpliX xerox.drv.in).
+// No USB pair is pinned until a real device reports one; the model name
+// selects this profile.
+const printer_driver_t xerox_phaser_3140_driver = {
+    .id = "xerox-phaser-3140",
+    .make_model = "Xerox Phaser 3140 / 3155 (SPL, QPDL v3)",
+    .usb_mfg = "Xerox",
+    .usb_mdl = "Phaser 3140",
     .color = false,
     .scanner = false,
     .resolutions = {600},

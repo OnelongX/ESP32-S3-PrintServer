@@ -87,6 +87,8 @@ For a USB printer, power it on and plug it into the bridge?s USB Host port. The 
 | **Canon CAPT LBP series** | Separate bidirectional USB CAPT v2/v3 drivers | Synthetic protocol/regression coverage; physical acceptance pending ([validation](docs/capt-validation.md)) |
 | **HP host-based lasers** | ZjStream / ZjStream Pro / XQX encoders | Model-specific and experimental; cold-boot file admission is restricted to 1018/1020 ([HP firmware](#hp-cold-boot-firmware)) |
 | **Standard-protocol / thermal printers** | PCL5e, PCL-XL, PostScript L2, PCLm, IPP/PWG, Brother HBP, ESC/P-R, SPL2, ESC/POS, TSPL, ZPL II | Protocol/profile matching is not per-model physical validation ([audit](docs/printer-compatibility.md)) |
+| **Samsung / Xerox / Dell QPDL v3** | 600 dpi monochrome QPDL v3: 19 Samsung models, Xerox Phaser 3140/3155, Dell B1160/B1163/B1165 | Matcher and fixture coverage only; physical printing and per-model margins unverified ([notes](docs/qpdl-v3-family.md)) |
+| **SPLC / SPL-C color lasers** | No native color SPLC encoder; the existing IPP-over-USB path can use URF/PWG when interface 7/1/4 is present | Not a color-driver claim; a printer without IPP-over-USB remains unmatched ([notes](docs/splc-color.md)) |
 
 <details>
 <summary>Canon profile families and CAPT driver IDs</summary>

@@ -87,6 +87,8 @@ OnePrint 优先由 **ESP32-S3 在本地转换**打印协议；匹配内置驱动
 | **Canon CAPT LBP 系列** | 独立双向 USB CAPT v2/v3 驱动 | 合成协议与回归测试覆盖，逐款实机验收待完成（[记录](docs/capt-validation.md)） |
 | **HP 主机驱动型激光打印机** | ZjStream / ZjStream Pro / XQX 编码器 | 逐型号实验性支持；冷启动文件仅准入 1018/1020（[说明](#hp-冷启动固件)） |
 | **标准协议 / 热敏标签机** | PCL5e、PCL-XL、PostScript L2、PCLm、IPP/PWG、Brother HBP、ESC/P-R、SPL2、ESC/POS、TSPL、ZPL II | 协议或型号匹配不是逐款实机验证（[审计](docs/printer-compatibility.md)） |
+| **Samsung / Xerox / Dell QPDL v3** | 600 dpi 黑白 QPDL v3：19 款 Samsung、Xerox Phaser 3140/3155、Dell B1160/B1163/B1165 | 仅匹配器与样张覆盖；实机出纸和逐型号边距未验证（[说明](docs/qpdl-v3-family.md)） |
+| **SPLC / SPL-C 彩色激光** | 没有原生彩色 SPLC 编码器；设备存在 IPP-over-USB 7/1/4 时可走 URF/PWG | 不宣称彩色驱动支持；没有 IPP-over-USB 的设备仍为未匹配（[说明](docs/splc-color.md)） |
 
 <details>
 <summary>展开查看 Canon 配置系列与 CAPT 驱动 ID</summary>

@@ -323,7 +323,7 @@ effective.
   model associations, legacy PCL, HL-720/730 and color profiles remains
   unverified. No git tag was created and the branch was not pushed.
 
-## OnePrint 0.4.54 candidate (2026-12-17, not published)
+## OnePrint 0.4.54 publication (2026-12-17)
 
 - Follow-up from the 0.4.53 cloud-log review. The `op-ae649b…` HP DeskJet
   1110 series reported driver `hp-deskjet1110` on custom 0.4.48, but that id
@@ -355,5 +355,14 @@ effective.
   N16R8 build version `0.4.54`,
   app `0x22c0b0` bytes (2,277,552), 46% app slot free. QEMU boot smoke
   `QEMU_SELFTEST ipp ready`. No sanitizer run (toolchain lacks runtime).
-- No release/signing/publication, no device flash or reboot, no git tag or
-  push. Physical printing for both new HP profiles remains unverified.
+- Signed OTA package `release-0.4.54/ota/OnePrint-0.4.54.espota`
+  (2,277,692 bytes), SHA-256
+  `f4e1bbcc62f8608a2f81d327702c190d26b1eb5b8cf77814d2979bb2e7017eb1`,
+  published through the production publisher to
+  `https://oneprint.cloud/api/v1/ota/esp32s3-n16r8/stable.json`. Previous
+  stable 0.4.53 was backed up as `stable.json.bak-20261217-024242`; a fresh
+  public HTTPS download matches the published size and SHA-256. See
+  `docs/release-0.4.54.md`.
+- No device was flashed or rebooted, no git tag was created, and the branch
+  was not pushed. Physical printing for both new HP profiles remains
+  unverified.

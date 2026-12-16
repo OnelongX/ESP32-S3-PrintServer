@@ -14,10 +14,10 @@ extern const printer_driver_t canon_g3010_driver, canon_mg2500_driver, canon_mg2
     canon_mp280_driver, canon_mp490_driver, canon_mp493_driver, canon_mp495_driver, canon_mx340_driver,
     canon_mx350_driver, canon_mx360_driver, canon_mx410_driver, canon_mx420_driver, canon_g1010_driver;
 
-extern const printer_driver_t brother_7360_driver, generic_brlaser_driver, brother_7470d_driver,
+extern const printer_driver_t brother_7360_driver, brother_7380_driver, brother_7080_driver, generic_brlaser_driver, brother_7470d_driver,
     canon_capt_driver, canon_capt_lbp3000_driver, canon_capt_v3_driver, canon_capt_lbp6000_driver,
     generic_pcl5e_driver, generic_pclxl_driver, generic_pclxl_color_driver, generic_ps_driver, generic_pclm_driver,
-    hp_m153_m154_driver, hp_m125_m126_driver, generic_ipp_pwg_driver, epson_escpr_driver, generic_spl2_driver, hp_zjstream_driver, hp_zjstream_pro_driver,
+    hp_m153_m154_driver, hp_m125_m126_driver, generic_ipp_pwg_driver, epson_escpr_driver, epson_lq630k_driver, generic_spl2_driver, hp_zjstream_driver, hp_zjstream_pro_driver,
     samsung_ml1915_driver, samsung_ml191x_252x_driver, dell_b1163_driver, xerox_phaser_3140_driver,
     hp_xqx_driver, thermal_escpos_80_driver, thermal_escpos_58_driver, thermal_tspl_driver, thermal_zpl_driver;
 
@@ -28,9 +28,9 @@ const printer_driver_t *const printer_drivers[] = {
     &canon_mp490_driver, &canon_mp493_driver, &canon_mp495_driver, &canon_mx340_driver, &canon_mx350_driver,
     &canon_mx360_driver, &canon_mx410_driver, &canon_mx420_driver, &canon_capt_driver, &canon_capt_lbp3000_driver,
     &canon_capt_v3_driver, &canon_capt_lbp6000_driver,
-    &brother_7360_driver, &generic_brlaser_driver, &brother_7470d_driver,
+    &brother_7360_driver, &brother_7380_driver, &brother_7080_driver, &generic_brlaser_driver, &brother_7470d_driver,
     &generic_pcl5e_driver, &generic_pclxl_driver, &generic_pclxl_color_driver, &generic_ps_driver,
-    &generic_pclm_driver, &hp_m153_m154_driver, &hp_m125_m126_driver, &generic_ipp_pwg_driver, &epson_escpr_driver, &generic_spl2_driver,
+    &generic_pclm_driver, &hp_m153_m154_driver, &hp_m125_m126_driver, &generic_ipp_pwg_driver, &epson_escpr_driver, &epson_lq630k_driver, &generic_spl2_driver,
     &samsung_ml1915_driver, &samsung_ml191x_252x_driver, &dell_b1163_driver, &xerox_phaser_3140_driver,
     &hp_zjstream_driver, &hp_zjstream_pro_driver, &hp_xqx_driver, &thermal_escpos_80_driver,
     &thermal_escpos_58_driver, &thermal_tspl_driver, &thermal_zpl_driver,
@@ -245,6 +245,11 @@ static bool is_pcl5_tok(const char *t, size_t len)
            tok_eq(t, len, "PCL5C") || tok_eq(t, len, "PCL5CE") || tok_eq(t, len, "PCL 5 Emulation");
 }
 
+static bool is_escpl2k_tok(const char *t, size_t len)
+{
+    return tok_eq(t, len, "ESCPL2K");
+}
+
 static bool is_escpr_tok(const char *t, size_t len)
 {
     return tok_eq(t, len, "ESCPR") || tok_eq(t, len, "ESC/P-R") || tok_pfx(t, len, "ESCPR");
@@ -354,6 +359,33 @@ static bool hp_m125_m126_model(const char *name)
 const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, const char *device_id,
                                                 const char *usb_product)
 {
+    // GDI describes host rendering, not the wire format. Require the exact
+    // HBP token before switching from the generic to the full brlaser header.
+    const printer_driver_t *m7380 = &brother_7380_driver;
+    if (vid == m7380->usb_vid && pid == m7380->usb_pid) {
+        char mfg[32], mdl[64], cmd[128];
+        if (!device_id_field(device_id, "MFG", "MANUFACTURER", mfg, sizeof mfg) ||
+            !device_id_field(device_id, "MDL", "MODEL", mdl, sizeof mdl) ||
+            !device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof cmd))
+            return NULL;
+        const char *name = mdl[0] ? mdl : usb_product ? usb_product : "";
+        if ((mfg[0] && strcasecmp(mfg, "Brother")) ||
+            (name[0] && !same_model(without_prefix(name, "Brother "), m7380->usb_mdl)))
+            return NULL;
+        return cmd_has_token(cmd, is_hbp_tok) ? m7380 : NULL;
+    }
+    // Shared Epson USB IDs alone cannot distinguish dot matrix from inkjet.
+    const printer_driver_t *lq = &epson_lq630k_driver;
+    if (vid == lq->usb_vid && pid == lq->usb_pid) {
+        char mfg[32], mdl[64], cmd[128];
+        if (!device_id_field(device_id, "MFG", "MANUFACTURER", mfg, sizeof mfg) ||
+            !device_id_field(device_id, "MDL", "MODEL", mdl, sizeof mdl) ||
+            !device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof cmd))
+            return NULL;
+        const char *name = mdl[0] ? mdl : usb_product ? usb_product : "";
+        if (same_model(without_prefix(name, "EPSON "), lq->usb_mdl))
+            return (!mfg[0] || !strcasecmp(mfg, "EPSON")) && cmd_has_token(cmd, is_escpl2k_tok) ? lq : NULL;
+    }
     const printer_driver_t *brother = &brother_7360_driver;
     const printer_driver_t *brother_ps = &brother_7470d_driver;
     const printer_driver_t *canon = &canon_mg2500_driver;
@@ -397,7 +429,7 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
             return &hp_xqx_driver;
     }
     for (int i = 0; printer_drivers[i]; i++)
-        if (printer_drivers[i] != &hp_m153_m154_driver && printer_drivers[i] != &hp_m125_m126_driver &&
+        if (printer_drivers[i] != lq && printer_drivers[i] != &hp_m153_m154_driver && printer_drivers[i] != &hp_m125_m126_driver &&
             printer_drivers[i]->usb_vid &&
             printer_drivers[i]->usb_vid == vid && printer_drivers[i]->usb_pid == pid)
             return printer_drivers[i];
@@ -409,6 +441,13 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
     if ((vid == brother->usb_vid && (!mfg[0] || brother_mfg)) || (!vid && brother_mfg)) {
         const char *name = mdl[0] ? mdl : vid == brother->usb_vid && usb_product ? usb_product : "";
         name = without_prefix(name, "Brother ");
+        if (same_model(name, brother_7080_driver.usb_mdl)) {
+            char cmd[128];
+            if (!device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof cmd) ||
+                !cmd_has_token(cmd, is_hbp_tok))
+                return NULL;
+            return &brother_7080_driver;
+        }
         if (same_model(name, "MFC-7360") || same_model(name, "MFC-7360N"))
             return brother;
         if (same_model(name, brother_ps->usb_mdl))
@@ -538,7 +577,7 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
         uint16_t expected_vid = d->usb_vid;
         if (!expected_vid && d->usb_mfg && !strcasecmp(d->usb_mfg, canon->usb_mfg))
             expected_vid = canon->usb_vid;
-        if (d != brother && d != brother_ps && d != canon && d != &canon_g1010_driver &&
+        if (d != &brother_7080_driver && d != m7380 && d != lq && d != brother && d != brother_ps && d != canon && d != &canon_g1010_driver &&
             d != hp_color && d != hp_mono && d != &samsung_ml1915_driver && d != &samsung_ml191x_252x_driver &&
             d != &dell_b1163_driver && d != &xerox_phaser_3140_driver && d->usb_mdl &&
             (!vid || !expected_vid || expected_vid == vid) && same_model(d->usb_mdl, mdl) &&

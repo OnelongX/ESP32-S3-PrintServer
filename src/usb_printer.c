@@ -169,8 +169,14 @@ static TickType_t s_share_restore_at;
 // ---------------------------------------------------------------------------
 // transfer callbacks (run in the client task)
 
+// Reset only after the previous job has returned every OUT transfer.
+static atomic_uint job_out_bytes;
+unsigned usb_printer_fw_bytes(void) { return atomic_load(&job_out_bytes); }
+
 static void out_cb(usb_transfer_t *xfer)
 {
+    if (xfer->actual_num_bytes > 0)
+        atomic_fetch_add(&job_out_bytes,(unsigned)xfer->actual_num_bytes);
     if (xfer->status != USB_TRANSFER_STATUS_COMPLETED && s_p.out_status == USB_TRANSFER_STATUS_COMPLETED) {
         s_p.out_status = xfer->status;
         ESP_LOGW(TAG, "bulk OUT failed, status %d", xfer->status);
@@ -475,8 +481,10 @@ static esp_err_t ctrl_request(uint8_t bmRequestType, uint8_t bRequest, uint16_t 
             err = ESP_ERR_TIMEOUT;
             usb_diag_event(UD_TIMEOUT, 0, bRequest);
             ESP_LOGW(TAG, "USB control transfer 0x%02x/0x%02x timed out", bmRequestType, bRequest);
-        } else if (s_p.ctrl->status != USB_TRANSFER_STATUS_COMPLETED)
+        } else if (s_p.ctrl->status != USB_TRANSFER_STATUS_COMPLETED) {
+            usb_diag_event(UD_TRANSFER, 0, s_p.ctrl->status);
             err = ESP_FAIL;
+        }
     } else {
         atomic_store(&s_p.ctrl_inflight, false);
     }
@@ -872,8 +880,9 @@ static void open_device(uint8_t addr)
                 ESP_LOGW(TAG, "SET_INTERFACE alt %d failed", s_p.alt);
         }
         size_t got = 0;
-        if (read_printer_id(idbuf, &got) == ESP_OK &&
-            decode_attach_id(idbuf, got, &info)) {
+        esp_err_t id_err = read_printer_id(idbuf, &got);
+        info.id_transport_failed = id_err == ESP_ERR_TIMEOUT || id_err == ESP_FAIL;
+        if (id_err == ESP_OK && decode_attach_id(idbuf, got, &info)) {
             ESP_LOGI(TAG, "IEEE 1284 ID: %s", info.device_id);
         } else {
             ESP_LOGW(TAG, "GET_DEVICE_ID failed or returned a truncated/malformed ID");
@@ -1480,6 +1489,7 @@ static esp_err_t begin_print(bool raw, bool firmware, uint32_t stall_ms, uint32_
         release_claim();
         return ESP_ERR_INVALID_STATE;
     }
+    atomic_store(&job_out_bytes,0);
     s_p.stall_limit = pdMS_TO_TICKS(stall_ms);
     s_p.out_status = USB_TRANSFER_STATUS_COMPLETED;
     s_p.fill = NULL;
@@ -1833,6 +1843,8 @@ esp_err_t usb_printer_refresh_device_id(void)
     if (!data) return ESP_ERR_NO_MEM;
     size_t got = 0;
     esp_err_t err = read_printer_id(data, &got);
+    if (err == ESP_OK && printer_fw_coldboot_model(s_p.info.vid, s_p.info.pid))
+        usb_diag_fw_id((int)got, got >= 2 ? (data[0] << 8) | data[1] : -1);
     char id[sizeof(s_p.info.device_id)];
     // No positive evidence from a short, malformed, embedded-NUL or truncated reply.
     if (err == ESP_OK && (!(printer_fw_coldboot_model(s_p.info.vid, s_p.info.pid)

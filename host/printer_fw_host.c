@@ -1,5 +1,17 @@
 // No proprietary firmware: synthetic transport/storage fixtures only.
 #define PRINTER_FW_HOST_TEST
+static unsigned pre_calls, pre_failures;
+static int pre_error, recorded_error;
+static void (*pre_hook)(void);
+static void usb_diag_fw_probe(unsigned attempt,int error) { (void)attempt; recorded_error=error; }
+#include <stdbool.h>
+#include <stdint.h>
+static unsigned ready_ports, port_calls, short_write, delivered;
+static bool cached_path;
+static int usb_printer_port_status(uint8_t *st) { *st=++port_calls<=ready_ports?0x18:0x38; return 0; }
+static unsigned usb_printer_fw_bytes(void);
+static bool descriptor_path;
+static void usb_diag_fw_delivery(bool cached,bool descriptor,unsigned bytes,int result) { descriptor_path=descriptor;cached_path=cached;delivered=bytes; }
 #include "../src/printer_fw_store.c"
 #include <assert.h>
 static unsigned checks, failures;
@@ -15,6 +27,7 @@ static size_t last_write_offset;
 static int64_t timer_step=1;
 static void (*write_hook)(void), (*flush_hook)(void);
 static size_t erase_calls, usb_bytes, write_calls;
+static unsigned usb_printer_fw_bytes(void) { return usb_bytes-short_write; }
 static int64_t now;
 static void (*worker)(void*);
 static void (*begin_hook)(void), (*read_hook)(void);
@@ -60,6 +73,9 @@ static int usb_printer_firmware_begin(uint32_t n) { (void)n;wait_begin_calls++;C
 static bool usb_printer_job_ready(void) { return connected && !canceled_during_probe; }
 static int usb_printer_refresh_device_id(void) {
  if (!usb_bytes) {
+  pre_calls++;
+  if (pre_hook) { void (*f)(void)=pre_hook;pre_hook=NULL;f(); }
+  if (pre_calls<=pre_failures) return pre_error;
   if (preprobe_fails) return ESP_FAIL;
   snprintf(device.device_id,sizeof device.device_id,"MFG:HP;MDL:LaserJet %s;%s",
            device.pid==0x2b17?"1020":"1018",preprobe_loaded?"FWVER:1;":"");
@@ -120,6 +136,8 @@ static void reset(void) {
  usb_maintenance=net_maintenance=gate_fail=net_gate_fail=partition_missing=canceled_during_probe=ota_pending=preprobe_fails=preprobe_loaded=false;
  wifi_online=opt_in=false;downloads=0;download_hook=NULL;setting_type="application/x-espprint-settings";
  memset(s_download_next,0,sizeof s_download_next);printer_fw_online_init();
+ ready_ports=port_calls=short_write=delivered=0;descriptor_path=cached_path=false;
+ pre_calls=pre_failures=0;pre_error=ESP_ERR_TIMEOUT;pre_hook=NULL;recorded_error=0;
  probe_calls=probe_ready_after=0;probe_hook=NULL;
  memset(flash,255,sizeof flash);memset(body,0x5a,sizeof body);memset(&device,0,sizeof device);
  connected=busy=alloc_fail=read_fail=spawn_fail=corrupt_after_header=wait_begin_succeeds=false;
@@ -292,6 +310,93 @@ static void coldboot_wait_and_readiness_tests(void) {
 // Synthetic 1020 at the USB device-info/write hooks of the firmware store.
 static void hp1020_coldboot_test(void) {
  const char *cold="MFG:HP;MDL:LaserJet 1020;CMD:ACL;";
+ // No IEEE 1284 ID at enumeration: require a transport failure and exact USB descriptors.
+ for(unsigned scenario=0;scenario<14;scenario++) {
+  reset();digest_mode=1;fixture_digest_pid=scenario==1?0x4117:0x2b17;
+  seed(fixture_digest_pid);attach();device.pid=fixture_digest_pid;
+  strcpy(device.manufacturer,"Hewlett-Packard");
+  strcpy(device.product,scenario==1?"LaserJet 1018":"HP LaserJet 1020");
+  device.raw_stream=device.id_transport_failed=true;
+  pre_failures=3;ready_ports=3;
+  switch(scenario) {
+   case 2: device.id_transport_failed=false;break;
+   case 3: device.raw_stream=false;break;
+   case 4: strcat(device.product," Plus");break;
+   case 5: strcpy(device.manufacturer,"Other");break;
+   case 6: strcpy(device.device_id,"MFG:HP;MDL:LaserJet 1018;");break;
+   case 7: pre_error=ESP_ERR_INVALID_SIZE;break;
+   case 8: pre_hook=detach_reattach;break;
+   case 9: ready_ports=0;break;
+   case 10: pre_failures=0;preprobe_loaded=true;break;
+   case 11: s_ever_written=true;break;
+   case 12: pre_failures=0;strcpy(device.product,"HP LaserJet 1018");break;
+   case 13: pre_failures=0;break;
+  }
+  printer_fw_poll();run_worker();
+  CHECK(descriptor_path==(scenario<2));
+  CHECK(usb_bytes==((scenario<2 || scenario==13)?printer_fw_profile(device.vid,device.pid)->length:0));
+  CHECK(printer_fw_ready_for_jobs()==(scenario<2 || scenario==10 || scenario==13));
+  if(scenario<2) CHECK(!strcmp(s_last_upload,"compat_ready"));
+ }
+ // 1018 uses the same delivery policy, with a different pinned length.
+ reset();digest_mode=1;seed(0x4117);attach();
+ strcpy(device.device_id,"MFG:HP;MDL:LaserJet 1018;");pre_failures=3;ready_ports=3;
+ printer_fw_poll();run_worker();
+ CHECK(cached_path && delivered==sizeof body && printer_fw_ready_for_jobs());
+ CHECK(!strcmp(s_last_upload,"compat_ready"));
+ // Production ID, repeated EP0 errors, then a separate port-status transaction.
+ for (unsigned scenario=0;scenario<13;scenario++) {
+  reset();digest_mode=1;fixture_digest_pid=0x2b17;seed(0x2b17);attach();device.pid=0x2b17;
+  strcpy(device.device_id,"MFG:Hewlett-Packard;MDL:HP LaserJet 1020;CMD:ACL;");
+  pre_failures=3;ready_ports=3;
+  switch(scenario) {
+   case 0: break;
+   case 1: ready_ports=0;break;
+   case 2: strcpy(device.device_id,"MFG:HP;MDL:LaserJet 1018;");break;
+   case 3: s_ever_written=true;break;
+   case 4: short_write=1;break;
+   case 5: ready_ports=2;break;
+   case 6: pre_error=ESP_FAIL;probe_ready_after=1;break;
+   case 7: pre_failures=0;break;
+   case 8: pre_error=ESP_ERR_INVALID_SIZE;break;
+   case 9: strcat(device.device_id," FWVER: ;");break;
+   case 10: pre_hook=detach_reattach;break;
+   case 11: pre_hook=cancel_during_probe;break;
+   case 12: strcat(device.device_id,"MDL:LaserJet 1018;");break;
+  }
+  printer_fw_poll();run_worker();
+  bool sent=scenario==0 || (scenario>=4 && scenario<=7);
+  CHECK(usb_bytes==(sent?126151:0));
+  CHECK(cached_path==(sent && scenario!=7));
+  CHECK(delivered==usb_bytes-short_write);
+  CHECK(printer_fw_ready_for_jobs()==(scenario==0 || scenario==6 || scenario==7));
+  if(scenario==0 || scenario==7) {
+   CHECK(!strcmp(s_last_upload,"compat_ready"));
+   CHECK(strstr(request("GET").response,"\"usb_needs_fw\":false"));
+  }
+  if(sent) { now+=PFW_RETRY_US;printer_fw_poll();CHECK(!worker && usb_bytes==126151); }
+  if (scenario==5 || scenario==4) {
+   ready_ports=100;now+=PFW_RETRY_US;printer_fw_poll();
+   CHECK(printer_fw_ready_for_jobs()==(scenario==5));
+   CHECK(!worker && usb_bytes==126151);
+  }
+  printer_fw_on_disconnect();strcpy(device.device_id,cold);CHECK(!printer_fw_ready_for_jobs());
+ }
+ for (unsigned scenario=0;scenario<6;scenario++) {
+  reset();digest_mode=1;fixture_digest_pid=0x2b17;seed(0x2b17);attach();device.pid=0x2b17;
+  strcpy(device.device_id,cold);pre_failures=2;probe_ready_after=1;
+  if (scenario==1) pre_hook=detach_reattach;
+  if (scenario==2) pre_hook=cancel_during_probe;
+  if (scenario==3) pre_error=ESP_ERR_NO_MEM;
+  if (scenario==4) {pre_failures=3;pre_error=ESP_ERR_INVALID_SIZE;}
+  if (scenario==5) preprobe_loaded=true;
+  printer_fw_poll();run_worker();
+  CHECK(pre_calls==((scenario==0 || scenario>=4)?3:1));
+  CHECK(usb_bytes==(scenario==0?126151:0));
+  CHECK(end_calls==1);
+  if (scenario==0 || scenario==5) CHECK(printer_fw_ready_for_jobs());
+  if (scenario==4) CHECK(recorded_error==ESP_ERR_INVALID_SIZE && strstr(s_last_error,"synthetic error"));
+ }
  reset();digest_mode=1;seed(0x4117);attach();device.pid=0x2b17;strcpy(device.device_id,cold);
  CHECK(!printer_fw_ready_for_jobs());
  printer_fw_poll();CHECK(!worker && !usb_bytes); // A 1018 cache cannot serve the 1020.

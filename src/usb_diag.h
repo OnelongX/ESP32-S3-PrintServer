@@ -11,6 +11,9 @@ typedef enum {
     UD_BROTHER_REJECT, UD_BROTHER_WAIT, UD_RAW_RESULT, UD_SCAN_DRIVER, UD_COUNT
 } usb_diag_kind_t;
 void usb_diag_event(usb_diag_kind_t kind, int a, int b);
+void usb_diag_fw_delivery(bool fallback, bool descriptor, unsigned bytes, int result);
+void usb_diag_fw_probe(unsigned attempt, int error);
+void usb_diag_fw_id(int actual, int declared);
 void usb_diag_driver(uint16_t vid, uint16_t pid, const printer_driver_t *driver);
 void usb_diag_scan_failed(const char *phase, int error, unsigned ep);
 void usb_diag_brother_wait(const brother_wait_t *detail);

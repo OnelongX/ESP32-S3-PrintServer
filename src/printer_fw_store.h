@@ -29,5 +29,5 @@ void printer_fw_online_init(void); // Restore consent after Wi-Fi/NVS startup.
 // One supervisor tick; also exercised by the deterministic host harness.
 void printer_fw_poll(void);
 
-// True only when the attached HP reports a post-load FWVER or is not a cold-boot target.
+// For pinned HP models require FWVER or a complete transfer and stable port readiness on this attachment.
 bool printer_fw_ready_for_jobs(void);

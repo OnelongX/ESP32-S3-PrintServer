@@ -13,6 +13,7 @@
 #else
 #include "printer_fw_store.h"
 #include "events.h"
+#include "usb_diag.h"
 #include "esp_log.h"
 #include "esp_partition.h"
 #include "esp_ota_ops.h"
@@ -90,6 +91,9 @@ static portMUX_TYPE s_status_mux = portMUX_INITIALIZER_UNLOCKED;
 static char s_last_upload[24] = "idle";
 static char s_last_error[96] = "";
 static bool s_write_attempted;
+// Manual cache replacement must not re-arm cached-ID delivery.
+static bool s_ever_written;
+static uint16_t s_compat_pid, s_complete_pid;
 static uint32_t s_attach_generation, s_scheduled_generation;
 static bool claim(int owner)
 {
@@ -139,6 +143,8 @@ void printer_fw_on_disconnect(void)
     s_auto_attempts=0;
     s_next_attempt_us=0;
     s_write_attempted = false;
+    s_ever_written=false;
+    s_compat_pid=s_complete_pid=0;
     s_download_attempted=false;
     s_probe_next=0;
     s_download_state="idle";
@@ -171,10 +177,86 @@ bool printer_fw_needs_upload(uint16_t vid, uint16_t pid, const char *device_id)
     return true;
 }
 
+// Compare complete descriptor strings. A PID or a model prefix is insufficient.
+static bool hp_descriptor_matches(const usb_printer_info_t *info)
+{
+    if (info->vid!=0x03f0 || (info->pid!=0x2b17 && info->pid!=0x4117)) return false;
+    if (strcasecmp(info->manufacturer,"HP") && strcasecmp(info->manufacturer,"Hewlett-Packard"))
+        return false;
+    const char *product=info->product;
+    if (!strncasecmp(product,"HP ",3)) product+=3;
+    return !strcasecmp(product,info->pid==0x2b17 ? "LaserJet 1020" : "LaserJet 1018");
+}
+
+// An empty ID is eligible only after a transport failure, never a bad reply.
+
+static bool hp_cold_identity(const usb_printer_info_t *info)
+{
+    if (info->vid!=0x03f0 || (info->pid!=0x2b17 && info->pid!=0x4117)) return false;
+    if (!info->device_id[0])
+        return info->id_transport_failed && info->raw_stream && hp_descriptor_matches(info);
+    const char *model=info->pid==0x2b17 ? "LaserJet 1020" : "LaserJet 1018";
+    bool hp=false, match=false;
+    for (const char *s=info->device_id; *s;) {
+        const char *end=strchr(s,';');
+        if (!end) return false;
+        while (s<end && (*s==' ' || *s=='\t')) ++s;
+        size_t n=end-s;
+        if (!strncasecmp(s,"FWVER:",6)) return false;
+        if (!strncasecmp(s,"MFG:",4)) {
+            if (hp || !((n==6 && !strncasecmp(s+4,"HP",2)) ||
+                        (n==19 && !strncasecmp(s+4,"Hewlett-Packard",15)))) return false;
+            hp=true;
+        } else if (!strncasecmp(s,"MDL:",4)) {
+            const char *v=s+4;
+            if (!strncasecmp(v,"HP ",3)) v+=3;
+            if (match || (size_t)(end-v)!=strlen(model) || strncasecmp(v,model,strlen(model))) return false;
+            match=true;
+        }
+        s=end+1;
+    }
+    return hp && match;
+}
+
+static bool compat_ready(const usb_printer_info_t *info)
+{
+    portENTER_CRITICAL(&s_status_mux);
+    bool ready=s_compat_pid && s_compat_pid==info->pid && info->vid==0x03f0;
+    portEXIT_CRITICAL(&s_status_mux);
+    return ready;
+}
+
+static bool attachment_matches(uint32_t gen,uint16_t vid,uint16_t pid);
+static bool hp_port_ready(uint32_t gen,uint16_t pid)
+{
+    uint8_t status=0;
+    return attachment_matches(gen,0x03f0,pid) && usb_printer_job_ready() &&
+           usb_printer_port_status(&status)==ESP_OK && (status & 0x38)==0x18 &&
+           attachment_matches(gen,0x03f0,pid) && usb_printer_job_ready();
+}
+
+// Port status is weaker than FWVER. Only accept two fresh ready responses
+// after all OUT completions were counted, on the same pinned attachment.
+static bool confirm_compat(uint32_t gen,uint16_t pid,usb_printer_info_t *info)
+{
+    portENTER_CRITICAL(&s_status_mux);
+    bool eligible=gen==s_attach_generation && pid && s_complete_pid==pid;
+    portEXIT_CRITICAL(&s_status_mux);
+    if (!eligible || !hp_port_ready(gen,pid)) return false;
+    vTaskDelay(pdMS_TO_TICKS(500));
+    if (!hp_port_ready(gen,pid) || !usb_printer_get_info(info) || !hp_cold_identity(info))
+        return false;
+    portENTER_CRITICAL(&s_status_mux);
+    bool current=gen==s_attach_generation && s_complete_pid==pid;
+    if (current) s_compat_pid=pid;
+    portEXIT_CRITICAL(&s_status_mux);
+    return current;
+}
+
 bool printer_fw_ready_for_jobs(void)
 {
     usb_printer_info_t info;
-    return usb_printer_get_info(&info) && (!printer_fw_profile(info.vid,info.pid) ||
+    return usb_printer_get_info(&info) && (!printer_fw_profile(info.vid,info.pid) || compat_ready(&info) ||
            !printer_fw_needs_upload(info.vid,info.pid,info.device_id));
 }
 
@@ -367,7 +449,7 @@ static void fw_upload_task(void *arg)
     const esp_partition_t *part=find_slot();
     pfw_header_t hdr;
     uint8_t digest[32];
-    bool begun=false, ambiguous_delivery=false;
+    bool begun=false, ambiguous_delivery=false, fallback=false, compatible=false;
     uint8_t *buf=NULL;
     uint32_t gen=s_scheduled_generation;
     esp_err_t err=ESP_ERR_INVALID_STATE;
@@ -391,14 +473,61 @@ static void fw_upload_task(void *arg)
         !printer_fw_needs_upload(info.vid,info.pid,info.device_id)) {
         err=ESP_ERR_INVALID_STATE; goto transfer_done;
     }
-    // An unreadable ID is not evidence that the current device is cold.
-    if (usb_printer_refresh_device_id()!=ESP_OK || !attachment_matches(gen,hdr.vid,hdr.pid) ||
-        !usb_printer_get_info(&info)) {
+    // A known conflicting model must never override the pinned USB product ID.
+    const char *product=info.product;
+    if (!strncasecmp(product,"HP ",3)) product+=3;
+    if (!strcasecmp(product,hdr.pid==0x2b17 ? "LaserJet 1018" : "LaserJet 1020")) {
         err=ESP_ERR_INVALID_STATE;
-        set_upload_state_for(gen,"failed","cannot confirm USB printer ID before firmware delivery");
+        set_upload_state_for(gen,"failed","USB printer identity conflict");
+        goto release;
+    }
+    bool descriptor=false;
+    bool cold_identity=hp_cold_identity(&info), transport_only=true;
+    bool descriptor_only=cold_identity && !info.device_id[0];
+    if (info.manufacturer[0] && info.product[0] && !hp_descriptor_matches(&info))
+        cold_identity=false; // Unknown descriptor variants require a fresh IEEE 1284 reply.
+    // Retry only read-only probes on the pinned device, never a USB write.
+    static const unsigned settle_ms[] = {150, 350, 900};
+    for (unsigned i=0; i<sizeof settle_ms/sizeof settle_ms[0]; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(settle_ms[i]));
+        if (!attachment_matches(gen,hdr.vid,hdr.pid) || !usb_printer_job_ready()) {
+            err=ESP_ERR_INVALID_STATE;
+            break;
+        }
+        esp_err_t probe=usb_printer_refresh_device_id();
+        usb_diag_fw_probe(i+1,probe);
+        // A timed-out EP0 transfer can still be in flight on the next probe.
+        if (probe!=ESP_ERR_INVALID_STATE || err!=ESP_ERR_TIMEOUT) err=probe;
+        if (probe==ESP_ERR_INVALID_SIZE) transport_only=false;
+        if (probe==ESP_OK || probe==ESP_ERR_NO_MEM) break;
+    }
+    // A successful status control request also proves EP0 is no longer busy.
+    // Never ignore malformed replies, memory pressure or attachment changes.
+    portENTER_CRITICAL(&s_status_mux);
+    bool first=!s_ever_written && gen==s_attach_generation;
+    portEXIT_CRITICAL(&s_status_mux);
+    if ((err==ESP_ERR_TIMEOUT || err==ESP_FAIL) && first && transport_only && cold_identity &&
+        hp_port_ready(gen,hdr.pid) && usb_printer_get_info(&info) && hp_cold_identity(&info)) {
+        descriptor=descriptor_only && !info.device_id[0];
+        fallback=true;
+        err=ESP_OK;
+    }
+    if (err!=ESP_OK || !attachment_matches(gen,hdr.vid,hdr.pid) ||
+        !usb_printer_job_ready() || !usb_printer_get_info(&info)) {
+        if (err==ESP_OK) err=ESP_ERR_INVALID_STATE;
+        char reason_id[96];
+        snprintf(reason_id,sizeof reason_id,"cannot confirm USB printer ID: %.48s",esp_err_to_name(err));
+        set_upload_state_for(gen,"failed",reason_id);
         goto release;
     }
     if (!printer_fw_needs_upload(info.vid,info.pid,info.device_id)) goto transfer_done;
+    // A successful refresh supersedes descriptors. Do not send if these sources disagree.
+    if (descriptor_only && !fallback && !hp_cold_identity(&info)) {
+        err=ESP_ERR_INVALID_STATE;
+        set_upload_state_for(gen,"failed","USB printer identity conflict");
+        goto release;
+    }
+    cold_identity=cold_identity && hp_cold_identity(&info);
     buf=malloc(PFW_SECTOR_SIZE);
     if (!buf) { err=ESP_ERR_NO_MEM; goto transfer_done; }
     set_upload_state_for(gen,"uploading", "");
@@ -416,7 +545,7 @@ static void fw_upload_task(void *arg)
             // even when the host reports an error; never resend it automatically.
             portENTER_CRITICAL(&s_status_mux);
             bool current=gen==s_attach_generation;
-            if (current) s_write_attempted=ambiguous_delivery=true;
+            if (current) s_ever_written=s_write_attempted=ambiguous_delivery=true;
             portEXIT_CRITICAL(&s_status_mux);
             err=current?usb_printer_write(buf,n):ESP_ERR_INVALID_STATE;
         }
@@ -424,6 +553,7 @@ static void fw_upload_task(void *arg)
     }
     if (err==ESP_OK && !attachment_matches(gen,hdr.vid,hdr.pid)) err=ESP_ERR_INVALID_STATE;
     if (err==ESP_OK) err=usb_printer_flush();
+    if (err==ESP_OK && usb_printer_fw_bytes()!=hdr.length) err=ESP_ERR_INVALID_SIZE;
     if (err==ESP_OK && !attachment_matches(gen,hdr.vid,hdr.pid)) err=ESP_ERR_INVALID_STATE;
 transfer_done:
     if (begun) {
@@ -436,8 +566,19 @@ transfer_done:
                     err=ESP_ERR_INVALID_STATE;
                     break;
                 }
-                if (usb_printer_refresh_device_id()==ESP_OK && printer_fw_ready_for_jobs()) break;
+                esp_err_t check=usb_printer_refresh_device_id();
+                if (check==ESP_OK && printer_fw_ready_for_jobs()) break;
+                if (check==ESP_ERR_INVALID_SIZE) cold_identity=false;
             }
+        }
+        if (ambiguous_delivery) {
+            if (err==ESP_OK && cold_identity && !printer_fw_ready_for_jobs()) {
+                portENTER_CRITICAL(&s_status_mux);
+                if (gen==s_attach_generation) s_complete_pid=hdr.pid;
+                portEXIT_CRITICAL(&s_status_mux);
+                compatible=confirm_compat(gen,hdr.pid,&info);
+            }
+            usb_diag_fw_delivery(fallback,descriptor,usb_printer_fw_bytes(),err);
         }
         // job_end otherwise flushes buffered data, even after a local read/identity failure.
         if (err!=ESP_OK) usb_printer_cancel();
@@ -446,7 +587,7 @@ transfer_done:
     if (err==ESP_OK && !attachment_matches(gen,hdr.vid,hdr.pid)) err=ESP_ERR_INVALID_STATE;
     bool ready=err==ESP_OK && printer_fw_ready_for_jobs();
     const char *failure = err!=ESP_OK ? (ambiguous_delivery ? "USB delivery interrupted; not retried automatically" : esp_err_to_name(err)) : "";
-    set_upload_state_for(gen,err!=ESP_OK?"failed":ready?"ready":"sent_unconfirmed",
+    set_upload_state_for(gen,err!=ESP_OK?"failed":compatible?"compat_ready":ready?"ready":"sent_unconfirmed",
                      err!=ESP_OK?failure:ready?"":"firmware sent; printer readiness not confirmed");
     goto done;
 release:
@@ -461,7 +602,7 @@ done:
 }
 static void printer_fw_maybe_upload_async(const usb_printer_info_t *info)
 {
-    if (!info || !printer_fw_needs_upload(info->vid,info->pid,info->device_id) ||
+    if (!info || compat_ready(info) || !printer_fw_needs_upload(info->vid,info->pid,info->device_id) ||
         !printer_fw_profile(info->vid,info->pid) || !claim(PFW_USB)) return;
     uint32_t gen=attach_generation();
     int64_t now=esp_timer_get_time();
@@ -494,7 +635,7 @@ static void printer_fw_maybe_upload_async(const usb_printer_info_t *info)
     s_auto_attempts++;
     s_next_attempt_us=now+PFW_RETRY_US;
     portEXIT_CRITICAL(&s_status_mux);
-    if (xTaskCreatePinnedToCore(fw_upload_task,"fw_upload",4096,NULL,4,NULL,1)!=pdPASS) {
+    if (xTaskCreatePinnedToCore(fw_upload_task,"fw_upload",6144,NULL,4,NULL,1)!=pdPASS) {
         set_upload_state_for(gen,"failed","cannot spawn upload task");
         atomic_store(&s_owner,PFW_IDLE);
     }
@@ -543,7 +684,7 @@ static void build_status_json(char *buf,size_t n)
     usb_printer_info_t info;
     bool connected=usb_printer_get_info(&info);
     const printer_fw_profile_t *attached=connected?printer_fw_profile(info.vid,info.pid):NULL;
-    bool needs=attached && printer_fw_needs_upload(info.vid,info.pid,info.device_id);
+    bool needs=attached && !compat_ready(&info) && printer_fw_needs_upload(info.vid,info.pid,info.device_id);
     char last_up[24],last_err[96];
     const char *download_state,*download_error;
     size_t download_received;
@@ -741,10 +882,16 @@ static void maybe_probe(const usb_printer_info_t *info,uint32_t gen)
         portENTER_CRITICAL(&s_status_mux);
         if (gen==s_attach_generation) s_probe_next=now+10*INT64_C(1000000);
         portEXIT_CRITICAL(&s_status_mux);
-        if (attachment_matches(gen,info->vid,info->pid) && usb_printer_refresh_device_id()==ESP_OK &&
-            attachment_matches(gen,info->vid,info->pid) && printer_fw_ready_for_jobs()) {
-            set_upload_state_for(gen,"ready", "");
-            events_poke();
+        if (attachment_matches(gen,info->vid,info->pid)) {
+            esp_err_t probe_err=usb_printer_refresh_device_id();
+            usb_printer_info_t refreshed;
+            if (probe_err==ESP_OK && attachment_matches(gen,info->vid,info->pid) && printer_fw_ready_for_jobs()) {
+                set_upload_state_for(gen,"ready", "");
+                events_poke();
+            } else if (probe_err!=ESP_ERR_INVALID_SIZE && confirm_compat(gen,info->pid,&refreshed)) {
+                set_upload_state_for(gen,"compat_ready","");
+                events_poke();
+            }
         }
         usb_printer_job_end(false);
     }
@@ -875,6 +1022,7 @@ static void handle_post(airprint_http_t *h,const char *path)
     // so the supervisor retries the new payload without a USB re-attach. Keep
     // this unconditional; a previous failed attempt must not veto the upload.
     s_write_attempted=false;
+    s_compat_pid=s_complete_pid=0;
     strcpy(s_last_upload,"idle");
     s_last_error[0]=0;
     s_auto_attempts=0;

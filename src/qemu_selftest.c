@@ -906,8 +906,22 @@ static void recovery_selftest(void)
     ESP_ERROR_CHECK(ok ? ESP_OK : ESP_FAIL);
 }
 
+static int lq_sink(void *ctx, const uint8_t *data, size_t n)
+{
+    (void)data;
+    *(size_t *)ctx += n;
+    return 0;
+}
+
 void app_main(void)
 {
+    const printer_driver_t *lq = printer_driver_match(0x04b8, 0x003e,
+        "MFG:EPSON;MDL:LQ-630K;CMD:ESCPL2K,PRPXL24,OKI5530SC,BDC,D4;");
+    size_t lq_bytes = 0;
+    printer_io_t lq_io = {.write = lq_sink, .ctx = &lq_bytes};
+    ESP_ERROR_CHECK(lq && !strcmp(lq->id, "epson-lq630k") && !lq->test_page(lq, &lq_io, 180, NULL)
+                    && lq_bytes == 43275 ? ESP_OK : ESP_FAIL);
+    ESP_LOGI(TAG, "QEMU_LQ630K bytes=%u", (unsigned)lq_bytes);
     debug_log_start(16 * 1024);
     recovery_selftest();
     xTaskCreate(ota_confirm_task, "ota_confirm", 3072, NULL, 2, NULL);

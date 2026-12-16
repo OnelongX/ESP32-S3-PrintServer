@@ -69,6 +69,16 @@ void usb_diag_brother_rejected(const brother_rejection_t *d)
     store((entry_t){.kind=UD_BROTHER_REJECT, .label=names[d->reason], .a=d->actual, .b=d->expected,
                     .row=d->row, .header=d->header, .declared=d->declared});
 }
+// Use the transfer schema accepted by existing control servers.
+void usb_diag_fw_delivery(bool fallback, bool descriptor, unsigned bytes, int result) {
+    record(UD_TRANSFER, bytes, result, descriptor ? "hp_fw_usb_desc" : fallback ? "hp_fw_cached_id" : "hp_fw_fresh_id");
+}
+void usb_diag_fw_probe(unsigned attempt, int error) {
+    record(UD_TRANSFER, attempt, error, "hp_fw_probe");
+}
+void usb_diag_fw_id(int actual, int declared) {
+    record(UD_TRANSFER, actual, declared, "hp_fw_id_lengths");
+}
 void usb_diag_event(usb_diag_kind_t k, int a, int b) { record(k, a, b, NULL); }
 void usb_diag_driver(uint16_t vid, uint16_t pid, const printer_driver_t *driver)
 {

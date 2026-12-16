@@ -86,6 +86,10 @@ test('printer firmware upload always binds the explicit target, never the filena
 
 
 test('printer firmware errors describe why the slot is blocked or preserved', async () => {
+  assert.match(printerFwMessage('USB printer identity conflict'), /不一致.*未下发/);
+  assert.match(printerFwMessage('cannot confirm USB printer ID: ESP_ERR_TIMEOUT'), /超时.*未下发/);
+  assert.match(printerFwMessage('cannot confirm USB printer ID: ESP_ERR_INVALID_SIZE'), /不完整.*未下发/);
+  assert.match(printerFwMessage('cannot confirm USB printer ID: ESP_ERR_NO_MEM'), /内存不足/);
   assert.match(printerFwMessage('legacy wildcard firmware blocked'), /未绑定型号.*禁止自动下发/);
   assert.match(printerFwMessage('firmware SHA-256 not reviewed for selected model'), /已核验版本.*禁止自动下发/);
   assert.match(printerFwMessage('firmware model not reviewed'), /尚未核验/);
@@ -107,6 +111,7 @@ test('firmware delivery status distinguishes cache acquisition from historical U
   assert.match(api.printerFwDeliveryLabel(base), /当前连接仍需固件/);
   assert.match(api.printerFwDeliveryLabel({...base, last_upload:'uploading'}), /正在.*USB.*下发/);
   assert.match(api.printerFwDeliveryLabel({...base, last_upload:'failed'}), /最近.*未成功/);
+  assert.match(api.printerFwDeliveryLabel({...base, last_upload:'compat_ready', usb_needs_fw:false}), /兼容打印.*未确认固件版本/);
   const done = api.printerFwDeliveryLabel({...base, last_upload:'ok', usb_needs_fw:false});
   assert.match(done, /最近一次 USB 固件传输完成/);
   assert.match(done, /不代表打印机已接受或打印成功/);

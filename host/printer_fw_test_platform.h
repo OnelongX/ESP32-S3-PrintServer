@@ -25,7 +25,7 @@ typedef int portMUX_TYPE;
 #define taskEXIT_CRITICAL(x) ((void)(x))
 #define pdPASS 1
 typedef struct { size_t size; } esp_partition_t;
-typedef struct { uint16_t vid,pid; char device_id[384]; } usb_printer_info_t;
+typedef struct { uint16_t vid,pid; char device_id[384],manufacturer[48],product[48]; bool raw_stream,id_transport_failed; } usb_printer_info_t;
 typedef struct { const unsigned char *body; int64_t length; size_t pos; char status[48], response[2048]; } airprint_http_t;
 static const esp_partition_t *esp_partition_find_first(int,int,const char*);
 static int esp_partition_read(const esp_partition_t*,size_t,void*,size_t);

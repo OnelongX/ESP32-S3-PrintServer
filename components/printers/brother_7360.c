@@ -22,7 +22,9 @@ static const printer_paper_t papers[] = {
     {"Letter", "na_letter_8.5x11in", 21590, 27940},
 };
 
-extern const printer_driver_t generic_brlaser_driver;
+extern const printer_driver_t generic_brlaser_driver, brother_7380_driver, brother_7080_driver;
+#define HBP_LIMIT 16350
+#define HBP_SCRATCH (3 * MAX_ROW_BYTES + 16)
 static const char uel[] = "\033%-12345X";
 static const char banner[] = "ESP32 Print Bridge";
 
@@ -35,7 +37,8 @@ typedef struct {
     unsigned rows;
     bool started, page, failed, minimal;
     uint8_t previous[MAX_ROW_BYTES];
-    uint8_t band[BAND_BYTES];
+    uint8_t *scratch;
+    uint8_t band[];
 } brother_t;
 
 static int to_dots(int hundredth_mm)
@@ -128,10 +131,85 @@ static void put_edit(brother_t *j, const uint8_t *row, unsigned from, unsigned u
     }
 }
 
+// MFC-7380 and DCP-7080: HBP mode 1030, multiple edits relative to the previous row.
+// A block always begins with an independent literal or white row.
+static unsigned hbp_extra(uint8_t *out, unsigned value, unsigned limit)
+{
+    unsigned n=0;
+    if (value>=limit) {
+        value-=limit;
+        while (value>=255) { out[n++]=255; value-=255; }
+        out[n++]=(uint8_t)value;
+    }
+    return n;
+}
+
+static unsigned hbp_encode(brother_t *j, const uint8_t *row)
+{
+    uint8_t *out=j->scratch;
+    unsigned width=j->stride, pos=0, size=1;
+    while (pos<width && row && !row[pos]) ++pos;
+    if (!row || pos==width) { out[0]=255; return 1; }
+    out[0]=0;
+    pos=0;
+    const uint8_t *prev=j->previous;
+    if (j->rows)
+        while (width && prev[width-1]==row[width-1]) --width;
+    while (pos<width) {
+        unsigned base=pos;
+        if (j->rows)
+            while (pos<width && row[pos]==prev[pos]) ++pos;
+        unsigned skip=pos-base, start=pos;
+        ++out[0];
+        bool literal_all=!j->rows || out[0]==254;
+        bool run=!literal_all && pos+1<width && row[pos]==row[pos+1];
+        if (literal_all) pos=width;
+        else if (run) {
+            while (pos<width && row[pos]==row[start]) ++pos;
+        } else {
+            ++pos;
+            while (pos<width) {
+                if (pos+1<width && row[pos]==prev[pos] && row[pos+1]==prev[pos+1]) break;
+                // Keep one literal when the following two bytes already match:
+                // the next edit can then skip them instead of repeating them.
+                if (pos+2<width && row[pos]==row[pos+1] && row[pos]==row[pos+2] &&
+                    (row[pos+1]!=prev[pos+1] || row[pos+2]!=prev[pos+2])) break;
+                ++pos;
+            }
+        }
+        unsigned count=pos-start-(run?2:1), sm=run?3:15, cm=run?31:7;
+        out[size++]=(run?128:0) | ((skip<sm?skip:sm)<<(run?5:3)) | (count<cm?count:cm);
+        size+=hbp_extra(out+size,skip,sm);
+        size+=hbp_extra(out+size,count,cm);
+        unsigned bytes=run?1:pos-start;
+        memcpy(out+size,row+start,bytes);
+        size+=bytes;
+    }
+    return size;
+}
+
+static int hbp_row(brother_t *j,const uint8_t *row)
+{
+    if (j->rows_written%BAND_ROWS==0 && send_band(j)) return -1;
+    unsigned size=hbp_encode(j,row);
+    if (j->used+size>=HBP_LIMIT) {
+        if (send_band(j)) return -1;
+        size=hbp_encode(j,row);
+    }
+    memcpy(j->band+j->used,j->scratch,size);
+    j->used+=size;
+    if (row) memcpy(j->previous,row,j->stride);
+    else memset(j->previous,0,j->stride);
+    ++j->rows;
+    ++j->rows_written;
+    return 0;
+}
+
 static int raster_row(brother_t *j, const uint8_t *row)
 {
+    if (j->scratch) return hbp_row(j,row);
     unsigned n = (unsigned)j->stride;
-    if ((j->rows == BAND_ROWS || j->used + n + 16 > sizeof(j->band)) && send_band(j))
+    if ((j->rows == BAND_ROWS || j->used + n + 16 > BAND_BYTES) && send_band(j))
         return -1;
     unsigned ink = 0;
     if (row)
@@ -163,9 +241,11 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
 {
     if (!io || !io->write || !printer_driver_has_dpi(d, dpi) || paper < 0 || paper >= d->npapers)
         return NULL;
-    brother_t *j = calloc(1, sizeof(*j));
+    bool extended_hbp = d == &brother_7380_driver || d == &brother_7080_driver;
+    brother_t *j = calloc(1, sizeof(*j) + (extended_hbp ? HBP_LIMIT + HBP_SCRATCH : BAND_BYTES));
     if (!j)
         return NULL;
+    if (extended_hbp) j->scratch=j->band+HBP_LIMIT;
     j->io = *io;
     j->paper = paper;
     // Brother DCP-7xxx class printers accept only the plain PCL job header;
@@ -329,6 +409,35 @@ const printer_driver_t generic_brlaser_driver = {
     .usb_mdl = "Generic Laser",
     .color = false, .scanner = false,
     .resolutions = {300, DOT_DPI}, .nresolutions = 2,
+    .papers = papers, .npapers = 2,
+    .margin_left = 282, .margin_right = 282, .margin_top = 564, .margin_bottom = 282,
+    .job_begin = job_begin, .page_begin = page_begin, .page_line = page_line, .page_end = page_end, .job_end = job_end,
+    .test_page = test_page,
+};
+
+// MFC-7380 HBP: wire fixtures compared with Owl-Maintain/brlaser edf2770.
+const printer_driver_t brother_7380_driver = {
+    .id = "brother-mfc7380",
+    .make_model = "Brother MFC-7380 series",
+    .usb_mfg = "Brother",
+    .usb_mdl = "MFC-7380",
+    .usb_vid = 0x04f9, .usb_pid = 0x036b,  // MFC-7380, usb.ids
+    .color = false, .scanner = false,
+    .resolutions = {300, DOT_DPI}, .nresolutions = 2,  // 300 dpi input doubles to native 600 dpi
+    .papers = papers, .npapers = 2,
+    .margin_left = 282, .margin_right = 282, .margin_top = 564, .margin_bottom = 282,
+    .job_begin = job_begin, .page_begin = page_begin, .page_line = page_line, .page_end = page_end, .job_end = job_end,
+    .test_page = test_page,
+};
+
+// DCP-7080, Owl-Maintain/brlaser br7080.ppd. Match via model and HBP.
+const printer_driver_t brother_7080_driver = {
+    .id = "brother-dcp7080",
+    .make_model = "Brother DCP-7080 series",
+    .usb_mfg = "Brother",
+    .usb_mdl = "DCP-7080",
+    .color = false, .scanner = false,
+    .resolutions = {300, DOT_DPI}, .nresolutions = 2,  // 300 dpi input doubles to native 600 dpi
     .papers = papers, .npapers = 2,
     .margin_left = 282, .margin_right = 282, .margin_top = 564, .margin_bottom = 282,
     .job_begin = job_begin, .page_begin = page_begin, .page_line = page_line, .page_end = page_end, .job_end = job_end,

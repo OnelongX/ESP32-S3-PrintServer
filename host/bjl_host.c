@@ -875,9 +875,33 @@ static int cmd_selftest(void)
         const printer_driver_t *ps = printer_driver_find("brother-mfc7470d");
         CHECK(ps && ps->scanner && !ps->color && printer_driver_match_usb(0x04f9, 0, "", "Brother MFC-7470D") == ps,
               "7470D USB product fallback selects BR-Script print only");
-        // every driver is found by its own USB id and by its own model name
+        // Verify each profile against its required identity evidence.
         for (int k = 0; printer_drivers[k]; k++) {
             const printer_driver_t *d = printer_drivers[k];
+            if (!strcmp(d->id, "brother-dcp7080")) {
+                CHECK(printer_driver_match(0x04f9,0,"MDL:DCP-7080;CMD:PJL,HBP;")==d, "7080 HBP");
+                CHECK(!printer_driver_match(0x04f9,0,"MDL:DCP-7080;CMD:GDI;"), "7080 GDI alone");
+                continue;
+            }
+            if (!strcmp(d->id, "brother-mfc7380")) {
+                CHECK(printer_driver_match(0x04f9, 0x036b, "MFG:Brother;MDL:MFC-7380;CMD:PJL,HBP;") == d, "7380 HBP");
+                CHECK(!printer_driver_match(0x04f9, 0x036b, "MDL:MFC-7380;CMD:GDI;"), "GDI alone");
+                CHECK(!printer_driver_match(0x04f9, 0x036b, "CMD:HBP2;"), "no HBP prefix");
+                CHECK(!printer_driver_match(0x04f9, 0x036b, "MDL:MFC-7360;CMD:HBP;"), "conflicting identity");
+                CHECK(!printer_driver_match(0x04f9, 0x036b, ""), "missing command set");
+                continue;
+            }
+            if (!strcmp(d->id, "epson-lq630k")) {
+                CHECK(printer_driver_match(0x04b8, 0x003e,
+                      "MFG:EPSON;MDL:LQ-630K;CMD:ESCPL2K,PRPXL24,OKI5530SC,BDC,D4;") == d, "LQ-630K");
+                CHECK(printer_driver_match_usb(0x04b8, 0x003e, "CMD:ESCPL2K;", "EPSON LQ-630K") == d, "USB product");
+                CHECK(!printer_driver_match(0x04b8, 0x003e, ""), "no PID-only match");
+                CHECK(!printer_driver_match(0x04b8, 0x003e, "MDL:LQ-630K;CMD:ESCPL2KX;"), "no prefix");
+                CHECK(!printer_driver_match(0x04b8, 0x003e, "MDL:LQ-630K;CMD:ESCPR;"), "conflicting inkjet");
+                CHECK(!printer_driver_match(0x04b8, 0x003e, "MDL:LQ-630KII;CMD:ESCPL2K;"), "other model");
+                CHECK(!printer_driver_match(0x1234, 0x003e, "MDL:LQ-630K;CMD:ESCPL2K;"), "other vendor");
+                continue;
+            }
             char id[96];
             snprintf(id, sizeof(id), "MFG:%s;MDL:%s;", d->usb_mfg, d->usb_mdl);
             CHECK(printer_driver_match(0, 0, id) == d, "%s: match by \"%s\"", d->id, id);
@@ -919,6 +943,16 @@ int main(int argc, char **argv)
         const printer_driver_t *d = printer_driver_match_usb(vid, pid, argv[4], argc == 6 ? argv[5] : NULL);
         puts(d ? d->id : "none");
         return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "lq630k-testpage")) {
+        const printer_driver_t *d = printer_driver_match(0x04b8, 0x003e,
+            "MFG:EPSON;MDL:LQ-630K;CMD:ESCPL2K,PRPXL24,OKI5530SC,BDC,D4;");
+        if (!d || !d->test_page || strcmp(d->id, "epson-lq630k")) return 1;
+        FILE *fp = fopen(argv[2], "wb");
+        if (!fp) return 1;
+        printer_io_t io = {.write = file_sink, .ctx = fp};
+        int rc = d->test_page(d, &io, 180, NULL);
+        return fclose(fp) || rc ? 1 : 0;
     }
     if (argc == 4 && !strcmp(argv[1], "driver-probe"))
         return cmd_probe(argv[2], argv[3]);

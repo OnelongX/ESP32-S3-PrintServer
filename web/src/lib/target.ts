@@ -36,6 +36,7 @@ export const DEFAULT_TARGET_DRIVERS: TargetDriver[] = [
   { id: 'generic-pclm', model: 'Generic PCLm Printer', color: true },
   { id: 'generic-ipp-pwg', model: 'Generic IPP / PWG Raster Printer', color: true },
   { id: 'generic-brlaser', model: 'Brother Laser (Generic HBP)', color: false },
+  { id: 'epson-lq630k', model: 'EPSON LQ-630K', color: false },
   { id: 'epson-escpr', model: 'Epson ESC/P-R Inkjet', color: true },
   { id: 'samsung-ml1915', model: 'Samsung ML-1915', color: false },
   { id: 'samsung-ml191x-252x', model: 'Samsung ML-191x / ML-252x (QPDL v3)', color: false },
@@ -52,6 +53,8 @@ export const DEFAULT_TARGET_DRIVERS: TargetDriver[] = [
   { id: 'thermal-escpos-80', model: 'Generic ESC/POS 80mm Receipt', color: false },
   { id: 'thermal-escpos-58', model: 'Generic ESC/POS 58mm Receipt', color: false },
   { id: 'brother-mfc7360', model: 'Brother MFC-7360 series', color: false },
+  { id: 'brother-dcp7080', model: 'Brother DCP-7080 series', color: false },
+  { id: 'brother-mfc7380', model: 'Brother MFC-7380 series', color: false },
   { id: 'brother-mfc7470d', model: 'Brother MFC-7470D', color: false },
   { id: 'canon-mg2500', model: 'Canon MG2500 series', color: true },
 ];
@@ -67,6 +70,7 @@ const DRIVER_LABELS: Record<string, string> = {
   'generic-pclm': '通用 PCLm（PDF JPEG 条带 · 现代 Mopria 机型）',
   'generic-ipp-pwg': '通用 IPP / PWG Raster（端口 631 或 USB 7/1/4 免驱）',
   'generic-brlaser': 'Brother 黑白激光通用（HBP · HL/DCP/MFC）',
+  'epson-lq630k': '爱普生 LQ-630K（针式 · A4 黑白 · 试验）',
   'epson-escpr': '爱普生墨仓/喷墨（ESC/P-R · L/M/WF 系列）',
   'samsung-ml1915': 'Samsung ML-1915 (QPDL v3)',
   'samsung-ml191x-252x': 'Samsung ML-191x / ML-252x (QPDL v3)',
@@ -83,6 +87,8 @@ const DRIVER_LABELS: Record<string, string> = {
   'thermal-escpos-80': '热敏小票机 80mm（ESC/POS · 576 点宽）',
   'thermal-escpos-58': '热敏小票机 58mm（ESC/POS · 384 点宽）',
   'brother-mfc7360': 'Brother MFC-7360 / 7360N（HBP PCL）',
+  'brother-dcp7080': 'Brother DCP-7080（HBP · 试验）',
+  'brother-mfc7380': 'Brother MFC-7380（HBP · 试验）',
   'brother-mfc7470d': 'Brother MFC-7470D（BR-Script3）',
   'canon-mg2500': 'Canon PIXMA MG2500 / MG2580S',
 };
@@ -192,7 +198,7 @@ export interface PrinterFwStatus {
   connected_pid?: number;
   connected_model?: string;
   dual_slot?: boolean;
-  last_upload: 'idle' | 'queued' | 'uploading' | 'checking' | 'sent_unconfirmed' | 'ready' | 'ok' | 'failed';
+  last_upload: 'idle' | 'queued' | 'uploading' | 'checking' | 'sent_unconfirmed' | 'compat_ready' | 'ready' | 'ok' | 'failed';
   last_error: string;
   download_enabled?: boolean;
   device_enrollment_supported?: boolean;
@@ -262,6 +268,7 @@ export const PRINTER_FW_MODELS = [
 export function printerFwDeliveryLabel(status: PrinterFwStatus): string {
   if (status.last_upload === 'queued') return '正在初始化，等待 USB 空闲';
   if (status.last_upload === 'checking') return '固件已发送，等待打印机就绪';
+  if (status.last_upload === 'compat_ready') return '固件已完整发送，USB 端口就绪，已允许兼容打印（未确认固件版本，请试打）';
   if (status.last_upload === 'sent_unconfirmed') return '已下发，待确认；未放行打印';
   if (status.last_upload === 'ready' && !status.usb_needs_fw) return '已确认固件就绪（请以实际出纸为准）';
   if (status.last_upload === 'uploading') return '正在通过 USB 下发固件';
@@ -276,7 +283,16 @@ export function printerFwMessage(reason: string): string {
   if (reason.includes('upload timed out')) return '上传超时，原缓存未更改，请待设备空闲后重试';
   if (reason.includes('app update confirmation pending')) return 'OnePrint 正在确认系统更新，请稍后再更改打印机固件缓存';
   if (reason.includes('legacy firmware overlaps delete marker')) return '旧缓存占用了删除标记所在区域，未清除；请联系维护人员';
-  if (reason.includes('cannot confirm USB printer ID')) return '读取打印机 USB 身份失败，未下发固件；请检查 USB 连接';
+  if (reason.includes('USB printer identity conflict')) return 'USB 描述符与打印机返回的身份信息不一致，未下发冷启动固件';
+  if (reason.includes('cannot confirm USB printer ID')) {
+    const detail = reason.includes('ESP_ERR_TIMEOUT') ? '读取 USB 身份超时'
+      : reason.includes('ESP_ERR_INVALID_SIZE') ? 'USB 身份响应为空、格式异常或不完整'
+      : reason.includes('ESP_ERR_NO_MEM') ? '读取 USB 身份时内存不足'
+      : reason.includes('ESP_ERR_INVALID_STATE') ? 'USB 接口忙、连接变化或任务取消'
+      : reason.includes('ESP_FAIL') ? 'USB 控制传输失败'
+      : '无法确认 USB 打印机身份';
+    return detail + '，未下发冷启动固件';
+  }
   if (reason.includes('cannot spawn firmware supervisor')) return '无法启动冷启动固件任务，请检查设备状态';
   if (reason.includes('not retried automatically')) return 'USB 下发已中断，本次连接不会自动重发。请重启打印机，待重新识别后再试';
   if (reason.includes('firmware model does not match')) return '固件目标与当前 USB 打印机不匹配，未更改缓存';

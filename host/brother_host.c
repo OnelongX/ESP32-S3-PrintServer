@@ -80,7 +80,8 @@ static void print_fixture(const printer_driver_t *drv, const char *dir, const ch
     assert(job);
     int w = paper ? 2550 : (dpi == 600 ? 4961 : 2480);
     int h = paper ? 3300 : (dpi == 600 ? 7016 : 3508);
-    int pages = dpi == 600 && !blank ? 2 : 1;
+    bool dense = strstr(name,"dense") != NULL;
+    int pages = dpi == 600 && !blank && !dense ? 2 : 1;
     for (int page = 0; page < pages; ++page) {
         int channels = page == 1 ? 3 : 1;
         uint8_t *line = malloc((size_t)w * channels);
@@ -94,9 +95,11 @@ static void print_fixture(const printer_driver_t *drv, const char *dir, const ch
                     // Stripes with first/last differences separated by >255
                     // bytes, long identical rows, then a few mixed-density dots.
                     bool mark = ((x / 13 + (y < 165 ? y : 0) + page) % 5 == 1) || x < 13;
+                    if (dense)
+                        mark = ((x * 73 + y * 37 + x * y * 11) % 257) < 128;
                     if (mark)
                         memset(line + x * channels, 0, (size_t)channels);
-                    else if (y == 185 && (x >= 220 && x < 255))
+                    else if (!dense && y == 185 && (x >= 220 && x < 255))
                         memset(line + x * channels, 128, (size_t)channels);
                 }
                 px = line;
@@ -123,6 +126,15 @@ int main(int argc, char **argv)
     print_fixture(drv, argv[1], "brother-a4-600.prn", 600, 0, false);
     print_fixture(drv, argv[1], "brother-letter-300.prn", 300, 1, false);
 
+    const printer_driver_t *m7380 = printer_driver_match(0x04f9, 0x036b,
+        "MFG:Brother;MDL:MFC-7380;CMD:PJL,HBP;");
+    assert(m7380 && !strcmp(m7380->id, "brother-mfc7380") && !m7380->scanner);
+    assert(printer_driver_match(0x04f9,0x036b,"MFG:Brother;CMD:PJL,HBP;MDL:MFC-7380;CLS:PRINTER;CID:Brother Laser Type1;")==m7380);
+    assert(!printer_driver_match(0x04f9,0x036b,"MDL:MFC-7380;CMD:GDI;"));
+    print_fixture(m7380, argv[1], "brother-7380-dense.prn",600,0,false);
+    print_fixture(m7380, argv[1], "brother-7380-600.prn", 600, 0, false);
+    print_fixture(m7380, argv[1], "brother-7380-300.prn", 300, 0, false);
+
     // The MFC-7360 profile keeps its full header; the generic brlaser profile
     // must send only the plain PCL one, or DCP-7xxx class printers reject it.
     header_capture_t h;
@@ -131,6 +143,22 @@ int main(int argc, char **argv)
     assert(strstr(h.buf, "@PJL SET DENSITY"));
 
     const printer_driver_t *minimal = printer_driver_find("generic-brlaser");
+    // Synthetic DCP identity: never infer MFC-7380 from the numeric suffix.
+    assert(printer_driver_match(0x04f9,0,"MFG:Brother;MDL:DCP-7380;CMD:PJL,HBP;")==minimal);
+    assert(!printer_driver_match(0x04f9,0,"MFG:Brother;MDL:DCP-7380;CMD:GDI;"));
+    assert(!printer_driver_match(0x04f9,0x036b,"MFG:Brother;MDL:DCP-7380;CMD:PJL,HBP;"));
+    const printer_driver_t *dcp = printer_driver_match(0, 0,
+        "MFG:Brother;CMD:PJL,HBP;MDL:DCP-7080;CLS:PRINTER;CID:Brother Laser Type1;");
+    assert(dcp && !strcmp(dcp->id,"brother-dcp7080") && !dcp->scanner);
+    assert(printer_driver_match_usb(0x04f9,0,"CMD:PJL,HBP;","Brother DCP-7080 series")==dcp);
+    assert(printer_driver_match(0x04f9,0,"MDL:DCP-7080D;CMD:PJL,HBP;")==minimal);
+    assert(!printer_driver_match(0x04f9,0,"MDL:DCP-7080;CMD:GDI;"));
+    assert(!printer_driver_match(0x04f9,0,"MDL:DCP-7080;CMD:HBP2;"));
+    assert(!printer_driver_match(0x04f9,0,"MDL:DCP-7080;"));
+    assert(!printer_driver_match(0x04f9,0,"MFG:Other;MDL:DCP-7080;CMD:HBP;"));
+    print_fixture(dcp, argv[1], "brother-7080-dense.prn",600,0,false);
+    print_fixture(dcp, argv[1], "brother-7080-600.prn",600,0,false);
+    print_fixture(dcp, argv[1], "brother-7080-300.prn",300,0,false);
     assert(minimal);
     capture_header(minimal, &h);
     static const char *const mfc_only[] = {

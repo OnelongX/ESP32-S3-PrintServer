@@ -18,6 +18,7 @@ typedef struct {
     char product[48];
     char serial[48];
     char device_id[384];        // IEEE 1284 Device ID, e.g. "MFG:Canon;CMD:...;MDL:MG2500 series;..."
+    bool id_transport_failed;   // Initial GET_DEVICE_ID failed before a reply (not malformed data).
     bool bidirectional;         // has a bulk IN endpoint
     bool raw_stream;            // USB printer-class protocol 1 or 2
     bool ipp_usb;               // USB class 7/1/4 (IPP-over-USB)
@@ -76,6 +77,7 @@ esp_err_t usb_printer_job_begin(void);
 esp_err_t usb_printer_job_begin_wait(usb_job_stop_fn stop, void *ctx);
 // Raw writes are only valid on USB printer-class protocol 1 or 2.
 // Initializer only: queues for USB but bypasses the firmware readiness gate.
+unsigned usb_printer_fw_bytes(void);
 esp_err_t usb_printer_firmware_begin(uint32_t stall_ms);
 // Call while holding the USB job. Refreshes the IEEE 1284 ID on a complete reply.
 esp_err_t usb_printer_refresh_device_id(void);

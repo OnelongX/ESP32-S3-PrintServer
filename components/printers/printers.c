@@ -15,7 +15,7 @@ extern const printer_driver_t canon_g3010_driver, canon_mg2500_driver, canon_mg2
     canon_mp280_driver, canon_mp490_driver, canon_mp493_driver, canon_mp495_driver, canon_mx340_driver,
     canon_mx350_driver, canon_mx360_driver, canon_mx410_driver, canon_mx420_driver, canon_g1010_driver;
 
-extern const printer_driver_t brother_7360_driver, brother_7380_driver, brother_7080_driver,
+extern const printer_driver_t brother_7360_driver, brother_7380_driver, brother_7080_driver, brother_hl7x0_driver,
     brother_brlaser_driver, generic_brlaser_driver, brother_7470d_driver,
     canon_capt_driver, canon_capt_lbp3000_driver, canon_capt_v3_driver, canon_capt_lbp6000_driver,
     generic_pcl2_driver, generic_pcl3_driver, generic_pcl5e_driver, generic_pcl6_driver, generic_pclxl_driver,
@@ -31,7 +31,8 @@ const printer_driver_t *const printer_drivers[] = {
     &canon_mp490_driver, &canon_mp493_driver, &canon_mp495_driver, &canon_mx340_driver, &canon_mx350_driver,
     &canon_mx360_driver, &canon_mx410_driver, &canon_mx420_driver, &canon_capt_driver, &canon_capt_lbp3000_driver,
     &canon_capt_v3_driver, &canon_capt_lbp6000_driver,
-    &brother_7360_driver, &brother_7380_driver, &brother_7080_driver, &brother_brlaser_driver,
+    &brother_7360_driver, &brother_7380_driver, &brother_7080_driver, &brother_hl7x0_driver,
+    &brother_brlaser_driver,
     &generic_brlaser_driver, &brother_7470d_driver,
     &generic_pcl2_driver, &generic_pcl3_driver, &generic_pcl5e_driver, &generic_pcl6_driver, &generic_pclxl_driver,
     &generic_pclxl_color_driver, &generic_ps_driver,
@@ -457,6 +458,12 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
             return brother;
         if (same_model(name, brother_ps->usb_mdl))
             return brother_ps;
+        if (brother_hl7x0_model(name)) {
+            char cmd[128];
+            if (!device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof cmd))
+                return NULL;
+            return &brother_hl7x0_driver;
+        }
         if (brother_brlaser_model(name)) {
             char cmd[128];
             if (!device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof cmd))

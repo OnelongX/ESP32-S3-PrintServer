@@ -11,3 +11,6 @@ bool brother_brlaser_model(const char *name);
 bool brother_gutenprint_pcl6_model(const char *name);
 bool brother_gutenprint_pcl2_model(const char *name);
 bool brother_gutenprint_pcl3_model(const char *name);
+
+// Ghostscript gdevhl7x models (Brother HL-720 / HL-730).
+bool brother_hl7x0_model(const char *name);

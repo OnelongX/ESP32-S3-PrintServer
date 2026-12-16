@@ -49,6 +49,11 @@ static const char *const gutenprint_pcl3_models[] = {
     "HL-10V", "MFC-8300",
 };
 
+// Ghostscript devices/gdevhl7x.c model names (HL-730 uses the same protocol).
+static const char *const hl7x0_models[] = {
+    "HL-720", "HL-730",
+};
+
 static bool same_model(const char *a, const char *b)
 {
     size_t la = strlen(a), lb = strlen(b);
@@ -97,4 +102,9 @@ bool brother_gutenprint_pcl3_model(const char *name)
 {
     return name && model_in_table(name, gutenprint_pcl3_models,
                                   sizeof gutenprint_pcl3_models / sizeof *gutenprint_pcl3_models);
+}
+
+bool brother_hl7x0_model(const char *name)
+{
+    return name && model_in_table(name, hl7x0_models, sizeof hl7x0_models / sizeof *hl7x0_models);
 }

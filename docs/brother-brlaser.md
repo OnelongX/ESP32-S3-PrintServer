@@ -17,12 +17,15 @@ multi-edit HBP encoder used by the maintained fork.
   header, 128 zero bytes at job start, 64 lines per band, `ESC*b1030m`,
   block limit 16350 bytes, and the multi-edit HBP line encoder. The firmware's
   `hbp_encode()` matches the Owl-Maintain reference streams.
-- Ghostscript `devices/gdevhl7x.c` and `contrib/gdevhl12.c`: separate older
+- Ghostscript [`devices/gdevhl7x.c`](https://github.com/ArtifexSoftware/ghostpdl/blob/62982e19b754eadd40ce7c7a0a03bfc8fdc67e6e/devices/gdevhl7x.c)
+  and [`contrib/gdevhl12.c`](https://github.com/ArtifexSoftware/ghostpdl/blob/62982e19b754eadd40ce7c7a0a03bfc8fdc67e6e/contrib/gdevhl12.c):
+  separate older
   Brother protocols. `gdevhl7x` uses `@PJL ENTER LANGUAGE = HBP` and `@L/@G`
   commands for HL-720/730; `gdevhl12` covers HL-1030/1240/1050/1070/1250/
   1270-class devices with standard PCL plus the special 1200x600 mode 1027.
   The standard-PCL gdevhl12 models are covered through the PCL legacy tables
-  below (HL-1030 explicitly); the gdevhl7x HL-720/730 protocol is not.
+  below (HL-1030 explicitly). HL-720/730 are covered by the new
+  `brother-hl7x0` driver described below.
 - Gutenprint's [`src/xml/printers.xml`](https://github.com/koenkooi/gutenprint/blob/5d59f49f36307d1cb0896c261ead96858fa7206a/src/xml/printers.xml)
   Brother listings use PCL profiles (for example HL-1250 is assigned a
   LaserJet 4/PCL class model); no separate HBP encoder was found there.
@@ -48,6 +51,11 @@ multi-edit HBP encoder used by the maintained fork.
   now routed to brlaser. This includes the `PJL,XL2HB` models DCP-1510 /
   DCP-1600 / MFC-1810, the PJL-only HL-1430 series, and models advertising
   PCL/PCL-XL/PostScript.
+- **`brother-hl7x0`** implements the `gdevhl7x` HL-720/730 HBP/GDI wire
+  format: `@PJL ENTER LANGUAGE = HBP`, `@L` resolution, `@G` line blocks,
+  the 1-byte `0xFF` blank-line form and `@F` page form feed, followed by
+  `@N@N@N@N@X`. It accepts full-page raster and applies Ghostscript's
+  horizontal offset before encoding. Both 300 and 600 dpi are offered.
 
 ## Deliberately not claimed
 
@@ -60,6 +68,11 @@ multi-edit HBP encoder used by the maintained fork.
 - This is model matching plus stream compatibility. It does not prove paper
   output for each of the 101 models; individual printer firmware, memory and
   paper handling still need physical checks.
+- The HL-720/730 driver uses Ghostscript's A4 margins for the single driver
+  margin set; Letter margins are only approximated. Its HBP line encoding is
+  the newer brlaser codec rather than gdevhl7x's older encoder; decoded rows
+  match, but Ghostscript output was not byte-compared and no HL-720/730
+  hardware was available.
 
 ## Verification
 
@@ -80,6 +93,11 @@ multi-edit HBP encoder used by the maintained fork.
   `ESC*rC`. These are structure checks, not Gutenprint or physical-printer
   output comparisons.
 - Firmware build and QEMU boot smoke are recorded in the session report.
+- HL-720 and HL-730 match `brother-hl7x0`; the synthetic 300 and 600 dpi
+  test pages were decoded from `@G` blocks back to pixels: all 3,508 / 7,016
+  rows match the expected raster exactly (14 / 16 blocks at 300 / 600 dpi).
+- Unique adapted Brother model names now total 143 (the 141 from the brlaser,
+  Gutenprint and HL-1030 set plus HL-720 and HL-730).
 
 ## Gutenprint legacy PCL fallback
 
@@ -103,6 +121,5 @@ older PCL capability classes. They fall back to new `generic-pcl2` and
 no blank-line removal, or PCL3 TIFF/PackBits plus blank-line removal. These
 are Gutenprint-derived profiles and still need physical output checks.
 
-Ghostscript's HL-720/730 `gdevhl7x` models use the separate
-`@PJL ENTER LANGUAGE = HBP` / `@L/@G` protocol and remain outside this pass;
-they need a dedicated encoder before physical testing.
+Ghostscript's HL-720/730 `gdevhl7x` models now use `brother-hl7x0`. Its
+protocol is experimental and still needs physical printer testing.

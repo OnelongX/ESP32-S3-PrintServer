@@ -685,8 +685,8 @@ static int cmd_selftest(void)
             {0x04f9, 0, "MFG:Brother;MDL:MFC-6550MC;CMD:PCL4,PJL;", "generic-pcl2"},
             {0x04f9, 0, "MFG:Brother;MDL:HL-10V;", "generic-pcl3"},
             {0x04f9, 0, "MFG:Brother;MDL:MFC-8300;", "generic-pcl3"},
-            {0x04f9, 0, "MFG:Brother;MDL:HL-720;", NULL},
-            {0x04f9, 0, "MFG:Brother;MDL:HL-730;", NULL},
+            {0x04f9, 0, "MFG:Brother;MDL:HL-720;", "brother-hl7x0"},
+            {0x04f9, 0, "MFG:Brother;MDL:HL-730 series;", "brother-hl7x0"},
             {0x04f9, 0, "MFG:Brother;MDL:HL-1050 series;CMD:PCL5,PJL,PCLXL;", "generic-pclxl"},
             {0x04f9, 0, "MFG:Other;MDL:HL-1450;", NULL},
             {0x03f0, 0x1111, "MFG:HP;CMD:PJL,MLC,BIDI-ECP,PCLXL,PCL,PDF,POSTSCRIPT;MDL:LaserJet Pro M402;",
@@ -977,6 +977,18 @@ static int cmd_selftest(void)
             got = 0;
             CHECK(pcl6->test_page(pcl6, &io, 600, "REF") == 0, "generic-pcl6: 600 dpi test page");
             CHECK(got != 0, "generic-pcl6: 600 dpi stream content");
+        }
+        const printer_driver_t *hl7x0 = printer_driver_find("brother-hl7x0");
+        CHECK(hl7x0 && hl7x0->test_page, "brother-hl7x0: test page");
+        if (hl7x0 && hl7x0->test_page) {
+            uint32_t got = 0;
+            printer_io_t io = {.write = crc_write, .ctx = &got};
+            CHECK(hl7x0->test_page(hl7x0, &io, 300, "REF") == 0, "brother-hl7x0: 300 dpi test page");
+            CHECK(got != 0, "brother-hl7x0: 300 dpi stream content");
+            got = 0;
+            CHECK(hl7x0->test_page(hl7x0, &io, 600, "REF") == 0, "brother-hl7x0: 600 dpi test page");
+            CHECK(got != 0, "brother-hl7x0: 600 dpi stream content");
+            CHECK(hl7x0->test_page(hl7x0, &io, 150, "REF") < 0, "brother-hl7x0: 150 dpi rejection");
         }
     }
 

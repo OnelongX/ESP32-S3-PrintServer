@@ -1,3 +1,4 @@
+import { isIPv4 } from 'node:net';
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
@@ -27,6 +28,20 @@ const num = n => Number.isSafeInteger(n) && n>=0 && n<=0xffffffff;
 const signed = n => Number.isSafeInteger(n) && n>=-2147483648 && n<=0xffffffff;
 const states = ['idle','pending','held','processing','completed','canceled','aborted','waiting','scanning','done','failed',''];
 const kinds = ['host','attach','ids','open_failed','no_print','setup_failed','print_if','scan_if','no_scan','scan_claim_failed','driver','detach','transfer','timeout','reconnect','scan_failed','ignored','brother_reject','brother_wait','raw_result','scan_driver'];
+function validSnapshot(r){
+  const bit=v=>v===0||v===1;
+  const slot=v=>num(v)&&v>=1&&v<=4;
+  return keys(r,['id','schema','version','uptime','usbip','ipp','scanner','printing','scanning','ports','jobs','scans']) &&
+    typeof r.version==='string' && /^lite-[0-9.]{1,24}$/.test(r.version) && num(r.uptime) &&
+    [r.usbip,r.ipp,r.scanner,r.printing,r.scanning].every(bit) &&
+    Array.isArray(r.ports)&&r.ports.length===4&&r.ports.every((p,i)=>
+      keys(p,['usb','raw','listening','owner','waiting'])&&p.usb===i+1&&p.raw===(i?9110+i:9100)&&bit(p.listening)&&num(p.owner)&&p.owner<=3&&num(p.waiting)) &&
+    Array.isArray(r.jobs)&&r.jobs.length<=12&&r.jobs.every(j=>
+      keys(j,['s','usb','source','result','bytes'])&&slot(j.usb)&&num(j.s)&&num(j.bytes)&&num(j.result)&&j.result<=(j.source==='RAW'?13:12)&&['RAW','IPP'].includes(j.source)) &&
+    Array.isArray(r.scans)&&r.scans.length<=6&&r.scans.every(t=>
+      keys(t,['s','usb','reason','waitMs','workMs','exit'])&&slot(t.usb)&&num(t.s)&&signed(t.exit)&&num(t.waitMs)&&num(t.workMs)&&
+      ['selection','offline','changed','storage','ok','cancelled','deadline','output','device_timeout','device','empty','rebind','usb','read_end','scanimage'].includes(t.reason));
+}
 export function validReport(r) {
   return keys(r,['version','uptime','heap','rssi','otaValid','allowOta','allowProfile','printer','print','scan','diagnostics','cupsFallback','result','scanner','boot','usbGeneration','probe','catalog']) && (r.usbGeneration===undefined || num(r.usbGeneration)) && (r.catalog===undefined || num(r.catalog)) &&
     (r.cupsFallback===undefined||typeof r.cupsFallback==='boolean') && (r.scanner===undefined || typeof r.scanner==='boolean') && (r.boot===undefined || typeof r.boot==='string' && /^[a-f0-9]{32}$/.test(r.boot)) &&
@@ -85,6 +100,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
   const catalogDir=join(dirname(dbPath),'catalog');
   const db=new DatabaseSync(dbPath); db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=3000;
     CREATE TABLE IF NOT EXISTS device(id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, revoked INTEGER DEFAULT 0, seen INTEGER DEFAULT 0, report TEXT);
+    CREATE TABLE IF NOT EXISTS device_lan(device TEXT PRIMARY KEY, ip TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS pending_device(id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, created INTEGER NOT NULL, seen INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS task(id TEXT PRIMARY KEY, device TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL, expires INTEGER NOT NULL, created INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS print_evidence(device TEXT PRIMARY KEY, key TEXT NOT NULL, verdict TEXT NOT NULL, at INTEGER NOT NULL);
@@ -141,13 +157,16 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
     audit('approve_registration',id,null);
     return 200;
   });
-  function acceptPoll(d,r,digest){
+  function acceptPoll(d,r,digest,ip){
     return transaction(()=>{
       const current=db.prepare('SELECT seen FROM device WHERE id=? AND revoked=0 AND token_hash=?').get(d.id,digest);
       if(!current)return {status:404};
       if(current.seen&&now()-current.seen<3000)return {status:429};
       // A report without a real USB printer identity (0000:0000) is noise:
       // keep the device, but drop the report so it never enters the inventory.
+      if(isIPv4(ip) && /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2[0-9]|3[01])\.)/.test(ip))
+        db.prepare('INSERT OR REPLACE INTO device_lan(device,ip) VALUES(?,?)').run(d.id,ip);
+      else db.prepare('DELETE FROM device_lan WHERE device=?').run(d.id);
       const realPrinter=!!(r.printer&&(r.printer.vid||r.printer.pid));
       db.prepare('UPDATE device SET seen=?,report=? WHERE id=?').run(now(),realPrinter?JSON.stringify(r):null,d.id);
       const p=r.printer;
@@ -169,7 +188,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
           if(valid&&state!==t.state){db.prepare('UPDATE task SET state=? WHERE id=?').run(state,t.id);audit(state,d.id,t.id);}
         }
       }
-      const t=db.prepare("SELECT * FROM task WHERE device=? AND state IN ('queued','dispatched','rebooting') ORDER BY created LIMIT 1").get(d.id);
+      const t=db.prepare("SELECT * FROM task WHERE device=? AND state IN ('queued','dispatched','rebooting') ORDER BY CASE WHEN kind='diag' THEN 0 ELSE 1 END,created LIMIT 1").get(d.id);
       let command='none';
       if(t&&t.state!=='rebooting'){
         const p=JSON.parse(t.payload);
@@ -192,7 +211,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
       }
       // A published catalog older than the device's report goes out once the
       // device confirms the new version, so a lost download retries.
-      if(command==='none'){
+      if(command==='none'&&(r.catalog!==undefined||!r.version.includes('-r6830-'))){
         const c=db.prepare('SELECT version,sha256,size FROM catalog ORDER BY version DESC LIMIT 1').get();
         if(c&&(r.catalog===undefined||r.catalog<c.version))command=`catalog ${c.version} ${c.sha256} ${c.size}`;
       }
@@ -293,7 +312,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         const d=db.prepare('SELECT * FROM device WHERE token_hash=? AND revoked=0').get(digest);
         if(!d)return reply(res,404,{});
         const r=await body(req);if(!validReport(r))return reply(res,400,{});
-        const p=acceptPoll(d,r,digest);
+        const p=acceptPoll(d,r,digest,req.headers['x-oneprint-lan']);
         return p.status===200?reply(res,200,p.command,'text/plain'):reply(res,p.status,{});
       }
       if(url==='/api/v1/control/cups' || url==='/api/v1/control/cups/receipt') {
@@ -371,6 +390,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         const t=db.prepare("SELECT state,expires FROM task WHERE id=? AND device=? AND kind='diag'").get(raw.id,d.id);
         if(!t)return reply(res,404,{});
         if(!['queued','dispatched'].includes(t.state)||t.expires<=now())return reply(res,409,{});
+        if(raw.schema==='r6830-v1' && !validSnapshot(raw))return reply(res,400,{});
         const data=JSON.stringify(raw);
         if(data.length>60000)return reply(res,413,{});
         db.prepare('INSERT OR REPLACE INTO diagnostic VALUES(?,?,?,?)').run(raw.id,d.id,data,now());
@@ -446,6 +466,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
       }if(url==='/api/v1/control/admin/devices'&&method==='GET'){
         transaction(expire);
         db.prepare('DELETE FROM diagnostic WHERE created<?').run(now()-30*86400000);
+        db.prepare('DELETE FROM device_lan WHERE device IN (SELECT id FROM device WHERE seen<?)').run(now()-7*86400000);
         db.prepare('UPDATE device SET report=NULL WHERE seen<?').run(now()-7*86400000);
         db.prepare("DELETE FROM task WHERE state NOT IN ('queued','dispatched','rebooting') AND created<?").run(now()-30*86400000);
         db.prepare('DELETE FROM print_evidence WHERE at<?').run(now()-30*86400000);
@@ -456,7 +477,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
           'SELECT d.id,d.device,d.created FROM diagnostic d JOIN '+
           '(SELECT device,MAX(created) AS created FROM diagnostic GROUP BY device) m '+
           'ON m.device=d.device AND m.created=d.created').all().map(r=>[r.device,{id:r.id,created:r.created}]));
-        const devices=db.prepare('SELECT d.id,d.revoked,d.seen,d.report,e.key,e.verdict,e.at AS verifiedAt FROM device d LEFT JOIN print_evidence e ON e.device=d.id ORDER BY d.id').all().map(({key,verdict,verifiedAt,...d})=>{
+        const devices=db.prepare('SELECT d.id,d.revoked,d.seen,d.report,l.ip AS lanIp,e.key,e.verdict,e.at AS verifiedAt FROM device d LEFT JOIN device_lan l ON l.device=d.id LEFT JOIN print_evidence e ON e.device=d.id ORDER BY d.id').all().map(({key,verdict,verifiedAt,...d})=>{
           const report=d.report?JSON.parse(d.report):null;
           const online=!d.revoked&&d.seen>0&&now()-d.seen<90000;
           const driverCheck=assess(report,refs,online?{device:d.id,key,verdict}:null);
@@ -538,6 +559,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         }else if(!transaction(()=>{
           if(db.prepare('SELECT 1 FROM device WHERE token_hash=?').get(a.enrollment))return false;
           if(!db.prepare('UPDATE device SET token_hash=?,seen=0,report=NULL,revoked=0 WHERE id=?').run(a.enrollment,a.id).changes)return false;
+          db.prepare('DELETE FROM device_lan WHERE device=?').run(a.id);
           db.prepare("UPDATE task SET state='canceled' WHERE device=? AND state='queued'").run(a.id);
           db.prepare("UPDATE task SET state='unconfirmed' WHERE device=? AND state IN ('dispatched','rebooting')").run(a.id);
           db.prepare('DELETE FROM print_evidence WHERE device=?').run(a.id);
@@ -580,11 +602,13 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
             db.prepare(`DELETE FROM ${table} WHERE device=?`).run(a.id);
           db.prepare('DELETE FROM pending_device WHERE id=?').run(a.id);
           db.prepare('DELETE FROM device WHERE id=?').run(a.id);
+          db.prepare('DELETE FROM device_lan WHERE device=?').run(a.id);
           audit('delete_device',a.id);return true;
         });
       }else if(a.action==='revoke'){
         const revoked=transaction(()=>{
           const r=db.prepare('UPDATE device SET revoked=1,report=NULL WHERE id=? AND revoked=0').run(a.id);
+          db.prepare('DELETE FROM device_lan WHERE device=?').run(a.id);
           if(!r.changes)return false;
           db.prepare("UPDATE task SET state='canceled' WHERE device=? AND state='queued'").run(a.id);
           db.prepare("UPDATE task SET state='unconfirmed' WHERE device=? AND state IN ('dispatched','rebooting')").run(a.id);

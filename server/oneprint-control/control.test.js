@@ -227,6 +227,17 @@ test('a published catalog is signed, downloadable once per version, and diagnost
     const stored=await (await call('admin/diagnostic?id='+id,admin)).json();
     assert.equal(stored.id,id);
     assert.match(stored.body,/boot ok/);
+    const lite={...report(),version:'3.4.3-r6830-lite-20261214.8.15',print:'held',allowProfile:false};
+    assert.equal(await poll(lite),'none');
+    assert.equal((await action({action:'diagnostics',id:'desk'})).status,200);
+    const cmd=await poll(lite);
+    assert.match(cmd,/^diag /);
+    const fixture=JSON.parse(await (await import('node:fs/promises')).readFile(new URL('./r6830-sample.json',import.meta.url),'utf8'));
+    fixture.id=cmd.slice(5);
+    assert.equal((await call('diagnostics',device,{...fixture,document:'forbidden'})).status,400);
+    assert.equal((await call('diagnostics',device,fixture)).status,200);
+    const saved=await (await call('admin/diagnostic?id='+fixture.id,admin)).json();
+    assert.deepEqual(JSON.parse(saved.body),fixture);
   }finally{await new Promise(r=>app.close(r));await rm(dir,{recursive:true,force:true});}
 });
 test('a mistakenly revoked device can be restored without re-enrollment',async()=>{
@@ -270,4 +281,25 @@ test('the admin composes an OPC1 body that the offline signer can publish',async
     const pub=await call('admin/action',admin,{action:'publish_catalog',id:'catalog',wire:signed.toString('hex')});
     assert.equal(pub.status,200);
   }finally{await new Promise(r=>app.close(r));}
+});
+
+test('LAN sharing follows approved device without adding a printer',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'op-lan-'));
+  let time=1800000000000;
+  const app=control({allowLegacyAdmin:true,dbPath:join(dir,'db'),adminHash:hash(admin),dataDir:dir,now:()=>time});
+  await new Promise(r=>app.listen(0,'127.0.0.1',r));
+  const call=(path,key,b,ip)=>fetch('http://127.0.0.1:'+app.address().port+'/api/v1/control/'+path,{
+    headers:{Authorization:'Bearer '+key,'Content-Type':'application/json',...(ip?{'X-OnePrint-LAN':ip}:{})},
+    method:b?'POST':'GET',body:b?JSON.stringify(b):undefined});
+  try{
+    assert.equal((await call('admin/action',admin,{action:'enroll',id:'desk',enrollment:hash(device)})).status,200);
+    const r=report();r.printer.vid=r.printer.pid=0;
+    for(const ip of ['192.168.2.31','10.0.0.4',null,'8.8.8.8','192.168.1.999']){
+      time+=30000;
+      assert.equal((await call('poll',device,r,ip)).status,200);
+      const d=(await (await call('admin/devices',admin)).json()).devices[0];
+      assert.equal(d.report,null);
+      assert.equal(d.lanIp,['192.168.2.31','10.0.0.4'].includes(ip)?ip:null);
+    }
+  }finally{await new Promise(r=>app.close(r));await rm(dir,{recursive:true,force:true});}
 });

@@ -79,6 +79,7 @@ function showView(){
   }
 }
 function useSession(next,message=''){
+  openedReports.clear();
   epoch++;session=next;
   for(const req of reads.values())req.abort();
   reads.clear();approvals.clear();
@@ -137,7 +138,25 @@ function refreshView(){
   if(view==='account'||view==='devices')return;
   void refresh(view==='conversion'?'cups':'devices');
 }
+function jobResult(raw,n){const results=['USB 写入完成，出纸未确认',raw?'空任务':'文档解析失败','设备不可用或被占用','接收中断','USB 写入失败','已取消','编码或资源错误','输出收尾失败','未输出数据','RAW 排队超时','打印机已断开','打印接口恢复失败','队列未接收','等待首字节超时'];return results[n]||'未知';}
+function snapshotView(r){
+  const box=el('section');
+  const state=v=>v?'已监听':'未监听';
+  const ago=t=>'采集前 '+Math.max(0,r.uptime-t)+' 秒';
+  box.append(el('h3','OnePrint · '+r.version),el('p','USB/IP '+state(r.usbip)+' · IPP '+state(r.ipp)+' · 扫描仪'+(r.scanner?'已识别':'未就绪')+(r.scanning?' · 扫描中':'')+(r.printing?' · 主机打印中':'')));
+  for(const p of r.ports)box.append(el('p','USB '+p.usb+' · RAW '+p.raw+' '+state(p.listening)+' · '+['空闲','RAW 占用','本地服务占用','USB/IP 已挂载'][p.owner]+' · 排队 '+p.waiting));
+  box.append(el('h3','最近打印 · '+r.jobs.length+' 条'));
+  for(const j of r.jobs)box.append(el('p',ago(j.s)+' · USB '+j.usb+' · '+j.source+' · '+jobResult(j.source==='RAW',j.result)+' · '+j.bytes+' 字节'));
+  const reasons={selection:'未选择目标',offline:'设备离线',changed:'设备已更换',storage:'临时空间不可用',ok:'完成',cancelled:'取消',deadline:'超时',output:'输出失败',device_timeout:'设备超时',device:'设备错误',empty:'图像为空',rebind:'接口恢复失败',usb:'USB 错误',read_end:'读取中断',scanimage:'扫描后端异常'};
+  box.append(el('h3','最近扫描 · '+r.scans.length+' 条'));
+  for(const t of r.scans)box.append(el('p',ago(t.s)+' · USB '+t.usb+' · '+reasons[t.reason]+' · 等待 '+t.waitMs+' ms · 采集 '+t.workMs+' ms · 退出码 '+t.exit));
+  box.append(el('small','记录按端口保存，重启服务后清空。当前占用情况不能证明之前超时的原因。'));
+  return box;
+}
+const openedReports=new Map();
 function renderDevices(data){
+  for(const [device,entry] of openedReports)
+    if(!data.devices.some(d=>d.id===device&&d.diagnostic?.id===entry.id))openedReports.delete(device);
   const current=$('target').value;
   $('devices').replaceChildren();$('target').replaceChildren();
   $('count-devices').textContent=data.devices.length;
@@ -164,10 +183,24 @@ function renderDevices(data){
   for(const d of data.devices){
     const a=el('article');a.append(el('h3',`${d.id} · ${d.revoked?'已撤销':d.online?'在线':'离线 / 暂无上报'}`));
     a.append(el('p',`最近上报：${date(d.seen)}`));
+    if(d.lanIp) a.append(el('p','最近上报的局域网 IP · '+d.lanIp+(d.online?'':'（设备离线）')));
     const r=d.report;
     if(r){
+      const events=r.diagnostics?.events||[];
+      const driver=events.find(e=>e.kind==='driver');
+      if(r.version.includes('r6830') && driver){
+        const states={offline:'未连接',unmatched:'未匹配',pending:'待加载',selected:'已选择，按任务加载',loaded:'已加载'};
+        a.append(el('p','USB '+driver.a+' · '+(driver.b?'规则 v'+driver.b:'无云端规则')+' · 编码器'+(states[driver.label]||'未知')));
+        const job=events.find(e=>/^(raw|ipp)-usb[1-4]$/.test(e.label));
+        if(job){
+          const raw=job.kind==='raw_result';
+          
+          a.append(el('p','该端口最近一次 '+(raw?'RAW 直通':'IPP')+' · '+jobResult(raw,job.a)+' · '+job.b+' 字节 · 上报前约 '+Math.max(0,r.uptime-job.s)+' 秒'));
+        }else a.append(el('p','本次服务启动后该端口暂无 RAW / IPP 结果'));
+      }
       a.append(el('p',`固件 ${r.version}（${r.otaValid?'已确认':'未确认'}） | ${r.printer.vid.toString(16).padStart(4,'0')}:${r.printer.pid.toString(16).padStart(4,'0')} ${r.printer.mdl} | ${r.printer.driver||'未匹配'}`));
-      a.append(el('p',`WiFi ${r.rssi} dBm · 可用内存 ${Math.round(r.heap/1024)} KiB · 打印 ${activity[r.print]||'—'} · 扫描 ${activity[r.scan]||'—'}`));
+      if(r.version.includes('-r6830-'))a.append(el('p','打印 '+(r.print==='held'?'USB/IP 占用':activity[r.print])+' · 扫描 '+activity[r.scan]));
+      else a.append(el('p',`WiFi ${r.rssi} dBm · 可用内存 ${Math.round(r.heap/1024)} KiB · 打印 ${activity[r.print]||'—'} · 扫描 ${activity[r.scan]||'—'}`));
       a.append(el('p',`远程升级：${r.allowOta?'允许':'未授权'} · 适配配置：${r.allowProfile?'允许':'未授权'}`));
       driverCheck(a,d);
       const details=el('details');details.append(el('summary','查看结构化诊断与完整匹配信息'),el('pre',JSON.stringify(r,null,2)));a.append(details);
@@ -175,7 +208,8 @@ function renderDevices(data){
     if(!r)driverCheck(a,d);
     if(!d.revoked){
       if(r){const opt=el('option',d.id);opt.value=d.id;$('target').append(opt);}
-      const diag=el('button','请求诊断');diag.onclick=()=>{if(confirm(`请求 ${d.id} 上传一份诊断（含最近日志）？`))action({action:'diagnostics',id:d.id});};a.append(diag);
+      const pending=data.tasks.find(t=>t.device===d.id&&t.kind==='diag'&&['queued','dispatched'].includes(t.state));
+      const diag=el('button',pending?'诊断 · '+taskState[pending.state]:'请求诊断');diag.disabled=!!pending;diag.onclick=()=>{if(confirm(`请求 ${d.id} 上传一份诊断（含最近日志）？`))action({action:'diagnostics',id:d.id});};a.append(diag);
       const b=el('button','撤销授权');b.onclick=()=>{if(confirm(`撤销 ${d.id}？已执行的维护操作不会自动恢复。`))action({action:'revoke',id:d.id});};a.append(b);
     }else{
       const b=el('button','重新启用');b.onclick=()=>{if(confirm(`重新启用 ${d.id}？设备会按原凭据恢复轮询。`))action({action:'unrevoke',id:d.id});};a.append(b);
@@ -197,20 +231,30 @@ function renderDevices(data){
     if(d.diagnostic){
       const sec=el('section');sec.className='adaptation';
       sec.append(el('strong','最近诊断'),el('p','上传时间：'+date(d.diagnostic.created)));
-      const b=el('button','查看诊断内容');
-      b.onclick=async()=>{
+      const b=el('button','查看诊断内容'),save=el('button','导出 JSON'),panel=el('div');
+      if(openedReports.has(d.id))panel.append(openedReports.get(d.id).node);
+      async function showSnapshot(download){
         try {
           const r=await fetch('/api/v1/control/admin/diagnostic?id='+encodeURIComponent(d.diagnostic.id));
           if(!r.ok)throw new Error('HTTP '+r.status);
           const data=await r.json();
-          let pre=sec.querySelector('pre');
-          if(!pre){pre=el('pre');sec.append(pre);}
-          pre.textContent=JSON.stringify(JSON.parse(data.body),null,2);
+          if(data.device!==d.id || !sec.isConnected)return;
+          const body=JSON.parse(data.body);
+          if(download){
+            const link=el('a');
+            link.href=URL.createObjectURL(new Blob([JSON.stringify({...data,body},null,2)],{type:'application/json'}));
+            link.download='OnePrint-'+data.id+'.json';link.click();
+            setTimeout(()=>URL.revokeObjectURL(link.href),30000);
+          }else{
+            const node=body.schema==='r6830-v1'?snapshotView(body):el('pre',JSON.stringify(body,null,2));
+            openedReports.set(d.id,{id:data.id,node});panel.replaceChildren(node);
+          }
         } catch(error) {
           alert('读取诊断失败：'+error.message);
         }
       };
-      sec.append(b);
+      b.onclick=()=>showSnapshot(false);save.onclick=()=>showSnapshot(true);
+      sec.append(b,save,panel);
       a.append(sec);
     }
     $('devices').append(a);

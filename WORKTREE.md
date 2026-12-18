@@ -387,8 +387,9 @@ effective.
   ESP firmware only; host fixtures keep the old zero-delay timing.
 - Verification: `host/capt_host` 1,940 checks / 0 failures; CAPT simulator
   tests 2/2 with unchanged byte baselines; `host/bjl_host selftest` OK
-  (0 failures). N16R8 builds version `0.4.55`, app `0x22c4a0` bytes
-  (2,278,560), 46% slot free; QEMU boot smoke `QEMU_SELFTEST ipp ready`.
+  (0 failures). N16R8 builds version `0.4.55`, app `0x22c440` bytes
+  (2,278,464, final direct-send diagnostic refinement), 46% slot free;
+  QEMU boot smoke `QEMU_SELFTEST ipp ready`.
   No sanitizer runtime on this toolchain and no physical LBP2900 job.
 - Not yet done: further captdriver pacing changes, a fresh real-device
   capture, and release/signing/publishing. No device was flashed or rebooted;

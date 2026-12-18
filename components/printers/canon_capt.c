@@ -203,7 +203,11 @@ static int capt_send(capt_job_t *j, uint16_t cmd, const void *payload, size_t le
     uint8_t hdr[4];
     put_le16(hdr + 0, cmd);
     put_le16(hdr + 2, (uint16_t)(4u + len));
-    return raw_write(j, hdr, sizeof(hdr)) || (len && raw_write(j, payload, len)) ? -1 : 0;
+    if (raw_write(j, hdr, sizeof(hdr)) || (len && raw_write(j, payload, len))) {
+        CAPT_DIAG(CAPT_DIAG_SEND, cmd, -1);
+        return -1;
+    }
+    return 0;
 }
 
 static int capt_send_multi2(capt_job_t *j, const uint8_t *p0, size_t n0, const uint8_t *p1, size_t n1)
@@ -254,10 +258,8 @@ static int capt_sendrecv(capt_job_t *j, uint16_t cmd, const void *payload, size_
 {
     if (reply_len)
         *reply_len = 0;
-    if (capt_send(j, cmd, payload, len)) {
-        CAPT_DIAG(CAPT_DIAG_SEND, cmd, -1);
+    if (capt_send(j, cmd, payload, len))
         return -1;
-    }
     if (!j->io.read)
         return 0;
 

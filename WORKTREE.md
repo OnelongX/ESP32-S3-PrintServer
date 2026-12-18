@@ -367,7 +367,7 @@ effective.
   was not pushed. Physical printing for both new HP profiles remains
   unverified.
 
-## OnePrint 0.4.55 candidate: Canon CAPT LBP2900 follow-up (2026-12-18, not published)
+## OnePrint 0.4.55 publication: Canon CAPT LBP2900 follow-up (2026-12-19)
 
 - Follow-up from the 0.4.54 LBP2900 failure: matched `canon-capt` but
   `print=aborted`; diagnostics were 32 repeated control-endpoint STALL
@@ -391,6 +391,13 @@ effective.
   (2,278,464, final direct-send diagnostic refinement), 46% slot free;
   QEMU boot smoke `QEMU_SELFTEST ipp ready`.
   No sanitizer runtime on this toolchain and no physical LBP2900 job.
-- Not yet done: further captdriver pacing changes, a fresh real-device
-  capture, and release/signing/publishing. No device was flashed or rebooted;
-  no git tag and no push.
+- Signed OTA package `release-0.4.55/ota/OnePrint-0.4.55.espota`
+  (2,278,604 bytes), SHA-256
+  `09542242a3224cf87a1c46fe49fd0a37a6d6f997c557ff5241ad927839b91ef6`,
+  published through the production publisher to
+  `https://oneprint.cloud/api/v1/ota/esp32s3-n16r8/stable.json`. Previous
+  stable 0.4.54 was backed up as `stable.json.bak-20261219-000615`; a fresh
+  public HTTPS download matches the published size and SHA-256. See
+  `docs/release-0.4.55.md`.
+- Not yet done: further captdriver pacing changes and a fresh real-device
+  capture. No device was flashed or rebooted; no git tag and no push.

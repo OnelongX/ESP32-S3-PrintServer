@@ -1,4 +1,5 @@
 #include "usb_diag.h"
+#include "capt_diag.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include <stdio.h>
@@ -80,6 +81,31 @@ void usb_diag_fw_id(int actual, int declared) {
     record(UD_TRANSFER, actual, declared, "hp_fw_id_lengths");
 }
 void usb_diag_event(usb_diag_kind_t k, int a, int b) { record(k, a, b, NULL); }
+void usb_diag_control_failed(unsigned bmRequestType, unsigned bRequest, int status)
+{
+    const char *label = "ctrl_other";
+    if (bRequest == 1u && bmRequestType == 0xA1u)
+        label = "ctrl_port_status";
+    else if (bRequest == 2u && bmRequestType == 0x21u)
+        label = "ctrl_soft_reset";
+    else if (bRequest == 0u && bmRequestType == 0xA1u)
+        label = "ctrl_device_id";
+    else if (bRequest == 11u && bmRequestType == 0x01u)
+        label = "ctrl_set_interface";
+    record(UD_TRANSFER, (int)(((bmRequestType & 0xFFu) << 8) | (bRequest & 0xFFu)), status, label);
+}
+void usb_diag_capt_event(int stage, int a, int b)
+{
+    static const char *const labels[CAPT_DIAG_COUNT] = {
+        "capt_send", "capt_read", "capt_timeout", "capt_opcode", "capt_len",
+        "capt_short", "capt_jobid", "capt_reject", "capt_wait_ready", "capt_wait_buffer",
+        "capt_wait_received", "capt_wait_out", "capt_wait_complete", "capt_no_paper",
+        "capt_state",
+    };
+    if ((unsigned)stage >= CAPT_DIAG_COUNT)
+        return;
+    record(UD_TRANSFER, a, b, labels[stage]);
+}
 void usb_diag_driver(uint16_t vid, uint16_t pid, const printer_driver_t *driver)
 {
     const char *id = NULL;

@@ -366,3 +366,30 @@ effective.
 - No device was flashed or rebooted, no git tag was created, and the branch
   was not pushed. Physical printing for both new HP profiles remains
   unverified.
+
+## OnePrint 0.4.55 candidate: Canon CAPT LBP2900 follow-up (2026-12-18, not published)
+
+- Follow-up from the 0.4.54 LBP2900 failure: matched `canon-capt` but
+  `print=aborted`; diagnostics were 32 repeated control-endpoint STALL
+  events (`transfer a=0 b=4`), about every 2 seconds. Those match the
+  optional Printer Class `GET_PORT_STATUS` polls.
+- `src/usb_printer.c`: cache unsupported after failed optional
+  `GET_PORT_STATUS` / `SOFT_RESET` until the next attach; label control
+  failures with static request names (`ctrl_port_status`, etc.) and request
+  code in `a`; keep `port_status_valid` / USB/IP cache semantics unchanged.
+- `src/usb_diag.c` + `components/printers/capt_diag.h` +
+  `canon_capt.c`: record CAPT attachment failures through the existing
+  `transfer` diagnostic kind using static labels (`capt_read`,
+  `capt_timeout`, `capt_opcode`, `capt_len`, `capt_wait_buffer`,
+  `capt_wait_ready`, `capt_wait_out`, `capt_wait_complete`, `capt_no_paper`,
+  etc.); `a` is opcode/state, `b` is error/small detail. No server schema
+  change. Add the reference captdriver one-second wait after CAPT_IDENT on
+  ESP firmware only; host fixtures keep the old zero-delay timing.
+- Verification: `host/capt_host` 1,940 checks / 0 failures; CAPT simulator
+  tests 2/2 with unchanged byte baselines; `host/bjl_host selftest` OK
+  (0 failures). N16R8 builds version `0.4.55`, app `0x22c4a0` bytes
+  (2,278,560), 46% slot free; QEMU boot smoke `QEMU_SELFTEST ipp ready`.
+  No sanitizer runtime on this toolchain and no physical LBP2900 job.
+- Not yet done: further captdriver pacing changes, a fresh real-device
+  capture, and release/signing/publishing. No device was flashed or rebooted;
+  no git tag and no push.

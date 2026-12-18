@@ -6,6 +6,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "capt_diag.h"
+
+#ifdef ESP_PLATFORM
+#define CAPT_DIAG(stage, a, b) usb_diag_capt_event((stage), (a), (b))
+#else
+#define CAPT_DIAG(stage, a, b) ((void)0)
+#endif
 
 #ifdef ESP_PLATFORM
 #include "esp_log.h"
@@ -235,7 +242,11 @@ static int capt_send_multi2(capt_job_t *j, const uint8_t *p0, size_t n0, const u
     put_le16(pkt + pos + 2, 4u);
     pos += 4;
 
-    return raw_write(j, pkt, pos);
+    if (raw_write(j, pkt, pos)) {
+        CAPT_DIAG(CAPT_DIAG_SEND, CAPT_SET_PARMS, -1);
+        return -1;
+    }
+    return 0;
 }
 
 static int capt_sendrecv(capt_job_t *j, uint16_t cmd, const void *payload, size_t len, uint8_t *reply, size_t cap,
@@ -243,8 +254,10 @@ static int capt_sendrecv(capt_job_t *j, uint16_t cmd, const void *payload, size_
 {
     if (reply_len)
         *reply_len = 0;
-    if (capt_send(j, cmd, payload, len))
+    if (capt_send(j, cmd, payload, len)) {
+        CAPT_DIAG(CAPT_DIAG_SEND, cmd, -1);
         return -1;
+    }
     if (!j->io.read)
         return 0;
 
@@ -253,12 +266,14 @@ static int capt_sendrecv(capt_job_t *j, uint16_t cmd, const void *payload, size_
     while (got < 6) {
         int r = j->io.read(j->io.ctx, rx + got, sizeof(rx) - got, CAPT_IO_TIMEOUT_MS);
         if (r <= 0) {
+            CAPT_DIAG(r == 0 ? CAPT_DIAG_TIMEOUT : CAPT_DIAG_READ, cmd, r);
             j->failed = true;
             return -1;
         }
         got += (size_t)r;
     }
     if (get_le16(rx) != cmd) {
+        CAPT_DIAG(CAPT_DIAG_OPCODE, cmd, (int)get_le16(rx));
         j->failed = true;
         return -1;
     }
@@ -270,11 +285,13 @@ static int capt_sendrecv(capt_job_t *j, uint16_t cmd, const void *payload, size_
             break;
         uint16_t target = (wlen > got && blen > got) ? (blen < wlen ? blen : wlen) : (wlen > got ? wlen : blen);
         if (target < got || target > sizeof(rx) || got == sizeof(rx)) {
+            CAPT_DIAG(CAPT_DIAG_LENGTH, cmd, (int)got);
             j->failed = true;
             return -1;
         }
         int r = j->io.read(j->io.ctx, rx + got, sizeof(rx) - got, CAPT_IO_TIMEOUT_MS);
         if (r <= 0) {
+            CAPT_DIAG(r == 0 ? CAPT_DIAG_TIMEOUT : CAPT_DIAG_READ, cmd, r);
             j->failed = true;
             return -1;
         }
@@ -325,6 +342,7 @@ static int capt_poll_status_cmd(capt_job_t *j, uint16_t cmd)
     // Missing counters must not retain zero/stale values and confirm a page.
     // Ordinary CHKSTATUS only needs status0. No-read dry runs have no reply.
     if (j->io.read && plen < (cmd == CAPT_CHKXSTATUS ? 36u : 2u)) {
+        CAPT_DIAG(CAPT_DIAG_SHORT, cmd, (int)plen);
         j->failed = true;
         return -1;
     }
@@ -359,6 +377,7 @@ static int capt_wait_ready(capt_job_t *j)
         poll_sleep();
     }
     j->failed = true;
+    CAPT_DIAG(CAPT_DIAG_WAIT_READY, cmd, (int)j->st.status0);
     return -1;
 }
 
@@ -624,8 +643,15 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     uint8_t jb_reply[16];
     size_t jb_rlen = 0;
 
-    if (capt_sendrecv(j, CAPT_IDENT, NULL, 0, NULL, 0, NULL) ||
-        capt_get_xstatus(j, false) ||
+    if (capt_sendrecv(j, CAPT_IDENT, NULL, 0, NULL, 0, NULL))
+        goto fail;
+    // captdriver's LBP2900/LBP3000 prologue sleeps one second after IDENT
+    // before querying status. Do not race the CAPT controller with an
+    // immediate CHKSTATUS; host fixtures leave the timing out by design.
+#ifdef ESP_PLATFORM
+    vTaskDelay(pdMS_TO_TICKS(1000));
+#endif
+    if (capt_get_xstatus(j, false) ||
         capt_sendrecv(j, CAPT_START_0, NULL, 0, NULL, 0, NULL) ||
         capt_sendrecv(j, CAPT_JOB_BEGIN, job_begin_payload, sizeof(job_begin_payload), jb_reply, sizeof(jb_reply),
                       &jb_rlen))
@@ -635,6 +661,7 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
         // A2A0 must return the printer's job ID after its two status bytes.
         // Do not continue with the dry-run ID after a short device reply.
         if (jb_rlen < 4) {
+            CAPT_DIAG(CAPT_DIAG_JOBID, CAPT_JOB_BEGIN, (int)jb_rlen);
 #ifdef ESP_PLATFORM
             ESP_LOGW("canon_capt", "A2A0 reply missing job ID (%u payload bytes)", (unsigned)jb_rlen);
 #endif
@@ -642,6 +669,7 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
         }
         // LBP3000 ReserveUnit can reply with an ID field even on rejection.
         if (j->var == &v_lbp3000 && (jb_reply[0] & 0x80)) {
+            CAPT_DIAG(CAPT_DIAG_REJECT, CAPT_JOB_BEGIN, jb_reply[0]);
 #ifdef ESP_PLATFORM
             ESP_LOGW("canon_capt", "A2A0 reservation rejected (status 0x%02x)", (unsigned)jb_reply[0]);
 #endif
@@ -713,6 +741,7 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
         }
         if (i == CAPT_POLL_RETRIES) {
             j->failed = true;
+            CAPT_DIAG(CAPT_DIAG_WAIT_BUFFER, (int)j->st.status0, (int)j->st.status1);
             return -1;
         }
     }
@@ -834,6 +863,7 @@ static int page_end(void *job)
         }
         if (i == CAPT_POLL_RETRIES) {
             j->failed = true;
+            CAPT_DIAG(CAPT_DIAG_WAIT_RECEIVED, (int)j->st.page_received, (int)j->st.page_decoding);
             return -1;
         }
         page_seq = j->st.page_decoding;
@@ -856,12 +886,14 @@ static int page_end(void *job)
             if ((j->st.status0 & CAPT_FL_NOPAPER1) || (j->st.status1 & CAPT_FL1_NOPAPER2)) {
                 if (!(j->st.status1 & (CAPT_FL1_PRINTING | CAPT_FL1_PROCESSING1))) {
                     j->failed = true;
+                    CAPT_DIAG(CAPT_DIAG_NO_PAPER, (int)j->st.status0, (int)j->st.status1);
                     return -1;
                 }
             }
             poll_sleep();
         }
         j->failed = true;
+        CAPT_DIAG(CAPT_DIAG_WAIT_OUT, (int)j->st.page_out, (int)page_seq);
         return -1;
     }
     return 0;
@@ -886,8 +918,10 @@ static int job_end(void *job)
                 }
                 poll_sleep();
             }
-            if (i == CAPT_POLL_RETRIES)
+            if (i == CAPT_POLL_RETRIES) {
+                CAPT_DIAG(CAPT_DIAG_WAIT_COMPLETE, (int)j->st.page_completed, (int)j->page_seq);
                 j->failed = true;
+            }
         }
         if (!j->failed) {
             uint8_t jbuf[2];

@@ -134,6 +134,8 @@ typedef struct {
     usb_printer_status_t status;        // parsed GetStatusResponse (under lock)
     uint8_t port_status;                // last successful GET_PORT_STATUS
     bool port_status_valid;             // port_status can be served to USB/IP
+    bool port_status_unsupported;       // class GET_PORT_STATUS returned STALL
+    bool soft_reset_unsupported;        // class SOFT_RESET returned STALL
     uint8_t *usbip_rx;                  // PSRAM ring for a USB/IP client
     size_t usbip_rx_head, usbip_rx_len;
 } printer_t;
@@ -482,7 +484,7 @@ static esp_err_t ctrl_request(uint8_t bmRequestType, uint8_t bRequest, uint16_t 
             usb_diag_event(UD_TIMEOUT, 0, bRequest);
             ESP_LOGW(TAG, "USB control transfer 0x%02x/0x%02x timed out", bmRequestType, bRequest);
         } else if (s_p.ctrl->status != USB_TRANSFER_STATUS_COMPLETED) {
-            usb_diag_event(UD_TRANSFER, 0, s_p.ctrl->status);
+            usb_diag_control_failed(bmRequestType, bRequest, s_p.ctrl->status);
             err = ESP_FAIL;
         }
     } else {
@@ -940,6 +942,8 @@ static void open_device(uint8_t addr)
              s_p.intf, s_p.alt, s_p.protocol, s_p.ep_out, s_p.ep_in, info.ipp_usb ? " (IPP-over-USB)" : "");
     usb_diag_event(UD_PRINT_IF, s_p.intf, (s_p.ep_out << 8) | s_p.ep_in);
     s_p.scan_stuck = false;
+    s_p.port_status_unsupported = false;
+    s_p.soft_reset_unsupported = false;
     s_p.scan_brother = brother_scan_model(info.vid, info.pid);
     if (s_p.protocol != 4 && (info.vid == CANON_VID || s_p.scan_brother) &&
         find_scanner_interface(cfg, s_p.scan_brother)) {
@@ -1829,10 +1833,16 @@ void usb_printer_cancel(void)
 
 esp_err_t usb_printer_soft_reset(void)
 {
-    if (s_p.protocol == 4)
+    if (s_p.protocol == 4 || s_p.soft_reset_unsupported)
         return ESP_ERR_NOT_SUPPORTED;
     uint8_t req = USB_BM_REQUEST_TYPE_DIR_OUT | USB_BM_REQUEST_TYPE_TYPE_CLASS | USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
-    return ctrl_request(req, PRN_REQ_SOFT_RESET, 0, s_p.intf, 0, NULL, NULL);
+    esp_err_t err = ctrl_request(req, PRN_REQ_SOFT_RESET, 0, s_p.intf, 0, NULL, NULL);
+    // ctrl_request returns ESP_FAIL only for a completed transfer with a
+    // non-completed device status (e.g. STALL). Do not dereference s_p.ctrl
+    // here without ctrl_mutex held; another task could already have reused it.
+    if (err == ESP_FAIL)
+        s_p.soft_reset_unsupported = true;
+    return err;
 }
 
 esp_err_t usb_printer_refresh_device_id(void)
@@ -1869,11 +1879,13 @@ esp_err_t usb_printer_port_status(uint8_t *status)
         return usbip_printer_control(0xA1, 1, 0, 0, status, 1, &got) && got == 1 ? ESP_OK : ESP_FAIL;
     }
 #endif
-    if (s_p.protocol == 4)
+    if (s_p.protocol == 4 || s_p.port_status_unsupported)
         return ESP_ERR_NOT_SUPPORTED;
     uint8_t req = USB_BM_REQUEST_TYPE_DIR_IN | USB_BM_REQUEST_TYPE_TYPE_CLASS | USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
     size_t got = 0;
     esp_err_t err = ctrl_request(req, PRN_REQ_GET_PORT_STATUS, 0, s_p.intf, 1, status, &got);
+    if (err == ESP_FAIL)
+        s_p.port_status_unsupported = true;
     if (err == ESP_OK && got == 1) {
         s_p.port_status = *status;
         s_p.port_status_valid = true;

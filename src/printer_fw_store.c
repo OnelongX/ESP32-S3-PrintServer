@@ -91,6 +91,8 @@ static portMUX_TYPE s_status_mux = portMUX_INITIALIZER_UNLOCKED;
 static char s_last_upload[24] = "idle";
 static char s_last_error[96] = "";
 static bool s_write_attempted;
+static const char *s_delivery_path="none";
+static unsigned s_delivery_bytes;
 // Manual cache replacement must not re-arm cached-ID delivery.
 static bool s_ever_written;
 static uint16_t s_compat_pid, s_complete_pid;
@@ -140,6 +142,8 @@ void printer_fw_on_disconnect(void)
 {
     portENTER_CRITICAL(&s_status_mux);
     s_attach_generation++;
+    s_delivery_path="none";
+    s_delivery_bytes=0;
     s_auto_attempts=0;
     s_next_attempt_us=0;
     s_write_attempted = false;
@@ -578,7 +582,14 @@ transfer_done:
                 portEXIT_CRITICAL(&s_status_mux);
                 compatible=confirm_compat(gen,hdr.pid,&info);
             }
-            usb_diag_fw_delivery(fallback,descriptor,usb_printer_fw_bytes(),err);
+            unsigned transferred=usb_printer_fw_bytes();
+            portENTER_CRITICAL(&s_status_mux);
+            if (gen==s_attach_generation) {
+                s_delivery_path=descriptor?"descriptor":fallback?"cached":"fresh";
+                s_delivery_bytes=transferred;
+            }
+            portEXIT_CRITICAL(&s_status_mux);
+            usb_diag_fw_delivery(fallback,descriptor,transferred,err);
         }
         // job_end otherwise flushes buffered data, even after a local read/identity failure.
         if (err!=ESP_OK) usb_printer_cancel();
@@ -718,6 +729,30 @@ static void build_status_json(char *buf,size_t n)
     PUT("}");
 #undef PUT
 #undef STR
+}
+
+// Optional poll fragment. Never read flash or upload free-form device logs.
+void printer_fw_cloud_json(const usb_printer_info_t *info,char *out,size_t cap)
+{
+    if (!cap) return;
+    out[0]=0;
+    if (!printer_fw_profile(info->vid,info->pid)) return;
+    char stage[sizeof s_last_upload],error[sizeof s_last_error];
+    portENTER_CRITICAL(&s_status_mux);
+    memcpy(stage,s_last_upload,sizeof stage);
+    memcpy(error,s_last_error,sizeof error);
+    const char *path=s_delivery_path;
+    unsigned bytes=s_delivery_bytes;
+    bool compat=s_compat_pid==info->pid;
+    portEXIT_CRITICAL(&s_status_mux);
+    bool needs=!compat && printer_fw_needs_upload(info->vid,info->pid,info->device_id);
+    const char *reason=!*error?"none":strstr(error,"TIMEOUT")?"timeout":
+        strstr(error,"NO_MEM")?"memory":strstr(error,"identity conflict")?"conflict":
+        strstr(error,"printer ID")?"identity":strstr(error,"interrupted")?"interrupted":
+        strstr(error,"not confirmed")?"unconfirmed":"other";
+    int n=snprintf(out,cap,",\"firmware\":{\"stage\":\"%s\",\"path\":\"%s\",\"bytes\":%u,\"needs\":%s,\"error\":\"%s\"}",
+        *stage?stage:"idle",path,bytes,needs?"true":"false",reason);
+    if (n<0 || (size_t)n>=cap) out[0]=0;
 }
 static bool authorized_write(airprint_http_t *h)
 {
@@ -1023,6 +1058,8 @@ static void handle_post(airprint_http_t *h,const char *path)
     // this unconditional; a previous failed attempt must not veto the upload.
     s_write_attempted=false;
     s_compat_pid=s_complete_pid=0;
+    s_delivery_path="none";
+    s_delivery_bytes=0;
     strcpy(s_last_upload,"idle");
     s_last_error[0]=0;
     s_auto_attempts=0;

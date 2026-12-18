@@ -224,6 +224,13 @@ function renderDevices(data){
       if(r.version.includes('-r6830-'))a.append(el('p','打印 '+(r.print==='held'?'USB/IP 占用':activity[r.print])+' · 扫描 '+activity[r.scan]));
       else a.append(el('p',`WiFi ${r.rssi} dBm · 可用内存 ${Math.round(r.heap/1024)} KiB · 打印 ${activity[r.print]||'—'} · 扫描 ${activity[r.scan]||'—'}`));
       a.append(el('p',`远程升级：${r.allowOta?'允许':'未授权'} · 适配配置：${r.allowProfile?'允许':'未授权'}`));
+      if(r.firmware){
+        const f=r.firmware;
+        const stage={idle:f.needs?'等待固件':'已检测到运行固件',queued:'排队中',uploading:'正在下发',checking:'确认中',ready:'版本已确认',compat_ready:'兼容模式已放行，版本未确认',sent_unconfirmed:'已发送，等待确认',failed:'下发失败'};
+        const path={none:'暂无传输记录',fresh:'实时身份',cached:'本次连接缓存身份',descriptor:'USB 描述符'};
+        const reason={timeout:'读取超时',memory:'内存不足',conflict:'型号冲突',identity:'身份读取失败',interrupted:'传输中断',unconfirmed:'就绪未确认',other:'请查看设备诊断'};
+        a.append(el('p',['冷启动固件',stage[f.stage],path[f.path],f.bytes+' 字节',reason[f.error],'实际出纸需现场确认'].filter(Boolean).join(' · ')));
+      }
       driverCheck(a,d);
       const details=el('details');details.append(el('summary','查看结构化诊断与完整匹配信息'),el('pre',JSON.stringify(r,null,2)));a.append(details);
     }

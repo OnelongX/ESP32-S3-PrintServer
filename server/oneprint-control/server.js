@@ -44,11 +44,21 @@ function validSnapshot(r){
       keys(t,['s','usb','reason','waitMs','workMs','exit'])&&slot(t.usb)&&num(t.s)&&signed(t.exit)&&num(t.waitMs)&&num(t.workMs)&&
       ['selection','offline','changed','storage','ok','cancelled','deadline','output','device_timeout','device','empty','rebind','usb','read_end','scanimage'].includes(t.reason));
 }
+function validFirmware(f,p) {
+  if(f==null)return true;
+  return p.vid===0x03f0 && [0x4117,0x2b17].includes(p.pid) &&
+    keys(f,['stage','path','bytes','needs','error']) && num(f.bytes) && typeof f.needs==='boolean' &&
+    ['none','fresh','cached','descriptor'].includes(f.path) &&
+    ['idle','queued','uploading','checking','ready','compat_ready','sent_unconfirmed','failed'].includes(f.stage) &&
+    ['none','timeout','memory','conflict','identity','interrupted','unconfirmed','other'].includes(f.error) &&
+    (f.stage!=='compat_ready'||(!f.needs && f.path!=='none' && f.bytes===(p.pid===0x2b17?126151:129143)));
+}
 export function validReport(r) {
-  return keys(r,['version','uptime','heap','rssi','otaValid','allowOta','allowProfile','printer','print','scan','diagnostics','cupsFallback','result','scanner','boot','usbGeneration','probe','catalog']) && (r.usbGeneration===undefined || num(r.usbGeneration)) && (r.catalog===undefined || num(r.catalog)) &&
+  return keys(r,['version','uptime','heap','rssi','otaValid','allowOta','allowProfile','printer','firmware','print','scan','diagnostics','cupsFallback','result','scanner','boot','usbGeneration','probe','catalog']) && (r.usbGeneration===undefined || num(r.usbGeneration)) && (r.catalog===undefined || num(r.catalog)) &&
     (r.cupsFallback===undefined||typeof r.cupsFallback==='boolean') && (r.scanner===undefined || typeof r.scanner==='boolean') && (r.boot===undefined || typeof r.boot==='string' && /^[a-f0-9]{32}$/.test(r.boot)) &&
     (r.probe==null || keys(r.probe,['bytes','hash']) && num(r.probe.bytes) && r.probe.bytes>0 && r.probe.bytes<=2*1024*1024 && validHash(r.probe.hash)) && typeof r.version==='string' && version.test(r.version) && r.version.length<32 && r.version.split('-')[0].split('.').every(n=>Number(n)<=65535) && num(r.uptime) && num(r.heap) && signed(r.rssi) && ['otaValid','allowOta','allowProfile'].every(k=>typeof r[k]==='boolean') &&
     keys(r.printer,['vid','pid','mfg','mdl','cmd','driver','identity']) && ['vid','pid'].every(k=>num(r.printer[k])&&r.printer[k]<=65535) && ['mfg','mdl','cmd'].every(k=>str(r.printer[k],95)) && str(r.printer.driver,47) && typeof r.printer.identity==='string' && hex.test(r.printer.identity) &&
+    validFirmware(r.firmware,r.printer) &&
     states.includes(r.print) && states.includes(r.scan) &&
     keys(r.diagnostics,['capacity','overwritten','claimed','vid','pid','driver','events']) && num(r.diagnostics.capacity) && num(r.diagnostics.overwritten) && typeof r.diagnostics.claimed==='boolean' && num(r.diagnostics.vid) && num(r.diagnostics.pid) && str(r.diagnostics.driver,47) && Array.isArray(r.diagnostics.events) && r.diagnostics.events.length<=32 && r.diagnostics.events.every(e=>keys(e,['s','kind','a','b','label','row','header','declared','missing','planes','zlp','polls','bed_max','bed_mm'])&&num(e.s)&&kinds.includes(e.kind)&&signed(e.a)&&signed(e.b)&&str(e.label,47)&&Object.entries(e).every(([k,v])=>['kind','label'].includes(k)||signed(v))) &&
     (r.result===null || keys(r.result,['id','state']) && typeof r.result.id==='string' && taskId.test(r.result.id) && ['failed','rebooting','installed','rolled_back','applied','downloaded'].includes(r.result.state));

@@ -31,3 +31,4 @@ void printer_fw_poll(void);
 
 // For pinned HP models require FWVER or a complete transfer and stable port readiness on this attachment.
 bool printer_fw_ready_for_jobs(void);
+void printer_fw_cloud_json(const usb_printer_info_t *info,char *out,size_t cap);

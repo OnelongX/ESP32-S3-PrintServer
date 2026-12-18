@@ -847,6 +847,8 @@ static void cloud_poll(void) {
     char probe[100]="null";
     if(drv&&probe_cache.driver==drv&&!memcmp(h,probe_cache.identity,32))
         snprintf(probe,sizeof probe,"{\"bytes\":%u,\"hash\":\"%s\"}",probe_cache.bytes,probe_cache.hash);
+    char fw[192];
+    printer_fw_cloud_json(&i,fw,sizeof fw);
     airprint_activity_t a;
     airprint_get_activity(&a);
     scan_info_t scan;
@@ -866,7 +868,7 @@ static void cloud_poll(void) {
     }
     char r[100]="null";
     if(result_id[0])snprintf(r,sizeof r,"{\"id\":\"%s\",\"state\":\"%s\"}",result_id,result_state);
-    int n=snprintf(body,CAP,"{\"cupsFallback\":%s,\"version\":\"%s\",\"uptime\":%u,\"heap\":%u,\"rssi\":%d,\"otaValid\":%s,\"allowOta\":%s,\"allowProfile\":%s,\"printer\":{\"vid\":%u,\"pid\":%u,\"mfg\":\"%s\",\"mdl\":\"%s\",\"cmd\":\"%s\",\"driver\":\"%s\",\"identity\":\"%s\"},\"print\":\"%s\",\"scan\":\"%s\",\"diagnostics\":%s,\"result\":%s,\"scanner\":%s,\"boot\":\"%s\",\"usbGeneration\":%u,\"catalog\":%u,\"probe\":%s}",atomic_load(&usbip_mode)?"false":"true",esp_app_get_description()->version,(unsigned)(esp_timer_get_time()/1000000),(unsigned)esp_get_free_heap_size(),wifi_rssi(),valid?"true":"false",enabled(2)?"true":"false",enabled(4)?"true":"false",i.vid,i.pid,em,ed,ec,drv?drv->id:"",hx,state(a.job.state),state(scan.state),diag,r,print_job_usb_scan_model()?"true":"false",boot_id,(unsigned)usb_generation,(unsigned)catalog_version,probe);
+    int n=snprintf(body,CAP,"{\"cupsFallback\":%s,\"version\":\"%s\",\"uptime\":%u,\"heap\":%u,\"rssi\":%d,\"otaValid\":%s,\"allowOta\":%s,\"allowProfile\":%s,\"printer\":{\"vid\":%u,\"pid\":%u,\"mfg\":\"%s\",\"mdl\":\"%s\",\"cmd\":\"%s\",\"driver\":\"%s\",\"identity\":\"%s\"}%s,\"print\":\"%s\",\"scan\":\"%s\",\"diagnostics\":%s,\"result\":%s,\"scanner\":%s,\"boot\":\"%s\",\"usbGeneration\":%u,\"catalog\":%u,\"probe\":%s}",atomic_load(&usbip_mode)?"false":"true",esp_app_get_description()->version,(unsigned)(esp_timer_get_time()/1000000),(unsigned)esp_get_free_heap_size(),wifi_rssi(),valid?"true":"false",enabled(2)?"true":"false",enabled(4)?"true":"false",i.vid,i.pid,em,ed,ec,drv?drv->id:"",hx,fw,state(a.job.state),state(scan.state),diag,r,print_job_usb_scan_model()?"true":"false",boot_id,(unsigned)usb_generation,(unsigned)catalog_version,probe);
     free(diag);
     diag=NULL;
     if(n<=0||n>=CAP||!enabled(0)||usb_generation!=usb_printer_generation())goto done;

@@ -427,3 +427,20 @@ effective.
   and its hashed `app.js` contains the compact-list code; unauthenticated
   `/api/v1/control/admin/devices` still returns 401. No credentials were
   used, no device was flashed, and no git push/tag was made.
+
+### Add-device dialog (2026-12-20)
+
+- Follow-up `4be3df8`: removed the standalone `设备管理` sidebar view/tab.
+  The existing enrollment form now lives in a modal `#device-add-dialog`,
+  opened by the `添加设备` button in the overview device toolbar. Successful
+  enrollment closes the dialog and refreshes the list. Legacy
+  `/control/devices` URLs fall back to the overview.
+- Verification: `node --check` and control tests (36 pass / 2 skip) pass;
+  headless Edge mock confirmed `data-view="devices"` is absent, the
+  `添加设备` button exists and opens the dialog with the `#enroll` form.
+- Redeployed the UI-only overlay as `oneprint-control:0.4.55-ui-add-device`,
+  container `5de3fe6ffaa9`; previous `oneprint-control:0.4.55-ui-list`
+  container retained stopped as `oneprint-control-ui-list-rollback-20261220`;
+  state backup `/opt/op-deploy-ui-20261220b/backup`. Public `/control/` has
+  the add-device button/dialog and no `data-view="devices"` tab; public
+  hashed app contains `deviceAddDialog`; unauthenticated admin API still 401.

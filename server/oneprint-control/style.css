@@ -71,3 +71,18 @@ table.printers th{font-weight:600}
   .device-dialog-head{padding:14px 16px}
   .device-dialog-body{padding:4px 16px 18px;max-height:calc(100dvh - 130px)}
 }
+
+/* Separate page actions from their lists; every list uses the same pager. */
+.action-panel{background:#f7faff;border:1px solid var(--border);border-radius:12px;padding:16px;margin:14px 0 18px}
+.action-panel > :first-child{margin-top:0}
+.action-panel h3{margin:16px 0 0}
+.action-panel > form:first-of-type{margin-top:12px}
+.list-panel{margin-top:18px;padding-top:16px;border-top:1px solid var(--border)}
+.list-panel > h2:first-child{margin-top:0}
+.advanced{margin-top:14px;border-top:1px dashed var(--border);padding-top:12px}
+.advanced summary{font-weight:650;color:#24547f}
+.advanced form{margin-top:12px}
+.list-pagination{display:flex;align-items:center;justify-content:center;gap:12px;margin:14px 0 2px}
+.list-pagination:empty{display:none}
+.list-pagination span{font-size:13px;color:var(--muted)}
+.list-pagination button{padding:6px 12px;font-size:13px}

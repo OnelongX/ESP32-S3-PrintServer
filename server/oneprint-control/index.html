@@ -44,7 +44,7 @@
           </div>
           <p id="devices-sync" class="muted"></p>
           <p class="muted">设备空闲时定期上报；离线不代表故障或升级失败。点击设备行查看完整状态和诊断。</p>
-          <div class="device-toolbar" aria-label="设备列表筛选">
+          <div class="device-toolbar action-panel" aria-label="设备列表筛选">
             <button id="open-device-add" class="secondary" type="button">添加设备</button>
             <input id="device-search" type="search" placeholder="搜索设备 ID、型号或驱动" aria-label="搜索设备" autocomplete="off">
             <select id="device-filter" aria-label="筛选设备">
@@ -56,9 +56,11 @@
             </select>
             <span id="device-visible-count" class="muted" aria-live="polite"></span>
           </div>
-          <div id="devices" class="device-list"></div>
-          <p id="device-no-match" class="muted" hidden>没有符合筛选条件的设备。</p>
-          <nav id="device-pagination" class="device-pagination" aria-label="设备列表分页"></nav>
+          <section class="list-panel">
+            <div id="devices" class="device-list"></div>
+            <p id="device-no-match" class="muted" hidden>没有符合筛选条件的设备。</p>
+            <nav id="device-pagination" class="device-pagination" aria-label="设备列表分页"></nav>
+          </section>
           <dialog id="device-dialog" class="device-dialog" aria-labelledby="device-dialog-title">
             <div class="device-dialog-head">
               <div><p class="eyebrow">DEVICE DETAILS</p><h2 id="device-dialog-title">设备详情</h2><p id="device-dialog-subtitle" class="muted"></p></div>
@@ -77,46 +79,83 @@
             </div>
           </dialog>
         </section>
-        <section class="view" data-panel="updates" hidden><h2>更新管理</h2><p class="muted">仅发送到已授权的指定设备。</p>
-          <form id="task" method="post"><label>设备<select id="target" required></select></label><label>类型<select id="kind"><option value="ota">指定签名 OTA</option><option value="profile">签名适配配置</option><option value="dl">下载 HP 固件</option></select></label><label class="wide">固件 SHA256 / 签名配置 HEX<textarea id="payload" rows="3" required></textarea></label><button>创建单设备任务</button></form>
-          <h2 class="subheading">任务记录</h2><div id="tasks"></div>
+        <section class="view" data-panel="updates" hidden>
+          <section class="action-panel"><h2>更新管理</h2><p class="muted">仅发送到已授权的指定设备。</p>
+            <form id="task" method="post"><label>设备<select id="target" required></select></label><label>类型<select id="kind"><option value="ota">指定签名 OTA</option><option value="profile">签名适配配置</option><option value="dl">下载 HP 固件</option></select></label><label class="wide">固件 SHA256 / 签名配置 HEX<textarea id="payload" rows="3" required></textarea></label><button>创建单设备任务</button></form>
+          </section>
+          <section class="list-panel"><h2 class="subheading">任务记录</h2>
+            <div id="tasks"></div>
+            <nav id="tasks-pagination" class="list-pagination" aria-label="任务记录分页"></nav>
+          </section>
         </section>
-        <section class="view" data-panel="drivers" hidden><h2>驱动管理</h2><p class="muted">规则保存到服务器；发布时本机签名。</p>
-          <div id="catalog-rules"></div>
-          <h2 class="subheading">云端打印机清单</h2>
-          <p class="muted">设备上报的真实机型；「驱动」为空即待兼容。</p>
-          <div id="printers"></div>
-          <form id="catalog-rule-add" method="post">
-            <label>VID <input id="rule-vid" placeholder="04f9" required></label>
-            <label>PID <input id="rule-pid" placeholder="0271" required></label>
-            <label>驱动 <input id="rule-driver" placeholder="brother-mfc7470d" required></label>
-            <label>MFG <input id="rule-mfg" placeholder="Brother"></label>
-            <label>MDL <input id="rule-mdl" placeholder="MFC-7470D"></label>
-            <label>CMD <input id="rule-cmd" placeholder="PJL"></label>
-            <button>添加规则</button>
-          </form>
-          <p class="muted">规则添加后自动保存。发布：<code>pwsh tools/publish-catalog.ps1 -FromServer -Version N</code>（本机签名，一条命令）。</p>
-          <h2 class="subheading">高级：手工拼装与发布</h2>
-          <form id="catalog-compose" method="post">
-            <label>版本 <input id="catalog-version" type="number" min="1" value="1" required></label>
-            <label class="wide">条目（每行 vid:pid:driver:mfg:mdl:cmd）<textarea id="catalog-entries" rows="4" placeholder="04a9:176d:canon-mg2500::MG2500 series:" required></textarea></label>
-            <button>生成待签名载荷</button>
-            <label class="wide">待签名 OPC1 载荷（HEX，复制后用 tools/sign_printer_catalog.py --payload 签名）<textarea id="catalog-payload" rows="3" readonly></textarea></label>
-          </form>
-          <form id="catalog" method="post"><label class="wide">已签名 OPC1 目录（HEX，由 tools/sign_printer_catalog.py 生成）<textarea id="catalog-wire" rows="3" required></textarea></label><button>发布目录</button></form>
+        <section class="view" data-panel="drivers" hidden>
+          <section class="action-panel"><h2>驱动管理</h2><p class="muted">规则保存到服务器；发布时本机签名。</p>
+            <h3>添加适配规则</h3>
+            <form id="catalog-rule-add" method="post">
+              <label>VID <input id="rule-vid" placeholder="04f9" required></label>
+              <label>PID <input id="rule-pid" placeholder="0271" required></label>
+              <label>驱动 <input id="rule-driver" placeholder="brother-mfc7470d" required></label>
+              <label>MFG <input id="rule-mfg" placeholder="Brother"></label>
+              <label>MDL <input id="rule-mdl" placeholder="MFC-7470D"></label>
+              <label>CMD <input id="rule-cmd" placeholder="PJL"></label>
+              <button>添加规则</button>
+            </form>
+            <p class="muted">规则添加后自动保存。发布：<code>pwsh tools/publish-catalog.ps1 -FromServer -Version N</code>（本机签名，一条命令）。</p>
+            <details class="advanced"><summary>高级：手工拼装与发布</summary>
+              <form id="catalog-compose" method="post">
+                <label>版本 <input id="catalog-version" type="number" min="1" value="1" required></label>
+                <label class="wide">条目（每行 vid:pid:driver:mfg:mdl:cmd）<textarea id="catalog-entries" rows="4" placeholder="04a9:176d:canon-mg2500::MG2500 series:" required></textarea></label>
+                <button>生成待签名载荷</button>
+                <label class="wide">待签名 OPC1 载荷（HEX，复制后用 tools/sign_printer_catalog.py --payload 签名）<textarea id="catalog-payload" rows="3" readonly></textarea></label>
+              </form>
+              <form id="catalog" method="post"><label class="wide">已签名 OPC1 目录（HEX，由 tools/sign_printer_catalog.py 生成）<textarea id="catalog-wire" rows="3" required></textarea></label><button>发布目录</button></form>
+            </details>
+          </section>
+          <section class="list-panel"><h2 class="subheading">适配规则</h2>
+            <div id="catalog-rules"></div>
+            <nav id="catalog-rules-pagination" class="list-pagination" aria-label="适配规则分页"></nav>
+          </section>
+          <section class="list-panel"><h2 class="subheading">云端打印机清单</h2>
+            <p class="muted">设备上报的真实机型；「驱动」为空即待兼容。</p>
+            <div id="printers"></div>
+            <nav id="printers-pagination" class="list-pagination" aria-label="打印机清单分页"></nav>
+          </section>
         </section>
-        <section class="view" data-panel="firmware" hidden><h2>固件管理</h2><p class="muted">已发布的签名固件包（/ota/v1/），以及设备当前版本。</p>
-          <form id="firmware-upload" method="post">
-            <label class="wide">上传已签名固件包（.espota，签名校验通过才会保存）<input id="firmware-file" type="file" accept=".espota,.bin" required></label>
-            <button>上传固件</button>
-          </form>
-          <div id="firmware"></div>
-          <h2 class="subheading">HP 打印机固件（.dl，只读）</h2>
-          <p class="muted">来自设备 API 的签名信封与固件接收目录；仅展示和下载，不影响下发。</p>
-          <div id="hp-firmware"></div>
+        <section class="view" data-panel="firmware" hidden>
+          <section class="action-panel"><h2>固件管理</h2><p class="muted">上传已签名的固件包；签名校验通过才会保存。</p>
+            <form id="firmware-upload" method="post">
+              <label class="wide">上传已签名固件包（.espota，签名校验通过才会保存）<input id="firmware-file" type="file" accept=".espota,.bin" required></label>
+              <button>上传固件</button>
+            </form>
+          </section>
+          <section class="list-panel"><h2 class="subheading">已发布固件</h2>
+            <div id="firmware"></div>
+            <nav id="firmware-pagination" class="list-pagination" aria-label="已发布固件分页"></nav>
+          </section>
+          <section class="list-panel"><h2 class="subheading">HP 打印机固件（.dl，只读）</h2>
+            <p class="muted">来自设备 API 的签名信封与固件接收目录；仅展示和下载，不影响下发。</p>
+            <div id="hp-firmware"></div>
+            <nav id="hp-firmware-pagination" class="list-pagination" aria-label="HP 打印机固件分页"></nav>
+          </section>
         </section>
-        <section class="view" data-panel="conversion" hidden><div class="row"><h2>CUPS 转换与适配</h2><button id="refresh-cups" class="secondary" type="button">刷新转换状态</button></div><p id="cups-sync" class="muted"></p><p class="muted">转换、USB 发送和实机出纸分别记录；不保存作业文档。</p><div id="cups"></div></section>
-        <section class="view" data-panel="history" hidden><h2>最近操作</h2><div id="audit" class="audit"></div></section>
+        <section class="view" data-panel="conversion" hidden>
+          <section class="action-panel"><div class="row"><h2>CUPS 转换与适配</h2><button id="refresh-cups" class="secondary" type="button">刷新转换状态</button></div>
+            <p id="cups-sync" class="muted"></p><p class="muted">转换、USB 发送和实机出纸分别记录；不保存作业文档。</p>
+          </section>
+          <section class="list-panel"><h2 class="subheading">转换作业</h2>
+            <div id="cups-jobs"></div>
+            <nav id="cups-jobs-pagination" class="list-pagination" aria-label="转换作业分页"></nav>
+          </section>
+          <section class="list-panel"><h2 class="subheading">未匹配型号与下次本地配置</h2>
+            <div id="cups-candidates"></div>
+            <nav id="cups-candidates-pagination" class="list-pagination" aria-label="未匹配型号分页"></nav>
+          </section>
+        </section>
+        <section class="view" data-panel="history" hidden>
+          <h2>最近操作</h2>
+          <div id="audit" class="audit"></div>
+          <nav id="audit-pagination" class="list-pagination" aria-label="操作记录分页"></nav>
+        </section>
         <section class="view" data-panel="account" hidden><h2 id="security-title">修改密码</h2>
           <p class="muted" id="security-intro">修改后所有管理会话将退出，请使用新密码重新登录。</p>
           <form id="password-form" class="stack" method="post">

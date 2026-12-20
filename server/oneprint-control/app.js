@@ -85,8 +85,10 @@ function useSession(next,message=''){
   epoch++;session=next;
   for(const req of reads.values())req.abort();
   reads.clear();
+  for(const key in listPages)delete listPages[key];
+  for(const key in listRerenders)delete listRerenders[key];
   for(const id of ['devices-sync','cups-sync'])$(id).textContent='';
-  for(const id of ['devices','tasks','audit','target','cups'])$(id).replaceChildren();
+  for(const id of ['devices','tasks','audit','target','cups-jobs','cups-candidates','catalog-rules','printers','firmware','hp-firmware'])$(id).replaceChildren();
   for(const id of ['count-devices','count-online','count-tasks'])$(id).textContent='—';
   for(const id of ['login','password-form','enroll','task'])$(id).reset();
   showNewPassword(false);
@@ -246,6 +248,28 @@ function closeDeviceDialog(){
   if(dialog?.open)dialog.close();
   openDeviceId=null;
 }
+const LIST_PAGE_SIZE=20, listPages={}, listRerenders={};
+function pagedList(key,items,renderSlice,{box,pager,empty='暂无数据。'}={}){
+  const elBox=$(box),elPager=pager?$(pager):null;
+  if(!elBox)return;
+  const pages=Math.max(1,Math.ceil(items.length/LIST_PAGE_SIZE));
+  const page=Math.min(Math.max(1,Number(listPages[key])||1),pages);
+  listPages[key]=page;
+  const start=(page-1)*LIST_PAGE_SIZE;
+  elBox.replaceChildren();
+  if(!items.length){elBox.append(el('p',empty));elPager?.replaceChildren();return;}
+  renderSlice(items.slice(start,start+LIST_PAGE_SIZE),elBox);
+  if(!elPager)return;
+  elPager.replaceChildren();
+  if(items.length>LIST_PAGE_SIZE){
+    const prev=el('button','上一页');prev.type='button';prev.className='secondary';prev.disabled=page===1;
+    prev.onclick=()=>{listPages[key]=page-1;listRerenders[key]();};
+    const next=el('button','下一页');next.type='button';next.className='secondary';next.disabled=page===pages;
+    next.onclick=()=>{listPages[key]=page+1;listRerenders[key]();};
+    elPager.append(prev,el('span',`第 ${page} / ${pages} 页 · 共 ${items.length} 条`),next);
+  }
+  listRerenders[key]=()=>pagedList(key,items,renderSlice,{box,pager,empty});
+}
 function renderDevices(data){
   for(const [device,entry] of openedReports)
     if(!data.devices.some(d=>d.id===device&&d.diagnostic?.id===entry.id))openedReports.delete(device);
@@ -360,14 +384,16 @@ function renderDevices(data){
     $('devices').append(deviceSummaryRow(d));
   }
   if([...$('target').options].some(o=>o.value===current))$('target').value=current;
-  $('tasks').replaceChildren();
-  for(const t of data.tasks){
-    const row=el('article');row.append(el('strong',`${t.device} · ${kinds[t.kind]||t.kind}`),el('p',`${taskState[t.state]||t.state} · 创建 ${date(t.created)}`),el('p',`任务编号：${t.id}`));
-    if(t.state==='queued'){const b=el('button','取消等待中的任务');b.onclick=()=>{if(confirm(`取消 ${t.device} 尚未下发的任务？`))action({action:'cancel',id:t.device,task:t.id});};row.append(b);}
-    $('tasks').append(row);
-  }
-  if(!data.tasks.length)$('tasks').append(el('p','暂无任务'));
-  $('audit').replaceChildren(...data.audit.map(a=>el('p',`${date(a.at)} · ${actions[a.action]||a.action} · ${a.device}`)));
+  pagedList('tasks',data.tasks,(slice,box)=>{
+    for(const t of slice){
+      const row=el('article');row.append(el('strong',`${t.device} · ${kinds[t.kind]||t.kind}`),el('p',`${taskState[t.state]||t.state} · 创建 ${date(t.created)}`),el('p',`任务编号：${t.id}`));
+      if(t.state==='queued'){const b=el('button','取消等待中的任务');b.onclick=()=>{if(confirm(`取消 ${t.device} 尚未下发的任务？`))action({action:'cancel',id:t.device,task:t.id});};row.append(b);}
+      box.append(row);
+    }
+  },{box:'tasks',pager:'tasks-pagination',empty:'暂无任务'});
+  pagedList('audit',data.audit,(slice,box)=>{
+    for(const a of slice)box.append(el('p',`${date(a.at)} · ${actions[a.action]||a.action} · ${a.device}`));
+  },{box:'audit',pager:'audit-pagination',empty:'暂无操作记录。'});
   if(openDeviceId){
     if(deviceDetails.has(openDeviceId))renderDeviceDialog();
     else closeDeviceDialog();
@@ -376,40 +402,41 @@ function renderDevices(data){
 }
 const cupsFailures={invalid_pdf:'PDF 格式或大小不符合要求，请重新生成打印作业（上限 2 MiB）。',upload_interrupted:'上传中断，请检查网络连接。',connection_changed:'设备连接或转换参考发生变化，请刷新设备状态后再操作。',client_disconnected:'请求连接已断开，转换结果不再交付。',worker_unavailable:'转换服务无法连接，请检查后台 CUPS 服务。',worker_busy:'转换服务正在处理其他作业，请稍后再试。',reference_mismatch:'转换驱动参考与后台 PPD 不一致，请核对版本。',worker_rejected:'后台未提供指定转换驱动，请检查部署配置。',worker_timeout:'后台转换等待超时，请检查服务状态。',worker_failed:'后台转换未完成，请检查转换服务及驱动。',output_invalid:'转换输出未通过格式或长度检查，已阻止发送。',server_interrupted:'服务重启时作业未完成，未确认转换结果。'};
 function renderCups(cups){
-  const section=$('cups');section.replaceChildren();
   const state={converting:'转换中',converted:'已转换，等待 USB 确认',conversion_failed:'转换失败',usb_sent:'已发送至 USB，未确认出纸',usb_unconfirmed:'USB 发送未确认',paper_verified:'现场确认出纸',paper_failed:'现场确认失败'};
-  for(const j of cups.jobs){
-    const row=el('article');row.append(el('strong',`${j.device} · ${j.driver}`),el('p',`${state[j.state]||'未确认'} · ${date(j.at)}`));
-    row.append(el('p','作业编号：'+j.id));
-    if(j.state==='conversion_failed'){
-      const message=el('p','失败原因：'+(Object.hasOwn(cupsFailures,j.failure)?cupsFailures[j.failure]:'旧记录或未分类原因，请查看设备状态。'));
-      message.className='conversion-error';row.append(message);
+  pagedList('cups-jobs',cups.jobs,(slice,box)=>{
+    for(const j of slice){
+      const row=el('article');row.append(el('strong',`${j.device} · ${j.driver}`),el('p',`${state[j.state]||'未确认'} · ${date(j.at)}`));
+      row.append(el('p','作业编号：'+j.id));
+      if(j.state==='conversion_failed'){
+        const message=el('p','失败原因：'+(Object.hasOwn(cupsFailures,j.failure)?cupsFailures[j.failure]:'旧记录或未分类原因，请查看设备状态。'));
+        message.className='conversion-error';row.append(message);
+      }
+      if(j.state==='usb_sent')for(const [verdict,label] of [['passed','确认出纸正常'],['failed','记录出纸异常']]){
+        const b=el('button',label);b.onclick=()=>{if(confirm(`确认已在现场核对本次出纸，要${label}？`))action({action:'confirm_cups_print',id:j.device,job:j.id,verdict},'cups');};row.append(b);
+      }
+      box.append(row);
     }
-    if(j.state==='usb_sent')for(const [verdict,label] of [['passed','确认出纸正常'],['failed','记录出纸异常']]){
-      const b=el('button',label);b.onclick=()=>{if(confirm(`确认已在现场核对本次出纸，要${label}？`))action({action:'confirm_cups_print',id:j.device,job:j.id,verdict},'cups');};row.append(b);
+  },{box:'cups-jobs',pager:'cups-jobs-pagination',empty:'暂无在线转换作业。'});
+  pagedList('cups-candidates',cups.candidates,(slice,box)=>{
+    for(const c of slice){
+      const row=el('article'), profile=cups.profiles.find(p=>p.identity===c.identity);
+      row.append(el('strong',`${c.vid.toString(16).padStart(4,'0')}:${c.pid.toString(16).padStart(4,'0')} ${c.mfg} ${c.mdl}`),
+        el('p',`语言：${c.cmd||'未报告'} · 转换成功 ${c.conversions} 次 · ${checkLabels[c.physical]||'待验证'}`),el('code',c.identity));
+      if(profile){
+        row.append(el('p',`已发布签名配置 r${profile.revision}；已授权的兼容设备将在空闲时自动应用。`));
+        const b=el('button','停止下发此配置');b.onclick=()=>{
+          if(confirm('停止继续下发？已缓存的设备需另行恢复。'))action({action:'withdraw_cups_profile',id:c.identity},'cups');
+        };row.append(b);
+      }
+      if(c.physical==='passed'&&c.vid===0x04a9&&c.pid===0x183b&&!c.cmd){
+        const b=el('button','发布已签名的本地配置');b.onclick=()=>{
+          const wire=prompt('粘贴离线签发的 OPP1 配置（216 位十六进制）');
+          if(wire)action({action:'approve_cups_profile',id:c.identity,wire:wire.trim()},'cups');
+        };row.append(b);
+      }
+      box.append(row);
     }
-    section.append(row);
-  }
-  if(!cups.jobs.length)section.append(el('p','暂无在线转换作业。'));
-  section.append(el('h3','未匹配型号与下次本地配置'));
-  for(const c of cups.candidates){
-    const row=el('article'), profile=cups.profiles.find(p=>p.identity===c.identity);
-    row.append(el('strong',`${c.vid.toString(16).padStart(4,'0')}:${c.pid.toString(16).padStart(4,'0')} ${c.mfg} ${c.mdl}`),
-      el('p',`语言：${c.cmd||'未报告'} · 转换成功 ${c.conversions} 次 · ${checkLabels[c.physical]||'待验证'}`),el('code',c.identity));
-    if(profile){
-      row.append(el('p',`已发布签名配置 r${profile.revision}；已授权的兼容设备将在空闲时自动应用。`));
-      const b=el('button','停止下发此配置');b.onclick=()=>{
-        if(confirm('停止继续下发？已缓存的设备需另行恢复。'))action({action:'withdraw_cups_profile',id:c.identity},'cups');
-      };row.append(b);
-    }
-    if(c.physical==='passed'&&c.vid===0x04a9&&c.pid===0x183b&&!c.cmd){
-      const b=el('button','发布已签名的本地配置');b.onclick=()=>{
-        const wire=prompt('粘贴离线签发的 OPP1 配置（216 位十六进制）');
-        if(wire)action({action:'approve_cups_profile',id:c.identity,wire:wire.trim()},'cups');
-      };row.append(b);
-    }
-    section.append(row);
-  }
+  },{box:'cups-candidates',pager:'cups-candidates-pagination',empty:'暂无未匹配型号。'});
 }
 async function action(data,path='devices',reload=true){
   if(!ready())return false;
@@ -529,77 +556,77 @@ $('firmware-upload').onsubmit=async e=>{
 async function loadHpFirmware(){
   try{
     const r=await api('hp_firmware');
-    const box=$('hp-firmware');box.replaceChildren();
-    for(const f of r.files){
-      const row=el('div');row.className='rule';
-      const meta=el('span',`${(f.size/1024).toFixed(0)} KB · ${f.sha256.slice(0,16)}…`);meta.className='meta';
-      const dl=el('a','下载');dl.className='button';dl.href='/api/v1/control/admin/hp_firmware/'+f.sha256;dl.setAttribute('download',f.name);
-      const short=f.name.length>24?f.name.slice(0,12)+'…'+f.name.slice(-4):f.name;
-      const nameEl=el('code',short);nameEl.title=f.name;
-      row.append(nameEl,meta,dl);
-      box.append(row);
-    }
-    if(!r.files.length)box.append(el('p','暂未找到 HP 固件（/hp 挂载为空）。'));
+    pagedList('hp-firmware',r.files,(slice,box)=>{
+      for(const f of slice){
+        const row=el('div');row.className='rule';
+        const meta=el('span',`${(f.size/1024).toFixed(0)} KB · ${f.sha256.slice(0,16)}…`);meta.className='meta';
+        const dl=el('a','下载');dl.className='button';dl.href='/api/v1/control/admin/hp_firmware/'+f.sha256;dl.setAttribute('download',f.name);
+        const short=f.name.length>24?f.name.slice(0,12)+'…'+f.name.slice(-4):f.name;
+        const nameEl=el('code',short);nameEl.title=f.name;
+        row.append(nameEl,meta,dl);
+        box.append(row);
+      }
+    },{box:'hp-firmware',pager:'hp-firmware-pagination',empty:'暂未找到 HP 固件（/hp 挂载为空）。'});
   }catch(err){reportError(err,epoch);}
 }
 async function loadFirmware(){
   try{
     const r=await api('firmware');
-    const box=$('firmware');box.replaceChildren();
-    for(const f of r.firmware){
-      const row=el('div');row.className='rule';
-      const meta=el('span',`${(f.size/1024/1024).toFixed(2)} MB · ${new Date(f.at).toLocaleString()} · ${f.sha.slice(0,16)}…`);
-      meta.className='meta';
-      const label=(f.version||'').replace(/[^\x20-\x7e]/g,'').trim()||('固件 '+f.sha.slice(0,8));
-      const dl=el('a','下载');dl.className='button';dl.href='/ota/v1/esp32s3-n16r8/'+f.sha+'.espota';dl.setAttribute('download','');
-      const del=el('button','删除');del.type='button';
-      del.onclick=async()=>{
-        if(!confirm(`删除固件 ${label}？此操作不可撤销。`))return;
-        if(await action({action:'firmware_delete',id:'firmware',sha256:f.sha}))loadFirmware();
-      };
-      const actions=el('div');actions.style.display='flex';actions.style.gap='8px';actions.append(dl,del);
-      row.append(el('code',label),meta,actions);
-      box.append(row);
-    }
-    if(!r.firmware.length)box.append(el('p','暂无已发布固件。'));
+    pagedList('firmware',r.firmware,(slice,box)=>{
+      for(const f of slice){
+        const row=el('div');row.className='rule';
+        const meta=el('span',`${(f.size/1024/1024).toFixed(2)} MB · ${new Date(f.at).toLocaleString()} · ${f.sha.slice(0,16)}…`);
+        meta.className='meta';
+        const label=(f.version||'').replace(/[^\x20-\x7e]/g,'').trim()||('固件 '+f.sha.slice(0,8));
+        const dl=el('a','下载');dl.className='button';dl.href='/ota/v1/esp32s3-n16r8/'+f.sha+'.espota';dl.setAttribute('download','');
+        const del=el('button','删除');del.type='button';
+        del.onclick=async()=>{
+          if(!confirm(`删除固件 ${label}？此操作不可撤销。`))return;
+          if(await action({action:'firmware_delete',id:'firmware',sha256:f.sha}))loadFirmware();
+        };
+        const actions=el('div');actions.style.display='flex';actions.style.gap='8px';actions.append(dl,del);
+        row.append(el('code',label),meta,actions);
+        box.append(row);
+      }
+    },{box:'firmware',pager:'firmware-pagination',empty:'暂无已发布固件。'});
   }catch(err){reportError(err,epoch);}
 }
 async function loadPrinters(){
   try{
     const r=await api('printers');
-    const box=$('printers');box.replaceChildren();
-    if(!r.printers.length){box.append(el('p','暂无设备上报打印机。'));return;}
-    const table=el('table');table.className='printers';
-    const head=el('tr');
-    for(const h of ['厂商','型号','VID:PID','指令集','驱动','设备数'])head.append(el('th',h));
-    table.append(head);
-    for(const p of r.printers){
-      const tr=el('tr');
-      const vp=`${p.vid.toString(16).padStart(4,'0')}:${p.pid.toString(16).padStart(4,'0')}`;
-      for(const v of [p.mfg||'—',p.mdl||'—',vp,p.cmd||'—',p.driver||'（待兼容）',String(p.devices)])tr.append(el('td',v));
-      table.append(tr);
-    }
-    box.append(table);
+    pagedList('printers',r.printers,(slice,box)=>{
+      const table=el('table');table.className='printers';
+      const head=el('tr');
+      for(const h of ['厂商','型号','VID:PID','指令集','驱动','设备数'])head.append(el('th',h));
+      table.append(head);
+      for(const p of slice){
+        const tr=el('tr');
+        const vp=`${p.vid.toString(16).padStart(4,'0')}:${p.pid.toString(16).padStart(4,'0')}`;
+        for(const v of [p.mfg||'—',p.mdl||'—',vp,p.cmd||'—',p.driver||'（待兼容）',String(p.devices)])tr.append(el('td',v));
+        table.append(tr);
+      }
+      box.append(table);
+    },{box:'printers',pager:'printers-pagination',empty:'暂无设备上报打印机。'});
   }catch(err){reportError(err,epoch);}
 }
 async function loadCatalogRules(){
   try{
     const r=await api('catalog_rules');
-    const box=$('catalog-rules');box.replaceChildren();
-    for(const rule of r.rules){
-      const vp=`${rule.vid.toString(16).padStart(4,'0')}:${rule.pid.toString(16).padStart(4,'0')}`;
-      const row=el('div');row.className='rule';
-      const meta=el('span',`${rule.driver} · ${rule.mfg} ${rule.mdl} ${rule.cmd}`.trimEnd());
-      meta.className='meta';
-      row.append(el('code',vp),meta);
-      const del=el('button','删除');del.type='button';
-      del.onclick=async()=>{
-        if(!confirm(`删除 ${vp} 的规则？`))return;
-        if(await action({action:'catalog_rule',id:'catalog',op:'delete',rule:{vid:rule.vid.toString(16),pid:rule.pid.toString(16)}}))loadCatalogRules();
-      };
-      row.append(del);box.append(row);
-    }
-    if(!r.rules.length)box.append(el('p','暂未添加规则。'));
+    pagedList('catalog-rules',r.rules,(slice,box)=>{
+      for(const rule of slice){
+        const vp=`${rule.vid.toString(16).padStart(4,'0')}:${rule.pid.toString(16).padStart(4,'0')}`;
+        const row=el('div');row.className='rule';
+        const meta=el('span',`${rule.driver} · ${rule.mfg} ${rule.mdl} ${rule.cmd}`.trimEnd());
+        meta.className='meta';
+        row.append(el('code',vp),meta);
+        const del=el('button','删除');del.type='button';
+        del.onclick=async()=>{
+          if(!confirm(`删除 ${vp} 的规则？`))return;
+          if(await action({action:'catalog_rule',id:'catalog',op:'delete',rule:{vid:rule.vid.toString(16),pid:rule.pid.toString(16)}}))loadCatalogRules();
+        };
+        row.append(del);box.append(row);
+      }
+    },{box:'catalog-rules',pager:'catalog-rules-pagination',empty:'暂未添加规则。'});
   }catch(err){reportError(err,epoch);}
 }
 $('catalog-rule-add').onsubmit=async e=>{

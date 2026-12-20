@@ -12,7 +12,6 @@
       <div class="brand"><span class="brand-mark" aria-hidden="true">O</span><div>OnePrint<small>云管理</small></div></div>
       <nav aria-label="管理导航">
         <a href="/control/overview" data-view="overview">设备概览</a>
-        <a href="/control/devices" data-view="devices">设备管理</a>
         <a href="/control/updates" data-view="updates">更新管理</a>
         <a href="/control/drivers" data-view="drivers">驱动管理</a>
         <a href="/control/firmware" data-view="firmware">固件管理</a>
@@ -47,6 +46,7 @@
           <h3>待确认登记</h3><div id="pending"></div>
           <p class="muted">设备空闲时定期上报；离线不代表故障或升级失败。点击设备行查看完整状态和诊断。</p>
           <div class="device-toolbar" aria-label="设备列表筛选">
+            <button id="open-device-add" class="secondary" type="button">添加设备</button>
             <input id="device-search" type="search" placeholder="搜索设备 ID、型号或驱动" aria-label="搜索设备" autocomplete="off">
             <select id="device-filter" aria-label="筛选设备">
               <option value="all">全部设备</option>
@@ -65,9 +65,16 @@
             </div>
             <div id="device-dialog-body" class="device-dialog-body"></div>
           </dialog>
-        </section>
-        <section class="view" data-panel="devices" hidden><h2>设备管理</h2><p class="muted">新版设备联网后会自动出现在设备概览的待确认列表。此处仅用于旧版登记或更换登记码。</p>
-          <form id="enroll" method="post"><label>设备名称（英文、数字）<input id="device" required maxlength="64"></label><label>设备登记码<input id="enrollment" required maxlength="64" minlength="64" autocomplete="off"></label><label class="wide check"><input type="checkbox" id="replace-enrollment">使用新码替换同名设备的登记</label><button>登记设备</button></form>
+          <dialog id="device-add-dialog" class="device-dialog" aria-labelledby="device-add-title">
+            <div class="device-dialog-head">
+              <div><p class="eyebrow">ADD DEVICE</p><h2 id="device-add-title">添加设备</h2></div>
+              <button id="device-add-close" class="secondary" type="button">关闭</button>
+            </div>
+            <div class="device-dialog-body">
+              <p class="muted">新版设备联网后会自动出现在待确认列表。此处用于旧版登记或更换登记码。</p>
+              <form id="enroll" method="post"><label>设备名称（英文、数字）<input id="device" required maxlength="64"></label><label>设备登记码<input id="enrollment" required maxlength="64" minlength="64" autocomplete="off"></label><label class="wide check"><input type="checkbox" id="replace-enrollment">使用新码替换同名设备的登记</label><button>登记设备</button></form>
+            </div>
+          </dialog>
         </section>
         <section class="view" data-panel="updates" hidden><h2>更新管理</h2><p class="muted">仅发送到已授权的指定设备。</p>
           <form id="task" method="post"><label>设备<select id="target" required></select></label><label>类型<select id="kind"><option value="ota">指定签名 OTA</option><option value="profile">签名适配配置</option><option value="dl">下载 HP 固件</option></select></label><label class="wide">固件 SHA256 / 签名配置 HEX<textarea id="payload" rows="3" required></textarea></label><button>创建单设备任务</button></form>

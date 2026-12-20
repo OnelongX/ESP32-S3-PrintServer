@@ -57,19 +57,19 @@ const reads=new Map(), approvals=new Set();
 const say=s=>{$('status').textContent=s;};
 const date=t=>t?new Date(t).toLocaleString('zh-CN'):'尚未连接';
 const el=(tag,text)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=text;return e;};
-const views = {'overview':'设备概览','devices':'设备管理','updates':'更新管理','drivers':'驱动管理','firmware':'固件管理','conversion':'CUPS 转换与适配','history':'操作审计','account':'账户安全'};
+const views = {'overview':'设备概览','updates':'更新管理','drivers':'驱动管理','firmware':'固件管理','conversion':'CUPS 转换与适配','history':'操作审计','account':'账户安全'};
 const errors={incorrect_login:'账号或密码不正确。',incorrect_current_password:'当前密码不正确。',try_later:'尝试过于频繁，请至少等待 30 秒。',origin_rejected:'请求来源不受信任。请从 OnePrint 官网打开管理台。',invalid_new_password:'新密码需与旧密码不同，至少 12 个字符且不超过 256 字节。',invalid_credentials_input:'请检查账号和密码长度。',login_required:'登录已失效，请重新登录。',password_change_required:'请先设置新密码。',registration_stale:'设备暂未联系，请等待设备重新连上云端后再确认。',registration_missing:'登记请求已过期或已处理，请查看最新的设备列表。',registration_capacity:'已达到登记设备数量上限。'};
 function ready(){return session && !session.mustChange;}
 function currentView(){
   const m=/^\/control\/([a-z]+)\/?$/.exec(location.pathname);
-  if(m)return m[1];
-  return location.hash.replace(/^#\/?/,'')||'overview';
+  const view=m?m[1]:(location.hash.replace(/^#\/?/,'')||'overview');
+  return Object.hasOwn(views,view)?view:'overview';
 }
 function showView(){
   if(!session)return;
   const requested=currentView();
   const view=session.mustChange?'account':Object.hasOwn(views,requested)?requested:'overview';
-  if(view!=='overview')closeDeviceDialog();
+  if(view!=='overview'){closeDeviceDialog();$('device-add-dialog')?.close();}
   $('view-title').textContent=session.mustChange?'首次登录设置':views[view];
   for(const panel of document.querySelectorAll('[data-panel]'))panel.hidden=panel.dataset.panel!==view;
   if(view==='drivers'){loadCatalogRules();loadPrinters();}
@@ -81,7 +81,7 @@ function showView(){
 }
 function useSession(next,message=''){
   openedReports.clear();
-  deviceDetails.clear();currentDeviceData=null;closeDeviceDialog();
+  deviceDetails.clear();currentDeviceData=null;closeDeviceDialog();$('device-add-dialog')?.close();
   epoch++;session=next;
   for(const req of reads.values())req.abort();
   reads.clear();approvals.clear();
@@ -477,10 +477,17 @@ $('device-dialog').addEventListener('close',()=>{openDeviceId=null;});
 $('device-dialog').addEventListener('click',event=>{if(event.target===$('device-dialog'))closeDeviceDialog();});
 $('device-search').addEventListener('input',applyDeviceFilters);
 $('device-filter').addEventListener('change',applyDeviceFilters);
+const deviceAddDialog=$('device-add-dialog');
+$('open-device-add').onclick=()=>{deviceAddDialog.showModal();$('device').focus();};
+$('device-add-close').onclick=()=>deviceAddDialog.close();
+deviceAddDialog.addEventListener('click',event=>{if(event.target===deviceAddDialog)deviceAddDialog.close();});
 submit('enroll',async ()=>{
   const id=$('device').value, replace=$('replace-enrollment').checked;
   if(replace&&!confirm(`确定使用新登记码绑定 ${id}？旧登记与尚未执行的任务将失效。`))return;
-  if(await action({action:replace?'replace_enrollment':'enroll',id,enrollment:$('enrollment').value.trim()}))$('enroll').reset();
+  if(await action({action:replace?'replace_enrollment':'enroll',id,enrollment:$('enrollment').value.trim()})){
+    $('enroll').reset();
+    deviceAddDialog.close();
+  }
 });
 $('task').onsubmit=async e=>{e.preventDefault();const kind=$('kind').value,id=$('target').value,p=$('payload').value.trim();if(!id||!confirm(`确认向 ${id} 下发维护任务？`))return;if(await action({action:kind,id,[kind==='profile'?'wire':'sha256']:p}))$('payload').value='';};
 $('catalog').onsubmit=async e=>{e.preventDefault();const wire=$('catalog-wire').value.trim();if(!wire||!confirm('发布新目录？设备会在下次轮询时更新。'))return;if(await action({action:'publish_catalog',id:'catalog',wire}))$('catalog-wire').value='';};

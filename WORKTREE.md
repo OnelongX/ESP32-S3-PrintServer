@@ -444,3 +444,22 @@ effective.
   state backup `/opt/op-deploy-ui-20261220b/backup`. Public `/control/` has
   the add-device button/dialog and no `data-view="devices"` tab; public
   hashed app contains `deviceAddDialog`; unauthenticated admin API still 401.
+
+### Device-list pagination and pending-registration removal (2026-12-20)
+
+- Follow-up `91b7388`: overview list now uses 20 devices per page with
+  previous/next controls and a `第 N / M 页` indicator. Search or filter
+  changes reset to page 1; the visible count reports the slice and total
+  matching devices. The obsolete pending-registration heading, `#pending`
+  container, approve buttons and related JS were removed; registration is
+  automatic. The add-device dialog text now says automatic registration.
+- Verification: `node --check`; control tests 36 pass / 2 skip; headless
+  Edge mock with 45 devices showed 20 rows on page 1, 20 on page 2,
+  `第 1 / 3 页` and filter reset to a single 10-row page; no pending DOM/text
+  remained. 
+- Deployed image `oneprint-control:0.4.55-ui-pagination`, container
+  `7f212ddea191`; prior container retained as
+  `oneprint-control-ui-add-rollback-20261220`; state backup under
+  `/opt/op-deploy-ui-20261220c/backup`. Public `/control/` returns 200 and
+  exposes the pagination markup plus the new hashed app (`DEVICE_PAGE_SIZE`);
+  no `待确认登记` text remains; unauthenticated admin API is still 401.

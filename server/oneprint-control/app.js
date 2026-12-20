@@ -53,7 +53,7 @@ function driverCheck(card,d){
 }
 const $=id=>document.getElementById(id);
 let session=null,epoch=0;
-const reads=new Map(), approvals=new Set();
+const reads=new Map();
 const say=s=>{$('status').textContent=s;};
 const date=t=>t?new Date(t).toLocaleString('zh-CN'):'尚未连接';
 const el=(tag,text)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=text;return e;};
@@ -81,12 +81,12 @@ function showView(){
 }
 function useSession(next,message=''){
   openedReports.clear();
-  deviceDetails.clear();currentDeviceData=null;closeDeviceDialog();$('device-add-dialog')?.close();
+  deviceDetails.clear();currentDeviceData=null;devicePage=1;closeDeviceDialog();$('device-add-dialog')?.close();
   epoch++;session=next;
   for(const req of reads.values())req.abort();
-  reads.clear();approvals.clear();
+  reads.clear();
   for(const id of ['devices-sync','cups-sync'])$(id).textContent='';
-  for(const id of ['pending','devices','tasks','audit','target','cups'])$(id).replaceChildren();
+  for(const id of ['devices','tasks','audit','target','cups'])$(id).replaceChildren();
   for(const id of ['count-devices','count-online','count-tasks'])$(id).textContent='—';
   for(const id of ['login','password-form','enroll','task'])$(id).reset();
   showNewPassword(false);
@@ -131,7 +131,6 @@ async function refresh(path,force=false){
     if(error.code==='login_required')reportError(error,requestEpoch);
     else {
       status.textContent=path==='devices'?'设备状态刷新失败，请稍后重试。':'CUPS 状态刷新失败，请稍后重试。';
-      if(path==='devices')for(const b of $('pending').querySelectorAll('button'))b.disabled=true;
     }
   }finally{if(current())reads.delete(path);}
 }
@@ -163,7 +162,8 @@ function snapshotView(r){
 }
 const openedReports=new Map();
 const deviceDetails=new Map();
-let currentDeviceData=null, openDeviceId=null;
+const DEVICE_PAGE_SIZE=20;
+let currentDeviceData=null, openDeviceId=null, devicePage=1;
 function shortDeviceId(id){
   return id.length>18?id.slice(0,18)+'…':id;
 }
@@ -197,15 +197,33 @@ function applyDeviceFilters(){
   if(!$('devices'))return;
   const q=($('device-search')?.value||'').trim().toLowerCase();
   const filter=$('device-filter')?.value||'all';
-  let shown=0;
-  for(const row of $('devices').querySelectorAll('.device-row')){
+  const rows=[...$('devices').querySelectorAll('.device-row')];
+  const matches=rows.filter(row=>{
     const flags=row.dataset.flags.split(' ');
-    const ok=(!q||row.dataset.search.includes(q))&&(filter==='all'||flags.includes(filter));
-    row.hidden=!ok;
-    if(ok)shown++;
-  }
+    return (!q||row.dataset.search.includes(q))&&(filter==='all'||flags.includes(filter));
+  });
+  const pages=Math.max(1,Math.ceil(matches.length/DEVICE_PAGE_SIZE));
+  devicePage=Math.min(Math.max(1,devicePage),pages);
+  const start=(devicePage-1)*DEVICE_PAGE_SIZE;
+  const pageRows=new Set(matches.slice(start,start+DEVICE_PAGE_SIZE));
+  for(const row of rows)row.hidden=!pageRows.has(row);
   const count=$('device-visible-count');
-  if(count)count.textContent=currentDeviceData?`显示 ${shown} / ${currentDeviceData.devices.length} 台`:'';
+  if(count)count.textContent=!currentDeviceData?'':matches.length?
+    `显示 ${start+1}–${start+pageRows.size} / ${matches.length} 匹配（共 ${currentDeviceData.devices.length} 台）`:
+    `显示 0 / ${currentDeviceData.devices.length} 台`;
+  const noMatch=$('device-no-match');
+  if(noMatch)noMatch.hidden=!currentDeviceData||!matches.length||!currentDeviceData.devices.length;
+  const pager=$('device-pagination');
+  if(pager){
+    pager.replaceChildren();
+    if(matches.length>DEVICE_PAGE_SIZE){
+      const prev=el('button','上一页');prev.type='button';prev.className='secondary';prev.disabled=devicePage===1;
+      prev.onclick=()=>{devicePage--;applyDeviceFilters();};
+      const next=el('button','下一页');next.type='button';next.className='secondary';next.disabled=devicePage===pages;
+      next.onclick=()=>{devicePage++;applyDeviceFilters();};
+      pager.append(prev,el('span',`第 ${devicePage} / ${pages} 页`),next);
+    }
+  }
 }
 function renderDeviceDialog(){
   const dialog=$('device-dialog'),body=$('device-dialog-body');
@@ -237,23 +255,6 @@ function renderDevices(data){
   $('count-devices').textContent=data.devices.length;
   $('count-online').textContent=data.devices.filter(d=>d.online).length;
   $('count-tasks').textContent=data.tasks.filter(t=>['queued','dispatched','rebooting'].includes(t.state)).length;
-  $('pending').replaceChildren();
-  for(const p of data.pending||[]){
-    const row=el('article'), stale=p.fresh===false;
-    row.append(el('strong',p.id),el('p',`${stale?'暂未联系':'等待确认'} · 最近联系：${date(p.seen)}`),
-      el('p',stale?'设备重新连上云端后即可确认。':'请核对设备工作台中的云设备编号。'));
-    const b=el('button','确认登记');
-    b.disabled=stale||approvals.has(p.id);
-    b.onclick=async()=>{
-      if(approvals.has(p.id))return;
-      const e=epoch;
-      approvals.add(p.id);b.disabled=true;
-      try{await action({action:'approve_registration',id:p.id},'devices',false);}
-      finally{if(e===epoch){approvals.delete(p.id);await refresh('devices',true);}}
-    };
-    row.append(b);$('pending').append(row);
-  }
-  if(!data.pending?.length)$('pending').append(el('p','暂无待确认设备。新设备联网后会自动出现。'));
   if(!data.devices.length)$('devices').append(el('p','暂无已登记设备。'));
   for(const d of data.devices){
     const a=el('article');a.append(el('h3',`${d.id} · ${d.revoked?'已撤销':d.online?'在线':'离线 / 暂无上报'}`));
@@ -475,8 +476,8 @@ $('refresh-cups').onclick=()=>refresh('cups',true);
 $('device-dialog-close').onclick=closeDeviceDialog;
 $('device-dialog').addEventListener('close',()=>{openDeviceId=null;});
 $('device-dialog').addEventListener('click',event=>{if(event.target===$('device-dialog'))closeDeviceDialog();});
-$('device-search').addEventListener('input',applyDeviceFilters);
-$('device-filter').addEventListener('change',applyDeviceFilters);
+$('device-search').addEventListener('input',()=>{devicePage=1;applyDeviceFilters();});
+$('device-filter').addEventListener('change',()=>{devicePage=1;applyDeviceFilters();});
 const deviceAddDialog=$('device-add-dialog');
 $('open-device-add').onclick=()=>{deviceAddDialog.showModal();$('device').focus();};
 $('device-add-close').onclick=()=>deviceAddDialog.close();

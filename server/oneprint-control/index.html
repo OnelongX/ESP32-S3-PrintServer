@@ -43,7 +43,6 @@
             <div class="metric"><span>进行中任务</span><strong id="count-tasks">—</strong></div>
           </div>
           <p id="devices-sync" class="muted"></p>
-          <h3>待确认登记</h3><div id="pending"></div>
           <p class="muted">设备空闲时定期上报；离线不代表故障或升级失败。点击设备行查看完整状态和诊断。</p>
           <div class="device-toolbar" aria-label="设备列表筛选">
             <button id="open-device-add" class="secondary" type="button">添加设备</button>
@@ -58,6 +57,8 @@
             <span id="device-visible-count" class="muted" aria-live="polite"></span>
           </div>
           <div id="devices" class="device-list"></div>
+          <p id="device-no-match" class="muted" hidden>没有符合筛选条件的设备。</p>
+          <nav id="device-pagination" class="device-pagination" aria-label="设备列表分页"></nav>
           <dialog id="device-dialog" class="device-dialog" aria-labelledby="device-dialog-title">
             <div class="device-dialog-head">
               <div><p class="eyebrow">DEVICE DETAILS</p><h2 id="device-dialog-title">设备详情</h2><p id="device-dialog-subtitle" class="muted"></p></div>
@@ -71,7 +72,7 @@
               <button id="device-add-close" class="secondary" type="button">关闭</button>
             </div>
             <div class="device-dialog-body">
-              <p class="muted">新版设备联网后会自动出现在待确认列表。此处用于旧版登记或更换登记码。</p>
+              <p class="muted">新版设备联网后会自动登记并出现在设备列表。此处用于旧版登记或更换登记码。</p>
               <form id="enroll" method="post"><label>设备名称（英文、数字）<input id="device" required maxlength="64"></label><label>设备登记码<input id="enrollment" required maxlength="64" minlength="64" autocomplete="off"></label><label class="wide check"><input type="checkbox" id="replace-enrollment">使用新码替换同名设备的登记</label><button>登记设备</button></form>
             </div>
           </dialog>

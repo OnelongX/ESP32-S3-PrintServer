@@ -69,6 +69,7 @@ function showView(){
   if(!session)return;
   const requested=currentView();
   const view=session.mustChange?'account':Object.hasOwn(views,requested)?requested:'overview';
+  if(view!=='overview')closeDeviceDialog();
   $('view-title').textContent=session.mustChange?'首次登录设置':views[view];
   for(const panel of document.querySelectorAll('[data-panel]'))panel.hidden=panel.dataset.panel!==view;
   if(view==='drivers'){loadCatalogRules();loadPrinters();}
@@ -80,6 +81,7 @@ function showView(){
 }
 function useSession(next,message=''){
   openedReports.clear();
+  deviceDetails.clear();currentDeviceData=null;closeDeviceDialog();
   epoch++;session=next;
   for(const req of reads.values())req.abort();
   reads.clear();approvals.clear();
@@ -160,9 +162,76 @@ function snapshotView(r){
   return box;
 }
 const openedReports=new Map();
+const deviceDetails=new Map();
+let currentDeviceData=null, openDeviceId=null;
+function shortDeviceId(id){
+  return id.length>18?id.slice(0,18)+'…':id;
+}
+function deviceNeedsAttention(d){
+  const r=d.report;
+  return !!d.revoked || d.diagnosis?.severity==='high' ||
+    ['paper_failed','conflict'].includes(d.adaptation?.level) ||
+    (!!r && (!r.printer.driver || ['aborted','failed'].includes(r.print)));
+}
+function deviceSummaryRow(d){
+  const r=d.report,p=r?.printer||null;
+  const row=el('button');row.type='button';row.className='device-row';
+  row.dataset.search=[d.id,p?.mfg,p?.mdl,p?.driver,p?.cmd,r?.version,d.diagnosis?.title].filter(Boolean).join(' ').toLowerCase();
+  row.dataset.flags=[d.online?'online':'',r?'printer':'empty',deviceNeedsAttention(d)?'attention':''].filter(Boolean).join(' ');
+  const dot=el('span');dot.className='device-dot '+(d.revoked?'revoked':d.online?'online':'offline');dot.setAttribute('aria-hidden','true');
+  const main=el('span');main.className='device-main';
+  const title=el('span',p?.mdl||'未识别设备');title.className='device-title';
+  const badges=el('span');badges.className='device-badges';
+  const driver=el('span',p?(p.driver||'未匹配驱动'):'无打印机信息');driver.className='device-badge'+(p&&!p.driver?' warn':'');
+  badges.append(driver);
+  if(r?.print)badges.append(el('span','打印 '+(activity[r.print]||r.print)));
+  const meta=el('span',[shortDeviceId(d.id),r?.version?'固件 '+r.version:'','最近上报 '+date(d.seen)].join(' · '));meta.className='device-meta';
+  main.append(title,badges,meta);
+  const side=el('span');side.className='device-side';
+  side.append(el('span',d.revoked?'已撤销':d.online?'在线':'离线'),el('span','查看 ›'));
+  row.append(dot,main,side);
+  row.onclick=()=>showDeviceDetail(d.id);
+  return row;
+}
+function applyDeviceFilters(){
+  if(!$('devices'))return;
+  const q=($('device-search')?.value||'').trim().toLowerCase();
+  const filter=$('device-filter')?.value||'all';
+  let shown=0;
+  for(const row of $('devices').querySelectorAll('.device-row')){
+    const flags=row.dataset.flags.split(' ');
+    const ok=(!q||row.dataset.search.includes(q))&&(filter==='all'||flags.includes(filter));
+    row.hidden=!ok;
+    if(ok)shown++;
+  }
+  const count=$('device-visible-count');
+  if(count)count.textContent=currentDeviceData?`显示 ${shown} / ${currentDeviceData.devices.length} 台`:'';
+}
+function renderDeviceDialog(){
+  const dialog=$('device-dialog'),body=$('device-dialog-body');
+  const d=currentDeviceData?.devices.find(x=>x.id===openDeviceId);
+  const detail=deviceDetails.get(openDeviceId);
+  if(!dialog||!body||!d||!detail){if(dialog?.open)dialog.close();openDeviceId=null;return;}
+  $('device-dialog-subtitle').textContent=d.id;
+  const top=body.scrollTop;
+  body.replaceChildren(detail);
+  body.scrollTop=top;
+}
+function showDeviceDetail(id){
+  openDeviceId=id;
+  renderDeviceDialog();
+  const dialog=$('device-dialog');
+  if(dialog&&!dialog.open)dialog.showModal();
+}
+function closeDeviceDialog(){
+  const dialog=$('device-dialog');
+  if(dialog?.open)dialog.close();
+  openDeviceId=null;
+}
 function renderDevices(data){
   for(const [device,entry] of openedReports)
     if(!data.devices.some(d=>d.id===device&&d.diagnostic?.id===entry.id))openedReports.delete(device);
+  deviceDetails.clear();currentDeviceData=data;
   const current=$('target').value;
   $('devices').replaceChildren();$('target').replaceChildren();
   $('count-devices').textContent=data.devices.length;
@@ -286,7 +355,8 @@ function renderDevices(data){
       sec.append(b,save,panel);
       a.append(sec);
     }
-    $('devices').append(a);
+    deviceDetails.set(d.id,a);
+    $('devices').append(deviceSummaryRow(d));
   }
   if([...$('target').options].some(o=>o.value===current))$('target').value=current;
   $('tasks').replaceChildren();
@@ -297,6 +367,11 @@ function renderDevices(data){
   }
   if(!data.tasks.length)$('tasks').append(el('p','暂无任务'));
   $('audit').replaceChildren(...data.audit.map(a=>el('p',`${date(a.at)} · ${actions[a.action]||a.action} · ${a.device}`)));
+  if(openDeviceId){
+    if(deviceDetails.has(openDeviceId))renderDeviceDialog();
+    else closeDeviceDialog();
+  }
+  applyDeviceFilters();
 }
 const cupsFailures={invalid_pdf:'PDF 格式或大小不符合要求，请重新生成打印作业（上限 2 MiB）。',upload_interrupted:'上传中断，请检查网络连接。',connection_changed:'设备连接或转换参考发生变化，请刷新设备状态后再操作。',client_disconnected:'请求连接已断开，转换结果不再交付。',worker_unavailable:'转换服务无法连接，请检查后台 CUPS 服务。',worker_busy:'转换服务正在处理其他作业，请稍后再试。',reference_mismatch:'转换驱动参考与后台 PPD 不一致，请核对版本。',worker_rejected:'后台未提供指定转换驱动，请检查部署配置。',worker_timeout:'后台转换等待超时，请检查服务状态。',worker_failed:'后台转换未完成，请检查转换服务及驱动。',output_invalid:'转换输出未通过格式或长度检查，已阻止发送。',server_interrupted:'服务重启时作业未完成，未确认转换结果。'};
 function renderCups(cups){
@@ -397,6 +472,11 @@ window.addEventListener('popstate',()=>{showView();refreshView();});
 window.addEventListener('hashchange',()=>{showView();refreshView();});
 $('refresh').onclick=()=>refresh('devices',true);
 $('refresh-cups').onclick=()=>refresh('cups',true);
+$('device-dialog-close').onclick=closeDeviceDialog;
+$('device-dialog').addEventListener('close',()=>{openDeviceId=null;});
+$('device-dialog').addEventListener('click',event=>{if(event.target===$('device-dialog'))closeDeviceDialog();});
+$('device-search').addEventListener('input',applyDeviceFilters);
+$('device-filter').addEventListener('change',applyDeviceFilters);
 submit('enroll',async ()=>{
   const id=$('device').value, replace=$('replace-enrollment').checked;
   if(replace&&!confirm(`确定使用新登记码绑定 ${id}？旧登记与尚未执行的任务将失效。`))return;

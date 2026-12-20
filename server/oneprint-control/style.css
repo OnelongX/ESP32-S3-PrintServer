@@ -29,3 +29,41 @@ label.check{display:flex;align-items:center;gap:8px}label.check input{width:auto
 table.printers{width:100%;border-collapse:collapse;font-size:13px;margin:8px 0 16px}
 table.printers th,table.printers td{padding:6px 8px;border-bottom:1px solid #d7dedb;text-align:left;white-space:nowrap}
 table.printers th{font-weight:600}
+
+/* Device overview: compact list; diagnostics and raw data live in the dialog. */
+.device-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:16px 0 6px}
+.device-toolbar input[type=search]{flex:1 1 260px;max-width:420px;padding:8px 11px}
+.device-toolbar select{flex:0 0 auto;width:auto;min-width:150px;padding:8px 11px}
+#device-visible-count{margin-left:auto;font-size:13px}
+.device-list{display:grid;gap:8px;margin-top:10px}
+.device-row{display:grid;grid-template-columns:12px minmax(0,1fr) auto;align-items:center;gap:12px;width:100%;margin:0;padding:12px 14px;background:#fff;color:#17273b;border:1px solid var(--border);border-radius:11px;text-align:left;font-weight:400;cursor:pointer}
+.device-row:hover{background:#f7faff;border-color:#b9cfe6}
+.device-row[hidden]{display:none!important}
+.device-dot{width:9px;height:9px;border-radius:50%;background:#9aabbb}
+.device-dot.online{background:#1e9d62}
+.device-dot.offline{background:#b0bfce}
+.device-dot.revoked{background:#a64b43}
+.device-main{display:grid;gap:3px;min-width:0}
+.device-title{font-size:15px;font-weight:750;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.device-badges{display:flex;flex-wrap:wrap;gap:6px}
+.device-badge{display:inline-block;padding:1px 8px;border-radius:999px;background:#eaf2fb;color:#24547f;font-size:12px;line-height:1.6;max-width:100%;overflow-wrap:anywhere}
+.device-badge.warn{background:#fdece7;color:#9a3428}
+.device-meta{color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+.device-side{display:flex;flex-direction:column;align-items:flex-end;gap:3px;color:var(--muted);font-size:12px;white-space:nowrap}
+.device-side span:last-child{color:var(--primary);font-weight:650}
+.device-dialog{width:min(820px,calc(100vw - 32px));max-height:calc(100dvh - 32px);padding:0;border:0;border-radius:16px;background:#fff;color:inherit;box-shadow:0 24px 80px #12263d55;overflow:hidden}
+.device-dialog::backdrop{background:#0f1d2e80}
+.device-dialog-head{position:sticky;top:0;z-index:1;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:18px 22px;border-bottom:1px solid var(--border);background:#fff}
+.device-dialog-head .eyebrow{margin-bottom:2px}
+.device-dialog-head h2{font-size:22px}
+.device-dialog-head p{margin:3px 0 0}
+.device-dialog-body{padding:4px 22px 22px;max-height:calc(100dvh - 150px);overflow:auto}
+.device-dialog-body article{margin-top:8px!important;padding:0!important;border:0!important;background:transparent!important}
+@media(max-width:650px){
+  .device-toolbar input[type=search]{max-width:none}
+  #device-visible-count{width:100%;margin-left:0}
+  .device-row{grid-template-columns:10px minmax(0,1fr);gap:10px;padding:11px 12px}
+  .device-side{display:none}
+  .device-dialog-head{padding:14px 16px}
+  .device-dialog-body{padding:4px 16px 18px;max-height:calc(100dvh - 130px)}
+}

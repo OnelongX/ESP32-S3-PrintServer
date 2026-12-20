@@ -463,3 +463,13 @@ effective.
   `/opt/op-deploy-ui-20261220c/backup`. Public `/control/` returns 200 and
   exposes the pagination markup plus the new hashed app (`DEVICE_PAGE_SIZE`);
   no `待确认登记` text remains; unauthenticated admin API is still 401.
+
+### Clear login success status (2026-12-20)
+
+- Follow-up `c8299c7`: a normal admin login now calls `useSession` with an
+  empty status message, so the transient `已登录。` text is no longer shown
+  after signing in. The forced initial-password notice is unchanged.
+- Deployed `oneprint-control:0.4.55-ui-nomsg` as container `a7c5ad3dcf3d`;
+  previous pagination UI container retained stopped as
+  `oneprint-control-ui-pagination-rollback-20261220`. Public hashed app
+  returns 200 and no longer contains the `已登录。` string.

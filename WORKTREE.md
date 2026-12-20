@@ -473,3 +473,30 @@ effective.
   previous pagination UI container retained stopped as
   `oneprint-control-ui-pagination-rollback-20261220`. Public hashed app
   returns 200 and no longer contains the `已登录。` string.
+
+### All list pages paginated and action/list split (2026-12-20)
+
+- Follow-up `efca89f`: added a shared 20-row pager for the CUPS job list,
+  CUPS candidates, task records, audit records, catalog rules, cloud
+  printer table, published firmware list, and HP printer firmware list.
+  Each list shows `上一页 / 第 N / M 页 · 共 X 条 / 下一页` only when needed.
+  The overview device pager remains separate and unchanged.
+- Wrapped forms and refresh controls in `.action-panel`; lists are in
+  `.list-panel` sections below. On the drivers page, add-rule and
+  advanced compose/publish forms are grouped in the action panel above
+  the rules and printer lists; advanced compose/publish is collapsed in a
+  `<details>` until opened. CUPS was split into `#cups-jobs` and
+  `#cups-candidates` with their own pagers; `useSession` clears and resets
+  the new containers.
+- Verification: `node --check`; control tests 36 pass / 2 skip; headless
+  Edge mocks with 25 entries per list showed 20 rows on page 1 and all
+  pagers reporting `第 1 / 2 页 · 共 25 条`; clicking next on tasks showed
+  5 rows on page 2. Rules, printers, firmware, HP firmware, CUPS jobs,
+  CUPS candidates, audit and tasks all rendered through the new pager.
+- Deployed image `oneprint-control:0.4.55-ui-paged-all`, container
+  `974b7ca0e1b1`; previous container retained stopped as
+  `oneprint-control-ui-nomsg-rollback-20261220`; state backup under
+  `/opt/op-deploy-ui-20261220e/backup`. Public `/control/` has every new
+  pagination marker and `action-panel`/`list-panel`; public hashed app
+  contains `pagedList` and `LIST_PAGE_SIZE`; unauthenticated admin API
+  remains 401.

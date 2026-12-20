@@ -429,7 +429,7 @@ submit('login',async e=>{
   const data={username:$('username').value.trim(),password:$('password').value};
   $('password').value='';
   const result=await api('login',data);
-  if(e===epoch)useSession(result,result.mustChange?'请先保存随机密码，或改成自己的密码。':'已登录。');
+  if(e===epoch)useSession(result,result.mustChange?'请先保存随机密码，或改成自己的密码。':'');
 });
 function showNewPassword(show){
   for(const id of ['new-password','confirm-password'])$(id).type=show?'text':'password';

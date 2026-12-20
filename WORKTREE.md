@@ -401,3 +401,29 @@ effective.
   `docs/release-0.4.55.md`.
 - Not yet done: further captdriver pacing changes and a fresh real-device
   capture. No device was flashed or rebooted; no git tag and no push.
+
+## Cloud console compact device list (2026-12-20)
+
+- `server/oneprint-control/app.js`, `index.html`, `style.css` (commit
+  `20c38e1`): the overview now renders each known device as a compact
+  clickable row with status dot, model, driver, print state, short device ID,
+  firmware version and last-report time. Search and filters are available
+  for all / with-printer / needs-attention / online / no-printer-info.
+- All previous detail content (printer identity, firmware, driver
+  adaptation, diagnostics, raw JSON, request-diagnostics / revoke / delete
+  actions) moved into a modal `<dialog>` opened by clicking the row. No
+  server API or state format changed. All 42 production devices (including
+  the many empty-report devices) remain discoverable as compact rows.
+- Verification: `node --check server/oneprint-control/app.js`;
+  `node --test server/oneprint-control/*.test.js` 36 passed / 2 skipped;
+  headless Edge against a mock `/api/v1/control/admin/devices` response:
+  3 rows rendered, clicking row 1 opened the dialog with full detail.
+- Production deployment: built `oneprint-control:0.4.55-ui-list` as an
+  image-only overlay on `oneprint-control:0.4.53-stage` (same server.js,
+  admin-auth, driver-check, cups-job, diagnose hashes); replaced only the
+  control container with container `1740c38fa63e`; state backup in
+  `/opt/op-deploy-ui-20261220/backup`; old container retained stopped as
+  `oneprint-control-ui-rollback-20261220`. Public `/control/` returns 200
+  and its hashed `app.js` contains the compact-list code; unauthenticated
+  `/api/v1/control/admin/devices` still returns 401. No credentials were
+  used, no device was flashed, and no git push/tag was made.

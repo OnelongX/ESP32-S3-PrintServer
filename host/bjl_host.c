@@ -488,16 +488,23 @@ static void hp1020_usb_identity_test(void)
     }
     CHECK(stage == sizeof(chunks) / sizeof(chunks[0]) && jbig_bytes > 0,
           "HP 1020: complete ZjStream job with JBIG raster data");
+    CHECK(bjl_crc32(0, mem.buf, mem.len) == 0x130f172aU,
+          "HP 1020: 600 dpi native test page CRC");
     free(mem.buf);
 
-    CHECK(d->nresolutions == 2 && d->resolutions[0] == 600 && d->resolutions[1] == 300,
-          "HP 1020: accepts native 600 dpi and 300 dpi input");
+    CHECK(d->nresolutions == 2 && d->resolutions[0] == 300 && d->resolutions[1] == 600,
+          "HP 1020: accepts 300 dpi input and keeps 600 dpi as the default");
+    char urf[160];
+    printer_driver_urf(d, urf, sizeof urf);
+    CHECK(strstr(urf, "RS300-600") != NULL, "HP 1020: advertises both raster resolutions");
     mem_t mem300 = {0};
     io.ctx = &mem300;
     CHECK(d->test_page(d, &io, 300, "HP1020 300dpi input") == 0,
           "HP 1020: encode 300 dpi input test page");
     CHECK(zj_page_resolution(&mem300, 600),
           "HP 1020: 300 dpi input emits a 600 x 600 dpi page header");
+    CHECK(bjl_crc32(0, mem300.buf, mem300.len) == 0x5401f27eU,
+          "HP 1020: 300 dpi upscaled test page CRC");
     free(mem300.buf);
 }
 

@@ -49,15 +49,19 @@ printer's native 600 dpi raster; OnePrint previously advertised only 600 dpi
 and rejected 300 dpi. This missing input mode has now been implemented for
 the classic HP1020-family driver:
 
-- accept both 600 dpi and 300 dpi input (`RS600-300`);
+- accept both 300 dpi and 600 dpi input (`RS300-600`), keeping 600 dpi as
+  the default as required by the ascending driver-resolution contract;
 - emit the same 600 dpi ZjStream page geometry for either input;
-- for 300 dpi input, repeat each source pixel column and row twice before
+- for 300 dpi input, scale horizontally to the full native row width
+  (including the final A4 column) and repeat each source row twice before
   the existing Floyd-Steinberg dither/JBIG encoder;
 - keep the 600 dpi path byte-identical (host fixture SHA-256
   `0bf76ef59650552ac5e2d08b72a2b3de470078f8de5d80441a5ce2ab1698a07d`).
 
-Host tests cover the real `HP LaserJet 1020 Plus` model string, 600 dpi and
-300 dpi test-page encoding, the 600x600 page header for both, and an
-independent `jbgtopbm` decode of the 300 dpi-upscaled fixture (4992 x 7016,
-877,981 black bits). This is software verification, not a new physical
-printer test.
+Host selftest covers the real `HP LaserJet 1020 Plus` model string, 300/600
+resolution order, the `RS300-600` URF string, both test-page encodings, the
+600x600 page header, and a CRC lock on the 300 dpi upscaled fixture
+(`0x5401f27e`). A separate manual `jbgtopbm` decode of the 300 dpi fixture
+produced 4992 x 7016 with 877,981 black bits; that decode is not part of the
+host selftest. This is software verification, not a new physical printer
+test.

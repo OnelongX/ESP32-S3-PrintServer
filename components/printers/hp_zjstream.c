@@ -195,7 +195,17 @@ static int zj_dither_row(zj_job_t *j, const uint8_t *px, int scale)
     memset(j->cur_row, 0, (size_t)j->row_bytes);
     memset(j->err_nxt, 0, (size_t)(j->raw_w + 2) * sizeof(int16_t));
     for (int x = 0; x < j->raw_w; x++) {
-        int sx = x / scale;
+        int sx;
+        if (scale == 1) {
+            sx = x;
+        } else {
+            // A4 at 300 dpi is 2480 pixels, while the native 600 dpi row
+            // is 4961: use the full source width instead of leaving the
+            // last output column white.
+            sx = (int)(((long long)x * j->src_w) / j->raw_w);
+            if (sx >= j->src_w)
+                sx = j->src_w - 1;
+        }
         if (sx >= j->src_w)
             continue;
         const uint8_t *p = px + (size_t)sx * (size_t)j->bpp;
@@ -338,7 +348,7 @@ const printer_driver_t hp_zjstream_driver = {
     .usb_pid = 0x2b17,
     .color = false,
     .scanner = false,
-    .resolutions = {600, 300},
+    .resolutions = {300, 600},
     .nresolutions = 2,
     .papers = papers,
     .npapers = 2,

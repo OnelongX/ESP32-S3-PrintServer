@@ -111,7 +111,7 @@ const ASSET_HASH=createHash('sha256').update(readFileSync(new URL('app.js',impor
 export function control({dbPath, adminHash, dataDir, adminOrigin='https://oneprint.cloud', allowLegacyAdmin=false, otaKey=()=>trustAnchor('ota'), profileKey=()=>trustAnchor('adapter'), now=()=>Date.now(), validateOta=checkOta, references=()=>readReferences(process.env.CONTROL_CUPS_REFERENCE), convert=workerClient(process.env.CONTROL_CUPS_SOCKET), maxDevices=DEVICE_MAX, registrationsPerMin=REGISTRATIONS_PER_MIN}) {
   const catalogDir=join(dirname(dbPath),'catalog');
   const db=new DatabaseSync(dbPath); db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=3000;
-    CREATE TABLE IF NOT EXISTS device(id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, revoked INTEGER DEFAULT 0, seen INTEGER DEFAULT 0, report TEXT);
+    CREATE TABLE IF NOT EXISTS device(id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, revoked INTEGER DEFAULT 0, seen INTEGER DEFAULT 0, report TEXT, identified INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS device_lan(device TEXT PRIMARY KEY, ip TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS pending_device(id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, created INTEGER NOT NULL, seen INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS task(id TEXT PRIMARY KEY, device TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL, expires INTEGER NOT NULL, created INTEGER NOT NULL);
@@ -134,6 +134,9 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
     UPDATE cups_job SET state='conversion_failed' WHERE state='converting';
     DELETE FROM cups_job_failure WHERE job NOT IN (SELECT id FROM cups_job);
     COMMIT;`);
+  if (!db.prepare('PRAGMA table_info(device)').all().some(c => c.name === 'identified'))
+    db.exec('ALTER TABLE device ADD COLUMN identified INTEGER DEFAULT 0');
+  db.exec('UPDATE device SET identified=1 WHERE report IS NOT NULL AND identified=0');
   let converting=false;
   const audit=(action,id='',task='')=>{db.prepare('INSERT INTO audit VALUES(?,?,?,?)').run(now(),action,id,task);db.exec('DELETE FROM audit WHERE rowid NOT IN (SELECT rowid FROM audit ORDER BY rowid DESC LIMIT 2000)');};
   // Expiry prevents new delivery, but cannot undo an already issued operation.
@@ -180,7 +183,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         db.prepare('INSERT OR REPLACE INTO device_lan(device,ip) VALUES(?,?)').run(d.id,ip);
       else db.prepare('DELETE FROM device_lan WHERE device=?').run(d.id);
       const realPrinter=!!(r.printer&&(r.printer.vid||r.printer.pid));
-      db.prepare('UPDATE device SET seen=?,report=? WHERE id=?').run(now(),realPrinter?JSON.stringify(r):null,d.id);
+      db.prepare('UPDATE device SET seen=?,report=?,identified=CASE WHEN ? THEN 1 ELSE identified END WHERE id=?').run(now(),realPrinter?JSON.stringify(r):null,realPrinter?1:0,d.id);
       const p=r.printer;
       if(convert&&r.diagnostics.claimed&&!p.driver&&!r.diagnostics.driver&&p.vid&&p.pid&&p.vid===r.diagnostics.vid&&p.pid===r.diagnostics.pid&&p.identity===identityFor(p)) {
         db.prepare('INSERT INTO cups_candidate(identity,vid,pid,mfg,mdl,cmd,seen) VALUES(?,?,?,?,?,?,?) ON CONFLICT(identity) DO UPDATE SET seen=excluded.seen').run(p.identity,p.vid,p.pid,p.mfg,p.mdl,p.cmd,now());
@@ -489,7 +492,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
           'SELECT d.id,d.device,d.created FROM diagnostic d JOIN '+
           '(SELECT device,MAX(created) AS created FROM diagnostic GROUP BY device) m '+
           'ON m.device=d.device AND m.created=d.created').all().map(r=>[r.device,{id:r.id,created:r.created}]));
-        const devices=db.prepare('SELECT d.id,d.revoked,d.seen,d.report,l.ip AS lanIp,e.key,e.verdict,e.at AS verifiedAt FROM device d LEFT JOIN device_lan l ON l.device=d.id LEFT JOIN print_evidence e ON e.device=d.id ORDER BY d.id').all().map(({key,verdict,verifiedAt,...d})=>{
+        const devices=db.prepare('SELECT d.id,d.revoked,d.seen,d.report,l.ip AS lanIp,e.key,e.verdict,e.at AS verifiedAt FROM device d LEFT JOIN device_lan l ON l.device=d.id LEFT JOIN print_evidence e ON e.device=d.id WHERE d.report IS NOT NULL OR d.identified=1 ORDER BY d.id').all().map(({key,verdict,verifiedAt,...d})=>{
           const report=d.report?JSON.parse(d.report):null;
           const online=!d.revoked&&d.seen>0&&now()-d.seen<90000;
           const driverCheck=assess(report,refs,online?{device:d.id,key,verdict}:null);
@@ -564,7 +567,7 @@ export function control({dbPath, adminHash, dataDir, adminOrigin='https://onepri
         if(a.action==='enroll'){
           if(db.prepare('SELECT count(*) AS n FROM device').get().n>=1000)return reply(res,409,{});
           if(!transaction(()=>{
-            if(!db.prepare('INSERT INTO device(id,token_hash) VALUES(?,?) ON CONFLICT DO NOTHING').run(a.id,a.enrollment).changes)return false;
+            if(!db.prepare('INSERT INTO device(id,token_hash,identified) VALUES(?,?,1) ON CONFLICT DO NOTHING').run(a.id,a.enrollment).changes)return false;
             db.prepare('DELETE FROM pending_device WHERE token_hash=?').run(a.enrollment);
             audit('enroll',a.id);return true;
           }))return reply(res,409,{});

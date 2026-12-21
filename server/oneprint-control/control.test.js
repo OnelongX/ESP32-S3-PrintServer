@@ -106,13 +106,21 @@ test('automatic registration is private, unconditional, idempotent and revocable
     assert.ok([200,429].includes((await register()).status));
     const enrolled=await view();
     assert.equal(enrolled.pending.length,0);
-    assert.equal(enrolled.devices.length,1);
-    const id=enrolled.devices[0].id;
+    assert.equal(enrolled.devices.length,0);
+    const id='op-'+hash('OnePrint registration v1:'+hash(device)).slice(0,24);
     assert.equal(id,'op-'+hash('OnePrint registration v1:'+hash(device)).slice(0,24));
     assert.ok(!JSON.stringify(enrolled).includes(hash(device)));
+    // A poll without a real USB printer identity stays out of the inventory.
+    const blank=report();
+    blank.printer.vid=blank.printer.pid=0;
+    time+=30000;
+    assert.equal((await call('poll',device,blank)).status,200);
+    assert.equal((await view()).devices.length,0);
+    assert.ok(!JSON.stringify(await view()).includes(hash(device)));
     // No approval step: polling works immediately.
     time+=30000;
     assert.equal((await call('poll',device,report())).status,200);
+    assert.equal((await view()).devices[0].id,id);
     // The CUPS probe answers 200 with "unavailable" for an enrolled device that
     // has no reviewed conversion route; 404 would mean an unknown device.
     const cups=await call('cups',device);
@@ -128,7 +136,7 @@ test('automatic registration is private, unconditional, idempotent and revocable
     // Another device enrolls itself too.
     assert.equal((await register(other)).status,200);
     const otherId='op-'+hash('OnePrint registration v1:'+hash(other)).slice(0,24);
-    assert.ok((await view()).devices.some(d=>d.id===otherId));
+    assert.ok(!(await view()).devices.some(d=>d.id===otherId));
     assert.equal((await view()).pending.length,0);
     // The pending approval action no longer has a registration to act on.
     const missing=await action({action:'approve_registration',id:'op-'+'0'.repeat(24)});

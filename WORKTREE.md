@@ -515,3 +515,11 @@ effective.
 - N16R8 candidate built as version `0.4.56`: app 2,279,632 bytes, SHA-256
   `517f2a7b8b2f3635ae54232d3bf48ec8d62e298c76f5627d16e69971a000336c`.
   Not signed, published, flashed, or QEMU-tested in this change.
+- Cross-checked every model in PrintBridge's `compatibility/printers.json`:
+  HP LaserJet 1020 Plus, 1020, 1018, 1022, 1022n and 1022nw all select
+  `hp-zjstream` in OnePrint with their real model strings (added host cases
+  for 1020 Plus, 1022n and 1022nw). 1018/1020 already have pinned startup
+  profiles; 1022-family has none by design. Details are in
+  `docs/printbridge-hp1020-family-coverage.md`. Only PrintBridge's older
+  1020 Plus baseline is labelled tested; the other models are not newly
+  physically validated here.

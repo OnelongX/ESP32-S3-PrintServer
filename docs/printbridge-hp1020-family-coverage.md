@@ -33,3 +33,15 @@ This confirms driver/identity coverage, not new physical print acceptance.
 PrintBridge's own newer compatibility record still marks all but its old
 1020 Plus baseline as awaiting device retest; OnePrint has not obtained new
 physical evidence for the 1018/1022 family in this change.
+
+## Strict "adapted and tested" scope
+
+Only **HP LaserJet 1020 Plus** (`03f0:2b17`) has `baseline-tested` evidence
+in PrintBridge's `compatibility/printers.json` (web, macOS, iOS and Android
+on its 2.1 baseline). The other five rows are `needs-device-test` and are
+therefore reference material, not migrated validation claims.
+
+That tested model already uses OnePrint's existing `hp-zjstream` path and
+the existing 126,151-byte HP1020 startup-firmware profile, so no new driver
+implementation is required for the migration. The explicit host identity
+case now includes the real `HP LaserJet 1020 Plus` model string.

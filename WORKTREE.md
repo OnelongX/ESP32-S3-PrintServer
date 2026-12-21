@@ -516,7 +516,8 @@ effective.
   compatibility path and review fixes: app 2,279,712 bytes (`0x22c920`),
   SHA-256
   `4ce2a1ccfa8fc991c25bdade05ae3cb16ee831d749aba5dc9cc4c5a0c4f8a12f`.
-  Not signed, published, or flashed. Final QEMU boot smoke passed
+  Published as stable `0.4.56` on 2026-12-22 (see publication section
+  below); no device was flashed. Final QEMU boot smoke passed
   (`QEMU_SELFTEST ipp ready`).
 - Cross-checked every model in PrintBridge's `compatibility/printers.json`:
   HP LaserJet 1020 Plus, 1020, 1018, 1022, 1022n and 1022nw all select
@@ -541,5 +542,21 @@ effective.
   fixes. Preflight (`-SkipTray -SkipSign -SkipWeb -SkipQemu`) passed static
   budgets, host USB/IP tests and both normal/USB/IP firmware builds
   (4 passed, 0 failed, 7 intentional skips). QEMU boot smoke passed. Still
-  no physical HP1020/1018/1022 print or cold-boot test; not signed, published,
-  flashed, or pushed.
+  no physical HP1020/1018/1022 print or cold-boot test; no device was flashed
+  or pushed.
+
+## OnePrint 0.4.56 publication: HP1020-family migration (2026-12-22)
+
+- Published signed `release-0.4.56/ota/OnePrint-0.4.56.espota`
+  (2,279,852 bytes, SHA-256
+  `11c107b8e578ec5cd2cc83d9680c9ad49751afdfbbb3a3f156b1b87dcc83a551`)
+  through the production publisher to
+  `https://oneprint.cloud/api/v1/ota/esp32s3-n16r8/stable.json`.
+  Previous stable `0.4.55` backed up as
+  `stable.json.bak-20261222-002847`; a fresh public HTTPS download matched
+  the published size and SHA-256. See `docs/release-0.4.56.md`.
+- Release artifacts: full image 16,777,216 bytes SHA-256
+  `9c595442d3bf343e1c8364472a98adc3b8b921fc96859a3af1bc46f08a8f0f3a`;
+  app 2,279,712 bytes (`0x22c920`) SHA-256
+  `4ce2a1ccfa8fc991c25bdade05ae3cb16ee831d749aba5dc9cc4c5a0c4f8a12f`.
+  No device was flashed or rebooted; no git tag and no push.

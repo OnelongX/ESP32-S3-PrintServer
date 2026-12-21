@@ -400,6 +400,38 @@ static void g3810_failure_test(void)
 
 // Inject the USB identity at the portable matcher, then capture the selected
 // driver's built-in synthetic test page. No USB enumeration or printer I/O.
+static bool zj_page_resolution(const mem_t *m, uint32_t resolution)
+{
+    size_t pos = 0;
+    while (pos + 4 <= m->len && memcmp(m->buf + pos, "JZJZ", 4))
+        pos++;
+    if (pos + 4 > m->len)
+        return false;
+    pos += 4;
+    while (pos + 16 <= m->len) {
+        const uint8_t *p = m->buf + pos;
+        uint32_t len = read_be32(p), type = read_be32(p + 4), items = read_be32(p + 8);
+        if (len < 16 || len > m->len - pos || p[14] != 0x5a || p[15] != 0x5a)
+            return false;
+        if (type == 2) {
+            unsigned axes = 0;
+            for (uint32_t i = 0; i < items && i < (len - 16) / 12; i++) {
+                const uint8_t *item = p + 16 + i * 12;
+                if (read_be32(item) == 12 && item[4] == 0 && item[6] == 1 &&
+                    read_be32(item + 8) == resolution) {
+                    if (item[5] == 8)
+                        axes |= 1;
+                    if (item[5] == 9)
+                        axes |= 2;
+                }
+            }
+            return axes == 3;
+        }
+        pos += len;
+    }
+    return false;
+}
+
 static void hp1020_usb_identity_test(void)
 {
     const char *product = "HP LaserJet 1020";
@@ -457,6 +489,16 @@ static void hp1020_usb_identity_test(void)
     CHECK(stage == sizeof(chunks) / sizeof(chunks[0]) && jbig_bytes > 0,
           "HP 1020: complete ZjStream job with JBIG raster data");
     free(mem.buf);
+
+    CHECK(d->nresolutions == 2 && d->resolutions[0] == 600 && d->resolutions[1] == 300,
+          "HP 1020: accepts native 600 dpi and 300 dpi input");
+    mem_t mem300 = {0};
+    io.ctx = &mem300;
+    CHECK(d->test_page(d, &io, 300, "HP1020 300dpi input") == 0,
+          "HP 1020: encode 300 dpi input test page");
+    CHECK(zj_page_resolution(&mem300, 600),
+          "HP 1020: 300 dpi input emits a 600 x 600 dpi page header");
+    free(mem300.buf);
 }
 
 static int cmd_selftest(void)

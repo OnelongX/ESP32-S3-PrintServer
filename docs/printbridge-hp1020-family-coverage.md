@@ -8,8 +8,9 @@ particularly `compatibility/printers.json`, `main/drivers/registry.h` and
 No PrintBridge source was copied. Its current project-owned code is under
 PolyForm Noncommercial 1.0.0, and its HP1020 encoder files are derived from
 GPL-2.0-or-later material; OnePrint is MIT. Only the model list, USB
-identities and firmware-requirement split were used as a behavioural
-cross-check.
+identities, firmware-requirement split and the 300 dpi input/2x-expansion
+behaviour were used as a cross-check; the implementation stays in
+OnePrint's own clean-room encoder and framing code.
 
 ## Models covered by OnePrint
 
@@ -24,10 +25,10 @@ cross-check.
 
 OnePrint identifies all six models by VID:PID without needing an IEEE-1284
 model string. The 1022n/1022nw PID fallbacks and the corresponding host
-regression cases were the only missing mappings found in this cross-check.
-The 1018 and 1020 startup-file profiles are already present in
-`src/printer_fw_policy.c`; no 1022-family profile is needed because those
-models do not require the runtime startup file.
+regression cases were added in this cross-check. The 1018 and 1020
+startup-file profiles are already present in `src/printer_fw_policy.c`; no
+1022-family profile is needed because those models do not require the
+runtime startup file.
 
 This confirms driver/identity coverage, not new physical print acceptance.
 PrintBridge's own newer compatibility record still marks all but its old
@@ -41,7 +42,22 @@ in PrintBridge's `compatibility/printers.json` (web, macOS, iOS and Android
 on its 2.1 baseline). The other five rows are `needs-device-test` and are
 therefore reference material, not migrated validation claims.
 
-That tested model already uses OnePrint's existing `hp-zjstream` path and
-the existing 126,151-byte HP1020 startup-firmware profile, so no new driver
-implementation is required for the migration. The explicit host identity
-case now includes the real `HP LaserJet 1020 Plus` model string.
+That tested model uses OnePrint's `hp-zjstream` path and the existing
+126,151-byte HP1020 startup-firmware profile. Its macOS/iOS path in
+PrintBridge accepts **300 dpi** URF/PWG input and expands it 2x to the
+printer's native 600 dpi raster; OnePrint previously advertised only 600 dpi
+and rejected 300 dpi. This missing input mode has now been implemented for
+the classic HP1020-family driver:
+
+- accept both 600 dpi and 300 dpi input (`RS600-300`);
+- emit the same 600 dpi ZjStream page geometry for either input;
+- for 300 dpi input, repeat each source pixel column and row twice before
+  the existing Floyd-Steinberg dither/JBIG encoder;
+- keep the 600 dpi path byte-identical (host fixture SHA-256
+  `0bf76ef59650552ac5e2d08b72a2b3de470078f8de5d80441a5ce2ab1698a07d`).
+
+Host tests cover the real `HP LaserJet 1020 Plus` model string, 600 dpi and
+300 dpi test-page encoding, the 600x600 page header for both, and an
+independent `jbgtopbm` decode of the 300 dpi-upscaled fixture (4992 x 7016,
+877,981 black bits). This is software verification, not a new physical
+printer test.

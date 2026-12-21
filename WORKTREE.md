@@ -501,7 +501,7 @@ effective.
   contains `pagedList` and `LIST_PAGE_SIZE`; unauthenticated admin API
   remains 401.
 
-## HP LaserJet 1020-series PID fallback (2026-12-21, 0.4.56 candidate)
+## HP LaserJet 1020-family migration (2026-12-21, 0.4.56 candidate)
 
 - Referenced the PrintBridge `driver_for()` table and its identity tests,
   without copying its code. Added USB PID fallbacks for HP LaserJet
@@ -512,8 +512,9 @@ effective.
   toolchain): rebuilt `host/bjl_host.exe` without ASan/UBSan and ran
   `selftest` -> `OK (0 failures)`; `match 03f0 <pid> "MFG:HP;"` now returns
   `hp-zjstream` for 2b17, 4117, 2c17, 2d17 and 3017.
-- N16R8 candidate built as version `0.4.56`: app 2,279,632 bytes, SHA-256
-  `517f2a7b8b2f3635ae54232d3bf48ec8d62e298c76f5627d16e69971a000336c`.
+- N16R8 candidate built as version `0.4.56`, final after the 300 dpi
+  compatibility path: app 2,279,664 bytes, SHA-256
+  `a299562b31d27a916a251acd788b3bda851369e851f37835a068b9b840d4e3a4`.
   Not signed, published, flashed, or QEMU-tested in this change.
 - Cross-checked every model in PrintBridge's `compatibility/printers.json`:
   HP LaserJet 1020 Plus, 1020, 1018, 1022, 1022n and 1022nw all select
@@ -523,3 +524,11 @@ effective.
   `docs/printbridge-hp1020-family-coverage.md`. Only PrintBridge's older
   1020 Plus baseline is labelled tested; the other models are not newly
   physically validated here.
+- Rewrote the tested macOS/iOS input mode in our own HP1020 family driver:
+  `hp-zjstream` now advertises `600` and `300` dpi. A 300 dpi page is
+  expanded 2x (columns and rows) into the same 600 dpi 4992 x 7016 raster
+  before the existing Floyd-Steinberg dither/JBIG encoder. The 600 dpi
+  path stayed byte-identical to the pre-change fixture (`0bf76ef5…`).
+  Host selftest passes; independent `jbgtopbm` decoded the 300 dpi fixture
+  to 4992 x 7016 with 877,981 black bits. This closes the 300 dpi input
+  gap versus PrintBridge's tested HP1020 Plus path.

@@ -21,7 +21,7 @@ static const uint32_t dm_paper_codes[] = {9, 1}; // DMPAPER_A4 = 9, DMPAPER_LETT
 
 typedef struct {
     printer_io_t io;
-    int dpi, paper, raw_w, width, height, row_bytes;
+    int dpi, src_dpi, paper, raw_w, width, height, row_bytes;
     int src_w, src_h, bpp, next_y, lines, pages;
     bool pro, open, failed, jbig_init;
     jbig1_enc_t jbig;
@@ -88,12 +88,13 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     if (!j)
         return NULL;
     j->io = *io;
-    j->dpi = dpi;
+    j->src_dpi = dpi;
+    j->dpi = 600;
     j->paper = paper;
     j->pro = d && !strcmp(d->id, "hp-zjstream-pro");
-    j->raw_w = dots(d->papers[paper].width, dpi);
+    j->raw_w = dots(d->papers[paper].width, j->dpi);
     j->width = (j->raw_w + 127) & ~127;
-    j->height = dots(d->papers[paper].height, dpi);
+    j->height = dots(d->papers[paper].height, j->dpi);
     j->row_bytes = j->width / 8;
     if (j->width < 128 || j->height < 1) {
         free(j);
@@ -189,46 +190,64 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
     return 0;
 }
 
+static int zj_dither_row(zj_job_t *j, const uint8_t *px, int scale)
+{
+    memset(j->cur_row, 0, (size_t)j->row_bytes);
+    memset(j->err_nxt, 0, (size_t)(j->raw_w + 2) * sizeof(int16_t));
+    for (int x = 0; x < j->raw_w; x++) {
+        int sx = x / scale;
+        if (sx >= j->src_w)
+            continue;
+        const uint8_t *p = px + (size_t)sx * (size_t)j->bpp;
+        int lum = j->bpp == 1 ? p[0] : (int)((77u * p[0] + 150u * p[1] + 29u * p[2] + 128u) >> 8);
+        int val = lum + j->err_cur[x + 1];
+        if (val < 0)
+            val = 0;
+        else if (val > 255)
+            val = 255;
+        bool black = val < 128;
+        int qerr = val - (black ? 0 : 255);
+        j->err_cur[x + 2] += (int16_t)((qerr * 7) / 16);
+        j->err_nxt[x + 0] += (int16_t)((qerr * 3) / 16);
+        j->err_nxt[x + 1] += (int16_t)((qerr * 5) / 16);
+        j->err_nxt[x + 2] += (int16_t)(qerr / 16);
+        if (black)
+            j->cur_row[x >> 3] |= (uint8_t)(0x80u >> (x & 7));
+    }
+    int16_t *tmp = j->err_cur;
+    j->err_cur = j->err_nxt;
+    j->err_nxt = tmp;
+    j->lines++;
+    return jbig1_enc_row(&j->jbig, j->cur_row);
+}
+
+static int zj_blank_row(zj_job_t *j)
+{
+    memset(j->err_cur, 0, (size_t)(j->raw_w + 2) * sizeof(int16_t));
+    j->lines++;
+    return jbig1_enc_row(&j->jbig, NULL);
+}
+
 static int page_line(void *job, int y, const uint8_t *px)
 {
     zj_job_t *j = job;
     if (!j->open || j->failed || y != j->next_y || y >= j->src_h)
         return -1;
     j->next_y++;
-    if (y >= j->height)
-        return 0;
-
-    if (px) {
-        memset(j->cur_row, 0, (size_t)j->row_bytes);
-        int limit = j->src_w < j->raw_w ? j->src_w : j->raw_w;
-        memset(j->err_nxt, 0, (size_t)(j->raw_w + 2) * sizeof(int16_t));
-        for (int x = 0; x < limit; x++) {
-            const uint8_t *p = px + (size_t)x * (size_t)j->bpp;
-            int lum = j->bpp == 1 ? p[0] : (int)((77u * p[0] + 150u * p[1] + 29u * p[2] + 128u) >> 8);
-            int val = lum + j->err_cur[x + 1];
-            if (val < 0)
-                val = 0;
-            else if (val > 255)
-                val = 255;
-            bool black = val < 128;
-            int qerr = val - (black ? 0 : 255);
-            j->err_cur[x + 2] += (int16_t)((qerr * 7) / 16);
-            j->err_nxt[x + 0] += (int16_t)((qerr * 3) / 16);
-            j->err_nxt[x + 1] += (int16_t)((qerr * 5) / 16);
-            j->err_nxt[x + 2] += (int16_t)(qerr / 16);
-            if (black)
-                j->cur_row[x >> 3] |= (uint8_t)(0x80u >> (x & 7));
-        }
-        int16_t *tmp = j->err_cur;
-        j->err_cur = j->err_nxt;
-        j->err_nxt = tmp;
-        j->lines++;
-        return jbig1_enc_row(&j->jbig, j->cur_row);
+    int scale = j->src_dpi == j->dpi ? 1 : (j->src_dpi == 300 && j->dpi == 600 ? 2 : 0);
+    if (!scale)
+        return -1;
+    // PrintBridge's tested HP1020 path accepts 300 dpi from macOS/iOS and
+    // expands it to the printer's native 600 dpi raster. Keep the 600 dpi
+    // path byte-identical and do the same 2x expansion for 300 dpi input.
+    for (int sub = 0; sub < scale; sub++) {
+        if (j->lines >= j->height)
+            break;
+        int rc = px ? zj_dither_row(j, px, scale) : zj_blank_row(j);
+        if (rc)
+            return -1;
     }
-
-    memset(j->err_cur, 0, (size_t)(j->raw_w + 2) * sizeof(int16_t));
-    j->lines++;
-    return jbig1_enc_row(&j->jbig, NULL);
+    return 0;
 }
 
 static int page_end(void *job)
@@ -319,8 +338,8 @@ const printer_driver_t hp_zjstream_driver = {
     .usb_pid = 0x2b17,
     .color = false,
     .scanner = false,
-    .resolutions = {600},
-    .nresolutions = 1,
+    .resolutions = {600, 300},
+    .nresolutions = 2,
     .papers = papers,
     .npapers = 2,
     .margin_left = MARGIN_HMM,

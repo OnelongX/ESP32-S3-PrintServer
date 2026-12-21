@@ -560,3 +560,20 @@ effective.
   app 2,279,712 bytes (`0x22c920`) SHA-256
   `4ce2a1ccfa8fc991c25bdade05ae3cb16ee831d749aba5dc9cc4c5a0c4f8a12f`.
   No device was flashed or rebooted; no git tag and no push.
+
+## Production cleanup of unreported devices (2026-12-22)
+
+- Backed up the live control DB online to
+  `/opt/oneprint-control-cleanup-20261222-003736/control-before.sqlite`,
+  then deleted 48 device rows whose `report` was NULL (no valid USB printer
+  identity). Applied the same dependent-table deletions as the admin
+  delete action in one transaction: task/print_evidence/cups_job/diagnostic,
+  pending_device, device_lan and device; 48 audit `delete_device` entries
+  were added. Before: 71 devices, 11 tasks, 2 diagnostics. After: 23
+  devices, 0 tasks, 0 diagnostics, 0 report-null rows.
+- One deleted device (`op-0f9d45df52b4f9221708dc32`) re-registered during
+  the next 30-second poll interval and reported a real printer
+  (`M7605D`, `generic-pcl5e`, firmware 0.4.48), so it is now retained.
+  Final live snapshot: 24 devices, 0 report-null, 0 revoked; all 24 have a
+  real printer identity (5 currently have no driver selected). No
+  Cloud/OTA/device firmware was changed.

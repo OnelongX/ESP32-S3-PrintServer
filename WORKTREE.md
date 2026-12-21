@@ -577,3 +577,29 @@ effective.
   Final live snapshot: 24 devices, 0 report-null, 0 revoked; all 24 have a
   real printer identity (5 currently have no driver selected). No
   Cloud/OTA/device firmware was changed.
+
+### Persistent unidentified-device filtering (2026-12-22)
+
+- The 48-row cleanup was not sticky: four still-polling blank devices
+  (`op-ed535b…`, `op-21c61f…`, `op-3265ac…`, `op-ff02e0…`) re-registered
+  through deterministic auto-enrollment within the next 30-second poll.
+- Control server commit `af6d370`: add a persisted `identified` marker to
+  `device` (automatic migration from existing non-null reports), set it
+  when a poll carries a real printer VID/PID, and returned device listings
+  now show only `report IS NOT NULL OR identified=1`. Explicit legacy
+  enrollment sets `identified=1`; previously identified but currently
+  stale/revoked devices remain visible. Automatic registrations with no
+  real printer identity stay hidden while they continue polling and will
+  appear automatically once a real printer is attached. A host test now
+  covers blank-report-hidden then valid-report-visible and migration of an
+  existing DB was tried against a production snapshot.
+- Control tests: 36 passed, 2 optional fixtures skipped. Deployed
+  `oneprint-control:0.4.56-device-inventory` as container `7034899fed16`;
+  previous container retained as
+  `oneprint-control-before-device-inventory-20261222`; DB backup in
+  `/opt/op-deploy-control-20261222/backup`.
+- Live check after startup: DB has 28 device rows, `identified=1` for 24,
+  and the `GET /admin/devices` filter yields 24 visible / 4 hidden; the
+  hidden IDs are the four blank re-registrations. Public `/control/`
+  returns 200 and unauthenticated admin API remains 401. No device was
+  flashed/rebooted; no firmware or OTA change.

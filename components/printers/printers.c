@@ -435,7 +435,11 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
             return &canon_capt_lbp6000_driver;
     }
     if (vid == 0x03f0) {
-        if (pid == 0x2b17 || pid == 0x4117 || pid == 0x0517 || pid == 0x1317 || pid == 0x2c17 || pid == 0x5817)
+        // HP LaserJet 1020-series PID fallback. The 1022n/nw share the
+        // 1022 encoder and need no runtime firmware, but their USB PIDs
+        // differ from the base 1022.
+        if (pid == 0x2b17 || pid == 0x4117 || pid == 0x0517 || pid == 0x1317 ||
+            pid == 0x2c17 || pid == 0x2d17 || pid == 0x3017 || pid == 0x5817)
             return &hp_zjstream_driver;
         if (pid == 0x002a || pid == 0x102a || pid == 0x042a)
             return &hp_zjstream_pro_driver;

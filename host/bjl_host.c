@@ -781,6 +781,8 @@ static int cmd_selftest(void)
             {0x03f0, 0x4117, "MFG:Hewlett-Packard;MDL:HP LaserJet 1018;", "hp-zjstream"},
             {0x03f0, 0x1317, "", "hp-zjstream"},
             {0x03f0, 0x2c17, "", "hp-zjstream"},
+            {0x03f0, 0x2d17, "", "hp-zjstream"},
+            {0x03f0, 0x3017, "", "hp-zjstream"},
             {0x03f0, 0x5817, "", "hp-zjstream"},
             {0x03f0, 0x9999, "MFG:Hewlett-Packard;CMD:ACL;MDL:HP LaserJet 1020;", "hp-zjstream"},
             {0x03f0, 0x9999, "MFG:Hewlett-Packard;MDL:HP LaserJet 1022;", "hp-zjstream"},

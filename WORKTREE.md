@@ -500,3 +500,18 @@ effective.
   pagination marker and `action-panel`/`list-panel`; public hashed app
   contains `pagedList` and `LIST_PAGE_SIZE`; unauthenticated admin API
   remains 401.
+
+## HP LaserJet 1020-series PID fallback (2026-12-21, 0.4.56 candidate)
+
+- Referenced the PrintBridge `driver_for()` table and its identity tests,
+  without copying its code. Added USB PID fallbacks for HP LaserJet
+  1022n (`03f0:2d17`) and 1022nw (`03f0:3017`) to the existing
+  `hp-zjstream` branch. They use the same 1022 encoder and need no
+  runtime firmware; the base 1022/1018/1020 PID paths were already present.
+- Host verification (sanitizer runtime unavailable on this WinLibs
+  toolchain): rebuilt `host/bjl_host.exe` without ASan/UBSan and ran
+  `selftest` -> `OK (0 failures)`; `match 03f0 <pid> "MFG:HP;"` now returns
+  `hp-zjstream` for 2b17, 4117, 2c17, 2d17 and 3017.
+- N16R8 candidate built as version `0.4.56`: app 2,279,632 bytes, SHA-256
+  `517f2a7b8b2f3635ae54232d3bf48ec8d62e298c76f5627d16e69971a000336c`.
+  Not signed, published, flashed, or QEMU-tested in this change.

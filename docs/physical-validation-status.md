@@ -30,3 +30,18 @@ host 测试、QEMU 或云遥测作出的推断。没有列在这里的驱动，�
 0.4.56 中 HP LaserJet 1020 系列的 300 dpi 输入与 1022n/nw PID 回退
 只有软件测试、独立 JBIG 解码和 QEMU 验证；没有新增实物验证记录。
 PrintBridge 的旧基线记录也不等同于 OnePrint 当前版本的实物验收。
+
+## 与 ESP32-PrintBridge 的迁移交集
+
+ESP32-PrintBridge 的驱动表只有 `HP1018 / HP1020 / HP1022` 三个条目；
+其中 `compatibility/printers.json` 只有 HP LaserJet 1020 Plus 是
+`baseline-tested`，HP1020、1018、1022 系列均为 `needs-device-test`。
+因此将上述已实物验证系列与 PrintBridge 实际实现的驱动取交集，只有
+**HP LaserJet 1020 系列（03f0:2b17）**。
+
+这项交集已经迁移到 OnePrint：`hp-zjstream` 匹配、HP1020 启动固件
+策略、300/600 dpi 输入（300 dpi 扩展到 600 dpi）以及 host 回归。
+PrintBridge 没有 P1005/P1102/M125/M126/M153/M154、Canon PIXMA/LBP、
+Samsung、Dell 或 Brother 的打印实现，无法从它迁移这些已验证机型；
+它们属于 OnePrint 自身的驱动记录。HP1018 和 HP1022 系列仍应按未完成
+实物验证的候选支持标注，不能因为出现在 PrintBridge 表中就升级为已验证。

@@ -603,3 +603,16 @@ effective.
   hidden IDs are the four blank re-registrations. Public `/control/`
   returns 200 and unauthenticated admin API remains 401. No device was
   flashed/rebooted; no firmware or OTA change.
+
+## Physical-validation scope recorded (2026-12-22)
+
+- Project-owner-confirmed physical records cover HP 1020/P1005/P1102/
+  M125/M126/M153/M154; several Canon PIXMA models; LBP2900/3000/3010/6000;
+  Samsung ML-1915; Dell B1163; Brother 7360/7470D. The canonical record is
+  `docs/physical-validation-status.md`.
+- `hp-laser-spl` (HP Laser 103a/107a/108a, MFP 13x) is a recent port using
+  the ML-1915 geometry and has no physical record yet; it is also absent
+  from this checkout's current `main`. `canon-g1010` remains experimental
+  with no G1810 physical output. Neither may be labelled validated.
+- This overrides any impression from the 0.4.56 software/QEMU checks or
+  PrintBridge's upstream baseline; no new physical tests were claimed.

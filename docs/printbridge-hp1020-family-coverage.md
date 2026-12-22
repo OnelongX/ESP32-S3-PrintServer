@@ -1,5 +1,10 @@
 # PrintBridge HP LaserJet 1020-family coverage cross-check
 
+This file only compares PrintBridge's compatibility table. OnePrint's
+project-level physical-validation scope is recorded separately in
+`docs/physical-validation-status.md` and takes precedence over any
+upstream baseline claim.
+
 Reference reviewed 2026-12-21:
 <https://github.com/DWCD-Bingo/ESP32-PrintBridge> (`main` at `10a9cc7`),
 particularly `compatibility/printers.json`, `main/drivers/registry.h` and

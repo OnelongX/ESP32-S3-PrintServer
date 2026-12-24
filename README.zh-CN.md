@@ -97,7 +97,7 @@ OnePrint 优先由 **ESP32-S3 在本地转换**打印协议；匹配内置驱动
 | **oneprint/lite 迁移：Canon CARPS 与 CAPT v1** | `canon-carps`（MF3110/MF5700/imageCLASS D300）、`canon-capt-v1`（LBP-810/1120/1210/3200） | CAPT v1 独立成文件，主仓已验证的四个 CAPT v2/v3 变体未改动；无实机出纸 |
 | **oneprint/lite 迁移：Epson ESC/P2 喷墨** | `epson-escp2`，360/720 dpi 彩色，恒定 O(row) 内存 | 面向没有 ESC/P-R 的老 L 系列；无实机出纸 |
 | **oneprint/lite 迁移：JBIG 主机驱动型激光（foo2zjs 血统）** | `ricoh-ddst`、`xerox-hbpl2`、`xerox-hbpl2-color`、`hp-clj2600`、`km-lavaflow`、`km-opl`、`hp-cp1025-color`；600 dpi | 分帧与边距沿用 CUPS foo2zjs 驱动；整页平面缓冲（见内存说明）；无实机出纸 |
-| **oneprint/lite 迁移：Kyocera KPSL / Pantum PL / OKI HIPERC** | `kyocera-kpsl`（双面）、`pantum-pl`、`oki-hiperc`（彩色，双面） | `oki-hiperc` 彩色 600 dpi 约需 17 MB 堆，超过 8 MB PSRAM，这类作业会以 `out-of-memory` 干净失败；无实机出纸 |
+| **oneprint/lite 迁移：Kyocera KPSL / Pantum PL / OKI HIPERC** | `kyocera-kpsl`（双面）、`pantum-pl`、`oki-hiperc`（彩色，双面） | `oki-hiperc` 仍宣告 300/600 dpi 彩色；彩色页所需 CMY 平面放不进当前空闲 PSRAM 时，会在产生任何页面数据之前拒绝该作业（`color-out-of-memory`），黑白不受影响；无实机出纸 |
 | **oneprint/lite 迁移：更多 Samsung QPDL 家族** | `samsung-qpdl1`、`samsung-qpdl3`、`samsung-m2020`、`samsung-scx4000`、`samsung-qpdl5` | 与既有 QPDL v3 驱动并存，既有驱动字节未改；无实机出纸 |
 | **IPP over USB** | `generic-ipp-usb`（7/1/4 接口）；`generic-urf-ippusb` 与 Epson/HP URF 档位走打印机类端点 | 传输层用有界 4 MiB PSRAM 块池缓冲 chunked 请求；`hp-m15w` 与 `hp-deskjet-2700` 的 IPP 在 vendor 接口上，本构建只认领 7/1/4，因此这两个档位暂不可选；IPP-over-USB 驱动也不会出现在 RAW 9100 网络队列的驱动列表里 |
 | **参考协议档位（仅手动选择）** | `samsung-m2070-ref`、`samsung-ml2160-ref`、`samsung-scx3400-ref`、`brother-dcp7080-jbig1`、`hp-qpdl3-jbig1` | 任何自动匹配路径都不可达，主机测试对该不变量有断言；`brother-dcp-l2548dw` 为 PCL-XL 仅单面 |

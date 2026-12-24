@@ -6,6 +6,9 @@
 #include <stdio.h>
 #include <string.h>
 
+// oki_hiperc.c pins the PSRAM figures its colour check sees (host tests only).
+void oki_hiperc_test_psram(size_t free_bytes, size_t largest_block);
+
 static int failures;
 
 static void fail(const printer_driver_t *d, const char *what)
@@ -22,6 +25,91 @@ static bool is_reference_encoder(const printer_driver_t *d)
 static void device_id_of(const printer_driver_t *d, char *out, size_t n)
 {
     snprintf(out, n, "MFG:%s;MDL:%s;CMD:;", d->usb_mfg ? d->usb_mfg : "", d->usb_mdl ? d->usb_mdl : "");
+}
+
+typedef struct {
+    uint8_t buf[8192];
+    size_t len;
+    char note[64];
+} sink_t;
+
+static int sink_write(void *ctx, const uint8_t *data, size_t n)
+{
+    sink_t *s = ctx;
+    if (s->len + n <= sizeof(s->buf)) {
+        memcpy(s->buf + s->len, data, n);
+        s->len += n;
+    }
+    return (int)n;
+}
+
+static void sink_note(void *ctx, const char *what, int cmd, int status)
+{
+    sink_t *s = ctx;
+    (void)cmd;
+    (void)status;
+    snprintf(s->note, sizeof(s->note), "%s", what ? what : "");
+}
+
+// oki-hiperc keeps advertising colour at 300 and 600 dpi. A colour page that
+// does not fit in the PSRAM the board can still hand out is refused before any
+// page data is produced, monochrome is unaffected, and the refusal is not
+// reported as a printer link failure.
+static void check_oki_hiperc(void)
+{
+    const printer_driver_t *d = printer_driver_find("oki-hiperc");
+    if (!d) {
+        printf("FAIL oki-hiperc: not registered\n");
+        failures++;
+        return;
+    }
+    if (!d->color || !printer_driver_has_dpi(d, 300) || !printer_driver_has_dpi(d, 600))
+        fail(d, "advertisement changed: colour at 300 and 600 dpi stays advertised");
+
+    sink_t s;
+    printer_io_t io = {.write = sink_write, .note = sink_note, .ctx = &s};
+
+    oki_hiperc_test_psram(0, 0);     // native default: no limit
+    memset(&s, 0, sizeof(s));
+    void *job = d->job_begin(d, &io, 600, 0);
+    if (!job) {
+        fail(d, "600 dpi job_begin failed");
+        return;
+    }
+    if (d->page_begin(job, 4960, 7016, 3))
+        fail(d, "colour 600 dpi refused without a memory limit");
+    if (d->job_end(job))
+        fail(d, "job_end after an accepted colour page");
+
+    oki_hiperc_test_psram(1u << 20, 1u << 20);     // 1 MiB of PSRAM left
+    memset(&s, 0, sizeof(s));
+    job = d->job_begin(d, &io, 600, 0);
+    if (!job) {
+        fail(d, "600 dpi job_begin failed");
+        return;
+    }
+    const size_t header = s.len;
+    if (!d->page_begin(job, 4960, 7016, 3))
+        fail(d, "colour 600 dpi accepted with 1 MiB of PSRAM");
+    else if (strcmp(s.note, "color-out-of-memory"))
+        fail(d, "a refused colour page did not report color-out-of-memory");
+    else if (s.len != header)
+        fail(d, "a refused colour page still wrote page data");
+    if (d->job_end(job))
+        fail(d, "a refused job looked like a printer link failure");
+
+    memset(&s, 0, sizeof(s));
+    job = d->job_begin(d, &io, 600, 0);
+    if (!job) {
+        fail(d, "600 dpi job_begin failed");
+        return;
+    }
+    if (d->page_begin(job, 4960, 7016, 1))
+        fail(d, "monochrome 600 dpi refused by the colour memory gate");
+    if (d->job_end(job))
+        fail(d, "job_end after a monochrome page");
+
+    oki_hiperc_test_psram(0, 0);
 }
 
 int main(void)
@@ -90,6 +178,8 @@ int main(void)
             fail(d, "match_kind is not usb-id for its own VID:PID");
         break;
     }
+
+    check_oki_hiperc();
 
     printf("%d drivers, %d failures\n", n, failures);
     return failures ? 1 : 0;

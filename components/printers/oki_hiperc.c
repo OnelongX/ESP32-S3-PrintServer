@@ -7,6 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#endif
+
 #define UEL "\033%-12345X"
 #define BAND_LINES 256
 
@@ -19,7 +23,7 @@ typedef struct {
     printer_io_t io;
     int dpi, paper, sheet_w, sheet_h, left, top, raw_w, width, height, h256, stride;
     int src_w, src_h, bpp, next_y, y, pages;
-    bool duplex, any_color, open, failed;
+    bool duplex, any_color, open, failed, refused;
     uint8_t *plane[4];      // C, M, Y allocated lazily on first colour pixel; K always present
     int16_t *err[4], *next[4];
     uint8_t ink[4][5120];   // port: per-row ink lives in the job; 20 KB on the 16 KB print stack would overflow
@@ -196,11 +200,65 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     return j;
 }
 
+// PSRAM this board can still hand out, and its largest single block. A native
+// build has no such limit (SIZE_MAX); host tests pin both figures.
+#ifndef ESP_PLATFORM
+static size_t s_test_free, s_test_largest;
+void oki_hiperc_test_psram(size_t free_bytes, size_t largest_block);
+void oki_hiperc_test_psram(size_t free_bytes, size_t largest_block)
+{
+    s_test_free = free_bytes;
+    s_test_largest = largest_block;
+}
+#endif
+
+static size_t psram_free(void)
+{
+#ifdef ESP_PLATFORM
+    return heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+#else
+    return s_test_free ? s_test_free : (size_t)-1;
+#endif
+}
+
+static size_t psram_largest(void)
+{
+#ifdef ESP_PLATFORM
+    return heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+#else
+    return s_test_largest ? s_test_largest : (size_t)-1;
+#endif
+}
+
+// A colour page needs the three CMY planes a monochrome job never allocates:
+// one whole-page bitmap plus two error-diffusion rows each.
+static bool color_fits(const hiperc_job_t *j)
+{
+    int missing = 0;
+    for (int i = 0; i < 3; i++)
+        if (!j->plane[i])
+            missing++;
+    if (!missing)
+        return true;     // an earlier page of this job already holds them
+    const size_t plane = (size_t)j->stride * (size_t)j->h256;
+    const size_t rows = 2u * ((size_t)j->raw_w + 2u) * sizeof(int16_t);
+    return (size_t)missing * (plane + rows) <= psram_free() && plane <= psram_largest();
+}
+
 static int page_begin(void *job, int src_w, int src_h, int bpp)
 {
     hiperc_job_t *j = job;
-    if (j->open || j->failed || src_w < 1 || src_w > 20000 || src_h < 1 || src_h > 30000 || (bpp != 1 && bpp != 3))
+    if (j->open || j->failed || j->refused || src_w < 1 || src_w > 20000 || src_h < 1 || src_h > 30000 || (bpp != 1 && bpp != 3))
         return -1;
+    if (bpp == 3 && !color_fits(j)) {
+        // Colour stays advertised at every resolution, but this board cannot
+        // hold the CMY planes right now: refuse the job here, before any page
+        // data is produced, instead of running out of memory mid-sheet.
+        if (j->io.note)
+            j->io.note(j->io.ctx, "color-out-of-memory", 0, 0);
+        j->refused = true;
+        return -1;
+    }
     j->src_w = src_w;
     j->src_h = src_h;
     j->bpp = bpp;
@@ -301,7 +359,10 @@ static int job_end(void *job)
     hiperc_job_t *j = job;
     if (j->open && page_end(j))
         j->failed = true;
-    if (!j->failed && j->pages > 0) {
+    // A refused job still opened a PJL job in job_begin: close it, so the
+    // printer is not left waiting inside HIPERC. The refusal is not a printer
+    // link failure, so job_end still returns 0.
+    if (!j->failed && (j->pages > 0 || j->refused)) {
         send_text(j, UEL "@PJL\r\n@PJL EOJ NAME = \"End \"\n" UEL);
         if (!j->failed && j->io.sync && j->io.sync(j->io.ctx, NULL) < 0)
             j->failed = true;

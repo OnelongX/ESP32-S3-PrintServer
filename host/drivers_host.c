@@ -112,6 +112,119 @@ static void check_oki_hiperc(void)
     oki_hiperc_test_psram(0, 0);
 }
 
+// PCL-XL page attributes: a one-sided page carries SimplexPageMode (0x34) and
+// no duplex attribute, a two-sided page carries DuplexPageMode (0x35, 1 = long
+// edge, 0 = short edge) plus the side it lands on (0x36: front, then back).
+// The driver buffers a whole page before it flushes, so the stream is checked
+// after the job has ended.
+typedef struct {
+    uint8_t *buf;
+    size_t len, cap;
+} big_sink_t;
+
+static uint8_t pclxl_stream[1 << 20];
+
+static int big_write(void *ctx, const uint8_t *data, size_t n)
+{
+    big_sink_t *s = ctx;
+    if (s->len + n <= s->cap) {
+        memcpy(s->buf + s->len, data, n);
+        s->len += n;
+    }
+    return (int)n;
+}
+
+static int find_seq(const uint8_t *buf, size_t len, const uint8_t *seq, size_t n)
+{
+    for (size_t i = 0; i + n <= len; i++)
+        if (!memcmp(buf + i, seq, n))
+            return (int)i;
+    return -1;
+}
+
+static void check_pclxl_duplex(void)
+{
+    const printer_driver_t *d = printer_driver_find("generic-pclxl");
+    if (!d) {
+        printf("FAIL generic-pclxl: not registered\n");
+        failures++;
+        return;
+    }
+    const uint8_t simplex[4] = {0xc0, 0x00, 0xf8, 0x34};
+    const uint8_t duplex_long[4] = {0xc0, 0x01, 0xf8, 0x35};
+    const uint8_t duplex_short[4] = {0xc0, 0x00, 0xf8, 0x35};
+    const uint8_t front[4] = {0xc0, 0x00, 0xf8, 0x36};
+    const uint8_t back[4] = {0xc0, 0x01, 0xf8, 0x36};
+    const uint8_t row_tag[2] = {0xf8, 0x6d}; // ATTR_START_LINE: the first raster row
+    big_sink_t s = {.buf = pclxl_stream, .cap = sizeof(pclxl_stream)};
+    printer_io_t io = {.write = big_write, .ctx = &s};
+
+    // One page, one side: SimplexPageMode and no duplex attribute at all.
+    s.len = 0;
+    io.sides = 0;
+    void *job = d->job_begin(d, &io, 150, 0);
+    if (!job) {
+        fail(d, "one-sided job_begin failed");
+        return;
+    }
+    if (d->page_begin(job, 1240, 1754, 1) || d->page_end(job) || d->job_end(job))
+        fail(d, "one-sided page failed");
+    int row = find_seq(s.buf, s.len, row_tag, sizeof(row_tag));
+    size_t hdr = row < 0 ? s.len : (size_t)row;
+    if (find_seq(s.buf, hdr, simplex, sizeof(simplex)) < 0)
+        fail(d, "a one-sided page carries no SimplexPageMode (0x34)");
+    if (find_seq(s.buf, hdr, duplex_long, sizeof(duplex_long)) >= 0 ||
+        find_seq(s.buf, hdr, duplex_short, sizeof(duplex_short)) >= 0 ||
+        find_seq(s.buf, hdr, front, sizeof(front)) >= 0 ||
+        find_seq(s.buf, hdr, back, sizeof(back)) >= 0)
+        fail(d, "a one-sided page header carried a duplex page attribute");
+
+    // Two pages, long edge: DuplexPageMode 1, front side first, back side after.
+    s.len = 0;
+    io.sides = 1;
+    job = d->job_begin(d, &io, 150, 0);
+    if (!job) {
+        fail(d, "two-sided job_begin failed");
+        return;
+    }
+    if (d->page_begin(job, 1240, 1754, 1) || d->page_end(job))
+        fail(d, "first two-sided page failed");
+    if (d->page_begin(job, 1240, 1754, 1) || d->page_end(job) || d->job_end(job))
+        fail(d, "second two-sided page failed");
+    row = find_seq(s.buf, s.len, row_tag, sizeof(row_tag));
+    hdr = row < 0 ? s.len : (size_t)row;
+    if (find_seq(s.buf, hdr, duplex_long, sizeof(duplex_long)) < 0)
+        fail(d, "a two-sided page carries no DuplexPageMode (0x35 = long edge)");
+    if (find_seq(s.buf, hdr, simplex, sizeof(simplex)) >= 0)
+        fail(d, "a two-sided page also carried SimplexPageMode");
+    int front_at = find_seq(s.buf, s.len, front, sizeof(front));
+    int back_at = find_seq(s.buf, s.len, back, sizeof(back));
+    if (front_at < 0 || (size_t)front_at >= hdr)
+        fail(d, "the first page of a two-sided job is not the front side");
+    if (back_at < 0)
+        fail(d, "the second page of a two-sided job is not the back side");
+    else if (front_at >= 0 && back_at < front_at)
+        fail(d, "the back side was sent before the front side");
+
+    // Short edge binding: DuplexPageMode 0.
+    s.len = 0;
+    io.sides = 2;
+    job = d->job_begin(d, &io, 150, 0);
+    if (!job) {
+        fail(d, "short-edge job_begin failed");
+        return;
+    }
+    if (d->page_begin(job, 1240, 1754, 1) || d->page_end(job) || d->job_end(job))
+        fail(d, "short-edge page failed");
+    row = find_seq(s.buf, s.len, row_tag, sizeof(row_tag));
+    hdr = row < 0 ? s.len : (size_t)row;
+    if (find_seq(s.buf, hdr, duplex_short, sizeof(duplex_short)) < 0)
+        fail(d, "a short-edge job did not send DuplexPageMode 0");
+    if (find_seq(s.buf, hdr, duplex_long, sizeof(duplex_long)) >= 0)
+        fail(d, "a short-edge job sent the long-edge binding");
+}
+
+
 int main(void)
 {
     int n = 0;
@@ -180,6 +293,7 @@ int main(void)
     }
 
     check_oki_hiperc();
+    check_pclxl_duplex();
 
     printf("%d drivers, %d failures\n", n, failures);
     return failures ? 1 : 0;

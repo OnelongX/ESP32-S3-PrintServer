@@ -286,7 +286,7 @@ esp_err_t print_job_test_page(bool dry_run, int dpi, print_stats_t *stats)
         use_ipp = usb_drv && usb_drv->usb_ipp;
         usb_printer_info_t info;
         if (use_ipp) {
-            if (!usb_printer_get_info(&info) || usb_ipp_open(info.vid, info.pid, 0, 0, true) != 0) {
+            if (!usb_printer_get_info(&info) || usb_ipp_open(info.vid, info.pid, 0, 0, !info.ipp_usb_vendor) != 0) {
                 ESP_LOGE(TAG, "printer not ready: IPP-over-USB open failed");
                 return ESP_FAIL;
             }

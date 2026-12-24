@@ -43,6 +43,23 @@ int main(void) {
 """
 
 
+VENDOR_CASES = r"""
+#define IFV(n,c,p,a) {4,0,c,1,p,n,a}
+#define EPV(a) {.bDescriptorType=5,.bmAttributes=2,.bEndpointAddress=a}
+int main(void) {
+ uint8_t i=9,a=9,o=9,n=9;
+ usb_config_desc_t v[]={{0,6}, IFV(0,255,0,0),EPV(1),EPV(130),IFV(1,7,1,0),EPV(2)};
+ assert(find_vendor_ipp_interface(v,&i,&a,&o,&n) && i==0 && a==0 && o==1 && n==130);
+ usb_config_desc_t one[]={{0,3}, IFV(0,255,0,0),EPV(1)};
+ assert(!find_vendor_ipp_interface(one,&i,&a,&o,&n));
+ usb_config_desc_t alt[]={{0,4}, IFV(0,255,0,1),EPV(1),EPV(129)};
+ assert(!find_vendor_ipp_interface(alt,&i,&a,&o,&n));
+ usb_config_desc_t std[]={{0,4}, IFV(0,7,4,0),EPV(1),EPV(129)};
+ assert(!find_vendor_ipp_interface(std,&i,&a,&o,&n));
+}
+"""
+
+
 class UsbSelector(unittest.TestCase):
     def test_selection(self):
         source = (ROOT / "src/usb_printer.c").read_text(encoding="utf8")
@@ -52,6 +69,16 @@ class UsbSelector(unittest.TestCase):
             exe = Path(tmp) / "selector.exe"
             subprocess.run(["gcc", "-std=c11", "-x", "c", "-", "-o", str(exe)],
                            input=STUB + selector + CASES, text=True, check=True)
+            subprocess.run([str(exe)], check=True)
+
+    def test_vendor_selection(self):
+        source = (ROOT / "src/usb_printer.c").read_text(encoding="utf8")
+        selector = source[source.index("static bool find_vendor_ipp_interface("):
+                          source.index("static void log_interfaces(")]
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "vendor.exe"
+            subprocess.run(["gcc", "-std=c11", "-x", "c", "-", "-o", str(exe)],
+                           input=STUB + selector + VENDOR_CASES, text=True, check=True)
             subprocess.run([str(exe)], check=True)
 
 

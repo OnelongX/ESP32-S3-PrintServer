@@ -35,7 +35,10 @@ enum {
     ATTR_COLOR_SPACE = 0x03,
     ATTR_MEDIA_SIZE = 0x25,
     ATTR_ORIENTATION = 0x28,
-    ATTR_SIMPLEX_PAGE = 0x35,
+    // 0x34 = SimplexPageMode, 0x35 = DuplexPageMode, 0x36 = DuplexSide (PCL XL 2.0).
+    ATTR_SIMPLEX_PAGE = 0x34,
+    ATTR_DUPLEX_PAGE = 0x35,
+    ATTR_DUPLEX_SIDE = 0x36,
     ATTR_POINT = 0x4c,
     ATTR_COLOR_DEPTH = 0x62,
     ATTR_BLOCK_HEIGHT = 0x63,
@@ -61,7 +64,7 @@ static const uint8_t pxl_media_sizes[] = {2, 0}; // eA4Paper = 2, eLetterPaper =
 typedef struct {
     printer_io_t io;
     int dpi, paper, margin, width, height;
-    int src_w, src_h, bpp, out_bpp, next_y, lines;
+    int src_w, src_h, bpp, out_bpp, next_y, lines, pages;
     bool color, open, failed;
     size_t raw_bytes, padded_bytes;
     uint8_t *row;
@@ -252,7 +255,9 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
     j->padded_bytes = (j->raw_bytes + 3u) & ~3u;
     uint8_t cs = j->out_bpp == 3 ? 2 : 1; // eRGB = 2, eGray = 1
     if (attr_ubyte(j, ATTR_ORIENTATION, 0) || attr_ubyte(j, ATTR_MEDIA_SIZE, pxl_media_sizes[j->paper]) ||
-        attr_ubyte(j, ATTR_SIMPLEX_PAGE, 0) || put_byte(j, OP_BEGIN_PAGE) ||
+        // eDuplexVerticalBinding = 1 is the long edge, eDuplexHorizontalBinding = 0 the short one.
+        (j->io.sides ? attr_ubyte(j, ATTR_DUPLEX_PAGE, j->io.sides == 1) || attr_ubyte(j, ATTR_DUPLEX_SIDE, j->pages & 1)
+                     : attr_ubyte(j, ATTR_SIMPLEX_PAGE, 0)) || put_byte(j, OP_BEGIN_PAGE) ||
         attr_ubyte(j, ATTR_COLOR_SPACE, cs) || put_byte(j, OP_SET_COLOR_SPACE) ||
         attr_xy(j, ATTR_POINT, 0, 0) || put_byte(j, OP_SET_CURSOR) ||
         attr_ubyte(j, ATTR_COLOR_MAPPING, 0) || attr_ubyte(j, ATTR_COLOR_DEPTH, 2) ||
@@ -305,6 +310,7 @@ static int page_end(void *job)
             return -1;
     }
     j->open = false;
+    j->pages++;
     return put_byte(j, OP_END_IMAGE) || put_byte(j, OP_END_PAGE) ? -1 : 0;
 }
 
@@ -466,10 +472,10 @@ const printer_driver_t brother_dcp_l2548dw_driver = {
     .make_model = "Brother DCP-L2548DW",
     .usb_mfg = "Brother",
     .usb_mdl = "DCP-L2548DW",
-    // Main's PCL-XL encoder emits no duplex page attributes, so this model must
-    // not advertise two-sided printing: the declaration has to match what the
-    // encoder actually sends.
-    .duplex = DUPLEX_NONE,
+    // The encoder sends DuplexPageMode and DuplexSide when a job asks for two
+    // sides, so the declaration matches what it sends; printer_driver_duplex()
+    // still requires this model's own device id before it lets a job ask.
+    .duplex = DUPLEX_NORMAL,
     .usb_vid = 0x04f9,
     .usb_pid = 0x0566,
     .color = false,

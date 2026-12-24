@@ -703,6 +703,47 @@ static bool find_ipp_usb_interface(const usb_config_desc_t *cfg, uint8_t *out_in
 }
 
 // Logs every interface and endpoint (useful when a new device shows up).
+// Vendor-class IPP-over-USB: some printers (HP DeskJet 2700) keep IPP on a
+// vendor interface instead of class 7/1/4. Only alt setting 0 with a bulk IN
+// and a bulk OUT endpoint qualifies; the caller claims it only for a driver
+// that requires IPP-over-USB, so an unmatched device keeps its interfaces.
+static bool find_vendor_ipp_interface(const usb_config_desc_t *cfg, uint8_t *out_intf, uint8_t *out_alt,
+                                      uint8_t *out_ep_out, uint8_t *out_ep_in)
+{
+    int offset = 0;
+    const usb_standard_desc_t *d = (const usb_standard_desc_t *)cfg;
+    bool in_vendor = false;
+    uint8_t cur_intf = 0, cur_alt = 0, cur_out = 0, cur_in = 0;
+    for (;;) {
+        d = usb_parse_next_descriptor(d, cfg->wTotalLength, &offset);
+        if (!d || d->bDescriptorType == USB_B_DESCRIPTOR_TYPE_INTERFACE) {
+            if (in_vendor && cur_out && cur_in) {
+                *out_intf = cur_intf;
+                *out_alt = cur_alt;
+                *out_ep_out = cur_out;
+                *out_ep_in = cur_in;
+                return true;
+            }
+            if (!d)
+                break;
+            const usb_intf_desc_t *intf = (const usb_intf_desc_t *)d;
+            in_vendor = intf->bInterfaceClass == USB_CLASS_VENDOR && intf->bAlternateSetting == 0;
+            cur_intf = intf->bInterfaceNumber;
+            cur_alt = intf->bAlternateSetting;
+            cur_out = cur_in = 0;
+        } else if (in_vendor && d->bDescriptorType == USB_B_DESCRIPTOR_TYPE_ENDPOINT) {
+            const usb_ep_desc_t *ep = (const usb_ep_desc_t *)d;
+            if ((ep->bmAttributes & USB_BM_ATTRIBUTES_XFERTYPE_MASK) == USB_BM_ATTRIBUTES_XFER_BULK) {
+                if (ep->bEndpointAddress & USB_B_ENDPOINT_ADDRESS_EP_DIR_MASK)
+                    cur_in = ep->bEndpointAddress;
+                else
+                    cur_out = ep->bEndpointAddress;
+            }
+        }
+    }
+    return false;
+}
+
 static void log_interfaces(const usb_config_desc_t *cfg)
 {
     int offset = 0;
@@ -845,7 +886,16 @@ static void open_device(uint8_t addr)
                                           info.vid == CANON_VID && canon_capt_pid(info.pid));
     uint8_t ipp_intf = 0, ipp_alt = 0, ipp_out = 0, ipp_in = 0;
     bool has_ipp = find_ipp_usb_interface(cfg, &ipp_intf, &ipp_alt, &ipp_out, &ipp_in);
-    if (!has_std && !has_ipp) {
+    uint8_t vin_intf = 0, vin_alt = 0, vin_out = 0, vin_in = 0;
+    bool has_vendor = find_vendor_ipp_interface(cfg, &vin_intf, &vin_alt, &vin_out, &vin_in);
+    // A vendor IPP interface is only ever claimed for a driver that requires
+    // IPP-over-USB: an unmatched device keeps its interfaces untouched.
+    bool vendor_ok = false;
+    if (has_vendor && !has_ipp) {
+        const printer_driver_t *m = printer_driver_match_usb(info.vid, info.pid, info.device_id, info.product);
+        vendor_ok = m && m->usb_ipp;
+    }
+    if (!has_std && !has_ipp && !vendor_ok) {
         usb_diag_event(UD_NO_PRINT, 0, 0);
         ESP_LOGW(TAG, "not a printer (no printer-class interface with a bulk OUT endpoint), ignoring");
         usb_host_device_close(s_p.client, s_p.dev);
@@ -891,28 +941,34 @@ static void open_device(uint8_t addr)
             ESP_LOGW(TAG, "GET_DEVICE_ID failed or returned a truncated/malformed ID");
         }
         const printer_driver_t *matched = printer_driver_match_usb(info.vid, info.pid, info.device_id, info.product);
-        if ((!matched || matched->usb_ipp) && has_ipp) {
+        // IPP-over-USB first on the standard 7/1/4 interface, then on a vendor
+        // interface, but the latter only for a driver that requires IPP-over-USB.
+        bool use_vendor_ipp = !has_ipp && matched && matched->usb_ipp && has_vendor;
+        if ((!matched || matched->usb_ipp) && (has_ipp || use_vendor_ipp)) {
             if (matched)
-                ESP_LOGI(TAG, "driver %s requires IPP-over-USB 7/1/4 (interface %d)", matched->id, ipp_intf);
+                ESP_LOGI(TAG, "driver %s requires IPP-over-USB %s (interface %d)", matched->id,
+                         has_ipp ? "7/1/4" : "vendor", has_ipp ? ipp_intf : vin_intf);
             else
                 ESP_LOGI(TAG, "no legacy driver for %04x:%04x; switching to IPP-over-USB 7/1/4 (interface %d)",
                          info.vid, info.pid, ipp_intf);
             usb_host_interface_release(s_p.client, s_p.dev, s_p.intf);
             s_p.claimed = false;
-            s_p.intf = ipp_intf;
-            s_p.alt = ipp_alt;
+            s_p.intf = has_ipp ? ipp_intf : vin_intf;
+            s_p.alt = has_ipp ? ipp_alt : vin_alt;
             s_p.protocol = 4;
-            s_p.ep_out = ipp_out;
-            s_p.ep_in = ipp_in;
+            s_p.ep_out = has_ipp ? ipp_out : vin_out;
+            s_p.ep_in = has_ipp ? ipp_in : vin_in;
             info.ipp_usb = true;
+            info.ipp_usb_vendor = !has_ipp;
         }
     } else {
-        s_p.intf = ipp_intf;
-        s_p.alt = ipp_alt;
+        s_p.intf = has_ipp ? ipp_intf : vin_intf;
+        s_p.alt = has_ipp ? ipp_alt : vin_alt;
         s_p.protocol = 4;
-        s_p.ep_out = ipp_out;
-        s_p.ep_in = ipp_in;
+        s_p.ep_out = has_ipp ? ipp_out : vin_out;
+        s_p.ep_in = has_ipp ? ipp_in : vin_in;
         info.ipp_usb = true;
+        info.ipp_usb_vendor = !has_ipp;
     }
 
     if (!s_p.claimed) {

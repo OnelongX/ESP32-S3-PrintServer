@@ -3,11 +3,11 @@
   "recorded_date": "2026-12-05",
   "claims_physical_compatibility": false,
   "source_base_commit": "fa6730e",
-  "source_state": "uncommitted CAPT scope; exact files pinned by SHA256",
+  "source_state": "CAPT scope pinned by SHA256; the 2026-12-25 port of oneprint/lite cancellation and error-path reporting left every validated success-path stream byte-identical (host/capt_host FNV baselines and capt_sim SHA-256 unchanged)",
   "sources": [
     {
       "path": "components/printers/canon_capt.c",
-      "sha256": "8ca8cc2464e7fdf8849cd8e8a7db92bdffa08069d7cfdb949382588dc9fb8c0e",
+      "sha256": "63c632665bb104a967227fe464e803c6fa54b0f9aca1c58b5a50ec8abf4af4d6",
       "provenance": "Local shared CAPT implementation and four preexisting variant constants; not independent protocol evidence."
     },
     {

@@ -346,13 +346,18 @@ int usb_ipp_open(unsigned vid, unsigned pid, int bus, int address, bool standard
 {
     (void)bus;
     (void)address;
-    (void)standard;
     usb_ipp_close();
     atomic_store(&s_cancel, false);
     usb_printer_info_t info;
     if (!usb_printer_connected() || !usb_printer_get_info(&info)) return -1;
     if ((vid && info.vid != vid) || (pid && info.pid != pid) || !info.ipp_usb) {
         ESP_LOGW(TAG, "attached device is not the requested IPP-over-USB printer");
+        return -1;
+    }
+    // The caller declares which kind of interface it expects: the standard
+    // 7/1/4 one or the vendor interface this device actually exposes.
+    if (standard == info.ipp_usb_vendor) {
+        ESP_LOGW(TAG, "IPP-over-USB interface kind does not match the request");
         return -1;
     }
     // Hold main's single-job gate for the whole transport session (open->close).
@@ -362,7 +367,8 @@ int usb_ipp_open(unsigned vid, unsigned pid, int bus, int address, bool standard
         return -1;
     }
     if (!usb_printer_connected() || !usb_printer_get_info(&info) ||
-        ((vid && info.vid != vid) || (pid && info.pid != pid) || !info.ipp_usb)) {
+        ((vid && info.vid != vid) || (pid && info.pid != pid) || !info.ipp_usb) ||
+        standard == info.ipp_usb_vendor) {
         usb_printer_job_end(false);
         return -1;
     }

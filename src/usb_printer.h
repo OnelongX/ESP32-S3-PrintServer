@@ -22,6 +22,7 @@ typedef struct {
     bool bidirectional;         // has a bulk IN endpoint
     bool raw_stream;            // USB printer-class protocol 1 or 2
     bool ipp_usb;               // USB class 7/1/4 (IPP-over-USB)
+    bool ipp_usb_vendor;        // the claimed IPP-over-USB interface is vendor-specific, not class 7/1/4
 } usb_printer_info_t;
 
 // Last status the printer reported on the back channel (IVEC GetStatusResponse)

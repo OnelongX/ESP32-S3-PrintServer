@@ -118,6 +118,11 @@ static const capt_variant_t v_lbp6000 = {
 #define CAPT_FL1_PROCESSING1 (1u << 7)
 #define CAPT_FL1_PRINTING (1u << 2)
 
+#define CAPT_ENG_DOOR (1u << 14)
+#define CAPT_ENG_NO_CARTRIDGE (1u << 13)
+#define CAPT_ENG_JAM (1u << 8)
+#define CAPT_ENG_SERVICE (1u << 1)
+
 static const printer_paper_t papers[] = {
     {"A4", "iso_a4_210x297mm", 21000, 29700},
     {"Letter", "na_letter_8.5x11in", 21590, 27940},
@@ -191,10 +196,23 @@ static void poll_sleep(void)
 #endif
 }
 
+static bool capt_cancelled(const capt_job_t *j)
+{
+    return j->io.stopped && j->io.stopped(j->io.ctx);
+}
+
+static int capt_fail(capt_job_t *j, const char *why, uint16_t cmd)
+{
+    if (!j->failed && j->io.note)
+        j->io.note(j->io.ctx, why, cmd, j->st.status0);
+    j->failed = true;
+    return -1;
+}
+
 static int raw_write(capt_job_t *j, const void *data, size_t len)
 {
     if (!j->failed && len && j->io.write(j->io.ctx, data, len) < 0)
-        j->failed = true;
+        capt_fail(j, "usb-write", 0);
     return j->failed ? -1 : 0;
 }
 
@@ -269,15 +287,13 @@ static int capt_sendrecv(capt_job_t *j, uint16_t cmd, const void *payload, size_
         int r = j->io.read(j->io.ctx, rx + got, sizeof(rx) - got, CAPT_IO_TIMEOUT_MS);
         if (r <= 0) {
             CAPT_DIAG(r == 0 ? CAPT_DIAG_TIMEOUT : CAPT_DIAG_READ, cmd, r);
-            j->failed = true;
-            return -1;
+            return capt_fail(j, "no-reply", cmd);
         }
         got += (size_t)r;
     }
     if (get_le16(rx) != cmd) {
         CAPT_DIAG(CAPT_DIAG_OPCODE, cmd, (int)get_le16(rx));
-        j->failed = true;
-        return -1;
+        return capt_fail(j, "bad-reply", cmd);
     }
 
     uint16_t wlen = get_le16(rx + 2);
@@ -288,14 +304,12 @@ static int capt_sendrecv(capt_job_t *j, uint16_t cmd, const void *payload, size_
         uint16_t target = (wlen > got && blen > got) ? (blen < wlen ? blen : wlen) : (wlen > got ? wlen : blen);
         if (target < got || target > sizeof(rx) || got == sizeof(rx)) {
             CAPT_DIAG(CAPT_DIAG_LENGTH, cmd, (int)got);
-            j->failed = true;
-            return -1;
+            return capt_fail(j, "bad-reply", cmd);
         }
         int r = j->io.read(j->io.ctx, rx + got, sizeof(rx) - got, CAPT_IO_TIMEOUT_MS);
         if (r <= 0) {
             CAPT_DIAG(r == 0 ? CAPT_DIAG_TIMEOUT : CAPT_DIAG_READ, cmd, r);
-            j->failed = true;
-            return -1;
+            return capt_fail(j, "no-reply", cmd);
         }
         got += (size_t)r;
     }
@@ -345,8 +359,7 @@ static int capt_poll_status_cmd(capt_job_t *j, uint16_t cmd)
     // Ordinary CHKSTATUS only needs status0. No-read dry runs have no reply.
     if (j->io.read && plen < (cmd == CAPT_CHKXSTATUS ? 36u : 2u)) {
         CAPT_DIAG(CAPT_DIAG_SHORT, cmd, (int)plen);
-        j->failed = true;
-        return -1;
+        return capt_fail(j, "short-reply", cmd);
     }
     decode_status(&j->st, buf, plen);
     return 0;
@@ -376,11 +389,21 @@ static int capt_wait_ready(capt_job_t *j)
             return -1;
         if (!(j->st.status0 & CAPT_FL_BUSY))
             return 0;
+        if (capt_cancelled(j))
+            return -1;
         poll_sleep();
     }
-    j->failed = true;
     CAPT_DIAG(CAPT_DIAG_WAIT_READY, cmd, (int)j->st.status0);
-    return -1;
+    return capt_fail(j, "stays-busy", cmd);
+}
+
+static const char *capt_engine_problem(const capt_job_t *j)
+{
+    uint16_t e = j->st.status3;
+    return (e & CAPT_ENG_DOOR) ? "door-open" :
+           (e & CAPT_ENG_JAM) ? "paper-jam" :
+           (e & CAPT_ENG_NO_CARTRIDGE) ? "no-cartridge" :
+           (e & CAPT_ENG_SERVICE) ? "service-call" : NULL;
 }
 
 static int capt_send_job_setup(capt_job_t *j, uint8_t fg, uint16_t page)
@@ -667,6 +690,7 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
 #ifdef ESP_PLATFORM
             ESP_LOGW("canon_capt", "A2A0 reply missing job ID (%u payload bytes)", (unsigned)jb_rlen);
 #endif
+            capt_fail(j, "reserve-refused", CAPT_JOB_BEGIN);
             goto fail;
         }
         // LBP3000 ReserveUnit can reply with an ID field even on rejection.
@@ -675,6 +699,7 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
 #ifdef ESP_PLATFORM
             ESP_LOGW("canon_capt", "A2A0 reservation rejected (status 0x%02x)", (unsigned)jb_reply[0]);
 #endif
+            capt_fail(j, "reserve-refused", CAPT_JOB_BEGIN);
             goto fail;
         }
         j->job_id = get_le16(jb_reply + 2);
@@ -739,12 +764,13 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
                 return -1;
             if (!(j->st.status0 & CAPT_FL_BUFFERFULL))
                 break;
+            if (capt_cancelled(j))
+                return -1;
             poll_sleep();
         }
         if (i == CAPT_POLL_RETRIES) {
-            j->failed = true;
             CAPT_DIAG(CAPT_DIAG_WAIT_BUFFER, (int)j->st.status0, (int)j->st.status1);
-            return -1;
+            return capt_fail(j, "stays-busy", j->var->xstatus_only ? CAPT_CHKXSTATUS : CAPT_CHKSTATUS);
         }
     }
 
@@ -862,11 +888,17 @@ static int page_end(void *job)
             // Equal counters from the previous page are not progress.
             if (j->st.page_received == j->st.page_decoding && j->st.page_decoding != j->page_seq)
                 break;
+            const char *why = capt_engine_problem(j);
+            if (why) {
+                CAPT_DIAG(CAPT_DIAG_STATE, (int)j->st.status3, CAPT_PRINT_DATA_END);
+                return capt_fail(j, why, CAPT_PRINT_DATA_END);
+            }
+            if (capt_cancelled(j))
+                return -1;
         }
         if (i == CAPT_POLL_RETRIES) {
-            j->failed = true;
             CAPT_DIAG(CAPT_DIAG_WAIT_RECEIVED, (int)j->st.page_received, (int)j->st.page_decoding);
-            return -1;
+            return capt_fail(j, "page-not-accepted", CAPT_PRINT_DATA_END);
         }
         page_seq = j->st.page_decoding;
     }
@@ -885,18 +917,23 @@ static int page_end(void *job)
                 return -1;
             if (j->st.page_out == j->page_seq)
                 return 0;
+            const char *why = capt_engine_problem(j);
+            if (why) {
+                CAPT_DIAG(CAPT_DIAG_STATE, (int)j->st.status3, CAPT_FIRE);
+                return capt_fail(j, why, CAPT_FIRE);
+            }
+            if (capt_cancelled(j))
+                return -1;
             if ((j->st.status0 & CAPT_FL_NOPAPER1) || (j->st.status1 & CAPT_FL1_NOPAPER2)) {
                 if (!(j->st.status1 & (CAPT_FL1_PRINTING | CAPT_FL1_PROCESSING1))) {
-                    j->failed = true;
                     CAPT_DIAG(CAPT_DIAG_NO_PAPER, (int)j->st.status0, (int)j->st.status1);
-                    return -1;
+                    return capt_fail(j, "out-of-paper", CAPT_FIRE);
                 }
             }
             poll_sleep();
         }
-        j->failed = true;
         CAPT_DIAG(CAPT_DIAG_WAIT_OUT, (int)j->st.page_out, (int)page_seq);
-        return -1;
+        return capt_fail(j, "page-not-printed", CAPT_FIRE);
     }
     return 0;
 }
@@ -904,10 +941,11 @@ static int page_end(void *job)
 static int job_end(void *job)
 {
     capt_job_t *j = job;
-    if (j->open && page_end(j))
+    bool cancelled = capt_cancelled(j);
+    if (!cancelled && j->open && page_end(j))
         j->failed = true;
 
-    if (!j->failed && j->pages) {
+    if (!cancelled && !j->failed && j->pages) {
         uint16_t done_page = j->page_seq;
         if (j->io.read) {
             int i = 0;
@@ -922,7 +960,7 @@ static int job_end(void *job)
             }
             if (i == CAPT_POLL_RETRIES) {
                 CAPT_DIAG(CAPT_DIAG_WAIT_COMPLETE, (int)j->st.page_completed, (int)j->page_seq);
-                j->failed = true;
+                capt_fail(j, "page-not-printed", CAPT_JOB_END);
             }
         }
         if (!j->failed) {
@@ -934,7 +972,7 @@ static int job_end(void *job)
         }
     }
 
-    if (!j->failed && j->io.sync && j->io.sync(j->io.ctx, NULL) < 0)
+    if (!cancelled && !j->failed && j->io.sync && j->io.sync(j->io.ctx, NULL) < 0)
         j->failed = true;
     int rc = j->failed ? -1 : 0;
     free(j->band_buf);

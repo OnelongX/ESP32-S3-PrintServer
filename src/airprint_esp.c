@@ -195,7 +195,7 @@ static int usb_job_open(const printer_driver_t *expected, airprint_stop_fn stop,
     bool use_ipp = before && before->usb_ipp;
     if (use_ipp) {
         usb_printer_info_t info;
-        if (!usb_printer_get_info(&info) || usb_ipp_open(info.vid, info.pid, 0, 0, true) != 0) {
+        if (!usb_printer_get_info(&info) || usb_ipp_open(info.vid, info.pid, 0, 0, !info.ipp_usb_vendor) != 0) {
             ESP_LOGW(TAG, "printer not available: IPP-over-USB open failed");
             return -1;
         }

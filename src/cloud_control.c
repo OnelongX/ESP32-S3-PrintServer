@@ -28,6 +28,8 @@
 #include "psa/crypto.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
+#include "heap_diag.h"
 #include "freertos/semphr.h"
 #include <stdatomic.h>
 #include <stdio.h>
@@ -40,6 +42,16 @@
 #define LAN_TOKEN ""
 #endif
 #define NS "cloud_v1"
+// The poll runs an mbedTLS handshake and NVS writes on this task, so its stack
+// must stay internal: a PSRAM stack would fault while a flash write has the
+// cache disabled. The measured peak was 11092 B of 12288, leaving 1196 B;
+// 16 KB keeps about half the stack free. Both bounds are asserted here and
+// mirrored by tools/preflight.ps1. The stack is pinned to internal RAM with
+// MALLOC_CAP_INTERNAL: the global malloc threshold is not a guarantee, and a
+// PSRAM stack faults while a flash write has the cache disabled.
+#define CLOUD_WORKER_STACK (16 * 1024)
+_Static_assert(CLOUD_WORKER_STACK >= 16 * 1024, "cloud worker: mbedTLS + NVS need this headroom");
+_Static_assert(CLOUD_WORKER_STACK <= 20 * 1024, "cloud worker: an internal stack this large starves the heap");
 #if defined(PRINTSERVER_QEMU_CLOUD_TEST) && !defined(PRINTSERVER_QEMU_SELFTEST)
 #error Cloud fixture must never be enabled in a hardware build
 #endif
@@ -872,6 +884,7 @@ static void cloud_poll(void) {
     free(diag);
     diag=NULL;
     if(n<=0||n>=CAP||!enabled(0)||usb_generation!=usb_printer_generation())goto done;
+    HEAP_DIAG_NOTE("poll before client");
     esp_http_client_handle_t cli=client(HOST "/api/v1/control/poll");
     if(cli) {
         char response[400];
@@ -887,8 +900,10 @@ static void cloud_poll(void) {
                 ok=true;
             }
         }
+        HEAP_DIAG_NOTE("poll after exchange");
         ESP_LOGW("cloud","poll link=%u status_errno=%d",(unsigned)link,esp_http_client_get_errno(cli));
         esp_http_client_cleanup(cli);
+        HEAP_DIAG_NOTE("poll after cleanup");
         xSemaphoreTake(settings_lock,portMAX_DELAY);
         ok=ok&&atomic_load(&mode)==start_mode;
         if(ok) {
@@ -963,6 +978,7 @@ static void poll_if_enabled(void) {
 static void worker(void *arg) {
     (void)arg;
     unsigned wait_s=30;
+    HEAP_DIAG_STACK("cloud worker",&wait_s);
     for(;;) {
 #ifdef PRINTSERVER_QEMU_CLOUD_TEST
         if(!atomic_load(&mode))atomic_store(&online,false);
@@ -973,10 +989,10 @@ static void worker(void *arg) {
 #ifndef PRINTSERVER_QEMU_SELFTEST
         else if(time(NULL)>1735689600) {
             poll_if_enabled();
-            // mbedTLS + flash writes run inside this poll: keep the remaining
-            // stack visible instead of guessing a larger task size.
+            // mbedTLS + flash writes run inside this poll. Warn while a quarter of
+            // the stack is still free, so growth shows up before it bites.
             UBaseType_t hw=uxTaskGetStackHighWaterMark(NULL);
-            if(hw<1536)ESP_LOGW("cloud","stack low: %u B left",(unsigned)hw);
+            if(hw<CLOUD_WORKER_STACK/4)ESP_LOGW("cloud","stack low: %u B left of %d",(unsigned)hw,CLOUD_WORKER_STACK);
             unsigned link=cloud_link;
             if(link==LINK_OK)wait_s=30;
             else if(link==LINK_UNREACHABLE||link==LINK_REJECTED)
@@ -1027,7 +1043,7 @@ void cloud_start(bool (*busy)(void),bool (*enter)(void),void (*leave)(void)) {
     }
     esp_log_level_set("HTTP_CLIENT",ESP_LOG_WARN);
     atomic_store(&started,true);
-    if(config.mode)xTaskCreate(worker,"cloud",12288,NULL,2,&worker_handle);
+    if(config.mode&&xTaskCreateWithCaps(worker,"cloud",CLOUD_WORKER_STACK,NULL,2,&worker_handle,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)!=pdPASS)ESP_LOGW("cloud","worker task creation failed");
 }
 static void reply(airprint_http_t *h,const char *status,const char *s) {
     airprint_http_send_ex(h,status,"application/json","Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n",s,strlen(s));
@@ -1075,7 +1091,7 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
             reply(h,"403 Forbidden","{}");
             return true;
         }
-        if(!off&&!worker_handle&&xTaskCreate(worker,"cloud",12288,NULL,2,&worker_handle)!=pdPASS) {
+        if(!off&&!worker_handle&&xTaskCreateWithCaps(worker,"cloud",CLOUD_WORKER_STACK,NULL,2,&worker_handle,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)!=pdPASS) {
             reply(h,"503 Service Unavailable","{}");
             return true;
         }
@@ -1165,7 +1181,7 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
     }
     // Invalidate the outstanding challenge after either authorization method.
     grant_until=0;
-    if(!worker_handle&&xTaskCreate(worker,"cloud",12288,NULL,2,&worker_handle)!=pdPASS) {
+    if(!worker_handle&&xTaskCreateWithCaps(worker,"cloud",CLOUD_WORKER_STACK,NULL,2,&worker_handle,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)!=pdPASS) {
         reply(h,"503 Service Unavailable","{}");
         return true;
     }
@@ -1305,7 +1321,7 @@ static const char *cups_send(airprint_http_t *h,unsigned generation,int64_t n,bo
     esp_http_client_set_timeout_ms(c,55000);
     int64_t len=esp_http_client_fetch_headers(c);
     if(esp_http_client_get_status_code(c)==503) {error="converter_busy";goto cleanup;}
-    if(len<100||len>CUPS_RESULT_MAX||len>sbuf_size()||esp_http_client_is_chunked_response(c)||esp_http_client_get_status_code(c)!=200||!uuid(job.id))goto cleanup;
+    if(len<100||len>CUPS_RESULT_MAX||esp_http_client_is_chunked_response(c)||esp_http_client_get_status_code(c)!=200||!uuid(job.id))goto cleanup;
     stage="digest header";
     uint8_t want[32],actual[32];
     if(!unhex(job.digest,want,sizeof want)||cups_stopped(&job))goto cleanup;

@@ -4,7 +4,7 @@
 // board (Raspberry Pi Zero / any OTG board) and presents a LaserJet 1020:
 //
 //   cold  : IEEE-1284 id WITHOUT "FWVER:" -> the device must upload sihp1020.dl
-//   loaded: after the 126151-byte payload arrives, run.sh rebinds the gadget;
+//   loaded: after the 128999-byte payload arrives, run.sh rebinds the gadget;
 //           the post-load id has "FWVER:" -> the device may start print jobs
 //
 // Bulk OUT is captured to a file for tools/bjl_decode.py.
@@ -32,14 +32,14 @@
 #define EP_OUT 0x01
 #define EP_IN 0x82
 #define PKT 64
-#define SIHP_LEN 126151u
+#define SIHP_LEN 128999u
 
 static const char cold_id[] =
     "MFG:Hewlett-Packard;MDL:HP LaserJet 1020;CMD:ZJS,ACL;DES:HP LaserJet 1020;"
     "CLS:PRINTER;";
 static const char loaded_id[] =
     "MFG:Hewlett-Packard;MDL:HP LaserJet 1020;CMD:ZJS,ACL;DES:HP LaserJet 1020;"
-    "CLS:PRINTER;FWVER:20051014;";
+    "CLS:PRINTER;FWVER:20080222;";
 
 struct __attribute__((packed)) ffs_descs {
     struct usb_functionfs_descs_head_v2 head;

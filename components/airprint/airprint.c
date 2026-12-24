@@ -25,6 +25,8 @@
 #include "events.h"
 #include "icon_png.h"
 #include "ipp.h"
+#include "mem.h"
+#include "pdf.h"
 #include "printer_driver.h"
 #include "raster.h"
 
@@ -57,6 +59,17 @@
 _Static_assert(CONN_STACK_SIZE >= 16 * 1024, "HTTP/IPP connection stack too small");
 _Static_assert(LISTEN_STACK_SIZE >= 4 * 1024, "listener stack too small");
 #endif
+// A PDF is parsed as a whole before its first page can print, so it is spooled
+// in memory and rendered on a thread of its own: the parser, FreeType and the
+// JPEG decoder need far more stack than a connection thread has.
+#ifdef ESP_PLATFORM
+#define PDF_STACK_SIZE (64 * 1024)
+#else
+#define PDF_STACK_SIZE (512 * 1024)
+#endif
+// pdf_open looks for %PDF- in the first 1024 bytes; sniff the same window.
+#define PDF_SNIFF_BYTES 1024
+
 #define IDLE_TIMEOUT_S 15
 #define MAX_JOBS 10
 #define MULTIPLE_OP_TIMEOUT_S 60
@@ -79,10 +92,13 @@ typedef struct {
     int state;
     char name[64];
     char user[32];
+    char host[64];              // job-originating-host-name
     char format[64];
     const char *reason;         // job-state-reasons keyword
     time_t created, processing, completed;
     int impressions;
+    int sides;                  // 0 one-sided, 1 two-sided-long-edge, 2 two-sided-short-edge
+    int sheets;                  // media sheets: two pages share one in a two-sided job
     int64_t bytes;
     // Metadata only: retained with the recent job for read-only diagnosis.
     const char *diagnostic;
@@ -96,6 +112,9 @@ typedef struct {
     atomic_bool cancel;
 } job_t;
 
+// sides-supported and the job's "sides" attribute, in printer_io_t.sides order.
+static const char *const SIDES[] = {"one-sided", "two-sided-long-edge", "two-sided-short-edge", NULL};
+
 static const airprint_config_t *s_cfg;
 static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
 static job_t s_jobs[MAX_JOBS];      // ring of recent jobs
@@ -104,6 +123,160 @@ static job_t *s_active;             // pending or processing job
 static time_t s_start;
 static int s_connections;
 static atomic_bool s_web_listening, s_ipp_listening;
+
+// ===========================================================================
+// notifications (RFC 3995): ippget pull method only
+
+#define MAX_SUBS 6
+#define MAX_SUB_EVENTS 8
+#define NOTIFY_USER_DATA_MAX 63
+
+enum {
+    EV_JOB_CREATED = 1u << 0,
+    EV_JOB_COMPLETED = 1u << 1,
+    EV_JOB_STOPPED = 1u << 2,
+    EV_JOB_STATE_CHANGED = 1u << 3,
+    EV_PRINTER_STATE_CHANGED = 1u << 4,
+};
+
+// Only events the device actually raises are advertised.
+static const struct { uint32_t bit; const char *name; } s_events[] = {
+    {EV_JOB_CREATED, "job-created"},
+    {EV_JOB_COMPLETED, "job-completed"},
+    {EV_JOB_STOPPED, "job-stopped"},
+    {EV_JOB_STATE_CHANGED, "job-state-changed"},
+    {EV_PRINTER_STATE_CHANGED, "printer-state-changed"},
+};
+#define N_EVENTS (sizeof(s_events) / sizeof(s_events[0]))
+
+typedef struct {
+    int seq;
+    uint32_t event;
+    int job_id;                 // 0 for a printer event
+    int state;                  // job-state or printer-state when it was raised
+    char reason[32];
+    char text[48];
+} notify_event_t;
+
+typedef struct {
+    bool used;
+    int id;
+    uint32_t queue;
+    int job_id;                 // 0 = printer subscription
+    char owner[32];
+    char recipient[160];        // a generated printer URI is up to 159 bytes
+    uint8_t user_data[NOTIFY_USER_DATA_MAX];
+    int user_data_len;
+    uint32_t events;
+    int lease;                  // seconds, 0 = never expires
+    time_t expires;             // 0 = no expiry
+    int next_seq;               // next notify-sequence-number, starts at 1
+    int nev;
+    notify_event_t ev[MAX_SUB_EVENTS];
+} sub_t;
+
+static sub_t s_subs[MAX_SUBS];
+static int s_next_sub_id = 1;
+static struct { bool seen; uint32_t queue; int state; char reason[32]; } s_pstate[4];
+
+static uint32_t event_bit(const char *name)
+{
+    for (size_t i = 0; i < N_EVENTS; i++)
+        if (!strcmp(s_events[i].name, name))
+            return s_events[i].bit;
+    return 0;
+}
+
+static const char *event_name(uint32_t bit)
+{
+    for (size_t i = 0; i < N_EVENTS; i++)
+        if (s_events[i].bit == bit)
+            return s_events[i].name;
+    return "unknown";
+}
+
+// s_lock held
+static void subs_expire(void)
+{
+    time_t now = time(NULL);
+    for (int i = 0; i < MAX_SUBS; i++)
+        if (s_subs[i].used && s_subs[i].expires && now >= s_subs[i].expires)
+            s_subs[i].used = false;
+}
+
+// s_lock held
+static sub_t *sub_find(int id)
+{
+    for (int i = 0; i < MAX_SUBS; i++)
+        if (s_subs[i].used && s_subs[i].id == id)
+            return &s_subs[i];
+    return NULL;
+}
+
+// s_lock held; the oldest event is dropped once the ring is full
+static void notify_emit(uint32_t event, uint32_t queue, int job_id, int state,
+                        const char *reason, const char *text)
+{
+    for (int i = 0; i < MAX_SUBS; i++) {
+        sub_t *s = &s_subs[i];
+        if (!s->used || s->queue != queue || !(s->events & event))
+            continue;
+        if (s->job_id && s->job_id != job_id)
+            continue;
+        if (s->nev == MAX_SUB_EVENTS) {
+            memmove(s->ev, s->ev + 1, sizeof(s->ev) - sizeof(s->ev[0]));
+            s->nev--;
+        }
+        notify_event_t *e = &s->ev[s->nev++];
+        e->seq = s->next_seq++;
+        e->event = event;
+        e->job_id = job_id;
+        e->state = state;
+        snprintf(e->reason, sizeof(e->reason), "%s", reason ? reason : "none");
+        snprintf(e->text, sizeof(e->text), "%s", text ? text : "");
+    }
+}
+
+// printer-state as reported to clients, per queue
+static int printer_state_for(const airprint_status_t *st, uint32_t queue)
+{
+    if (!st->connected)
+        return 5;
+    return st->busy || (s_active && s_active->queue == queue && s_active->state == JOB_PROCESSING) ? 4 : 3;
+}
+
+static const char *printer_reason_for(const airprint_status_t *st)
+{
+    if (!st->connected)
+        return "offline-report";
+    return st->nreasons > 0 ? st->reasons[0] : "none";
+}
+
+// s_lock held; raises printer-state-changed once the observed state moved
+static void notify_printer_state(const airprint_status_t *st, uint32_t queue)
+{
+    int state = printer_state_for(st, queue);
+    const char *reason = printer_reason_for(st);
+    int slot = -1, free_slot = -1;
+    for (int i = 0; i < (int)(sizeof(s_pstate) / sizeof(s_pstate[0])); i++) {
+        if (s_pstate[i].seen && s_pstate[i].queue == queue) { slot = i; break; }
+        if (!s_pstate[i].seen && free_slot < 0) free_slot = i;
+    }
+    if (slot < 0) {
+        if (free_slot < 0)
+            return;
+        s_pstate[free_slot].seen = true;
+        s_pstate[free_slot].queue = queue;
+        s_pstate[free_slot].state = state;
+        snprintf(s_pstate[free_slot].reason, sizeof(s_pstate[free_slot].reason), "%s", reason);
+        return;     // the first observation is not a change
+    }
+    if (s_pstate[slot].state == state && !strcmp(s_pstate[slot].reason, reason))
+        return;
+    s_pstate[slot].state = state;
+    snprintf(s_pstate[slot].reason, sizeof(s_pstate[slot].reason), "%s", reason);
+    notify_emit(EV_PRINTER_STATE_CHANGED, queue, 0, state, reason, "printer state changed");
+}
 
 // ===========================================================================
 // HTTP connection
@@ -131,6 +304,7 @@ struct airprint_http {
     int64_t remaining;          // Content-Length mode: bytes left; chunked: bytes left in chunk
     bool body_eof;
     bool body_broken;           // confirmed terminal error before backend open
+    bool body_too_large;        // the document does not fit: answer 413, read no more
     bool in_chunks;             // a chunk was read: CRLF precedes the next size line
     bool detached;              // the socket was handed over (airprint_http_detach)
 };
@@ -194,20 +368,40 @@ static int send_all(int fd, const void *data, size_t len)
     return 0;
 }
 
+// True when the final transfer coding of a Transfer-Encoding value is
+// "chunked"; any other coding leaves the body length undeterminable.
+static bool te_ends_chunked(const char *v)
+{
+    size_t n = strlen(v);
+    while (n && (v[n - 1] == ' ' || v[n - 1] == '\t'))
+        n--;
+    if (n < 7 || strncasecmp(v + n - 7, "chunked", 7))
+        return false;
+    return n == 7 || v[n - 8] == ' ' || v[n - 8] == '\t' || v[n - 8] == ',';
+}
+
 // Reads up to n body bytes; 0 at end of body, < 0 on error.
 static int body_read(conn_t *c, uint8_t *out, size_t n)
 {
     if (c->body_eof)
         return 0;
     if (c->chunked && c->remaining == 0) {
-        char line[64];
+        char line[256];   // room for a chunk extension
         if (c->in_chunks && read_line(c, line, sizeof(line)) < 0)   // CRLF after chunk data
             return -1;
         if (read_line(c, line, sizeof(line)) < 0)
             return -1;
-        long size = strtol(line, NULL, 16);
+        // chunk-size [ chunk-ext ]: a malformed size line is a broken body, not
+        // the terminating chunk.
+        char *end;
+        errno = 0;
+        long long size = strtoll(line, &end, 16);
+        while (*end == ' ' || *end == '\t')
+            end++;
+        if (end == line || errno || size < 0 || (*end && *end != ';'))
+            return -1;
         c->in_chunks = true;
-        if (size <= 0) {
+        if (size == 0) {
             while (read_line(c, line, sizeof(line)) > 0)   // trailers until empty line
                 ;
             c->body_eof = true;
@@ -260,11 +454,12 @@ typedef struct {
     int64_t wait_us;            // time spent waiting for document data
     int socket_errno;           // 0 for premature EOF; errno for socket failure
     bool input_failed;
+    uint8_t *head;              // body bytes read ahead, replayed before the rest
+    size_t head_len, head_pos, head_cap;
 } doc_reader_t;
 
-static int doc_read(void *ctx, uint8_t *buf, size_t n)
+static int doc_body_read(doc_reader_t *d, uint8_t *buf, size_t n)
 {
-    doc_reader_t *d = ctx;
     int64_t t0 = now_us();
     int k = body_read(d->c, buf, n);
     if (k < 0) {
@@ -275,6 +470,59 @@ static int doc_read(void *ctx, uint8_t *buf, size_t n)
     if (k > 0)
         d->job->bytes += k;
     return k;
+}
+
+// The document stream: what was read ahead first, then the socket.
+static int doc_read(void *ctx, uint8_t *buf, size_t n)
+{
+    doc_reader_t *d = ctx;
+    if (d->head_pos < d->head_len) {
+        size_t take = d->head_len - d->head_pos;
+        if (take > n)
+            take = n;
+        memcpy(buf, d->head + d->head_pos, take);
+        d->head_pos += take;
+        return (int)take;
+    }
+    return doc_body_read(d, buf, n);
+}
+
+// Reads the first bytes of the body ahead, to tell a PDF from a raster stream
+// when the client only said application/octet-stream. Never fails: a short body
+// simply leaves a short head.
+static void doc_peek(doc_reader_t *d, size_t want)
+{
+    if (!d->head) {
+        d->head = malloc(want);
+        if (!d->head)
+            return;
+        d->head_cap = want;
+    }
+    while (d->head_len < d->head_cap) {
+        int k = doc_body_read(d, d->head + d->head_len, d->head_cap - d->head_len);
+        if (k <= 0)
+            break;
+        d->head_len += (size_t)k;
+    }
+    d->head_pos = 0;
+}
+
+static void doc_reader_free(doc_reader_t *d)
+{
+    free(d->head);
+    d->head = NULL;
+    d->head_len = d->head_pos = d->head_cap = 0;
+}
+
+// %PDF- anywhere in the sniffed window, like pdf_open itself.
+static bool head_is_pdf(const doc_reader_t *d)
+{
+    if (!d->head)
+        return false;
+    for (size_t i = 0; i + 5 <= d->head_len; i++)
+        if (!memcmp(d->head + i, "%PDF-", 5))
+            return true;
+    return false;
 }
 
 // Discards the rest of the request body. Clients only read the response once
@@ -658,6 +906,8 @@ static bool explicit_uri_matches(const ipp_attr_t *attr, uint32_t queue, uint32_
     return path && path != host && parse_queue_path(path, &uri_queue, job) && uri_queue == queue;
 }
 
+static bool pdf_enabled(const airprint_config_t *cfg);
+
 static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f,
                               const airprint_config_t *cfg, uint32_t queue)
 {
@@ -665,6 +915,7 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f,
     const char *papers[MAX_PAPERS + 1];
     airprint_status_t st;
     get_status_for(cfg, &st);
+    notify_printer_state(&st, queue);
     time_t now = time(NULL);
     char uri[160], path[48];
     queue_path(path, sizeof(path), queue, 0);
@@ -686,7 +937,10 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f,
         ipp_out_str(o, IPP_TAG_MIMETYPE, "document-format-default", "application/octet-stream");
     if (W("document-format-supported"))
         ipp_out_strs(o, IPP_TAG_MIMETYPE, "document-format-supported",
-                     (const char *[]){"application/octet-stream", "image/pwg-raster", "image/urf", NULL});
+                     pdf_enabled(cfg)
+                         ? (const char *[]){"application/octet-stream", "image/pwg-raster", "image/urf",
+                                            "application/pdf", NULL}
+                         : (const char *[]){"application/octet-stream", "image/pwg-raster", "image/urf", NULL});
     if (W("finishings-default"))
         ipp_out_int(o, IPP_TAG_ENUM, "finishings-default", 3);
     if (W("finishings-supported"))
@@ -701,12 +955,16 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f,
         ipp_out_strs(o, IPP_TAG_KEYWORD, "ipp-features-supported",
                      (const char *[]){"airprint-1.4", "ipp-everywhere", NULL});
     if (W("ipp-versions-supported"))
-        ipp_out_strs(o, IPP_TAG_KEYWORD, "ipp-versions-supported", (const char *[]){"1.1", "2.0", NULL});
+        ipp_out_strs(o, IPP_TAG_KEYWORD, "ipp-versions-supported",
+                     (const char *[]){"1.0", "1.1", "2.0", "2.1", NULL});
     if (W("job-creation-attributes-supported"))
+        // Only job-name is stored and echoed back. Job template attributes are
+        // not applied to the raster pipeline, so they stay unadvertised; a
+        // request that carries them anyway is validated against the advertised
+        // values and rejected when it asks for anything else
+        // (check_job_template).
         ipp_out_strs(o, IPP_TAG_KEYWORD, "job-creation-attributes-supported",
-                     (const char *[]){"copies", "finishings", "media", "media-col", "orientation-requested",
-                                      "output-bin", "print-color-mode", "print-content-optimize", "print-quality",
-                                      "print-rendering-intent", "printer-resolution", "sides", NULL});
+                     (const char *[]){"job-name", NULL});
     if (W("job-ids-supported"))
         ipp_out_bool(o, "job-ids-supported", true);
     if (W("media-bottom-margin-supported"))
@@ -762,7 +1020,11 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f,
         static const int ops[] = {IPP_OP_PRINT_JOB, IPP_OP_VALIDATE_JOB, IPP_OP_CREATE_JOB, IPP_OP_SEND_DOCUMENT,
                                   IPP_OP_CANCEL_JOB, IPP_OP_GET_JOB_ATTRIBUTES, IPP_OP_GET_JOBS,
                                   IPP_OP_GET_PRINTER_ATTRIBUTES, IPP_OP_CANCEL_MY_JOBS, IPP_OP_CLOSE_JOB,
-                                  IPP_OP_IDENTIFY_PRINTER};
+                                  IPP_OP_IDENTIFY_PRINTER,
+                                  IPP_OP_CREATE_PRINTER_SUBSCRIPTIONS, IPP_OP_CREATE_JOB_SUBSCRIPTIONS,
+                                  IPP_OP_GET_SUBSCRIPTION_ATTRIBUTES, IPP_OP_GET_SUBSCRIPTIONS,
+                                  IPP_OP_RENEW_SUBSCRIPTION, IPP_OP_CANCEL_SUBSCRIPTION,
+                                  IPP_OP_GET_NOTIFICATIONS};
         for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++)
             ipp_out_int(o, IPP_TAG_ENUM, i == 0 ? "operations-supported" : NULL, ops[i]);
     }
@@ -774,8 +1036,6 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f,
         ipp_out_str(o, IPP_TAG_KEYWORD, "output-bin-default", "face-up");
     if (W("output-bin-supported"))
         ipp_out_str(o, IPP_TAG_KEYWORD, "output-bin-supported", "face-up");
-    if (W("overrides-supported"))
-        ipp_out_strs(o, IPP_TAG_KEYWORD, "overrides-supported", (const char *[]){"document-number", "pages", NULL});
     if (W("page-ranges-supported"))
         ipp_out_bool(o, "page-ranges-supported", false);
     if (W("pages-per-minute"))
@@ -820,8 +1080,6 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f,
         ipp_out_str(o, IPP_TAG_TEXT, "printer-device-id", cfg->device_id);
     if (W("printer-geo-location"))
         ipp_out_raw(o, IPP_TAG_UNKNOWN, "printer-geo-location", NULL, 0);
-    if (W("printer-get-attributes-supported"))
-        ipp_out_str(o, IPP_TAG_KEYWORD, "printer-get-attributes-supported", "document-format");
     if (W("printer-icons")) {
         uri_for(c, uri, sizeof(uri), "http", "/icon.png");
         ipp_out_str(o, IPP_TAG_URI, "printer-icons", uri);
@@ -928,7 +1186,8 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f,
     if (W("pwg-raster-document-resolution-supported"))
         resolutions(o, drv, "pwg-raster-document-resolution-supported");
     if (W("pwg-raster-document-sheet-back"))
-        ipp_out_str(o, IPP_TAG_KEYWORD, "pwg-raster-document-sheet-back", "normal");
+        ipp_out_str(o, IPP_TAG_KEYWORD, "pwg-raster-document-sheet-back",
+                    printer_driver_duplex(drv, cfg->printer_id) == DUPLEX_ROTATED ? "rotated" : "normal");
     if (W("pwg-raster-document-type-supported"))
         ipp_out_strs(o, IPP_TAG_KEYWORD, "pwg-raster-document-type-supported",
                      drv->color ? (const char *[]){"sgray_8", "srgb_8", NULL} : (const char *[]){"sgray_8", NULL});
@@ -937,7 +1196,8 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f,
     if (W("sides-default"))
         ipp_out_str(o, IPP_TAG_KEYWORD, "sides-default", "one-sided");
     if (W("sides-supported"))
-        ipp_out_str(o, IPP_TAG_KEYWORD, "sides-supported", "one-sided");
+        ipp_out_strs(o, IPP_TAG_KEYWORD, "sides-supported",
+                     printer_driver_duplex(drv, cfg->printer_id) ? SIDES : (const char *[]){"one-sided", NULL});
     if (W("uri-authentication-supported"))
         ipp_out_str(o, IPP_TAG_KEYWORD, "uri-authentication-supported", "none");
     if (W("uri-security-supported"))
@@ -945,7 +1205,7 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f,
     if (W("urf-supported")) {
         // comma separated list -> 1setOf keyword
         char urf[64];
-        printer_driver_urf(drv, urf, sizeof(urf));
+        printer_driver_urf(drv, printer_driver_duplex(drv, cfg->printer_id), urf, sizeof(urf));
         char *save = NULL;
         int i = 0;
         for (char *t = strtok_r(urf, ",", &save); t; t = strtok_r(NULL, ",", &save), i++)
@@ -954,6 +1214,23 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f,
     if (W("which-jobs-supported"))
         ipp_out_strs(o, IPP_TAG_KEYWORD, "which-jobs-supported",
                      (const char *[]){"completed", "not-completed", "all", NULL});
+    if (W("notify-pull-method-supported"))
+        ipp_out_str(o, IPP_TAG_KEYWORD, "notify-pull-method-supported", "ippget");
+    if (W("notify-schemes-supported"))
+        ipp_out_str(o, IPP_TAG_KEYWORD, "notify-schemes-supported", "ippget");
+    if (W("notify-events-supported"))
+        for (size_t i = 0; i < N_EVENTS; i++)
+            ipp_out_str(o, IPP_TAG_KEYWORD, i ? NULL : "notify-events-supported", s_events[i].name);
+    if (W("notify-events-default"))
+        ipp_out_str(o, IPP_TAG_KEYWORD, "notify-events-default", "none");
+    if (W("notify-attributes-supported"))
+        ipp_out_strs(o, IPP_TAG_KEYWORD, "notify-attributes-supported",
+                     (const char *[]){"printer-state-change-time", "notify-lease-expiration-time",
+                                      "notify-subscriber-user-name", NULL});
+    if (W("notify-max-events-supported"))
+        ipp_out_int(o, IPP_TAG_INTEGER, "notify-max-events-supported", MAX_SUB_EVENTS);
+    if (W("notify-lease-duration-supported"))
+        ipp_out_range(o, "notify-lease-duration-supported", 0, 2147483647);
 #undef W
 }
 
@@ -1023,6 +1300,22 @@ static void add_job_attrs(ipp_out_t *o, const conn_t *c, const job_t *j, const f
         }
         if (W("date-time-at-creation"))
             ipp_out_date(o, "date-time-at-creation", j->created);
+        if (W("date-time-at-processing")) {
+            if (j->processing)
+                ipp_out_date(o, "date-time-at-processing", j->processing);
+            else
+                ipp_out_raw(o, IPP_TAG_NOVALUE, "date-time-at-processing", NULL, 0);
+        }
+        if (W("date-time-at-completed")) {
+            if (j->completed)
+                ipp_out_date(o, "date-time-at-completed", j->completed);
+            else
+                ipp_out_raw(o, IPP_TAG_NOVALUE, "date-time-at-completed", NULL, 0);
+        }
+        if (W("job-originating-host-name") && j->host[0])
+            ipp_out_str(o, IPP_TAG_NAME, "job-originating-host-name", j->host);
+        if (W("job-media-sheets-completed"))
+            ipp_out_int(o, IPP_TAG_INTEGER, "job-media-sheets-completed", j->sheets);
     }
 #undef W
 }
@@ -1047,6 +1340,12 @@ static void job_finish(job_t *j, int state)
     j->completed = time(NULL);
     if (s_active == j)
         s_active = NULL;
+    const char *reason = job_reason(j);
+    notify_emit(EV_JOB_STATE_CHANGED, j->queue, j->id, state, reason, "job state changed");
+    if (state == JOB_COMPLETED)
+        notify_emit(EV_JOB_COMPLETED, j->queue, j->id, state, reason, "job completed");
+    else if (state == JOB_CANCELED || state == JOB_ABORTED)
+        notify_emit(EV_JOB_STOPPED, j->queue, j->id, state, reason, "job stopped");
 }
 
 // Aborts a Create-Job job whose document never arrived.
@@ -1066,7 +1365,7 @@ static job_t *queue_job_find(int id, uint32_t queue)
     return j && j->queue == queue ? j : NULL;
 }
 
-static job_t *job_create(const ipp_request_t *req, uint32_t queue)
+static job_t *job_create(const ipp_request_t *req, uint32_t queue, const char *host)
 {
     job_t *j = &s_jobs[(s_next_id - 1) % MAX_JOBS];
     memset(j, 0, sizeof(*j));
@@ -1076,8 +1375,15 @@ static job_t *job_create(const ipp_request_t *req, uint32_t queue)
     j->created = time(NULL);
     ipp_attr_str(ipp_find(req, IPP_TAG_OPERATION, "job-name"), j->name, sizeof(j->name));
     ipp_attr_str(ipp_find(req, IPP_TAG_OPERATION, "requesting-user-name"), j->user, sizeof(j->user));
+    char sides[32];
+    ipp_attr_str(ipp_find(req, IPP_TAG_JOB, "sides"), sides, sizeof(sides));
+    for (int i = 1; SIDES[i]; i++)
+        if (!strcmp(sides, SIDES[i]))
+            j->sides = i;
+    snprintf(j->host, sizeof(j->host), "%s", host ? host : "");
     atomic_init(&j->cancel, false);
     s_active = j;
+    notify_emit(EV_JOB_CREATED, queue, j->id, j->state, "job-incoming", "job created");
     return j;
 }
 
@@ -1150,6 +1456,8 @@ static int pipe_page_begin(void *user, const raster_page_t *pg)
             .stopped = pipe_stopped,
             .read = p->cfg->job_read ? pipe_read : NULL,
             .ctx = p,
+            // Only a model that really has a duplexer may be asked for two sides.
+            .sides = printer_driver_duplex(d, p->cfg->printer_id) ? p->job->sides : 0,
         };
         p->dpi = pg->dpi;
         LOGI("job %d: %s %d dpi, %s", p->job->id, d->papers[paper].name, pg->dpi, pg->bytes_pp == 3 ? "color" : "gray");
@@ -1198,6 +1506,9 @@ static int pipe_page_end(void *user, const raster_page_t *pg)
     }
     pthread_mutex_lock(&s_lock);
     p->job->impressions++;
+    // Two sides share one sheet: count it when the back side lands.
+    if (!p->io.sides || (pg->page & 1))
+        p->job->sheets++;
     pthread_mutex_unlock(&s_lock);
     LOGI("job %d: page %d done (%u bytes so far)", p->job->id, pg->page, (unsigned)p->bytes_out);
     return 0;
@@ -1260,9 +1571,215 @@ static bool print_wait_stopped(void *arg)
     return c->body_broken;
 }
 
+// --- PDF: spool the document, then render it page by page -------------------
+
+static int pdf_sink_page_begin(void *user, const pdf_page_raster_t *pg)
+{
+    raster_page_t r = {.page = pg->page, .width = pg->width, .height = pg->height, .dpi = pg->dpi,
+                       .bytes_pp = pg->bytes_pp};
+    return pipe_page_begin(user, &r);
+}
+
+static int pdf_sink_line(void *user, int y, const uint8_t *px)
+{
+    return pipe_line(user, y, px);
+}
+
+static int pdf_sink_page_end(void *user, const pdf_page_raster_t *pg)
+{
+    raster_page_t r = {.page = pg->page, .width = pg->width, .height = pg->height, .dpi = pg->dpi,
+                       .bytes_pp = pg->bytes_pp};
+    return pipe_page_end(user, &r);
+}
+
+// The interpreter can run for seconds without emitting a line: yield there too,
+// and honour a cancel while the page is still being built.
+static int pdf_sink_tick(void *user)
+{
+    pipe_t *p = user;
+#ifdef ESP_PLATFORM
+    vTaskDelay(1);
+#endif
+    return pipe_stopped(p) ? 1 : 0;
+}
+
+static const pdf_sink_t pdf_sink = {pdf_sink_page_begin, pdf_sink_line, pdf_sink_page_end, pdf_sink_tick};
+
+typedef struct {
+    pipe_t *p;
+    const uint8_t *data;
+    size_t len;
+    size_t max_memory;
+    int status;             // pdf_status_t
+    int pages;              // pages rendered
+} pdf_job_t;
+
+static void *pdf_render_thread(void *arg)
+{
+    pdf_job_t *pj = arg;
+    const printer_driver_t *d = pj->p->drv;
+    if (!d || d->nresolutions <= 0) {
+        pj->status = PDF_ERR_UNSUPPORTED;
+        return NULL;
+    }
+    pdf_doc_t *doc = NULL;
+    pdf_limits_t lim = {.max_memory = pj->max_memory, .max_pages = 0};
+    int st = pdf_open(&doc, pj->data, pj->len, &lim);
+    if (st == PDF_OK) {
+        int dpi = d->resolutions[d->nresolutions - 1];     // the driver's default
+        int pages = pdf_page_count(doc);
+        for (int i = 0; i < pages; i++) {
+            st = pdf_render_page(doc, i, dpi, d->color, &pdf_sink, pj->p);
+            if (st != PDF_OK)
+                break;
+            pj->pages++;
+        }
+        pdf_close(doc);
+    }
+    pj->status = st;
+    return NULL;
+}
+
+// Renders the spooled document on a thread with a stack of its own. Returns the
+// number of pages rendered; *pdf_status is the reader's status.
+static int render_pdf(pipe_t *p, const uint8_t *data, size_t len, size_t max_memory, int *pdf_status)
+{
+    pdf_job_t pj = {.p = p, .data = data, .len = len, .max_memory = max_memory, .status = PDF_OK};
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, PDF_STACK_SIZE);
+    pthread_t th;
+    int rc = pthread_create(&th, &attr, pdf_render_thread, &pj);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        LOGW("cannot start the PDF render thread (%d)", rc);
+        *pdf_status = PDF_ERR_MEMORY;
+        return 0;
+    }
+    pthread_join(th, NULL);
+    *pdf_status = pj.status;
+    return pj.pages;
+}
+
+// Reads the whole document into memory. Returns 0, or an IPP status; *too_large
+// when the body does not fit in the configured spool.
+static int spool_document(doc_reader_t *rd, size_t limit, uint8_t **out, size_t *out_len, bool *too_large)
+{
+    *out = NULL;
+    *out_len = 0;
+    *too_large = false;
+    conn_t *c = rd->c;
+
+    size_t cap = 64 * 1024;
+    if (!c->chunked && c->remaining > 0) {
+        // A declared body that cannot fit is refused before it is read, like cupsd.
+        uint64_t want = (uint64_t)c->remaining + rd->head_len;
+        if (want > limit) {
+            *too_large = true;
+            return IPP_REQUEST_ENTITY_TOO_LARGE;
+        }
+        cap = (size_t)want;
+    }
+    if (cap > limit)
+        cap = limit;
+    if (cap < rd->head_len) {
+        *too_large = true;
+        return IPP_REQUEST_ENTITY_TOO_LARGE;
+    }
+
+    uint8_t *buf = AP_MALLOC_BULK(cap);
+    if (!buf)
+        return IPP_INTERNAL_ERROR;
+    size_t len = 0;
+    for (;;) {
+        if (atomic_load(&rd->job->cancel)) {
+            free(buf);
+            return IPP_JOB_CANCELED;
+        }
+        int k = doc_read(rd, buf + len, cap - len);
+        if (k < 0) {
+            free(buf);
+            return IPP_BAD_REQUEST;
+        }
+        if (k == 0)
+            break;
+        len += (size_t)k;
+        if (len == cap && !c->body_eof) {
+            if (cap >= limit) {
+                free(buf);
+                *too_large = true;
+                return IPP_REQUEST_ENTITY_TOO_LARGE;
+            }
+            size_t next = cap * 2;
+            if (next > limit)
+                next = limit;
+            uint8_t *nb = AP_MALLOC_BULK(next);
+            if (!nb) {
+                free(buf);
+                return IPP_INTERNAL_ERROR;
+            }
+            memcpy(nb, buf, len);
+            free(buf);
+            buf = nb;
+            cap = next;
+        }
+    }
+    *out = buf;
+    *out_len = len;
+    return 0;
+}
+
 // Prints the document in the request body. Returns an IPP status.
 static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, const char **message)
 {
+    doc_reader_t rd = {.c = c, .job = j};
+    uint8_t *spool = NULL;
+    size_t spool_len = 0;
+    bool is_pdf = false;
+    int pdf_status = PDF_OK;
+
+    if (pdf_enabled(cfg)) {
+        if (!strcmp(j->format, "application/pdf")) {
+            is_pdf = true;
+        } else if (!j->format[0] || !strcmp(j->format, "application/octet-stream")) {
+            doc_peek(&rd, PDF_SNIFF_BYTES);
+            is_pdf = head_is_pdf(&rd);
+        }
+    }
+    if (is_pdf) {
+        // The document must be complete before its first page can print, so it
+        // is buffered before the printer is claimed.
+        if (cfg->free_memory)
+            cfg->free_memory(cfg->ctx);
+        bool too_large = false;
+        int sst = spool_document(&rd, cfg->pdf_spool_bytes, &spool, &spool_len, &too_large);
+        if (sst != 0) {
+            bool input_failed = rd.input_failed;
+            bool was_canceled = atomic_load(&j->cancel);
+            doc_reader_free(&rd);
+            pthread_mutex_lock(&s_lock);
+            j->diagnostic = was_canceled ? "canceled" : too_large ? "document-too-large" :
+                            input_failed ? "read-error" : "out-of-memory";
+            j->input_failed = input_failed;
+            j->reason = "aborted-by-system";
+            job_finish(j, was_canceled ? JOB_CANCELED : JOB_ABORTED);
+            pthread_mutex_unlock(&s_lock);
+            if (was_canceled)
+                return IPP_OK;
+            if (too_large) {
+                // cupsd answers a body over its limit with HTTP 413 and closes
+                // the connection; the rest of the body is never read.
+                c->body_too_large = true;
+                return IPP_REQUEST_ENTITY_TOO_LARGE;
+            }
+            if (input_failed)
+                return IPP_OK;    // the client went away; nobody reads the status
+            *message = "Cannot buffer the document";
+            return sst;
+        }
+        LOGI("job %d: %zu bytes of PDF buffered", j->id, spool_len);
+    }
+
     if (cfg->job_wait_open) {
         pthread_mutex_lock(&s_lock);
         j->waiting_usb = true;
@@ -1287,6 +1804,8 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
         }
         job_finish(j, canceled ? JOB_CANCELED : JOB_ABORTED);
         pthread_mutex_unlock(&s_lock);
+        free(spool);
+        doc_reader_free(&rd);
         return canceled ? IPP_OK : c->body_broken ? IPP_BAD_REQUEST : IPP_BUSY;
     }
     pthread_mutex_lock(&s_lock);
@@ -1296,11 +1815,14 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
         pthread_mutex_lock(&s_lock);
         job_finish(j, JOB_CANCELED);
         pthread_mutex_unlock(&s_lock);
+        free(spool);
+        doc_reader_free(&rd);
         return IPP_OK;
     }
     j->opening = j->waiting_usb = false;
     j->state = JOB_PROCESSING;
     j->processing = time(NULL);
+    notify_emit(EV_JOB_STATE_CHANGED, j->queue, j->id, JOB_PROCESSING, "job-printing", "job printing");
     pthread_mutex_unlock(&s_lock);
     if (cfg->job_state)
         cfg->job_state(cfg->ctx, true);
@@ -1319,15 +1841,21 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
         j->diagnostic = "out-of-memory";
         job_finish(j, JOB_ABORTED);
         pthread_mutex_unlock(&s_lock);
+        free(spool);
+        doc_reader_free(&rd);
         return IPP_INTERNAL_ERROR;
     }
     p->job = j;
     p->cfg = cfg;
     p->drv = cfg->driver;
-    doc_reader_t rd = {.c = c, .job = j};
-    raster_cb_t cb = {pipe_page_begin, pipe_line, pipe_page_end};
     int64_t t_start = now_us();
-    int r = raster_decode(doc_read, &rd, &cb, p);
+    int r;
+    if (is_pdf) {
+        r = render_pdf(p, spool, spool_len, cfg->pdf_memory_bytes, &pdf_status);
+    } else {
+        raster_cb_t cb = {pipe_page_begin, pipe_line, pipe_page_end};
+        r = raster_decode(doc_read, &rd, &cb, p);
+    }
     if (p->drv_job && p->drv->job_stats) {
         char stats[160];
         p->drv->job_stats(p->drv_job, stats, sizeof(stats));
@@ -1343,7 +1871,7 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
     bool canceled = j->cancel;
     // raster_decode also returns positive callback stop codes. A failed
     // driver callback is not a decoded page count, even if cleanup succeeds.
-    bool ok = r > 0 && !canceled && !p->err;
+    bool ok = r > 0 && !canceled && !p->err && pdf_status == PDF_OK;
     bool link_ok = true;
     p->aborting = !ok;
     if (p->drv_job) {
@@ -1371,7 +1899,11 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
     j->input_failed = rd.input_failed;
     j->write_failed = p->write_failed;
     j->diagnostic = canceled ? "canceled" : p->write_failed ? "printer-write-error" :
-                    !link_ok ? "backend-finalize-error" : r == RASTER_ERR_IO ? "read-error" :
+                    !link_ok ? "backend-finalize-error" :
+                    is_pdf ? (pdf_status == PDF_ERR_MEMORY ? "out-of-memory" :
+                              pdf_status != PDF_OK ? "pdf-error" : r == 0 ? "empty-document" :
+                              p->err ? "driver-error" : "complete") :
+                    r == RASTER_ERR_IO ? "read-error" :
                     r < 0 ? "decode-error" : r == 0 ? "empty-document" :
                     p->err ? "driver-error" : "complete";
     pthread_mutex_unlock(&s_lock);
@@ -1387,7 +1919,22 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
     } else if (ok) {
         job_finish(j, JOB_COMPLETED);
     } else {
-        if (r == 0) {
+        if (is_pdf) {
+            if (p->err) {
+                j->reason = "document-unprintable-error";
+                status = p->err;
+            } else if (pdf_status == PDF_ERR_MEMORY) {
+                j->reason = "aborted-by-system";
+                status = IPP_INTERNAL_ERROR;
+                *message = "Not enough memory to render the document";
+            } else if (pdf_status == PDF_ERR_FORMAT || (pdf_status == PDF_OK && r == 0)) {
+                j->reason = "document-format-error";
+                status = IPP_DOCUMENT_FORMAT_ERROR;
+            } else {
+                j->reason = "document-unprintable-error";
+                status = IPP_DOCUMENT_FORMAT_ERROR;
+            }
+        } else if (r == 0) {
             j->reason = "document-format-error";
             status = IPP_DOCUMENT_FORMAT_ERROR;
         } else if (r < 0) {
@@ -1417,24 +1964,217 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
              j->id, j->diagnostic, j->line, j->height, (long long)j->bytes, (unsigned)j->bytes_out,
              (long long)j->body_remaining, j->socket_errno, j->driver_end_ok ? "ok" : "failed");
     free(p);
+    free(spool);
+    doc_reader_free(&rd);
     return status;
 }
 
 // ===========================================================================
 // IPP operations
 
-static bool format_supported(const char *fmt)
+static bool pdf_enabled(const airprint_config_t *cfg)
 {
-    return !fmt[0] || !strcmp(fmt, "application/octet-stream") || !strcmp(fmt, "image/urf") ||
-           !strcmp(fmt, "image/pwg-raster");
+    return cfg && cfg->pdf_spool_bytes > 0;
+}
+
+static bool format_supported(const airprint_config_t *cfg, const char *fmt)
+{
+    if (!fmt[0] || !strcmp(fmt, "application/octet-stream") || !strcmp(fmt, "image/urf") ||
+        !strcmp(fmt, "image/pwg-raster"))
+        return true;
+    return pdf_enabled(cfg) && !strcmp(fmt, "application/pdf");
+}
+
+// ---------------------------------------------------------------------------
+// job template attributes
+//
+// The raster pipeline renders one way, so a job template attribute can only be
+// honoured when the client asks for exactly what the printer advertises, and an
+// attribute the printer does not advertise cannot be honoured at all. Printing
+// anyway would lose content silently (two-sided asked, one-sided printed), so a
+// job request is rejected with client-error-attributes-not-supported and the
+// offending attributes are named in the unsupported-attributes group
+// (RFC 8011 4.1.6.2). ipp-attribute-fidelity is not consulted: substituting a
+// value the client did not ask for is the silent loss this rejects.
+
+static bool tattr_named(const ipp_attr_t *a, const char *name)
+{
+    size_t n = strlen(name);
+    return a->name_len == n && memcmp(a->name, name, n) == 0;
+}
+
+static bool paper_named(const printer_driver_t *d, const ipp_attr_t *v)
+{
+    for (int i = 0; i < d->npapers; i++)
+        if (ipp_attr_is(v, d->papers[i].pwg))
+            return true;
+    return false;
+}
+
+static bool paper_sized(const printer_driver_t *d, int w, int h)
+{
+    for (int i = 0; i < d->npapers; i++)
+        if (d->papers[i].width == w && d->papers[i].height == h)
+            return true;
+    return false;
+}
+
+// 4+4 octets and a unit of 3 (dots per inch), square, one the driver advertises
+static bool resolution_supported(const printer_driver_t *d, const ipp_attr_t *v)
+{
+    if (v->tag != IPP_TAG_RESOLUTION || v->value_len != 9 || v->value[8] != 3)
+        return false;
+    int x = (int)((uint32_t)v->value[0] << 24 | v->value[1] << 16 | v->value[2] << 8 | v->value[3]);
+    int y = (int)((uint32_t)v->value[4] << 24 | v->value[5] << 16 | v->value[6] << 8 | v->value[7]);
+    return x == y && printer_driver_has_dpi(d, x);
+}
+
+// One value of a job template attribute, against what add_printer_attrs advertises.
+static bool template_value_supported(const printer_driver_t *d, const char *device_id, const char *name, const ipp_attr_t *v)
+{
+    int duplex = printer_driver_duplex(d, device_id);
+    if (!strcmp(name, "copies")) return ipp_attr_int(v, -1) == 1;                  // copies-supported 1:1
+    if (!strcmp(name, "sides"))
+        return ipp_attr_is(v, "one-sided") ||
+               (duplex && (ipp_attr_is(v, "two-sided-long-edge") || ipp_attr_is(v, "two-sided-short-edge")));
+    if (!strcmp(name, "finishings")) return ipp_attr_int(v, -1) == 3;              // none
+    if (!strcmp(name, "orientation-requested")) return ipp_attr_int(v, -1) == 3;    // portrait
+    if (!strcmp(name, "print-quality")) {
+        int q = ipp_attr_int(v, -1);
+        return q == 3 || q == 4 || q == 5;
+    }
+    if (!strcmp(name, "print-color-mode"))
+        return ipp_attr_is(v, "monochrome") ||
+               (d->color && (ipp_attr_is(v, "auto") || ipp_attr_is(v, "color")));
+    if (!strcmp(name, "output-bin")) return ipp_attr_is(v, "face-up");
+    if (!strcmp(name, "media")) return paper_named(d, v);
+    if (!strcmp(name, "media-type")) return ipp_attr_is(v, "stationery");
+    if (!strcmp(name, "media-source")) return ipp_attr_is(v, "auto");
+    if (!strcmp(name, "printer-resolution")) return resolution_supported(d, v);
+    if (!strcmp(name, "multiple-document-handling"))
+        return ipp_attr_is(v, "separate-documents-uncollated-copies");
+    if (!strcmp(name, "print-content-optimize")) return ipp_attr_is(v, "auto");
+    if (!strcmp(name, "print-rendering-intent")) return ipp_attr_is(v, "auto");
+    if (!strcmp(name, "pwg-raster-document-type"))
+        return ipp_attr_is(v, "sgray_8") || (d->color && ipp_attr_is(v, "srgb_8"));
+    if (!strcmp(name, "pwg-raster-document-sheet-back"))
+        return ipp_attr_is(v, "normal") || (duplex == DUPLEX_ROTATED && ipp_attr_is(v, "rotated"));
+    if (!strcmp(name, "job-name")) return true;   // a label; the operation group carries it
+    return false;                                // not advertised, so it cannot be honoured
+}
+
+// media-col: every member must be one of media-col-supported and every value one
+// the printer advertises. *end receives the last index the collection occupies.
+static bool media_col_supported(const printer_driver_t *d, const ipp_request_t *req, int begin, int *end)
+{
+    char member[64] = "";
+    int depth = 0, w = -1, h = -1, last = begin;
+    bool ok = false, closed = false;
+    for (int i = begin; i < req->nattrs && !closed; i++) {
+        const ipp_attr_t *a = &req->attrs[i];
+        last = i;
+        if (a->group != IPP_TAG_JOB || (i > begin && a->name_len)) break;   // members are unnamed
+        if (a->tag == IPP_TAG_BEGIN_COLLECTION) {
+            if (++depth == 2 && strcmp(member, "media-size")) break;
+            continue;
+        }
+        if (a->tag == IPP_TAG_END_COLLECTION) {
+            if (depth == 2 && (w < 0 || h < 0 || !paper_sized(d, w, h))) break;
+            member[0] = 0;
+            if (--depth == 0) {
+                ok = true;
+                closed = true;
+            }
+            continue;
+        }
+        if (a->tag == IPP_TAG_MEMBERNAME) {
+            ipp_attr_str(a, member, sizeof(member));
+            continue;
+        }
+        if (depth == 1) {
+            if (!strcmp(member, "media-size-name")) {
+                if (!paper_named(d, a)) break;
+            } else if (!strcmp(member, "media-source")) {
+                if (!ipp_attr_is(a, "auto")) break;
+            } else if (!strcmp(member, "media-type")) {
+                if (!ipp_attr_is(a, "stationery")) break;
+            } else if (!strcmp(member, "media-size")) {
+                break;                          // media-size is a collection; its value must be one
+            } else if (!strcmp(member, "media-bottom-margin")) {
+                if (ipp_attr_int(a, -1) != d->margin_bottom) break;
+            } else if (!strcmp(member, "media-left-margin")) {
+                if (ipp_attr_int(a, -1) != d->margin_left) break;
+            } else if (!strcmp(member, "media-right-margin")) {
+                if (ipp_attr_int(a, -1) != d->margin_right) break;
+            } else if (!strcmp(member, "media-top-margin")) {
+                if (ipp_attr_int(a, -1) != d->margin_top) break;
+            } else break;                       // a member media-col-supported does not list
+        } else if (depth == 2) {
+            if (!strcmp(member, "x-dimension")) w = ipp_attr_int(a, -1);
+            else if (!strcmp(member, "y-dimension")) h = ipp_attr_int(a, -1);
+            else break;
+        } else break;
+    }
+    *end = last;
+    return ok && closed;
+}
+
+// Names the rejected attribute in the unsupported-attributes group.
+static void echo_unsupported(ipp_out_t *unsup, const ipp_request_t *req, int begin, int end, const char *name)
+{
+    if (req->attrs[begin].tag == IPP_TAG_BEGIN_COLLECTION) {
+        // A collection is named as a whole; its members are not echoed back.
+        ipp_out_raw(unsup, IPP_TAG_UNSUPPORTED_VALUE, name, NULL, 0);
+        return;
+    }
+    for (int i = begin; i <= end; i++)
+        ipp_out_raw(unsup, req->attrs[i].tag, i == begin ? name : NULL, req->attrs[i].value,
+                    req->attrs[i].value_len);
+}
+
+static int check_job_template(const ipp_request_t *req, const airprint_config_t *cfg, ipp_out_t *unsup)
+{
+    const printer_driver_t *d = cfg->driver;
+    if (!d) return IPP_OK;      // no capabilities to check against; the job cannot print either
+    int status = IPP_OK;
+    for (int i = 0; i < req->nattrs; i++) {
+        const ipp_attr_t *a = &req->attrs[i];
+        if (a->group != IPP_TAG_JOB || !a->name_len) continue;   // values without a name belong to the last one
+        char name[128];
+        if (a->name_len >= sizeof(name)) {
+            status = IPP_ATTRIBUTES_NOT_SUPPORTED;
+            continue;
+        }
+        memcpy(name, a->name, a->name_len);
+        name[a->name_len] = 0;
+
+        int end = i;
+        bool ok = true;
+        if (a->tag == IPP_TAG_BEGIN_COLLECTION) {
+            ok = tattr_named(a, "media-col") && media_col_supported(d, req, i, &end);
+        } else {
+            for (int j = i; j < req->nattrs; j++) {
+                if (j > i && (req->attrs[j].name_len || req->attrs[j].group != IPP_TAG_JOB)) break;
+                if (!template_value_supported(d, cfg->printer_id, name, &req->attrs[j])) ok = false;
+                end = j;
+            }
+        }
+        if (!ok) {
+            echo_unsupported(unsup, req, i, end, name);
+            status = IPP_ATTRIBUTES_NOT_SUPPORTED;
+        }
+        i = end;
+    }
+    return status;
 }
 
 // Checks shared by Print-Job / Validate-Job / Create-Job. Returns an IPP status.
-static int check_job_request(const ipp_request_t *req, ipp_out_t *unsup)
+static int check_job_request(const ipp_request_t *req, ipp_out_t *unsup, const airprint_config_t *cfg,
+                             const char **message)
 {
     char fmt[64];
     ipp_attr_str(ipp_find(req, IPP_TAG_OPERATION, "document-format"), fmt, sizeof(fmt));
-    if (!format_supported(fmt)) {
+    if (!format_supported(cfg, fmt)) {
         ipp_out_str(unsup, IPP_TAG_MIMETYPE, "document-format", fmt);
         return IPP_DOCUMENT_FORMAT_NOT_SUPPORTED;
     }
@@ -1444,7 +2184,366 @@ static int check_job_request(const ipp_request_t *req, ipp_out_t *unsup)
         ipp_out_str(unsup, IPP_TAG_KEYWORD, "compression", comp);
         return IPP_COMPRESSION_NOT_SUPPORTED;
     }
+    if (check_job_template(req, cfg, unsup) != IPP_OK) {
+        if (message) *message = "The printer cannot honour every job attribute in this request";
+        return IPP_ATTRIBUTES_NOT_SUPPORTED;
+    }
     return IPP_OK;
+}
+
+// True when id is one of the values of the 1setOf integer attribute at idx.
+static bool attr_id_listed(const ipp_request_t *req, int idx, int id)
+{
+    for (int i = idx; i < req->nattrs && (i == idx || req->attrs[i].name_len == 0); i++)
+        if (ipp_attr_int(&req->attrs[i], -1) == id)
+            return true;
+    return false;
+}
+
+static bool attr_bool(const ipp_attr_t *a, bool def)
+{
+    return a && a->tag == IPP_TAG_BOOLEAN && a->value_len == 1 ? a->value[0] != 0 : def;
+}
+
+// Client address as a string, for job-originating-host-name.
+static void peer_host(const conn_t *c, char *out, size_t n)
+{
+    out[0] = 0;
+    if (c->peer.ss_family == AF_INET) {
+        const struct sockaddr_in *s = (const struct sockaddr_in *)&c->peer;
+        if (!inet_ntop(AF_INET, &s->sin_addr, out, n))
+            out[0] = 0;
+    } else if (c->peer.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *s = (const struct sockaddr_in6 *)&c->peer;
+        if (!inet_ntop(AF_INET6, &s->sin6_addr, out, n))
+            out[0] = 0;
+    }
+}
+
+// ===========================================================================
+// subscription operations
+
+static void sub_attrs(ipp_out_t *o, const conn_t *c, const sub_t *s)
+{
+    char uri[160], path[48];
+    queue_path(path, sizeof(path), s->queue, 0);
+    uri_for(c, uri, sizeof(uri), "ipp", path);
+    ipp_out_int(o, IPP_TAG_INTEGER, "notify-subscription-id", s->id);
+    ipp_out_int(o, IPP_TAG_INTEGER, "notify-lease-duration", s->lease);
+    if (s->expires)
+        ipp_out_int(o, IPP_TAG_INTEGER, "notify-lease-expiration-time", (int32_t)(s->expires - s_start) + 1);
+    ipp_out_str(o, IPP_TAG_URI, "notify-recipient-uri", s->recipient);
+    ipp_out_str(o, IPP_TAG_KEYWORD, "notify-pull-method", "ippget");
+    bool first = true;
+    for (size_t i = 0; i < N_EVENTS; i++)
+        if (s->events & s_events[i].bit) {
+            ipp_out_str(o, IPP_TAG_KEYWORD, first ? "notify-events" : NULL, s_events[i].name);
+            first = false;
+        }
+    if (first)
+        ipp_out_raw(o, IPP_TAG_NOVALUE, "notify-events", NULL, 0);
+    ipp_out_str(o, IPP_TAG_NAME, "notify-subscriber-user-name", s->owner[0] ? s->owner : "anonymous");
+    ipp_out_str(o, IPP_TAG_URI, "printer-uri", uri);
+    if (s->job_id)
+        ipp_out_int(o, IPP_TAG_INTEGER, "job-id", s->job_id);
+}
+
+// Index range of the subscription group that starts at `start`.
+static void group_span(const ipp_request_t *req, int start, int *end)
+{
+    int i = start;
+    while (i < req->nattrs && req->attrs[i].group == IPP_TAG_SUBSCRIPTION &&
+           (i == start || !req->attrs[i].group_start))
+        i++;
+    *end = i;
+}
+
+static int group_find(const ipp_request_t *req, int start, int end, const char *name)
+{
+    size_t n = strlen(name);
+    for (int i = start; i < end; i++)
+        if (req->attrs[i].name_len == n && !memcmp(req->attrs[i].name, name, n))
+            return i;
+    return -1;
+}
+
+static void sub_fail(ipp_out_t *body, int code, const char *recipient)
+{
+    ipp_out_group(body, IPP_TAG_SUBSCRIPTION);
+    ipp_out_int(body, IPP_TAG_ENUM, "notify-status-code", code);
+    if (recipient && recipient[0])
+        ipp_out_str(body, IPP_TAG_URI, "notify-recipient-uri", recipient);
+}
+
+static int handle_subscription_op(const ipp_request_t *req, conn_t *c, const airprint_config_t *cfg,
+                                  uint32_t queue, uint16_t op, ipp_out_t *body, ipp_out_t *unsup,
+                                  ipp_out_t *op_extra, const char **message)
+{
+    char user[32];
+    ipp_attr_str(ipp_find(req, IPP_TAG_OPERATION, "requesting-user-name"), user, sizeof(user));
+
+    if (op == IPP_OP_CREATE_PRINTER_SUBSCRIPTIONS || op == IPP_OP_CREATE_JOB_SUBSCRIPTIONS) {
+        int op_job = op == IPP_OP_CREATE_JOB_SUBSCRIPTIONS
+                         ? ipp_attr_int(ipp_find(req, IPP_TAG_OPERATION, "job-id"), 0) : 0;
+        if (op == IPP_OP_CREATE_JOB_SUBSCRIPTIONS && !op_job) {
+            *message = "Missing job-id attribute";
+            return IPP_BAD_REQUEST;
+        }
+        bool any = false;
+        for (int i = 0; i < req->nattrs; ) {
+            if (req->attrs[i].group != IPP_TAG_SUBSCRIPTION || !req->attrs[i].group_start) {
+                i++;
+                continue;
+            }
+            any = true;
+            int end;
+            group_span(req, i, &end);
+
+            uint32_t mask = 0;
+            bool bad_event = false;
+            int ei = group_find(req, i, end, "notify-events");
+            for (int v = ei; ei >= 0 && v < end && (v == ei || req->attrs[v].name_len == 0); v++) {
+                char ev[48];
+                ipp_attr_str(&req->attrs[v], ev, sizeof(ev));
+                uint32_t bit = event_bit(ev);
+                if (!bit) {
+                    ipp_out_str(unsup, IPP_TAG_KEYWORD, "notify-events", ev);
+                    bad_event = true;
+                }
+                mask |= bit;
+            }
+
+            char recipient[128] = "", pull[32] = "";
+            int ri = group_find(req, i, end, "notify-recipient-uri");
+            if (ri >= 0)
+                ipp_attr_str(&req->attrs[ri], recipient, sizeof(recipient));
+            int pi = group_find(req, i, end, "notify-pull-method");
+            if (pi >= 0)
+                ipp_attr_str(&req->attrs[pi], pull, sizeof(pull));
+            int li = group_find(req, i, end, "notify-lease-duration");
+            int lease = li >= 0 ? ipp_attr_int(&req->attrs[li], 0) : 0;
+            int ji = group_find(req, i, end, "notify-job-id");
+            int job_id = ji >= 0 ? ipp_attr_int(&req->attrs[ji], 0) : op_job;
+            int udi = group_find(req, i, end, "notify-user-data");
+            int ci = group_find(req, i, end, "notify-charset");
+            int ni = group_find(req, i, end, "notify-natural-language");
+
+            if (ci >= 0) {
+                char cs[32];
+                ipp_attr_str(&req->attrs[ci], cs, sizeof(cs));
+                if (strcmp(cs, "us-ascii") && strcmp(cs, "utf-8")) {
+                    *message = "Character set not supported";
+                    return IPP_CHARSET_NOT_SUPPORTED;
+                }
+            }
+            if (ni >= 0) {
+                char lang[32];
+                ipp_attr_str(&req->attrs[ni], lang, sizeof(lang));
+                if (strcmp(lang, "en")) {
+                    *message = "Language not supported";
+                    return IPP_CHARSET_NOT_SUPPORTED;
+                }
+            }
+            if (udi >= 0 && req->attrs[udi].value_len > NOTIFY_USER_DATA_MAX) {
+                *message = "The notify-user-data value is too large";
+                return IPP_REQUEST_VALUE_TOO_LONG;
+            }
+            if (pull[0] && strcmp(pull, "ippget")) {
+                sub_fail(body, IPP_ATTRIBUTES_NOT_SUPPORTED, recipient);
+                *message = "Bad notify-pull-method";
+                return IPP_NOT_POSSIBLE;
+            }
+            if (bad_event) {
+                *message = "Unsupported notify-events value";
+                return IPP_ATTRIBUTES_NOT_SUPPORTED;
+            }
+            if (!mask) {
+                *message = "No notify-events specified";
+                return IPP_BAD_REQUEST;
+            }
+
+            pthread_mutex_lock(&s_lock);
+            subs_expire();
+            if (job_id && !queue_job_find(job_id, queue)) {
+                pthread_mutex_unlock(&s_lock);
+                *message = "The job does not exist";
+                return IPP_NOT_FOUND;
+            }
+            sub_t *s = NULL;
+            for (int k = 0; k < MAX_SUBS; k++)
+                if (!s_subs[k].used) {
+                    s = &s_subs[k];
+                    break;
+                }
+            if (!s) {
+                pthread_mutex_unlock(&s_lock);
+                *message = "Too many subscriptions";
+                return IPP_BUSY;
+            }
+            memset(s, 0, sizeof(*s));
+            s->used = true;
+            s->id = s_next_sub_id++;
+            s->queue = queue;
+            s->job_id = job_id;
+            snprintf(s->owner, sizeof(s->owner), "%s", user);
+            if (recipient[0]) {
+                snprintf(s->recipient, sizeof(s->recipient), "%s", recipient);
+            } else {
+                char path[48], puri[160];
+                queue_path(path, sizeof(path), queue, 0);
+                uri_for(c, puri, sizeof(puri), "ipp", path);
+                snprintf(s->recipient, sizeof(s->recipient), "%s", puri);
+            }
+            if (udi >= 0) {
+                s->user_data_len = req->attrs[udi].value_len;
+                memcpy(s->user_data, req->attrs[udi].value, (size_t)s->user_data_len);
+            }
+            s->events = mask;
+            s->lease = lease;
+            s->expires = lease > 0 ? time(NULL) + lease : 0;
+            s->next_seq = 1;
+            ipp_out_group(body, IPP_TAG_SUBSCRIPTION);
+            sub_attrs(body, c, s);
+            ipp_out_int(body, IPP_TAG_ENUM, "notify-status-code", IPP_OK);
+            pthread_mutex_unlock(&s_lock);
+            i = end;
+        }
+        if (!any) {
+            *message = "No subscription attributes in request";
+            return IPP_BAD_REQUEST;
+        }
+        return IPP_OK;
+    }
+
+    if (op == IPP_OP_GET_SUBSCRIPTION_ATTRIBUTES || op == IPP_OP_RENEW_SUBSCRIPTION ||
+        op == IPP_OP_CANCEL_SUBSCRIPTION) {
+        int id = ipp_attr_int(ipp_find(req, IPP_TAG_OPERATION, "notify-subscription-id"), 0);
+        if (!id) {
+            *message = "Missing notify-subscription-id attribute";
+            return IPP_BAD_REQUEST;
+        }
+        pthread_mutex_lock(&s_lock);
+        subs_expire();
+        sub_t *s = sub_find(id);
+        if (!s) {
+            pthread_mutex_unlock(&s_lock);
+            *message = "The subscription does not exist";
+            return IPP_NOT_FOUND;
+        }
+        if (op == IPP_OP_CANCEL_SUBSCRIPTION) {
+            s->used = false;
+        } else {
+            if (op == IPP_OP_RENEW_SUBSCRIPTION) {
+                int li = ipp_find_index(req, IPP_TAG_OPERATION, "notify-lease-duration");
+                if (li < 0) {
+                    pthread_mutex_unlock(&s_lock);
+                    *message = "Missing notify-lease-duration attribute";
+                    return IPP_BAD_REQUEST;
+                }
+                s->lease = ipp_attr_int(&req->attrs[li], 0);
+                s->expires = s->lease > 0 ? time(NULL) + s->lease : 0;
+            }
+            ipp_out_group(body, IPP_TAG_SUBSCRIPTION);
+            sub_attrs(body, c, s);
+        }
+        pthread_mutex_unlock(&s_lock);
+        return IPP_OK;
+    }
+
+    if (op == IPP_OP_GET_SUBSCRIPTIONS) {
+        int job_filter = ipp_attr_int(ipp_find(req, IPP_TAG_OPERATION, "job-id"), 0);
+        int limit = ipp_attr_int(ipp_find(req, IPP_TAG_OPERATION, "limit"), 0);
+        pthread_mutex_lock(&s_lock);
+        subs_expire();
+        int sent = 0;
+        for (int k = 0; k < MAX_SUBS; k++) {
+            sub_t *s = &s_subs[k];
+            if (!s->used || s->queue != queue)
+                continue;
+            if (job_filter && s->job_id != job_filter)
+                continue;
+            if (user[0] && strcmp(s->owner, user))
+                continue;
+            if (limit > 0 && sent >= limit)
+                break;
+            ipp_out_group(body, IPP_TAG_SUBSCRIPTION);
+            sub_attrs(body, c, s);
+            sent++;
+        }
+        pthread_mutex_unlock(&s_lock);
+        return IPP_OK;
+    }
+
+    // Get-Notifications: ippget pull
+    int ids = ipp_find_index(req, IPP_TAG_OPERATION, "notify-subscription-ids");
+    if (ids < 0) {
+        *message = "Missing notify-subscription-ids attribute";
+        return IPP_BAD_REQUEST;
+    }
+    int seqs = ipp_find_index(req, IPP_TAG_OPERATION, "notify-sequence-numbers");
+    airprint_status_t pst;
+    get_status_for(cfg, &pst);
+
+    pthread_mutex_lock(&s_lock);
+    subs_expire();
+    notify_printer_state(&pst, queue);
+    for (int v = ids; v < req->nattrs && (v == ids || req->attrs[v].name_len == 0); v++) {
+        if (!sub_find(ipp_attr_int(&req->attrs[v], 0))) {
+            pthread_mutex_unlock(&s_lock);
+            *message = "The subscription does not exist";
+            return IPP_NOT_FOUND;
+        }
+    }
+    int interval = 60, nth = 0;
+    for (int v = ids; v < req->nattrs && (v == ids || req->attrs[v].name_len == 0); v++, nth++) {
+        sub_t *s = sub_find(ipp_attr_int(&req->attrs[v], 0));
+        if (!s)
+            continue;
+        int min_seq = 1;
+        int sv = seqs >= 0 ? seqs + nth : -1;
+        if (sv >= 0 && sv < req->nattrs && (sv == seqs || req->attrs[sv].name_len == 0))
+            min_seq = ipp_attr_int(&req->attrs[sv], 1);
+        if (s->job_id) {
+            job_t *j = job_find(s->job_id);
+            if (j && j->state >= JOB_CANCELED)
+                interval = 0;
+            else if (j && j->state == JOB_PROCESSING && interval > 10)
+                interval = 10;
+        } else if (s_active && s_active->queue == s->queue && s_active->state == JOB_PROCESSING) {
+            if (interval > 30)
+                interval = 30;
+        }
+        for (int e = 0; e < s->nev; e++) {
+            notify_event_t *ev = &s->ev[e];
+            if (ev->seq < min_seq)
+                continue;
+            char path[48], puri[160];
+            queue_path(path, sizeof(path), s->queue, 0);
+            uri_for(c, puri, sizeof(puri), "ipp", path);
+            ipp_out_group(body, IPP_TAG_EVENT_NOTIFICATION);
+            ipp_out_int(body, IPP_TAG_INTEGER, "notify-subscription-id", s->id);
+            ipp_out_str(body, IPP_TAG_URI, "notify-recipient-uri", s->recipient);
+            ipp_out_int(body, IPP_TAG_INTEGER, "notify-sequence-number", ev->seq);
+            ipp_out_str(body, IPP_TAG_KEYWORD, "notify-subscribed-event", event_name(ev->event));
+            ipp_out_str(body, IPP_TAG_TEXT, "notify-text", ev->text);
+            ipp_out_str(body, IPP_TAG_URI, "notify-printer-uri", puri);
+            if (s->user_data_len)
+                ipp_out_raw(body, IPP_TAG_STRING, "notify-user-data", s->user_data, (size_t)s->user_data_len);
+            if (ev->job_id) {
+                ipp_out_int(body, IPP_TAG_INTEGER, "notify-job-id", ev->job_id);
+                ipp_out_int(body, IPP_TAG_ENUM, "job-state", ev->state);
+                ipp_out_str(body, IPP_TAG_KEYWORD, "job-state-reasons", ev->reason);
+            } else {
+                ipp_out_int(body, IPP_TAG_ENUM, "printer-state", ev->state);
+                ipp_out_str(body, IPP_TAG_KEYWORD, "printer-state-reasons", ev->reason);
+            }
+        }
+    }
+    pthread_mutex_unlock(&s_lock);
+    ipp_out_int(op_extra, IPP_TAG_INTEGER, "printer-up-time", (int32_t)(time(NULL) - s_start) + 1);
+    if (interval > 0)
+        ipp_out_int(op_extra, IPP_TAG_INTEGER, "notify-get-interval", interval);
+    return interval > 0 ? IPP_OK : IPP_OK_EVENTS_COMPLETE;
 }
 
 static void handle_ipp(conn_t *c)
@@ -1467,17 +2566,20 @@ static void handle_ipp(conn_t *c)
         cfg = &extra.cfg;
     }
     ipp_request_t *req = calloc(1, sizeof(*req));
-    ipp_out_t out, unsup;
+    ipp_out_t out, unsup, op_extra;
     ipp_out_init(&out);
     ipp_out_init(&unsup);
+    ipp_out_init(&op_extra);
     if (!req) {
         c->keep_alive = false;
         send_http(c, "500 Internal Server Error", "text/plain", "", 0);
         return;
     }
     int status = ipp_request_read(req, body_read_exact, c);
-    uint8_t major = req->major >= 1 && req->major <= 2 ? req->major : 1;
-    uint8_t minor = req->major == 2 ? 0 : 1;
+    // Answer in the client's own version, like cupsd; 1.1 is the fallback for a
+    // version we could not parse at all.
+    uint8_t major = req->major == 1 || req->major == 2 ? req->major : 1;
+    uint8_t minor = req->major == 1 || req->major == 2 ? req->minor : 1;
     if (status == IPP_BAD_REQUEST || status == IPP_INTERNAL_ERROR) {
         c->keep_alive = false;
         ipp_request_free(req);
@@ -1512,6 +2614,8 @@ static void handle_ipp(conn_t *c)
         airprint_status_t st;
         filter_t f;
         filter_init(&f, req);
+        char host[64];
+        peer_host(c, host, sizeof(host));
         int job_id = ipp_attr_int(ipp_find(req, IPP_TAG_OPERATION, "job-id"), 0);
         const ipp_attr_t *puri = ipp_find(req, IPP_TAG_OPERATION, "printer-uri");
         const ipp_attr_t *juri_attr = ipp_find(req, IPP_TAG_OPERATION, "job-uri");
@@ -1552,12 +2656,12 @@ static void handle_ipp(conn_t *c)
             break;
 
         case IPP_OP_VALIDATE_JOB:
-            status = check_job_request(req, &unsup);
+            status = check_job_request(req, &unsup, cfg, &message);
             break;
 
         case IPP_OP_PRINT_JOB:
         case IPP_OP_CREATE_JOB:
-            status = check_job_request(req, &unsup);
+            status = check_job_request(req, &unsup, cfg, &message);
             if (status)
                 break;
             get_status_for(cfg, &st);
@@ -1574,7 +2678,7 @@ static void handle_ipp(conn_t *c)
                 message = "Printer is busy";
                 break;
             }
-            j = job_create(req, queue);
+            j = job_create(req, queue, host);
             j->opening = req->op == IPP_OP_PRINT_JOB;
             snprintf(j->format, sizeof(j->format), "%s", fmt[0] ? fmt : "application/octet-stream");
             pthread_mutex_unlock(&s_lock);
@@ -1598,7 +2702,7 @@ static void handle_ipp(conn_t *c)
             } else if (j->state != JOB_PENDING || j->opening) {
                 status = IPP_NOT_POSSIBLE;
                 message = "Job does not accept documents";
-            } else if (!format_supported(fmt)) {
+            } else if (!format_supported(cfg, fmt)) {
                 status = IPP_DOCUMENT_FORMAT_NOT_SUPPORTED;
             } else if (fmt[0]) {
                 snprintf(j->format, sizeof(j->format), "%s", fmt);
@@ -1659,15 +2763,46 @@ static void handle_ipp(conn_t *c)
             break;
 
         case IPP_OP_GET_JOBS: {
-            char which[24];
+            char which[24], user[32];
             ipp_attr_str(ipp_find(req, IPP_TAG_OPERATION, "which-jobs"), which, sizeof(which));
+            ipp_attr_str(ipp_find(req, IPP_TAG_OPERATION, "requesting-user-name"), user, sizeof(user));
+            int ids = ipp_find_index(req, IPP_TAG_OPERATION, "job-ids");
+            const ipp_attr_t *limit_attr = ipp_find(req, IPP_TAG_OPERATION, "limit");
+            int limit = ipp_attr_int(limit_attr, 0);
+            int first_id = ipp_attr_int(ipp_find(req, IPP_TAG_OPERATION, "first-job-id"), 0);
+            bool my_jobs = attr_bool(ipp_find(req, IPP_TAG_OPERATION, "my-jobs"), false);
+            // cupsd rejects which-jobs and limit together with job-ids.
+            if (ids >= 0 && (which[0] || limit_attr)) {
+                status = IPP_CONFLICTING_ATTRIBUTES;
+                message = which[0] ? "which-jobs cannot be used with job-ids"
+                                   : "limit cannot be used with job-ids";
+                break;
+            }
+            if (my_jobs && !user[0]) {
+                status = IPP_BAD_REQUEST;
+                message = "Missing requesting-user-name attribute";
+                break;
+            }
+            if (which[0] && strcmp(which, "completed") && strcmp(which, "not-completed") && strcmp(which, "all")) {
+                ipp_out_str(&unsup, IPP_TAG_KEYWORD, "which-jobs", which);
+                status = IPP_ATTRIBUTES_NOT_SUPPORTED;
+                message = "Unsupported which-jobs value";
+                break;
+            }
             bool completed = !strcmp(which, "completed"), all = !strcmp(which, "all");
             bool minimal = f.idx < 0;   // RFC 8011: default is job-id + job-uri only
+            int sent = 0;
             pthread_mutex_lock(&s_lock);
             for (int id = s_next_id - 1; id > 0 && id >= s_next_id - MAX_JOBS; id--) {
                 job_t *jj = queue_job_find(id, queue);
-                if (!jj || (!all && job_done(jj) != completed))
+                if (!jj)
                     continue;
+                if (ids >= 0 ? !attr_id_listed(req, ids, jj->id) : (!all && job_done(jj) != completed))
+                    continue;
+                if ((first_id && jj->id < first_id) || (my_jobs && strcmp(jj->user, user)))
+                    continue;
+                if (limit > 0 && sent >= limit)
+                    break;
                 ipp_out_group(&body, IPP_TAG_JOB);
                 if (minimal) {
                     char juri[160], path[48];
@@ -1678,6 +2813,7 @@ static void handle_ipp(conn_t *c)
                 } else {
                     add_job_attrs(&body, c, jj, &f);
                 }
+                sent++;
             }
             pthread_mutex_unlock(&s_lock);
             break;
@@ -1688,10 +2824,33 @@ static void handle_ipp(conn_t *c)
                 cfg->identify(cfg->ctx);
             break;
 
+        case IPP_OP_CREATE_PRINTER_SUBSCRIPTIONS:
+        case IPP_OP_CREATE_JOB_SUBSCRIPTIONS:
+        case IPP_OP_GET_SUBSCRIPTION_ATTRIBUTES:
+        case IPP_OP_GET_SUBSCRIPTIONS:
+        case IPP_OP_RENEW_SUBSCRIPTION:
+        case IPP_OP_CANCEL_SUBSCRIPTION:
+        case IPP_OP_GET_NOTIFICATIONS:
+            status = handle_subscription_op(req, c, cfg, queue, req->op, &body, &unsup, &op_extra, &message);
+            break;
+
         default:
             status = IPP_OPERATION_NOT_SUPPORTED;
             break;
         }
+    }
+
+    if (c->body_too_large) {
+        // Like cupsd: the rest of the body is never read and the connection goes.
+        c->keep_alive = false;
+        ipp_out_free(&out);
+        ipp_out_free(&unsup);
+        ipp_out_free(&op_extra);
+        ipp_out_free(&body);
+        ipp_request_free(req);
+        free(req);
+        send_http(c, "413 Payload Too Large", "text/plain", "document too large", 19);
+        return;
     }
 
 respond:
@@ -1702,6 +2861,8 @@ respond:
     ipp_out_str(&out, IPP_TAG_LANGUAGE, "attributes-natural-language", "en");
     if (message)
         ipp_out_str(&out, IPP_TAG_TEXT, "status-message", message);
+    if (op_extra.len)
+        ipp_out_append(&out, &op_extra);
     if (unsup.len) {
         ipp_out_group(&out, IPP_TAG_UNSUPPORTED_GROUP);
         ipp_out_append(&out, &unsup);
@@ -1719,6 +2880,7 @@ respond:
         LOGI("IPP op 0x%04x -> status 0x%04x", req->op, status);
     ipp_out_free(&out);
     ipp_out_free(&unsup);
+    ipp_out_free(&op_extra);
     ipp_out_free(&body);
     ipp_request_free(req);
     free(req);
@@ -1986,7 +3148,7 @@ static void *conn_thread(void *arg)
         c->content_type[0] = 0;
         c->length_valid = false;
         c->transfer_encoding = false;
-        bool expect_continue = false, has_length = false;
+        bool expect_continue = false, has_length = false, te_invalid = false;
         int hl, nheaders = 0;
         while ((hl = read_line(c, line, sizeof(line))) > 0) {
             if (++nheaders > 64) {
@@ -2010,8 +3172,13 @@ static void *conn_thread(void *arg)
                 if (strlen(v) < sizeof(c->content_type))
                     snprintf(c->content_type, sizeof(c->content_type), "%s", v);
             } else if (!strcasecmp(line, "Transfer-Encoding")) {
+                // RFC 7230 3.3.3: only a final "chunked" coding delimits the
+                // body; anything else (or a repeated header) is rejected.
+                if (c->transfer_encoding || !te_ends_chunked(v))
+                    te_invalid = true;
                 c->transfer_encoding = true;
-                if (strcasestr(v, "chunked")) c->chunked = true;
+                if (!te_invalid)
+                    c->chunked = true;
             } else if (!strcasecmp(line, "Expect") && strcasestr(v, "100-continue")) {
                 expect_continue = true;
             } else if (!strcasecmp(line, "Connection")) {
@@ -2061,6 +3228,11 @@ static void *conn_thread(void *arg)
         }
         if (hl < 0)
             break;
+        if (te_invalid) {
+            c->keep_alive = false;
+            send_http(c, "400 Bad Request", "text/plain", "unsupported transfer encoding", 29);
+            break;
+        }
         if (!c->chunked && !has_length)
             c->body_eof = true;
         const bool ipp = !strcmp(c->method, "POST") &&

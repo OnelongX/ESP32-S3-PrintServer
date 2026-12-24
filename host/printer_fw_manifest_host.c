@@ -22,7 +22,7 @@ int main(void)
     for (unsigned i=0;i<8;i++) {
         const char *alt=i==1?"https://evil.test/x":i==2?"http://oneprint.cloud/x":i==3?"https://oneprint.cloud/firmware/v1/../evil":i==7?public_url:url;
         snprintf(doc,sizeof doc,"{\"artifact\":{\"url\":\"%s\",\"size\":%zu,\"sha256\":\"%s\"%s},%s",alt,
-            p->length+(i==4),i==5?"deadcafe":hash,i==6?",\"size\":126151":"",good+1);
+            p->length+(i==4),i==5?"deadcafe":hash,i==6?",\"size\":1":"",good+1);
         char *duplicate=strstr(doc,",\"artifact\":null");
         CHECK(duplicate!=NULL);
         CHECK(!printer_fw_manifest_payload(doc,strlen(doc),p,1770000000,&m));

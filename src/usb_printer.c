@@ -124,6 +124,7 @@ typedef struct {
     atomic_bool cancel;
     TickType_t stall_limit;             // RAW only, 0 preserves the original wait
     atomic_int out_status;  // first failed OUT status in the job
+    bool firmware_job;                 // cold-boot firmware delivery, not print data
 
     char resp[RESP_BUF_SIZE];           // non-status replies, one line each
     size_t resp_len;
@@ -889,9 +890,13 @@ static void open_device(uint8_t addr)
         } else {
             ESP_LOGW(TAG, "GET_DEVICE_ID failed or returned a truncated/malformed ID");
         }
-        if (!printer_driver_match_usb(info.vid, info.pid, info.device_id, info.product) && has_ipp) {
-            ESP_LOGI(TAG, "no legacy driver for %04x:%04x; switching to IPP-over-USB 7/1/4 (interface %d)",
-                     info.vid, info.pid, ipp_intf);
+        const printer_driver_t *matched = printer_driver_match_usb(info.vid, info.pid, info.device_id, info.product);
+        if ((!matched || matched->usb_ipp) && has_ipp) {
+            if (matched)
+                ESP_LOGI(TAG, "driver %s requires IPP-over-USB 7/1/4 (interface %d)", matched->id, ipp_intf);
+            else
+                ESP_LOGI(TAG, "no legacy driver for %04x:%04x; switching to IPP-over-USB 7/1/4 (interface %d)",
+                         info.vid, info.pid, ipp_intf);
             usb_host_interface_release(s_p.client, s_p.dev, s_p.intf);
             s_p.claimed = false;
             s_p.intf = ipp_intf;
@@ -1447,6 +1452,7 @@ static bool claim_device(uint32_t wait_ms, usb_job_stop_fn stop, void *ctx)
 
 static void release_claim(void)
 {
+    s_p.firmware_job = false;
     s_p.job_active = false;
     usb_job_gate_give(&s_jobs);
 }
@@ -1495,6 +1501,7 @@ static esp_err_t begin_print(bool raw, bool firmware, uint32_t stall_ms, uint32_
     }
     atomic_store(&job_out_bytes,0);
     s_p.stall_limit = pdMS_TO_TICKS(stall_ms);
+    s_p.firmware_job = firmware;
     s_p.out_status = USB_TRANSFER_STATUS_COMPLETED;
     s_p.fill = NULL;
     xSemaphoreTake(s_p.lock, portMAX_DELAY);
@@ -1607,6 +1614,39 @@ static esp_err_t submit_fill(void)
     return err;
 }
 
+// A stalled bulk OUT rejects the transaction it stalled on, so the accepted
+// prefix is exactly usb_printer_fw_bytes() and the caller may resume there.
+// Print data is never recovered this way: replaying it duplicates page content.
+bool usb_printer_out_recoverable(void)
+{
+    if (!s_p.firmware_job || s_p.gone || !s_p.connected || s_p.cancel)
+        return false;
+    int status = atomic_load(&s_p.out_status);
+    return status != USB_TRANSFER_STATUS_COMPLETED &&
+           status != USB_TRANSFER_STATUS_NO_DEVICE &&
+           status != USB_TRANSFER_STATUS_CANCELED;
+}
+
+esp_err_t usb_printer_recover_out_stall(void)
+{
+    if (!usb_printer_out_recoverable())
+        return ESP_ERR_INVALID_STATE;
+    // Every submitted transfer must finish first, otherwise the accepted count
+    // is not final and the resume offset could resend bytes.
+    for (int i = 0; i < 200 && atomic_load(&s_p.out_inflight) > 0; i++)
+        vTaskDelay(pdMS_TO_TICKS(10));
+    if (atomic_load(&s_p.out_inflight) > 0 || s_p.gone || !s_p.connected || s_p.cancel)
+        return ESP_ERR_INVALID_STATE;
+    // Bytes still in the fill buffer were never submitted; dropping them keeps
+    // the resume offset equal to what the printer actually accepted.
+    if (s_p.fill)
+        s_p.fill->num_bytes = 0;
+    if (s_p.dev)
+        (void)usb_host_endpoint_clear(s_p.dev, s_p.ep_out);
+    atomic_store(&s_p.out_status, USB_TRANSFER_STATUS_COMPLETED);
+    return ESP_OK;
+}
+
 esp_err_t usb_printer_write(const uint8_t *data, size_t len)
 {
 #ifdef PRINTSERVER_USBIP_IMPORT
@@ -1694,7 +1734,7 @@ int usb_printer_read(uint8_t *buf, size_t cap, uint32_t timeout_ms)
 #endif
     if (!buf || !cap)
         return 0;
-    if (!s_p.ep_in || atomic_load(&s_p.in_stopped) || s_p.protocol == 4 || !s_p.in)
+    if (!s_p.ep_in || atomic_load(&s_p.in_stopped) || !s_p.in)
         return -1;
     if (job_check() != ESP_OK)
         return -1;
@@ -1879,7 +1919,7 @@ esp_err_t usb_printer_port_status(uint8_t *status)
         return usbip_printer_control(0xA1, 1, 0, 0, status, 1, &got) && got == 1 ? ESP_OK : ESP_FAIL;
     }
 #endif
-    if (s_p.protocol == 4 || s_p.port_status_unsupported)
+    if (s_p.port_status_unsupported)
         return ESP_ERR_NOT_SUPPORTED;
     uint8_t req = USB_BM_REQUEST_TYPE_DIR_IN | USB_BM_REQUEST_TYPE_TYPE_CLASS | USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
     size_t got = 0;

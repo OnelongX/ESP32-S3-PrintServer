@@ -9,7 +9,7 @@ import time
 
 MODELS = {
     '4117': (129143, '5aeaca1afb6c9e0baa8f20b70b8b5c49701b6b5a97f1014ad750227d71548cf6'),
-    '2b17': (126151, 'c14fdf0af84d1df40545eef7c7d4e2e07dd58fe933e14cc7c29697209e87cd01'),
+    '2b17': (128999, '9a6d03c858d9cf64ba86fdbe6cf0beec1297d2e45e606162b19f3857efae4ff4'),
 }
 ORIGIN = 'https://oneprint.cloud'
 KEY_ID = 'oneprint-v1'

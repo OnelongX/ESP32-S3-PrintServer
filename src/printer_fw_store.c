@@ -6,6 +6,7 @@
 #include <string.h>
 #include <strings.h>
 #include "printer_fw_policy.h"
+#include "printer_fw_format.h"
 #include "printer_fw_online.h"
 #include <time.h>
 #ifdef PRINTER_FW_HOST_TEST
@@ -48,6 +49,7 @@ static const char *TAG = "printer_fw";
 #define PFW_MAGIC 0x50465731u
 #define PFW_SUBTYPE 0x80
 #define PFW_SECTOR_SIZE 4096u
+#define PFW_STALL_RETRIES 3u
 #define PFW_MIN_BYTES 1024u
 #define PFW_BANK_SIZE 0x40000u
 #define PFW_BANK_DATA (PFW_BANK_SIZE - PFW_SECTOR_SIZE)
@@ -260,8 +262,12 @@ static bool confirm_compat(uint32_t gen,uint16_t pid,usb_printer_info_t *info)
 bool printer_fw_ready_for_jobs(void)
 {
     usb_printer_info_t info;
-    return usb_printer_get_info(&info) && (!printer_fw_profile(info.vid,info.pid) || compat_ready(&info) ||
-           !printer_fw_needs_upload(info.vid,info.pid,info.device_id));
+    if (!usb_printer_get_info(&info)) return false;
+    if (!printer_fw_profile(info.vid,info.pid) || compat_ready(&info)) return true;
+    if (printer_fw_needs_upload(info.vid,info.pid,info.device_id)) return false;
+    // A reported FWVER is not proof of a working build: older builds answer
+    // FWVER and still render blank pages, so only the pinned build is ready.
+    return printer_fw_fwver_ok(info.vid,info.pid,info.device_id);
 }
 
 static uint32_t crc32_update(uint32_t crc, const uint8_t *buf, size_t len)
@@ -423,9 +429,10 @@ static esp_err_t commit_payload(const esp_partition_t *part,uint16_t pid,uint8_t
     return publish_bank(part,&dst,PFW_COMMIT_IMAGE,dst.header_crc);
 }
 
-// Store a cloud-downloaded payload. The policy pins model, length and SHA-256,
-// so only reviewed firmware can reach the banks and, later, the USB upload.
-bool printer_fw_store_payload(uint16_t pid, uint8_t *data, size_t length)
+// Store a payload in the printer firmware slot under an explicit record name.
+// The cloud download and the built-in blob share this one flash path, so the
+// erase, the CRC read-back and the published marker stay identical.
+bool printer_fw_store_named(uint16_t pid, uint8_t *data, size_t length, const char *name)
 {
     const esp_partition_t *part=find_slot();
     if (!part || !data || length<4096 || length>PFW_BANK_DATA-sizeof(pfw_header_t)) return false;
@@ -437,7 +444,14 @@ bool printer_fw_store_payload(uint16_t pid, uint8_t *data, size_t length)
             psa_hash_finish(&sha,digest,sizeof digest,&n)==PSA_SUCCESS && n==32;
     (void)psa_hash_abort(&sha);
     if (!ok || printer_fw_payload_error(0x03f0,pid,length,digest)) return false;
-    return commit_payload(part,pid,data,length,"cloud-dl.dl",crc32_update(0,data,length),digest,NULL,NULL)==ESP_OK;
+    return commit_payload(part,pid,data,length,name?name:"firmware.dl",crc32_update(0,data,length),digest,NULL,NULL)==ESP_OK;
+}
+
+// Store a cloud-downloaded payload. Admission is the explicit reviewed model
+// (printer_fw_payload_error); the bytes themselves are not pinned.
+bool printer_fw_store_payload(uint16_t pid, uint8_t *data, size_t length)
+{
+    return printer_fw_store_named(pid,data,length,"cloud-dl.dl");
 }
 
 void printer_fw_note_error(const char *message)
@@ -463,6 +477,23 @@ static void fw_upload_task(void *arg)
     }
     const char *reason=printer_fw_payload_error(hdr.vid,hdr.pid,hdr.length,digest);
     if (reason) { set_upload_state_for(gen,"failed",reason); goto done; }
+    // Never write a payload whose envelope the printer cannot execute: a wrong
+    // envelope is accepted and echoed, and can wedge the printer's USB controller
+    // until it is power-cycled. Check before claiming the USB job.
+    {
+        uint8_t head[256];
+        size_t want=hdr.length<sizeof head?(size_t)hdr.length:sizeof head;
+        if (esp_partition_read(part,bank.base+sizeof hdr,head,want)!=ESP_OK) {
+            set_upload_state_for(gen,"failed","cannot read stored firmware header"); goto done;
+        }
+        printer_fw_format_t format=printer_fw_format_classify(head,want);
+        if (!printer_fw_format_pushable(format)) {
+            char msg[80];
+            snprintf(msg,sizeof msg,"stored firmware is %s; needs an ACL/PJL image",
+                     printer_fw_format_name(format));
+            set_upload_state_for(gen,"failed",msg); goto done;
+        }
+    }
     usb_printer_info_t info;
     if (!attachment_matches(gen,hdr.vid,hdr.pid) || !usb_printer_get_info(&info) ||
         !printer_fw_needs_upload(info.vid,info.pid,info.device_id)) {
@@ -536,6 +567,7 @@ static void fw_upload_task(void *arg)
     if (!buf) { err=ESP_ERR_NO_MEM; goto transfer_done; }
     set_upload_state_for(gen,"uploading", "");
     ESP_LOGI(TAG,"uploading %lu-byte reviewed firmware to %04x:%04x",(unsigned long)hdr.length,hdr.vid,hdr.pid);
+    unsigned stalls=0;
     for (size_t pos=0;pos<hdr.length && err==ESP_OK;) {
         size_t n=hdr.length-pos;
         if (n>PFW_SECTOR_SIZE) n=PFW_SECTOR_SIZE;
@@ -552,6 +584,20 @@ static void fw_upload_task(void *arg)
             if (current) s_ever_written=s_write_attempted=ambiguous_delivery=true;
             portEXIT_CRITICAL(&s_status_mux);
             err=current?usb_printer_write(buf,n):ESP_ERR_INVALID_STATE;
+        }
+        if (err!=ESP_OK && stalls<PFW_STALL_RETRIES && attachment_matches(gen,hdr.vid,hdr.pid) &&
+            usb_printer_out_recoverable()) {
+            // A stalled endpoint rejects the transaction it stalled on. Resume from
+            // the bytes the printer accepted; never replay that prefix, and never
+            // restart the whole payload.
+            unsigned accepted=usb_printer_fw_bytes();
+            if (usb_printer_recover_out_stall()==ESP_OK && accepted>=pos &&
+                accepted<=pos+n && accepted<=hdr.length) {
+                ++stalls;
+                pos=accepted;
+                err=ESP_OK;
+                continue;
+            }
         }
         pos+=n;
     }
@@ -598,8 +644,20 @@ transfer_done:
     if (err==ESP_OK && !attachment_matches(gen,hdr.vid,hdr.pid)) err=ESP_ERR_INVALID_STATE;
     bool ready=err==ESP_OK && printer_fw_ready_for_jobs();
     const char *failure = err!=ESP_OK ? (ambiguous_delivery ? "USB delivery interrupted; not retried automatically" : esp_err_to_name(err)) : "";
+    char unconfirmed[80];
+    snprintf(unconfirmed,sizeof unconfirmed,"firmware sent; readiness not confirmed");
+    if (err==ESP_OK && !ready && !compatible) {
+        usb_printer_info_t now;
+        const printer_fw_profile_t *profile=printer_fw_profile(hdr.vid,hdr.pid);
+        char reported[32];
+        if (profile && profile->fwver && usb_printer_get_info(&now) &&
+            printer_fw_device_fwver(now.device_id,reported,sizeof reported)==1 &&
+            strcmp(reported,profile->fwver))
+            snprintf(unconfirmed,sizeof unconfirmed,"printer FWVER %s; needs %s",
+                     reported,profile->fwver);
+    }
     set_upload_state_for(gen,err!=ESP_OK?"failed":compatible?"compat_ready":ready?"ready":"sent_unconfirmed",
-                     err!=ESP_OK?failure:ready?"":"firmware sent; printer readiness not confirmed");
+                     err!=ESP_OK?failure:ready?"":unconfirmed);
     goto done;
 release:
     usb_printer_cancel();
@@ -661,8 +719,51 @@ static void fw_supervisor(void *arg)
     (void)arg;
     for (;;) { printer_fw_poll(); vTaskDelay(pdMS_TO_TICKS(2000)); }
 }
+#ifdef PRINTSERVER_EMBED_HP1020_FW
+// The reviewed HP LaserJet 1020 blob linked into this image: src/CMakeLists.txt
+// copies PRINTSERVER_EMBED_HP1020_FW to build/hp1020_builtin.dl and embeds it,
+// so the blob never enters the source tree. It is seeded only into an empty
+// slot at startup, so firmware the user uploaded explicitly is never replaced,
+// and nothing is downloaded to do it.
+extern const uint8_t hp1020_builtin_start[] asm("_binary_hp1020_builtin_dl_start");
+extern const uint8_t hp1020_builtin_end[] asm("_binary_hp1020_builtin_dl_end");
+
+static void seed_builtin_firmware(void)
+{
+    const esp_partition_t *part=find_slot();
+    if (!part) return;
+    if (system_busy() || !claim(PFW_FLASH)) {
+        ESP_LOGW(TAG,"built-in firmware not seeded: the printer firmware slot is busy");
+        return;
+    }
+    pfw_bank_t bank;
+    pfw_header_t hdr;
+    uint8_t digest[32];
+    bool stored=load_valid_header(part,&bank,&hdr,digest);
+    size_t length=(size_t)(hp1020_builtin_end-hp1020_builtin_start);
+    uint8_t *buf=NULL;
+    bool ok=false;
+    if (stored) {
+        ESP_LOGI(TAG,"built-in firmware not needed: \"%s\" is already stored",hdr.name);
+    } else if (length<4096 || length>PFW_BANK_DATA-sizeof(pfw_header_t)) {
+        ESP_LOGE(TAG,"built-in firmware has an unusable size (%u bytes)",(unsigned)length);
+    } else if ((buf=heap_caps_malloc(length+3,MALLOC_CAP_SPIRAM))!=NULL) {
+        memcpy(buf,hp1020_builtin_start,length);
+        ok=printer_fw_store_named(0x2b17,buf,length,"sihp1020-builtin.dl");
+        heap_caps_free(buf);
+        ESP_LOGI(TAG,"built-in HP 1020 firmware %s (%u bytes)",ok?"stored":"could not be stored",(unsigned)length);
+    } else {
+        ESP_LOGE(TAG,"no memory for the built-in firmware");
+    }
+    atomic_store(&s_owner,PFW_IDLE);
+}
+#endif
+
 void printer_fw_start(void)
 {
+#ifdef PRINTSERVER_EMBED_HP1020_FW
+    seed_builtin_firmware();
+#endif
     if (xTaskCreatePinnedToCore(fw_supervisor,"fw_supervisor",8192,NULL,2,NULL,1)!=pdPASS)
         set_upload_state("failed","cannot spawn firmware supervisor");
 }
@@ -1000,9 +1101,9 @@ static void handle_post(airprint_http_t *h,const char *path)
         post_error(h,"409 Conflict","{\"error\":\"cannot prepare replacement bank; legacy firmware may exceed one bank\"}"); return;
     }
     int64_t total=airprint_http_body_length(h);
-    const printer_fw_profile_t *profile=printer_fw_profile(0x03f0,pid);
-    if (total!=(int64_t)profile->length || total>(int64_t)(PFW_BANK_DATA-sizeof(pfw_header_t))) {
-        post_error(h,"400 Bad Request","{\"error\":\"firmware length does not match selected model\"}"); return;
+    // No payload pin: any length that fits one bank is accepted for an explicit model.
+    if (total<=0 || total>(int64_t)(PFW_BANK_DATA-sizeof(pfw_header_t))) {
+        post_error(h,"400 Bad Request","{\"error\":\"firmware length does not fit the printer firmware slot\"}"); return;
     }
     size_t padded=((size_t)total+3u)&~3u;
     uint8_t *data=heap_caps_malloc(padded,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
@@ -1033,8 +1134,20 @@ static void handle_post(airprint_http_t *h,const char *path)
     }
     const char *reason=hash_ok?printer_fw_payload_error(0x03f0,pid,got,digest):"SHA-256 computation failed";
     if (err!=ESP_OK || got!=(size_t)total || reason) {
+        // Keep the existing phrase first: the web workbench maps it to a message.
+        char detail[240];
+        snprintf(detail,sizeof detail,"incomplete or unreviewed firmware for selected model; old firmware preserved");
+        if (reason && data && got>=2) {
+            printer_fw_format_t format=printer_fw_format_classify(data,got<256?got:256);
+            if (!printer_fw_format_pushable(format))
+                snprintf(detail,sizeof detail,
+                         "incomplete or unreviewed firmware for selected model (payload is %s; this model needs an ACL/PJL image); old firmware preserved",
+                         printer_fw_format_name(format));
+        }
+        char body[320];
+        snprintf(body,sizeof body,"{\"error\":\"%s\"}",detail);
         free(data);
-        post_error(h,"400 Bad Request","{\"error\":\"incomplete or unreviewed firmware for selected model; old firmware preserved\"}"); return;
+        post_error(h,"400 Bad Request",body); return;
     }
     for (size_t i=(size_t)total;i<padded;i++) data[i]=0xff;
     // Blocking reads and hash finalization can consume the remaining receive budget.

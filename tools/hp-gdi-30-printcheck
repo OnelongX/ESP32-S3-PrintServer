@@ -15,7 +15,7 @@
 # 部署：
 #   cp hp-gdi-30-printcheck /etc/hotplug.d/usb/30-printcheck
 #   chmod 755 /etc/hotplug.d/usb/30-printcheck
-#   cp sihp1020.dl /etc/           # 126151 字节，SHA256 c14fdf0a…（与适配器固件一致）
+#   cp sihp1020.dl /etc/           # 128999 字节，SHA256 9a6d03c8…（与适配器固件一致）
 #   日志：/tmp/printlog
 set -u
 

@@ -113,7 +113,7 @@ static void test_validation(void)
     char urf[64];
     const printer_driver_t *ps = printer_driver_find("generic-ps");
     assert(ps != NULL);
-    printer_driver_urf(ps, urf, sizeof(urf));
+    printer_driver_urf(ps, printer_driver_duplex(ps, NULL), urf, sizeof(urf));
     assert(strcmp(urf, "V1.4,CP1,W8,SRGB24,RS150-300-600,MT1,PQ3-4-5") == 0);
     puts("PASS target validation and discrete URF resolutions");
 }

@@ -16,6 +16,7 @@ typedef struct {
     int width, height, row_bytes, lines;
     uint32_t l0;
     bool failed, ltp_old;
+    bool no_tp; // set after init: no typical prediction (OPTIONS 0x40), ORDER 0
     uint32_t qm_c, qm_a, qm_sc;
     int qm_ct, qm_buf;
     uint8_t st[1024]; // bit 7: MPS, bits 6..0: Table 24 state [0..112]

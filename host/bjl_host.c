@@ -442,6 +442,14 @@ static void hp1020_usb_identity_test(void)
           "HP 1020: conflicting CMD field must not select generic PCL");
     const printer_driver_t *pro = printer_driver_match_usb(0x03f0, 0x002a, "", "HP LaserJet Professional P1102");
     CHECK(pro && !strcmp(pro->id, "hp-zjstream-pro"), "HP P1102: separate Pro driver");
+    // An unknown PID, or a probe without any USB identity, must not unlock the
+    // classic family through the product string, the model name or CMD:ACL.
+    CHECK(!printer_driver_match_usb(0x03f0, 0x9999, "", product),
+          "HP 1020: product string alone never selects ZjStream");
+    CHECK(!printer_driver_match_usb(0x03f0, 0x9999, "MFG:Hewlett-Packard;MDL:HP LaserJet 1020;CMD:ACL;", product),
+          "HP 1020: model name and CMD:ACL never select ZjStream");
+    CHECK(printer_driver_match(0, 0, "MFG:Hewlett-Packard;MDL:HP LaserJet 1020;CMD:ACL;") == d,
+          "HP 1020: a probe without USB identity keeps the model-name path");
     if (!d || !d->test_page) {
         CHECK(false, "HP 1020: missing test page generator");
         return;
@@ -495,7 +503,7 @@ static void hp1020_usb_identity_test(void)
     CHECK(d->nresolutions == 2 && d->resolutions[0] == 300 && d->resolutions[1] == 600,
           "HP 1020: accepts 300 dpi input and keeps 600 dpi as the default");
     char urf[160];
-    printer_driver_urf(d, urf, sizeof urf);
+    printer_driver_urf(d, printer_driver_duplex(d, NULL), urf, sizeof urf);
     CHECK(strstr(urf, "RS300-600") != NULL, "HP 1020: advertises both raster resolutions");
     mem_t mem300 = {0};
     io.ctx = &mem300;
@@ -506,6 +514,29 @@ static void hp1020_usb_identity_test(void)
     CHECK(bjl_crc32(0, mem300.buf, mem300.len) == 0x5401f27eU,
           "HP 1020: 300 dpi upscaled test page CRC");
     free(mem300.buf);
+}
+
+// Drivers ported from the oneprint/lite reference carry their own invariants in
+// drivers_host.c: table shape, and that the *-ref / *-jbig1 profiles never auto-match.
+// The identity and BJL test-page checks below describe the pre-existing profiles only,
+// so skip the ported ones here instead of asserting the wrong contract for them.
+static bool lite_ported(const char *id)
+{
+    static const char *const ids[] = {
+        "canon-capt-v1", "canon-carps", "canon-lbp6030", "canon-ufrii-jbig", "canon-ufrii-jbig600",
+        "epson-escp2", "ricoh-ddst", "xerox-hbpl2", "xerox-hbpl2-color", "hp-clj2600",
+        "km-lavaflow", "km-opl", "hp-cp1025-color", "hp-qpdl3-jbig1", "hp-laserjet-tank-260x",
+        "kyocera-kpsl", "oki-hiperc", "pantum-pl",
+        "samsung-m2070-ref", "samsung-ml2160-ref", "samsung-scx3400-ref", "brother-dcp7080-jbig1",
+        "samsung-qpdl1", "samsung-qpdl3", "samsung-m2020", "samsung-scx4000", "samsung-qpdl5",
+        "brother-dcp-l2548dw", "hp-deskjet-2700",
+        "generic-ipp-usb", "generic-urf-ippusb", "epson-l3110-urf", "epson-l3150-urf",
+        "epson-l3250-urf", "epson-l4168-urf", "epson-l4268-urf", "hp-m126a-urf", "hp-m15w",
+    };
+    for (size_t i = 0; i < sizeof ids / sizeof ids[0]; i++)
+        if (!strcmp(id, ids[i]))
+            return true;
+    return false;
 }
 
 static int cmd_selftest(void)
@@ -642,7 +673,8 @@ static int cmd_selftest(void)
     CHECK(printer_drivers[0] == printer_driver_find("canon-mg2500"), "legacy default driver is unchanged");
     for (int k = 0; printer_drivers[k]; k++) {
         const printer_driver_t *d = printer_drivers[k];
-        if (strncmp(d->id, "canon-", 6) || !strncmp(d->id, "canon-capt", 10) || !strcmp(d->id, "canon-g3010-ivec"))
+        if (strncmp(d->id, "canon-", 6) || !strncmp(d->id, "canon-capt", 10) || !strcmp(d->id, "canon-g3010-ivec") ||
+            lite_ported(d->id))
             continue;    // other printer languages (incl. Canon CAPT laser) have their own encoder tests
         CHECK(d->test_page && d->model, "%s: test page", d->id);
         for (int i = 0; d->test_page && d->model && i < d->nresolutions; i++) {
@@ -706,22 +738,22 @@ static int cmd_selftest(void)
             {0x03f0, 0, "MFG:Brother;MDL:MFC-7470D;", NULL},
             {0x04f9, 0, "MFG:Brother;CMD:PJL,HBP;MDL:MFC-7360N;", "brother-mfc7360"},
             {0x04f9, 0, "MFG:Brother;MDL:MFC-7360;", "brother-mfc7360"},
-            {0x04f9, 0, "MFG:Brother;MDL:MFC-7365DN;", "brother-brlaser"},
+            {0x04f9, 0, "MFG:Brother;MDL:MFC-7365DN;", "brother-hl2240"},
             {0x03f0, 0, "MFG:Brother;MDL:MFC-7360;", NULL},
             // IEEE 1284 CMD: / COMMAND SET: automatic fallback
             {0x04f9, 0x0056, "MFG:Brother;CMD:PJL,HBP;MDL:HL-1208;", "generic-brlaser"},
-            {0x04f9, 0x0273, "MFG:Brother;CMD:PJL,HBP,HL;MDL:DCP-7055;", "brother-brlaser"},
-            // Owl-Maintain/brlaser model table, including XL2HB and PJL-only models.
-            {0x04f9, 0, "MFG:Brother;CMD:PJL,XL2HB;MDL:DCP-1510 series;", "brother-brlaser"},
-            {0x04f9, 0, "MFG:Brother;CMD:PJL,XL2HB;MDL:DCP-1600 series;", "brother-brlaser"},
-            {0x04f9, 0, "MFG:Brother;CMD:PJL,XL2HB;MDL:MFC-1810 series;", "brother-brlaser"},
-            {0x04f9, 0, "MFG:Brother;CMD:PJL;MDL:HL-1430 series;", "brother-brlaser"},
-            {0x04f9, 0, "MFG:Brother;MDL:DCP-7055;", "brother-brlaser"},
-            {0x04f9, 0, "MFG:Brother;CMD:PJL,PCL,PCLXL;MDL:DCP-7070DW;", "brother-brlaser"},
-            {0x04f9, 0, "MFG:Brother;CMD:PJL,PCL,PCLXL,POSTSCRIPT;MDL:HL-5250DN series;", "brother-brlaser"},
-            {0x04f9, 0, "MFG:Brother;CMD:PJL,HBP;MDL:DCP-7080D;", "brother-brlaser"},
-            {0x04f9, 0, "MFG:FX;CMD:PJL,PCL,PCLXL,URF;MDL:DocuPrint P265 dw;", "brother-brlaser"},
-            {0x04f9, 0, "MFG:Lenovo;CMD:PJL,PCL,PCLXL;MDL:LJ2650DN;", "brother-brlaser"},
+            {0x04f9, 0x0273, "MFG:Brother;CMD:PJL,HBP,HL;MDL:DCP-7055;", "brother-hl2240"},
+            // The two HBP page set-ups (2010 / 2014) and the rest of the brlaser table.
+            {0x04f9, 0, "MFG:Brother;CMD:PJL,XL2HB;MDL:DCP-1510 series;", "generic-brlaser"},
+            {0x04f9, 0, "MFG:Brother;CMD:PJL,XL2HB;MDL:DCP-1600 series;", "generic-brlaser"},
+            {0x04f9, 0, "MFG:Brother;CMD:PJL,XL2HB;MDL:MFC-1810 series;", "generic-brlaser"},
+            {0x04f9, 0, "MFG:Brother;CMD:PJL;MDL:HL-1430 series;", "generic-brlaser"},
+            {0x04f9, 0, "MFG:Brother;MDL:DCP-7055;", "brother-hl2240"},
+            {0x04f9, 0, "MFG:Brother;CMD:PJL,PCL,PCLXL;MDL:DCP-7070DW;", "brother-hl2240"},
+            {0x04f9, 0, "MFG:Brother;CMD:PJL,PCL,PCLXL,POSTSCRIPT;MDL:HL-5250DN series;", "generic-brlaser"},
+            {0x04f9, 0, "MFG:Brother;CMD:PJL,HBP;MDL:DCP-7080D;", "brother-hbp2260"},
+            {0x04f9, 0, "MFG:FX;CMD:PJL,PCL,PCLXL,URF;MDL:DocuPrint P265 dw;", "generic-brlaser"},
+            {0x04f9, 0, "MFG:Lenovo;CMD:PJL,PCL,PCLXL;MDL:LJ2650DN;", "generic-brlaser"},
             {0x04f9, 0, "MFG:Other;CMD:PJL,HBP;MDL:DCP-7055;", NULL},
             {0x04f9, 0, "MFG:Brother;CMD:PJL,HBP;MDL:HL-1208;", "generic-brlaser"},
             // Older Gutenprint Brother model=6 (LaserJet 4/5/6 PCL) entries.
@@ -836,14 +868,18 @@ static int cmd_selftest(void)
             {0x03f0, 0x3017, "", "hp-zjstream"},
             {0x03f0, 0x3017, "MFG:Hewlett-Packard;MDL:HP LaserJet 1022nw;CMD:ZJS;", "hp-zjstream"},
             {0x03f0, 0x5817, "", "hp-zjstream"},
-            {0x03f0, 0x9999, "MFG:Hewlett-Packard;CMD:ACL;MDL:HP LaserJet 1020;", "hp-zjstream"},
-            {0x03f0, 0x9999, "MFG:Hewlett-Packard;MDL:HP LaserJet 1022;", "hp-zjstream"},
+            // The classic ZjStream family is USB-identity bound: an unknown PID
+            // must not be unlocked by a model name or an ACL command set.
+            {0x03f0, 0x9999, "MFG:Hewlett-Packard;CMD:ACL;MDL:HP LaserJet 1020;", NULL},
+            {0x03f0, 0x9999, "MFG:Hewlett-Packard;MDL:HP LaserJet 1022;", NULL},
             {0x03f0, 0x002a, "", "hp-zjstream-pro"},
             {0x03f0, 0x102a, "MFG:Hewlett-Packard;MDL:HP LaserJet Professional P1102w;", "hp-zjstream-pro"},
             {0x03f0, 0x042a, "", "hp-zjstream-pro"},
-            {0x03f0, 0x9999, "MFG:Hewlett-Packard;MDL:HP LaserJet Professional P1566;", "hp-zjstream-pro"},
-            {0x03f0, 0x9999, "MFG:Hewlett-Packard;MDL:HP LaserJet Professional P1606dn;", "hp-zjstream-pro"},
-            {0x03f0, 0x9999, "MFG:Hewlett-Packard;MDL:HP LaserJet Professional M1136 MFP;", "hp-zjstream-pro"},
+            // The Pro family is USB-identity bound too: an unknown PID must not
+            // be unlocked by a model name.
+            {0x03f0, 0x9999, "MFG:Hewlett-Packard;MDL:HP LaserJet Professional P1566;", NULL},
+            {0x03f0, 0x9999, "MFG:Hewlett-Packard;MDL:HP LaserJet Professional P1606dn;", NULL},
+            {0x03f0, 0x9999, "MFG:Hewlett-Packard;MDL:HP LaserJet Professional M1136 MFP;", NULL},
             {0x04a9, 0x2676, "", "canon-capt"},
             {0x04a9, 0x266a, "", "canon-capt-lbp3000"},
             {0x04a9, 0x26da, "", "canon-capt-v3"},
@@ -863,7 +899,9 @@ static int cmd_selftest(void)
             {0x03f0, 0x3f17, "", "hp-xqx"},
             {0x03f0, 0x3b17, "", "hp-xqx"},
             {0x03f0, 0x052a, "", "hp-xqx"},
-            {0x03f0, 0x9992, "MFG:Hewlett-Packard;CMD:XQX;MDL:HP LaserJet P1006;", "hp-xqx"},
+            // XQX needs cold-boot firmware OnePrint cannot deliver, so an
+            // unknown PID must not be unlocked by CMD:XQX or a model name.
+            {0x03f0, 0x9992, "MFG:Hewlett-Packard;CMD:XQX;MDL:HP LaserJet P1006;", NULL},
             // IEEE 1284 formatting variations must not hide known capabilities.
             {0x04a9, 0x9990, "\t mFg \t: Canon \t; mDl : iP2700 series \r;", "canon-ip2700"},
             {0x04f9, 0x9990, " manufacturer : Brother ; model : MFC-7360 ;", "brother-mfc7360"},
@@ -925,8 +963,8 @@ static int cmd_selftest(void)
         CHECK(b && printer_driver_match_usb(0x04f9, 0, "", "Brother MFC-7360") == b, "Brother USB product fallback");
         CHECK(!printer_driver_match_usb(0x03f0, 0, "", "Brother MFC-7360"), "foreign VID is never a Brother");
         CHECK(printer_driver_match_usb(0x04f9, 0, "MDL:MFC-7365DN;", "Brother MFC-7360") ==
-                  printer_driver_find("brother-brlaser"),
-              "conflicting USB product does not override the brlaser model");
+                  printer_driver_find("brother-hl2240"),
+              "conflicting USB product does not override the HBP model");
         const printer_driver_t *c = printer_driver_find("canon-mg2500");
         CHECK(c && c->scanner && c->color && printer_driver_match_usb(0x04a9, 0, "", "Canon PIXMA MG2580S") == c,
               "MG2580S falls back to the Canon MG2500 print + scan profile");
@@ -967,9 +1005,21 @@ static int cmd_selftest(void)
         // Verify each profile against its required identity evidence.
         for (int k = 0; printer_drivers[k]; k++) {
             const printer_driver_t *d = printer_drivers[k];
-            if (!strcmp(d->id, "brother-dcp7080")) {
+            if (lite_ported(d->id))
+                continue;    // ported from oneprint/lite: covered by drivers_host.c
+            if (!strcmp(d->id, "brother-hbp2260")) {
                 CHECK(printer_driver_match(0x04f9,0,"MDL:DCP-7080;CMD:PJL,HBP;")==d, "7080 HBP");
                 CHECK(!printer_driver_match(0x04f9,0,"MDL:DCP-7080;CMD:GDI;"), "7080 GDI alone");
+                CHECK(printer_driver_match(0x04f9,0x0330,"MFG:Brother;MDL:DCP-7080D;CMD:PJL,HBP;")==d,
+                      "7080 shared PID");
+                continue;
+            }
+            if (!strcmp(d->id, "brother-hl2240")) {
+                CHECK(printer_driver_match(0x04f9,0,"MFG:Brother;CMD:PJL,HBP;MDL:HL-2240D series;")==d, "2240 HBP");
+                CHECK(printer_driver_match(0x04f9,0x0045,"MFG:Brother;CMD:PJL,HBP;MDL:HL-2240;")==d,
+                      "2240 shared PID");
+                CHECK(!printer_driver_match(0x04f9,0x0045,"MFG:Brother;CMD:GDI;MDL:HL-2240;"),
+                      "2240 PID still needs HBP");
                 continue;
             }
             if (!strcmp(d->id, "brother-mfc7380")) {
@@ -991,7 +1041,7 @@ static int cmd_selftest(void)
                 CHECK(!printer_driver_match(0x1234, 0x003e, "MDL:LQ-630K;CMD:ESCPL2K;"), "other vendor");
                 continue;
             }
-            if (!strcmp(d->id, "brother-brlaser")) {
+            if (!strcmp(d->id, "generic-brlaser")) {
                 CHECK(printer_driver_match(0x04f9, 0,
                       "MFG:Brother;CMD:PJL,XL2HB;MDL:DCP-1510 series;") == d, "brlaser XL2HB");
                 CHECK(printer_driver_match(0x04f9, 0, "MFG:Brother;CMD:PJL;MDL:HL-1430 series;") == d,
@@ -1007,7 +1057,16 @@ static int cmd_selftest(void)
             }
             char id[96];
             snprintf(id, sizeof(id), "MFG:%s;MDL:%s;", d->usb_mfg, d->usb_mdl);
-            CHECK(printer_driver_match(0, 0, id) == d, "%s: match by \"%s\"", d->id, id);
+            if (!strcmp(d->id, "hp-zjstream")) {
+                // USB-identity bound: a model name alone must never unlock it.
+                // Only a caller with no USB identity at all may match by name.
+                CHECK(printer_driver_match(0, 0, id) == d,
+                      "hp-zjstream: model name matches without USB identity");
+                CHECK(!printer_driver_match(0x03f0, 0x9999, id), "hp-zjstream: unknown PID never matches");
+                CHECK(!printer_driver_match(0x03f0, 0, id), "hp-zjstream: a VID without PID never matches");
+            } else {
+                CHECK(printer_driver_match(0, 0, id) == d, "%s: match by \"%s\"", d->id, id);
+            }
             if (d->usb_vid && d != ivec)
                 CHECK(printer_driver_match(d->usb_vid, d->usb_pid, "") == d, "%s: match by USB id", d->id);
         }

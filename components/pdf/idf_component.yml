@@ -1,0 +1,5 @@
+dependencies:
+  # Glyph outlines for the PDF text renderer (font.c). The component disables
+  # HarfBuzz, BZIP2, Brotli and PNG, so only TrueType/OpenType/Type1 programs
+  # embedded in a PDF are supported.
+  espressif/freetype: "^2.15.0"

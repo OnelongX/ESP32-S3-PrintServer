@@ -37,6 +37,14 @@ typedef struct {
     // optional: called every 64 lines of a test page (yield, log progress)
     void (*progress)(void *ctx, int line, int lines);
     void *ctx;
+    // Optional manual paper-registration correction (1/100 mm); positive
+    // moves a built-in raster right. Zero/ignored for RAW pass-through.
+    int x_shift_hmm;
+    // optional: why the job is failing, as a short keyword for diagnostics,
+    // with the driver's command code and the printer's status word.
+    void (*note)(void *ctx, const char *what, int cmd, int status);
+    // 0 = one-sided, 1 = two-sided long edge, 2 = short edge; only for drivers with .duplex
+    int sides;
 } printer_io_t;
 
 typedef struct {
@@ -53,6 +61,9 @@ typedef struct printer_driver {
     uint16_t usb_vid, usb_pid;  // the device's USB ids, 0 = unknown (matched by usb_mdl)
     bool color;                 // colour printing (else gray only)
     bool scanner;               // the device has a Canon pixma scanner (components/scanner)
+    bool usb_ipp;               // USB transport is vendor-interface IPP-over-HTTP, not usblp
+    // How the client has to turn back sides for printer_io_t.sides; 0 = no two-sided printing.
+    enum { DUPLEX_NONE, DUPLEX_NORMAL, DUPLEX_ROTATED } duplex;
     int resolutions[PRINTER_MAX_RESOLUTIONS];   // dpi, ascending; the last is the default
     int nresolutions;
     const printer_paper_t *papers;              // the first is the default
@@ -97,6 +108,12 @@ const printer_driver_t *printer_driver_match(uint16_t vid, uint16_t pid, const c
 // Same matching, with an optional USB product string for a VID-qualified fallback.
 const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, const char *device_id,
                                                 const char *usb_product);
+// True when the device's command set says it is a GDI (host-rendered) printer.
+bool printer_reports_gdi(const char *device_id);
+// How the chosen driver matched: "usb-id" (exact VID:PID), "device-id"
+// (IEEE-1284 model), "protocol" (generic PDL token), "vendor-model", or "none".
+const char *printer_driver_match_kind(const printer_driver_t *driver, uint16_t vid, uint16_t pid,
+                                      const char *device_id, const char *usb_product);
 // A scanner may have a backend even when the USB print stream is unsupported.
 // Returns a static model label, or NULL; callers must still check the scan interface.
 const char *printer_usb_scan_model(const printer_driver_t *print_driver, uint16_t vid, uint16_t pid,
@@ -108,7 +125,11 @@ extern const printer_driver_t *const printer_drivers[];
 int printer_driver_paper_for(const printer_driver_t *d, int height_px, int dpi);
 // The URF capability string (DNS-SD TXT and IPP), e.g.
 // "V1.4,CP1,W8,SRGB24,RS300-600,MT1,PQ3-4-5".
-void printer_driver_urf(const printer_driver_t *d, char *buf, size_t n);
+// duplex is that of printer_driver_duplex().
+void printer_driver_urf(const printer_driver_t *d, int duplex, char *buf, size_t n);
+// The driver's .duplex when the attached model has a duplexer too. Makers mark it
+// with a D after the model number: HL-2260D, DCP-7080D, MFC-7480D.
+int printer_driver_duplex(const printer_driver_t *d, const char *device_id);
 bool printer_driver_has_dpi(const printer_driver_t *d, int dpi);
 
 #ifdef __cplusplus

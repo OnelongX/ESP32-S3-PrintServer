@@ -2,3 +2,6 @@
 # quad I/O read command, so direct flash reads (OTA image checks, core dump)
 # return garbage there with QIO
 CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+# QEMU has no PSRAM (SPIRAM_IGNORE_NOTFOUND), so mbedTLS must not allocate there.
+# CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC is not set
+CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC=y

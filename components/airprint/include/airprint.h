@@ -14,6 +14,9 @@ extern "C" {
 
 // The URF capabilities come from the printer driver (printer_driver_urf).
 #define AIRPRINT_PDL "application/octet-stream,image/urf,image/pwg-raster"
+// The same list for a server that can also buffer and render a PDF
+// (airprint_config_t.pdf_spool_bytes > 0).
+#define AIRPRINT_PDL_PDF "application/octet-stream,image/urf,image/pwg-raster,application/pdf"
 
 #define AIRPRINT_MAX_SUPPLIES 4
 
@@ -47,6 +50,7 @@ typedef struct {
     const char *make_model;     // "Canon MG2500 series"
     const char *uuid;           // "8d2f0c1e-...." (without urn:uuid:)
     const char *device_id;      // IEEE 1284 ID advertised to clients
+    const char *printer_id;     // that of the attached printer itself, NULL if unknown: tells whether it has a duplexer
     int port;                   // 631
     int web_port;               // the same server on a second port for browsers (80), 0 = none
     // the printer model: capabilities and its raster -> printer data conversion
@@ -79,6 +83,15 @@ typedef struct {
     // promptly if stop() is true; never retain stop_ctx after this call.
     int (*job_wait_open)(void *ctx, const struct printer_driver *driver,
                          airprint_stop_fn stop, void *stop_ctx);
+    // application/pdf: the largest document the server can hold in memory.
+    // A PDF is parsed as a whole before its first page can print, so it is
+    // spooled first. 0 = PDF is neither accepted nor advertised.
+    size_t pdf_spool_bytes;
+    // Memory the PDF reader may use for the parsed document; 0 = its default.
+    size_t pdf_memory_bytes;
+    // Optional: asked before a document is buffered, to release memory the
+    // platform can give up (e.g. a scan it still keeps). True when it did.
+    bool (*free_memory)(void *ctx);
 } airprint_config_t;
 
 struct airprint_queue {

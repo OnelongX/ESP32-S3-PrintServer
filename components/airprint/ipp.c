@@ -37,7 +37,7 @@ int ipp_request_read(ipp_request_t *req, ipp_read_fn read, void *ctx)
         size_t need = 1 + (tag > 0x0f ? 4 : 0);
         if (req->raw_len + need + 1 > cap) {
             if (cap >= IPP_MAX_ATTR_SECTION)
-                return IPP_BAD_REQUEST;
+                return IPP_REQUEST_ENTITY_TOO_LARGE;
             cap *= 2;
             uint8_t *nb = realloc(req->raw, cap);
             if (!nb)
@@ -59,7 +59,7 @@ int ipp_request_read(ipp_request_t *req, ipp_read_fn read, void *ctx)
                 while (req->raw_len + 2 + len + 1 > cap)
                     cap *= 2;
                 if (cap > IPP_MAX_ATTR_SECTION)
-                    return IPP_BAD_REQUEST;
+                    return IPP_REQUEST_ENTITY_TOO_LARGE;
                 uint8_t *nb = realloc(req->raw, cap);
                 if (!nb)
                     return IPP_INTERNAL_ERROR;
@@ -75,6 +75,7 @@ int ipp_request_read(ipp_request_t *req, ipp_read_fn read, void *ctx)
 
     // index
     uint8_t group = 0;
+    bool group_start = false;
     size_t p = 0;
     while (p < req->raw_len) {
         uint8_t tag = req->raw[p++];
@@ -82,25 +83,41 @@ int ipp_request_read(ipp_request_t *req, ipp_read_fn read, void *ctx)
             break;
         if (tag <= 0x0f) {
             group = tag;
+            group_start = true;
             continue;
         }
+        // A truncated attribute must never read past the copied section.
+        if (req->raw_len - p < 2)
+            return IPP_BAD_REQUEST;
         uint16_t nl = (uint16_t)(req->raw[p] << 8 | req->raw[p + 1]);
-        const char *name = (const char *)req->raw + p + 2;
-        p += 2 + nl;
+        p += 2;
+        if (req->raw_len - p < (size_t)nl + 2)
+            return IPP_BAD_REQUEST;
+        const char *name = (const char *)req->raw + p;
+        p += nl;
         uint16_t vl = (uint16_t)(req->raw[p] << 8 | req->raw[p + 1]);
-        const uint8_t *val = req->raw + p + 2;
-        p += 2 + vl;
-        if (req->nattrs < IPP_MAX_ATTRS) {
-            ipp_attr_t *a = &req->attrs[req->nattrs++];
-            a->group = group;
-            a->tag = tag;
-            a->name = name;
-            a->name_len = nl;
-            a->value = val;
-            a->value_len = vl;
-        }
+        p += 2;
+        if (req->raw_len - p < (size_t)vl)
+            return IPP_BAD_REQUEST;
+        const uint8_t *val = req->raw + p;
+        p += vl;
+        // Silently dropping attributes would hide printer-uri or
+        // requested-attributes, so refuse the request instead.
+        if (req->nattrs >= IPP_MAX_ATTRS)
+            return IPP_REQUEST_ENTITY_TOO_LARGE;
+        ipp_attr_t *a = &req->attrs[req->nattrs++];
+        a->group = group;
+        a->group_start = group_start;
+        group_start = false;
+        a->tag = tag;
+        a->name = name;
+        a->name_len = nl;
+        a->value = val;
+        a->value_len = vl;
     }
-    if (req->major < 1 || req->major > 2 || (req->major == 1 && req->minor > 1) || (req->major == 2 && req->minor > 2))
+    // Accepted versions must match the advertised ipp-versions-supported
+    // (1.0, 1.1, 2.0, 2.1), the same set cupsd advertises.
+    if (!((req->major == 1 || req->major == 2) && req->minor <= 1))
         return IPP_VERSION_NOT_SUPPORTED;
     return 0;
 }

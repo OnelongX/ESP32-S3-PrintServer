@@ -1,7 +1,7 @@
 # Build with ESP-IDF already exported, or use the existing workspace toolchain.
 [CmdletBinding()]
 param([switch]$Qemu, [switch]$Brother, [switch]$Brother7470D, [switch]$Provisioning, [switch]$CloudTest,
-      [switch]$UsbIp, [switch]$UsbIpImport, [string]$UsbIpImportHost, [string]$Version, [string]$OtaHost)
+      [switch]$UsbIp, [switch]$UsbIpImport, [string]$UsbIpImportHost, [string]$Version, [string]$OtaHost, [string]$EmbedHp1020Fw, [switch]$PthreadDiag, [switch]$HeapDiag)
 if (($Brother -or $Brother7470D -or $Provisioning -or $CloudTest) -and -not $Qemu) { throw 'Test profiles require -Qemu.' }
 $profiles = @($Brother, $Brother7470D, $Provisioning, $CloudTest) | Where-Object { $_ }
 if ($profiles.Count -gt 1) { throw 'Choose only one QEMU test profile.' }
@@ -45,6 +45,20 @@ try {
     if ($UsbIpImport) { $extra += '-DPRINTSERVER_USBIP_IMPORT=ON' }
     if ($UsbIpImportHost) { $extra += "-DUSBIP_IMPORT_HOST=$UsbIpImportHost" }
     if ($OtaHost) { $extra += "-DOTA_HOST=$OtaHost" }
+    if ($EmbedHp1020Fw) {
+        # CMake cache paths use forward slashes; the blob itself never enters the source tree.
+        $extra += "-DPRINTSERVER_EMBED_HP1020_FW=$($EmbedHp1020Fw -replace '\\','/')"
+    } else {
+        # Always pass the option: a cache entry left by an earlier embedded build
+        # must not silently keep a vendor blob linked into a later image.
+        $extra += '-DPRINTSERVER_EMBED_HP1020_FW='
+    }
+    # Always pass the option: a cached ON from an earlier diagnostic build must
+    # not silently keep the --wrap wrapper linked into a later image.
+    if ($PthreadDiag) { $extra += '-DPRINTSERVER_PTHREAD_DIAG=ON' }
+    else { $extra += '-DPRINTSERVER_PTHREAD_DIAG=OFF' }
+    if ($HeapDiag) { $extra += '-DPRINTSERVER_HEAP_DIAG=ON' }
+    else { $extra += '-DPRINTSERVER_HEAP_DIAG=OFF' }
     if ($Provisioning) { $extra += '-DPRINTSERVER_QEMU_PROVISIONING=ON' }
     if ($CloudTest) { $extra += @('-DPRINTSERVER_QEMU_PROVISIONING=ON', '-DPRINTSERVER_QEMU_CLOUD_TEST=ON') }
     if ($Brother7470D) { $extra += '-DPRINTSERVER_QEMU_BROTHER_7470D=ON' }

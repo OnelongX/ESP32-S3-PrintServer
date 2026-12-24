@@ -51,7 +51,7 @@ function validFirmware(f,p) {
     ['none','fresh','cached','descriptor'].includes(f.path) &&
     ['idle','queued','uploading','checking','ready','compat_ready','sent_unconfirmed','failed'].includes(f.stage) &&
     ['none','timeout','memory','conflict','identity','interrupted','unconfirmed','other'].includes(f.error) &&
-    (f.stage!=='compat_ready'||(!f.needs && f.path!=='none' && f.bytes===(p.pid===0x2b17?126151:129143)));
+    (f.stage!=='compat_ready'||(!f.needs && f.path!=='none' && f.bytes===(p.pid===0x2b17?128999:129143)));
 }
 export function validReport(r) {
   return keys(r,['version','uptime','heap','rssi','otaValid','allowOta','allowProfile','printer','firmware','print','scan','diagnostics','cupsFallback','result','scanner','boot','usbGeneration','probe','catalog']) && (r.usbGeneration===undefined || num(r.usbGeneration)) && (r.catalog===undefined || num(r.catalog)) &&

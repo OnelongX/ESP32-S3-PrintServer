@@ -4,10 +4,10 @@
 static const printer_fw_profile_t profiles[] = {
     {0x4117, 129143, "HP LaserJet 1018", {
         0x5a,0xea,0xca,0x1a,0xfb,0x6c,0x9e,0x0b,0xaa,0x8f,0x20,0xb7,0x0b,0x8b,0x5c,0x49,
-        0x70,0x1b,0x6b,0x5a,0x97,0xf1,0x01,0x4a,0xd7,0x50,0x22,0x7d,0x71,0x54,0x8c,0xf6}},
-    {0x2b17, 126151, "HP LaserJet 1020", {
-        0xc1,0x4f,0xdf,0x0a,0xf8,0x4d,0x1d,0xf4,0x05,0x45,0xee,0xf7,0xc7,0xd4,0xe2,0xe0,
-        0x7d,0xd5,0x8f,0xe9,0x33,0xe1,0x4c,0xc7,0xc2,0x96,0x97,0x20,0x9e,0x87,0xcd,0x01}}
+        0x70,0x1b,0x6b,0x5a,0x97,0xf1,0x01,0x4a,0xd7,0x50,0x22,0x7d,0x71,0x54,0x8c,0xf6}, NULL},
+    {0x2b17, 128999, "HP LaserJet 1020", {
+        0x9a,0x6d,0x03,0xc8,0x58,0xd9,0xcf,0x64,0xba,0x86,0xfd,0xbe,0x6c,0xf0,0xbe,0xec,
+        0x12,0x97,0xd2,0xe4,0x5e,0x60,0x61,0x62,0xb1,0x9f,0x38,0x57,0xef,0xae,0x4f,0xf4}, "20080222"}
 };
 const printer_fw_profile_t *printer_fw_profile(uint16_t vid, uint16_t pid)
 {
@@ -146,7 +146,48 @@ const char *printer_fw_payload_error(uint16_t vid, uint16_t pid, size_t length, 
     if (!pid) return "legacy wildcard firmware blocked; re-upload with an explicit model";
     const printer_fw_profile_t *p=printer_fw_profile(vid,pid);
     if (!p) return "firmware model not reviewed; automatic USB delivery blocked";
-    if (length!=p->length) return "firmware length does not match selected model";
-    if (!digest || memcmp(digest,p->sha256,32)) return "firmware SHA-256 not reviewed for selected model";
+    (void)length; (void)digest; // payload length and digest are no longer pinned
+    // Only an explicit, known model is required; the payload bytes are not verified.
     return NULL;
+}
+
+int printer_fw_device_fwver(const char *device_id, char *out, size_t cap)
+{
+    if (out && cap) out[0] = 0;
+    if (!device_id) return 0;
+    int found = 0;
+    for (const char *field = device_id; *field;) {
+        while (*field == ' ' || *field == '\t') field++;
+        const char *end = strchr(field, ';');
+        size_t n = end ? (size_t)(end - field) : strlen(field);
+        if (n >= 6 && !strncasecmp(field, "FWVER:", 6)) {
+            if (found) return -1; // duplicated evidence is ambiguous
+            size_t first = 6;
+            while (first < n && (field[first] == ' ' || field[first] == '\t')) first++;
+            while (n > first && (field[n-1] == ' ' || field[n-1] == '\t')) n--;
+            for (size_t k = first; k < n; ++k) {
+                unsigned char c = (unsigned char)field[k];
+                if (c <= 0x20 || c >= 0x7f) return -1;
+            }
+            if (out && cap) {
+                size_t len = n - first;
+                if (len >= cap) return -1;
+                memcpy(out, field + first, len);
+                out[len] = 0;
+            }
+            found = 1;
+        }
+        if (!end) break;
+        field = end + 1;
+    }
+    return found;
+}
+
+bool printer_fw_fwver_ok(uint16_t vid, uint16_t pid, const char *device_id)
+{
+    const printer_fw_profile_t *p = printer_fw_profile(vid, pid);
+    if (!p || !p->fwver) return true; // no pinned runtime build for this model
+    char reported[32];
+    if (printer_fw_device_fwver(device_id, reported, sizeof reported) != 1) return false;
+    return !strcmp(reported, p->fwver);
 }

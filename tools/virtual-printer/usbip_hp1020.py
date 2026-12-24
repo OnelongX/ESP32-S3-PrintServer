@@ -9,7 +9,7 @@ build and test the virtual device today with the Windows usbip client:
 
 Protocol: USB/IP 1.1.1 (version 0x0111), network byte order for the USB/IP
 headers; USB setup packets stay little-endian. The device is a printer-class
-03f0:2b17 with a cold-boot 1284 id (no FWVER:); after a 126151-byte sihp
+03f0:2b17 with a cold-boot 1284 id (no FWVER:); after a 128999-byte sihp
 payload arrives the id gains FWVER: and the connection is dropped (the client
 detaches; re-attach = the "re-enumeration").
 """
@@ -29,11 +29,11 @@ DIR_OUT, DIR_IN = 0, 1
 VID, PID = 0x03F0, 0x2B17
 BUSID = "1-1"
 PATH = "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-1"
-SIHP_LEN = 126151
-SIHP_SHA = "c14fdf0af84d1df40545eef7c7d4e2e07dd58fe933e14cc7c29697209e87cd01"
+SIHP_LEN = 128999
+SIHP_SHA = "9a6d03c858d9cf64ba86fdbe6cf0beec1297d2e45e606162b19f3857efae4ff4"
 COLD_ID = ("MFG:Hewlett-Packard;MDL:HP LaserJet 1020;CMD:ZJS,ACL;"
            "DES:HP LaserJet 1020;CLS:PRINTER;")
-LOADED_ID = COLD_ID + "FWVER:20051014;"
+LOADED_ID = COLD_ID + "FWVER:20080222;"
 
 DEVICE = struct.pack("!256s32sIIIHHHBBBBBB", PATH.encode(), BUSID.encode(),
                      1, 1, 2, VID, PID, 0x0100, 0, 0, 0, 1, 1, 1)

@@ -40,6 +40,8 @@ static int usb_printer_refresh_device_id(void);
 static void usb_printer_job_end(bool);
 static void usb_printer_cancel(void);
 static int usb_printer_write(const uint8_t*,size_t);
+static bool usb_printer_out_recoverable(void);
+static int usb_printer_recover_out_stall(void);
 static int usb_printer_flush(void);
 static bool usb_printer_job_active(void);
 static bool net_printer_job_active(void);

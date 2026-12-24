@@ -14,6 +14,8 @@ bool printer_fw_needs_upload(uint16_t vid, uint16_t pid, const char *device_id);
 // Store a cloud-downloaded payload (only pinned model/length/SHA-256 reach the
 // banks). `data` must have room for 3 padding bytes past `length`.
 bool printer_fw_store_payload(uint16_t pid, uint8_t *data, size_t length);
+// Same slot write with an explicit record name (cloud download and the built-in blob share it).
+bool printer_fw_store_named(uint16_t pid, uint8_t *data, size_t length, const char *name);
 // Surface a cloud download failure in the /api/printer-fw status (support aid).
 void printer_fw_note_error(const char *message);
 

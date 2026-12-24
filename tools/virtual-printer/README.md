@@ -6,7 +6,7 @@
 ESP32 作为 USB Host
   → 枚举到 03f0:2b17（HP LaserJet 1020，冷启动，无 FWVER）
   → printer_fw_needs_upload() 触发 fw_upload_task
-  → 把 printer_fw_store 里的 sihp1020.dl 写到 bulk OUT（126151 字节）
+  → 把 printer_fw_store 里的 sihp1020.dl 写到 bulk OUT（128999 字节）
   → Gadget 校验 payload、重绑为“已加载”状态（带 FWVER）
   → 设备重新枚举、printer_fw_ready_for_jobs() 放行
   → 打印任务经 ZjStream 写入 bulk OUT，脚本落盘供离线解码
@@ -40,8 +40,8 @@ sudo ./run.sh
 
 1. 在 configfs 里建 `03f0:2b17` 的 gadget（打印机类，bulk OUT/IN，64 字节）；
 2. 以 **cold** 模式启动 daemon：IEEE-1284 ID **不含** `FWVER:`；
-3. 设备把 `sihp1020.dl` 写到 bulk OUT，累计 126151 字节后 daemon 退出码 10；
-4. 脚本**解绑并以 loaded 模式重绑** gadget：ID 带 `FWVER:20051014;`；
+3. 设备把 `sihp1020.dl` 写到 bulk OUT，累计 128999 字节后 daemon 退出码 10；
+4. 脚本**解绑并以 loaded 模式重绑** gadget：ID 带 `FWVER:20080222;`；
 5. 设备重新枚举后开始打印，ZjStream 落到 `/tmp/hp1020-print.bin`。
 
 ## 设备侧要观察什么
@@ -63,7 +63,7 @@ python3 tools/bjl_decode.py /tmp/hp1020-print.bin
 
 - Gadget 只模拟“冷启动 → 下发 → 重新枚举”的行为语义，**不模拟** HP ASIC 的真实时序、
   握手细节和纸路；
-- sihp payload 必须是 policy 钉死的那一份（长度 126151 / SHA-256 `c14fdf0a…`），
+- sihp payload 必须是 policy 钉死的那一份（长度 128999 / SHA-256 `9a6d03c8…`），
   否则设备端 `printer_fw_payload_error` 会拒绝；
 - 重绑定会短暂断开枚举，设备端可能记一次重新连接，属于预期；
 - CAPT（Canon LBP3000）可以用同一套 gadget 骨架替换描述符与握手，但 CAPT 的

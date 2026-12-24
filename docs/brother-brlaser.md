@@ -1,5 +1,11 @@
 # Brother brlaser model coverage
 
+> **Superseded 2026-12-25.** The driver ids and matching rules described in
+> the 2026-12-17 pass below were replaced by the `rawtobr3` alignment; see
+> [2026-12-25 rawtobr3 alignment](#2026-12-25-rawtobr3-alignment) at the end
+> of this file. The Owl-Maintain model table in `brother_models.c` is kept as
+> the last-resort fallback.
+
 2026-12-17. The firmware already had the original brlaser HBP encoder in
 `brother_7360.c`. This pass adds the full Owl-Maintain model table and the
 multi-edit HBP encoder used by the maintained fork.
@@ -156,3 +162,38 @@ encoders: some literal/repeat mixes can exceed `row_bytes + row_bytes/128`.
 The monochrome PCL5e, PCL2/PCL3 and color row buffers were enlarged to
 `row_bytes * 4 / 3 + margin` (Gutenprint's color output also uses this path);
 host fixtures remain byte-identical for the mono drivers.
+
+## 2026-12-25 rawtobr3 alignment
+
+Supersedes the driver ids and the matching rules described above.
+
+- `components/printers/brother_7360.c` now implements the two page set-ups
+  Brother's own Linux filter (`rawtobr3`) uses, selected by the model:
+  `family_2010` (128 wake bytes, `@PJL SET PAPER`, 72 dots left, A4 4760x6815,
+  Letter 4888x6400) and `family_2014` (no wake bytes, PCL page size
+  `ESC&l4096a<26|2>a6d1E`, 96 dots left, A4 4776x6816, Letter 4912x6400).
+- One shared job header for every profile; the old "minimal" generic header and
+  the MFC-7360-only `@PJL SET DENSITY` / `DEVBIASADJUST` lines are gone.
+- Rows use `put_edit` plus `encode_changes` (sparse multi-edit, reverted when
+  the gain disappears); bands are 128 rows / 16350 bytes; the trailer is
+  `UEL@PJL EOJ NAME="ESP32 Print Bridge"\nUEL` with no byte after the last UEL.
+- Driver ids: `brother-dcp7080` and `brother-brlaser` are gone. The table is
+  `brother-mfc7360`, `brother-hl2240`, `generic-brlaser` (2010) and
+  `brother-mfc7380`, `brother-hbp2260` (2014). All five set
+  `.duplex = DUPLEX_ROTATED`; `printer_driver_duplex()` claims two-sided only
+  for a model whose number is followed by a `D`.
+- Matching: `brother_model()` (prefix, trailing letters, optional ` series`),
+  the `brother_y2014` / `brother_y2010` / `brother_hbp_only` tables, and
+  strict PID gates for `04f9:0330` and `04f9:0045` shaped like the existing
+  MFC-7380 gate. The 2014 set-up still requires the exact `HBP` token in
+  `CMD`, as `brother-dcp7080` did; the 2010 and hbp-only tables keep the
+  earlier "CMD must parse" rule. The 101-model `brother_models.c` table
+  remains the last-resort fallback to `generic-brlaser`.
+- Verification: `host/brother_host` checks all five drivers on both papers at
+  300 and 600 dpi (exact head, band framing, every decoded row, exact
+  trailer) plus matching, duplex and `ESC&l2S`;
+  `tools/check_brother_print.py` re-decodes the ten fixtures independently.
+  The old reference hashes were dropped: they were `7380-*` values copied to
+  `7080-*` and `brlaser-*`, so they never were independent evidence.
+- Not verified: no physical printer. A DCP-7080D whose `CMD` does not contain
+  the `HBP` token still gets no driver.

@@ -1,4 +1,4 @@
-idf_component_register(SRCS "main.c" "log_capture.c" "cloud_control.c" "status_led.c" "usb_printer.c" "usb_job_gate.c" "usbip_server.c" "usbip_client.c" "usbip_printer.c" "usbip_wire.c" "usb_diag.c" "print_job.c" "printer_target_store.c" "printer_queues.c" "scan_target_store.c" "printer_fw_store.c" "printer_fw_policy.c" "printer_fw_manifest.c" "printer_fw_online.c" "wifi.c" "wifi_ipv4.c" "access_control.c" "access_neighbor.c" "management.c" "admin_auth.c" "wifi_portal.c" "web_ota.c" "ota_signature.c" "wifi_setup_form.c" "wifi_setup_store.c" "airprint_esp.c" "debug.c" "symtab.c" "oled.c" "qemu_selftest.c" "raw9100.c" "raw9100_session.c" "recovery.c"
+idf_component_register(SRCS "main.c" "log_capture.c" "cloud_control.c" "status_led.c" "usb_printer.c" "usb_ipp.c" "usb_job_gate.c" "usbip_server.c" "usbip_client.c" "usbip_printer.c" "usbip_wire.c" "usb_diag.c" "print_job.c" "printer_target_store.c" "printer_queues.c" "scan_target_store.c" "printer_fw_store.c" "printer_fw_policy.c" "printer_fw_format.c" "printer_fw_manifest.c" "printer_fw_online.c" "wifi.c" "wifi_ipv4.c" "access_control.c" "access_neighbor.c" "management.c" "admin_auth.c" "wifi_portal.c" "web_ota.c" "ota_signature.c" "wifi_setup_form.c" "wifi_setup_store.c" "airprint_esp.c" "debug.c" "symtab.c" "oled.c" "qemu_selftest.c" "raw9100.c" "raw9100_session.c" "recovery.c" "pthread_diag.c" "heap_diag.c"
                        INCLUDE_DIRS "."
                        REQUIRES usb canon_bjl airprint printers logring scanner webui oled esp_driver_rmt esp_driver_gpio esp_driver_i2c esp_timer esp_wifi
                                 esp_netif esp_hw_support esp_eth nvs_flash mdns lwip
@@ -20,3 +20,34 @@ if(NOT ota_result STREQUAL "0")
 endif()
 target_add_binary_data(${COMPONENT_LIB} "${ota_dir}/ota_page.html" BINARY)
 target_include_directories(${COMPONENT_LIB} PRIVATE "${ota_dir}")
+
+# Optional: link a reviewed HP LaserJet 1020 printer firmware into the image and
+# seed an empty printer-firmware slot with it at boot. The blob stays out of the
+# source tree; point this at a local file. Without it the build is unchanged.
+set(PRINTSERVER_EMBED_HP1020_FW "" CACHE FILEPATH "Reviewed HP LaserJet 1020 firmware blob to embed (empty: none)")
+if(PRINTSERVER_EMBED_HP1020_FW)
+    if(NOT EXISTS "${PRINTSERVER_EMBED_HP1020_FW}")
+        message(FATAL_ERROR "PRINTSERVER_EMBED_HP1020_FW not found: ${PRINTSERVER_EMBED_HP1020_FW}")
+    endif()
+    # A fixed name keeps the linker symbols (_binary_hp1020_builtin_dl_start/end)
+    # independent of where the blob came from.
+    set(builtin_fw "${build_dir}/hp1020_builtin.dl")
+    configure_file("${PRINTSERVER_EMBED_HP1020_FW}" "${builtin_fw}" COPYONLY)
+    target_add_binary_data(${COMPONENT_LIB} "${builtin_fw}" BINARY)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE PRINTSERVER_EMBED_HP1020_FW=1)
+    message(STATUS "Embedding HP 1020 firmware: ${PRINTSERVER_EMBED_HP1020_FW}")
+endif()
+
+# Diagnostic only: name every pthread_create caller, including the ones inside
+# ESP-IDF, so a failed task creation can be attributed. Off by default.
+option(PRINTSERVER_PTHREAD_DIAG "Log every pthread_create with entry, caller and heap state" OFF)
+if(PRINTSERVER_PTHREAD_DIAG)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE PRINTSERVER_PTHREAD_DIAG=1)
+    idf_build_set_property(LINK_OPTIONS "-Wl,--wrap=pthread_create" APPEND)
+endif()
+
+# Diagnostic only: attribute internal-heap pressure to a code phase. Off by default.
+option(PRINTSERVER_HEAP_DIAG "Log internal heap state at cloud poll and worker phases" OFF)
+if(PRINTSERVER_HEAP_DIAG)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE PRINTSERVER_HEAP_DIAG=1)
+endif()

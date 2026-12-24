@@ -616,3 +616,147 @@ effective.
   with no G1810 physical output. Neither may be labelled validated.
 - This overrides any impression from the 0.4.56 software/QEMU checks or
   PrintBridge's upstream baseline; no new physical tests were claimed.
+
+## 0.5.2 cloud worker stack and OTA upload diagnosis (2026-12-23)
+
+- Signed package `build/ota-0.5.2/OnePrint-0.5.2.espota`, 2916204 bytes,
+  image 2,916,064 bytes, header version `0.5.2`, file SHA-256 `7a72f171230f67f1be5b2c4eadb64a93f41bbbd78333f66491052071f78bcfd7`.
+- Change: `src/cloud_control.c` uses `CLOUD_WORKER_STACK` (16 KB) at all three
+  `xTaskCreate(worker,"cloud",...)` sites, bounded by two `_Static_assert`s
+  (16 KB floor, 20 KB ceiling). The watermark warning threshold became a
+  quarter of the stack and prints `stack low: %u B left of %d`.
+  `tools/preflight.ps1` gained the matching bound check and reports
+  `cloud 16384 B`.
+- Gate before flashing: `tools/preflight.ps1` 8 passed / 2 skipped / 1 failed
+  (only the QEMU self-test, because `Get-Command bash` resolves to the WSL
+  stub and there is no `/bin/bash`); compensated per the Windows rule with a
+  `-Qemu` build plus `tools/qemu-smoke.ps1` ->
+  `QEMU boot smoke passed (QEMU_SELFTEST ipp ready)`.
+- Flash: the first two uploads with `tools/signed_ota.py` were not confirmed.
+  The first one failed inside the device and logged
+  `web_ota: OTA worker unavailable, largest internal block 576`. A prefix
+  probe (`build/ota_prefix_probe.py`: request head plus the 140-byte prefix,
+  body withheld, so no `esp_ota_begin` and no flash write) proved the device
+  accepts the signature, the version, the slot state and the print/scan gate
+  (`/update/status` reported `uploading`). The next attempt used
+  `build/ota_upload_diag.py` (single attempt, never retransmits, watches for
+  an early reply while sending): body sent in 45.4 s, `HTTP/1.1 202
+  Accepted`, then `GET /update/status` -> `0.5.2 / ota_0 / valid / locked`.
+  The second failure was never reproduced, so its cause stays unknown.
+- Measured on the device: boot
+  `heap: internal free 40607 largest 31744 min 8560, psram free 7775308`;
+  three cloud polls in the first 121 s produced no `cloud: stack low`
+  warning, where 0.5.1 warned on every poll with 1196 B left. The printer
+  firmware slot is unchanged (`sihp1020-builtin.dl`, 128,999 bytes, crc32
+  `6973e45b`, eligible).
+- Named the previously unknown 12 KB thread: `internal_http_thread`
+  (`src/airprint_esp.c:566`), created by `web_http` (`:601`) for every
+  flash-touching request (GET `/api/printer-fw`, `/api/cups-print`, and any
+  write to `/api/settings/*`, `/api/printer-target*`, `/api/scan-target*`,
+  `/api/printer-fw*`, `/setup/connect`). It needs a 12 KB internal block and
+  failed with `rc 12` on a fragmented heap, answering
+  `503 {"error":"busy"}`.
+- Not verified: long-run internal heap behaviour on 0.5.2. On 0.5.1 the
+  largest internal block fell to 576-7680 B after about five hours while
+  free memory stayed at 18-28 KB, and that fragmentation is what made the
+  OTA worker and the internal HTTP worker fail; the 16 KB cloud stack adds
+  about 4 KB of internal RAM to that budget. No HP 1020 hardware is
+  attached, so firmware download and paper output remain untested. The
+  0.5.0 `Failed to create task!` at 44.8 s is still an inference, not proof.
+- Nothing was committed; the working tree is still dirty.
+
+## 0.5.3 internal-heap exhaustion during cloud polls (2026-12-25)
+
+- Root cause: `CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC` (the IDF default) routes every
+  mbedTLS allocation to internal RAM. One cloud poll handshake transiently took
+  about 46 KB of the roughly 46 KB free internal heap, so while it ran the 12 KB
+  `internal_http_thread` and the 8 KB OTA worker could not be created. Measured on
+  0.5.2 under a 240 s load (one `/api/settings/health` sample per second, one
+  `/api/printer-fw` every 2 s): one `503 Service Unavailable`, internal `minimum`
+  104 B, largest block down to 9728 B.
+- Fix: `CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y` in `sdkconfig.defaults` (TLS memory in
+  PSRAM), with the QEMU variant pinned back to internal TLS in
+  `sdkconfig.defaults.qemu` because QEMU has no PSRAM. The cloud worker stack is now
+  pinned explicitly with `xTaskCreateWithCaps(..., MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)`
+  at all three creation sites, so "a flash-writing task must not run on a PSRAM
+  stack" no longer depends on `SPIRAM_MALLOC_ALWAYSINTERNAL`.
+- Diagnostics: new `src/heap_diag.c/.h` (`PRINTSERVER_HEAP_DIAG`, off by default)
+  logs internal free/largest/min at the cloud poll phases and reports whether the
+  worker stack is internal. `web_http` now logs the previously silent 503
+  (`internal HTTP worker unavailable, largest internal block %u, path %s`).
+- Gate: `tools/preflight.ps1` now reads the sdkconfig the build actually uses
+  (`build/sdkconfig`; a stale root `sdkconfig` could satisfy it before), requires the
+  explicit internal caps for the cloud worker and requires the external mbedTLS
+  allocator. Preflight: 8 passed / 2 skipped / 1 failed (only the QEMU self-test, WSL
+  has no `/bin/bash`); `-Qemu` build plus `tools/qemu-smoke.ps1` passed
+  (`QEMU boot smoke passed (QEMU_SELFTEST ipp ready)`).
+- Signed package `build/ota-0.5.3/OnePrint-0.5.3.espota`, 2916908 bytes, image
+  2,916,768 bytes, header version `0.5.3`, file SHA-256 `71ff1c5da81a0f89e6f05c351b8d9193bd8352443189b092474c4352c33eb3b9`. Uploaded once
+  with `build/ota_upload_diag.py`: body sent in 33.4 s, `HTTP/1.1 202 Accepted`,
+  `GET /update/status` -> `0.5.3 / ota_1 / valid / locked`.
+- Verified on the device with the same 240 s load: 0 x 503 (was 1), internal
+  `minimum` 7920 B (was 104 B), largest block worst case 22528 B (was 9728 B).
+- Not verified: behaviour beyond the 240 s load; the cloud link was unreachable
+  (`poll link=2`) during the test, so a fully successful TLS session with PSRAM
+  buffers was not exercised end to end; no HP 1020 hardware, so firmware download and
+  paper output remain untested.
+- Nothing was committed; the working tree is still dirty.## Brother HBP rawtobr3 alignment (2026-12-25)
+
+- Not committed, not flashed. The version was left at the build default
+  (`0.4.56`); a release needs an explicit `-Version`.
+- `components/printers/brother_7360.c` now implements the two page set-ups of
+  Brother's own Linux filter (`rawtobr3`), selected by model: `family_2010`
+  (128 wake bytes, `@PJL SET PAPER`, 72 dots left, A4 4760x6815, Letter
+  4888x6400) and `family_2014` (no wake bytes, `ESC&l4096a<26|2>a6d1E`, 96 dots
+  left, A4 4776x6816, Letter 4912x6400). One shared job header, `put_edit` plus
+  `encode_changes` sparse multi-edit rows, 128 rows / 16350 bytes per band, and
+  a trailer with no byte after the final UEL. Driver ids `brother-dcp7080` and
+  `brother-brlaser` are replaced by `brother-hbp2260` and `brother-hl2240`;
+  `brother-mfc7360`, `brother-mfc7380` and `generic-brlaser` keep their ids.
+  All five declare `DUPLEX_ROTATED`. The job state is now about 17 KB, so on
+  the board it comes from PSRAM (the 2010 path used to fit internal RAM).
+- Matching in `components/printers/printers.c`: `brother_model()` (prefix plus
+  trailing letters, optional ` series`), the `brother_y2014` / `brother_y2010` /
+  `brother_hbp_only` tables, and strict PID gates for `04f9:0330` and
+  `04f9:0045` shaped like the existing MFC-7380 gate. The 2014 set-up still
+  requires the exact `HBP` token in `CMD`, as `brother-dcp7080` did; the 2010
+  and hbp-only tables keep the previous "CMD must parse" rule. The 101-model
+  `brother_models.c` table stays the last-resort fallback to `generic-brlaser`,
+  and the FX / Lenovo re-badges now resolve to it too.
+- Two-sided printing: `printer_driver_t.duplex`, `printer_io_t.sides`,
+  `printer_driver_duplex()` (a `D` after the model number), URF `,DM3` / `,DM1`,
+  IPP `sides-supported` and `pwg-raster-document-sheet-back`,
+  `job-media-sheets-completed` from the new sheet counter, and
+  `airprint_config_t.printer_id`. `printer_queues_get()` zeroes its config, so
+  the extra queues never advertise two-sided printing.
+- Verification: `host/brother_host` (5 drivers x 2 papers x 2 dpi: exact head,
+  band framing, every decoded row, exact trailer; plus matching, duplex and
+  `ESC&l2S`) and `host/bjl_host` build and pass with MinGW gcc 16.2;
+  `tools/check_brother_print.py` re-decodes all ten fixtures and passes.
+  `host/net_printer_host` and `host/airprint_host` cannot be built on this
+  Windows host (they need POSIX headers), so their `printer_driver_urf` call
+  sites were reviewed, not compiled.
+- Preflight: 8 passed / 1 failed / 2 skipped. The only failure is the QEMU
+  self test, which cannot run here (`wsl: execvpe(/bin/bash) failed`); the
+  substitute `tools/build-n16r8.ps1 -Qemu` plus `tools/qemu-smoke.ps1 -Rebuild`
+  passed (`QEMU boot smoke passed (QEMU_SELFTEST ipp ready)`).
+  `tools/preflight.ps1` signed `OnePrint-0.4.56.espota` (2,748,828 bytes,
+  USB/IP build) locally; nothing was uploaded.
+- Not verified: no printer was attached, so there is no DCP-7080/7080D IEEE
+  1284 identity and no paper output. A 7080D whose `CMD` lacks the `HBP` token
+  still gets no driver — the agreed trade-off for keeping the strict gate. The
+  default-version build replaced `build/usb_host_probe.bin`, which held a
+  `0.5.3` diagnostic image.
+
+## 2026-12-25 oneprint/lite printer migration (uncommitted)
+
+- Firmware version: unchanged; preflight signed `0.4.56`. No flash, no OTA upload, no reboot, no commit.
+- Signed package: `OnePrint-0.4.56.espota` (USB/IP build, image 2,855,696 bytes), signed and verified locally by `tools/preflight.ps1`; not uploaded.
+- Commands and results:
+  - `tools/build-n16r8.ps1`: normal image `usb_host_probe.bin` `0x2c2c50` (31% of the app partition free). The first attempt failed at `gdi_jbig.c:169` (`%u` with `uint32_t` under `-Werror=format=`); fixed with explicit casts, afterwards clean.
+  - `host/drivers_host`: `102 drivers, 0 failures` (table invariants plus "no `*-ref` / `*-jbig1` profile is auto-selected" over three matching paths).
+  - `host/bjl_host selftest`: `OK (0 failures)`; `host/brother_host`: all fixtures PASS; `host/ml1915_qpdl_host` in five modes gives the same CRC as the pre-migration `jbig1_enc` (`1d0983d6`, `e5347aea`, `f9210268`).
+  - `tools/preflight.ps1`: 9 passed / 0 failed / 2 skipped (the two skips are the opt-in web e2e and host full suites). The first run failed only on the QEMU self test, because the gate accepted the WSL launcher stub on PATH as `bash`; `Get-UsableBash` now probes the shell (PlatformIO and make inside it) and the Windows fallback rebuilds `-Qemu` before booting it.
+  - `tools/build-n16r8.ps1 -Qemu` plus `tools/qemu-smoke.ps1 -Rebuild`: `QEMU boot smoke passed (QEMU_SELFTEST ipp ready)`, image `0x23d1e0` (44% free). The deeper `tools/qemu_selftest.sh` still cannot run on this host: no PlatformIO and no make.
+- Scope: 15 new driver files, `canon_capt_v1.c`, additive merges into `generic_spl2.c` / `generic_pclxl.c` / `generic_ipp_pwg.c`, the lite `jbig1_enc` superset, 38 drivers registered in `printers.c` (102 total), IPP-over-USB transport and platform wiring, `/target` buffer sizing, web driver list and labels, README compatibility rows.
+- Still unverified: every migrated profile on paper (no printer attached); `oki-hiperc` colour 600 dpi needs about 17 MB heap against 8 MB PSRAM and fails with `out-of-memory` while still being advertised; `hp-m15w` and `hp-deskjet-2700` need a vendor IPP interface that this build does not claim; lite's `canon_capt.c` base improvements and the PCL-XL duplex page attributes were not ported. Three decisions are still open with the user (oki memory, vendor-interface IPP claiming, porting those reference improvements).

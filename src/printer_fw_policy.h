@@ -8,6 +8,9 @@ typedef struct {
     size_t length;
     const char *model;
     uint8_t sha256[32];
+    // Runtime build the printer must report after a successful delivery.
+    // NULL means no build is pinned for this model, so any FWVER is accepted.
+    const char *fwver;
 } printer_fw_profile_t;
 const printer_fw_profile_t *printer_fw_profile(uint16_t vid, uint16_t pid);
 // Look a pinned profile up by the payload SHA-256 (cloud dl tasks carry a SHA).
@@ -20,3 +23,10 @@ bool printer_fw_decode_hp_device_id(const uint8_t *data, size_t got, char *out, 
 int printer_fw_query(const char *path, const char *key, char *out, size_t cap);
 bool printer_fw_parse_pid(const char *path, uint16_t *pid);
 const char *printer_fw_payload_error(uint16_t vid, uint16_t pid, size_t length, const uint8_t digest[32]);
+// Extract the FWVER value from a complete IEEE 1284 device ID.
+// 1 = present (trimmed value copied), 0 = absent, -1 = malformed or duplicated.
+int printer_fw_device_fwver(const char *device_id, char *out, size_t cap);
+// True when the reported FWVER equals the pinned runtime build for the model, or
+// when the model pins no build. A cold printer (no FWVER) is never ok: a reported
+// FWVER alone is not proof of a working build, older builds print blank pages.
+bool printer_fw_fwver_ok(uint16_t vid, uint16_t pid, const char *device_id);

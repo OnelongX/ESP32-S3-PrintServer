@@ -13,17 +13,39 @@
 #define MARGIN_HMM 423
 #define UEL "\033%-12345X"
 
+// Paper codes are the Windows DEVMODE DMPAPER_* values (wingdi.h); ZJI_DMPAPER
+// carries exactly those on the wire. The Pro models keep the verified A4/Letter
+// pair; the classic 1018/1020/1022 family also accepts the small formats that
+// the priority slot feeds.
 static const printer_paper_t papers[] = {
     {"A4", "iso_a4_210x297mm", 21000, 29700},
     {"Letter", "na_letter_8.5x11in", 21590, 27940},
 };
 static const uint32_t dm_paper_codes[] = {9, 1}; // DMPAPER_A4 = 9, DMPAPER_LETTER = 1
 
+static const printer_paper_t family_papers[] = {
+    {"A4", "iso_a4_210x297mm", 21000, 29700},
+    {"Letter", "na_letter_8.5x11in", 21590, 27940},
+    {"A5", "iso_a5_148x210mm", 14800, 21000},
+    {"B5", "iso_b5_176x250mm", 17600, 25000},
+    {"A6", "iso_a6_105x148mm", 10500, 14800},
+    {"DL", "iso_dl_110x220mm", 11000, 22000},
+    {"C5", "iso_c5_162x229mm", 16200, 22900},
+    {"C6", "iso_c6_114x162mm", 11400, 16200},
+    {"Monarch", "na_monarch_3.875x7.5in", 9843, 19050},
+    {"#10", "na_number_10_4.125x9.5in", 10478, 24130},
+};
+static const uint32_t family_paper_codes[] = {9, 1, 11, 13, 70, 27, 28, 31, 37, 20};
+// DMMEDIA has no envelope value, so envelopes select their fuser setting through
+// PJL MEDIATYPE; the paper source stays on automatic selection for every size.
+static const bool family_envelope[] = {false, false, false, false, false, true, true, true, true, true};
+
 typedef struct {
     printer_io_t io;
     int dpi, src_dpi, paper, raw_w, width, height, row_bytes;
     int src_w, src_h, bpp, next_y, lines, pages;
     bool pro, open, failed, jbig_init;
+    const uint32_t *paper_codes;
     jbig1_enc_t jbig;
     uint8_t *cur_row;
     int16_t *err_cur, *err_nxt;
@@ -92,6 +114,7 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     j->dpi = 600;
     j->paper = paper;
     j->pro = d && !strcmp(d->id, "hp-zjstream-pro");
+    j->paper_codes = j->pro ? dm_paper_codes : family_paper_codes;
     j->raw_w = dots(d->papers[paper].width, j->dpi);
     j->width = (j->raw_w + 127) & ~127;
     j->height = dots(d->papers[paper].height, j->dpi);
@@ -112,13 +135,18 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
         return NULL;
     }
 
-    static const char pjl[] =
+    // Split only so an envelope job can add one PJL line; A4/Letter bytes are unchanged.
+    static const char pjl_head[] =
         UEL "@PJL JOB\n"
             "@PJL SET JAMRECOVERY=OFF\n"
             "@PJL SET DENSITY=3\n"
             "@PJL SET ECONOMODE=OFF\n"
-            "@PJL SET RET=MEDIUM\n"
-            "\x00" UEL "JZJZ";
+            "@PJL SET RET=MEDIUM\n";
+    static const char pjl_envelope[] = "@PJL SET MEDIATYPE=ENVELOPE\n";
+    static const char pjl_tail[] = "\x00" UEL "JZJZ";
+    bool envelope = !j->pro && j->paper >= 0 &&
+                    j->paper < (int)(sizeof family_envelope / sizeof family_envelope[0]) &&
+                    family_envelope[j->paper];
     uint8_t sdoc[3 * 12];
     uint32_t doc_items = j->pro ? 2u : 3u;
     uint16_t doc_rsvd = j->pro ? 0x18u : 0x24u;
@@ -127,7 +155,9 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     if (!j->pro)
         put_item_u32(sdoc + 24, 0 /* ZJI_PAGECOUNT */, 0);
 
-    if (raw_write(j, pjl, sizeof(pjl) - 1) ||
+    if (raw_write(j, pjl_head, sizeof(pjl_head) - 1) ||
+        (envelope && raw_write(j, pjl_envelope, sizeof(pjl_envelope) - 1)) ||
+        raw_write(j, pjl_tail, sizeof(pjl_tail) - 1) ||
         zj_chunk(j, 0 /* ZJT_START_DOC */, doc_items, doc_rsvd, sdoc, doc_items * 12u)) {
         free(j->cur_row);
         free(j->err_cur);
@@ -168,7 +198,7 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
         put_item_u32(spg + (idx++) * 12, 22 /* ZJI_RET */, 1);
     put_item_u32(spg + (idx++) * 12, 5 /* ZJI_DMDEFAULTSOURCE */, 7);
     put_item_u32(spg + (idx++) * 12, 4 /* ZJI_DMCOPIES */, 1);
-    put_item_u32(spg + (idx++) * 12, 3 /* ZJI_DMPAPER */, dm_paper_codes[j->paper]);
+    put_item_u32(spg + (idx++) * 12, 3 /* ZJI_DMPAPER */, j->paper_codes[j->paper]);
     put_item_u32(spg + (idx++) * 12, 6 /* ZJI_DMMEDIATYPE */, 1);
 
     uint8_t bih[20];
@@ -350,8 +380,8 @@ const printer_driver_t hp_zjstream_driver = {
     .scanner = false,
     .resolutions = {300, 600},
     .nresolutions = 2,
-    .papers = papers,
-    .npapers = 2,
+    .papers = family_papers,
+    .npapers = (int)(sizeof family_papers / sizeof family_papers[0]),
     .margin_left = MARGIN_HMM,
     .margin_right = MARGIN_HMM,
     .margin_top = MARGIN_HMM,

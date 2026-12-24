@@ -186,12 +186,12 @@ static int qm_flush_stripe(jbig1_enc_t *e)
 
 int jbig1_enc_init(jbig1_enc_t *e, int width, int height, uint32_t l0, jbig1_emit_fn emit, void *ctx)
 {
-    if (!e || !emit || width < 8 || (width & 7) || height < 1 || l0 < 1)
+    if (!e || !emit || width < 8 || height < 1 || l0 < 1)
         return -1;
     memset(e, 0, sizeof(*e));
     e->width = width;
     e->height = height;
-    e->row_bytes = width / 8;
+    e->row_bytes = (width + 7) / 8;
     e->l0 = l0;
     e->emit = emit;
     e->emit_ctx = ctx;
@@ -222,8 +222,8 @@ void jbig1_enc_bih(const jbig1_enc_t *e, uint8_t bih[20])
     bih[15] = (uint8_t)e->l0;
     bih[16] = 0;    // MX = 0
     bih[17] = 0;    // MY = 0
-    bih[18] = 0x03; // ILEAVE | SMID
-    bih[19] = 0x48; // LRLTWO | TPBON
+    bih[18] = e->no_tp ? 0x00 : 0x03; // ILEAVE | SMID
+    bih[19] = e->no_tp ? 0x40 : 0x48; // LRLTWO | TPBON
 }
 
 int jbig1_enc_row(jbig1_enc_t *e, const uint8_t *row_bits)
@@ -231,8 +231,9 @@ int jbig1_enc_row(jbig1_enc_t *e, const uint8_t *row_bits)
     if (e->failed || e->lines >= e->height)
         return -1;
 
-    bool ltp;
-    if (row_bits) {
+    bool ltp = false;
+    if (e->no_tp) {
+    } else if (row_bits) {
         ltp = (memcmp(row_bits, e->prev_row, (size_t)e->row_bytes) == 0);
     } else {
         ltp = true;
@@ -244,7 +245,8 @@ int jbig1_enc_row(jbig1_enc_t *e, const uint8_t *row_bits)
         }
     }
 
-    qm_encode(e, 0x195 /* TPB2CX */, ltp == e->ltp_old ? 1 : 0);
+    if (!e->no_tp)
+        qm_encode(e, 0x195 /* TPB2CX */, ltp == e->ltp_old ? 1 : 0);
     e->ltp_old = ltp;
 
     if (!ltp) {
@@ -255,7 +257,8 @@ int jbig1_enc_row(jbig1_enc_t *e, const uint8_t *row_bits)
             h1 |= row_bits ? row_bits[byte_i] : 0;
             if (byte_i + 1 < bytes)
                 h2 |= e->prev_row[byte_i + 1];
-            for (int bit = 0; bit < 8; bit++) {
+            const int bits = byte_i + 1 < bytes ? 8 : e->width - 8 * byte_i;
+            for (int bit = 0; bit < bits; bit++) {
                 h1 <<= 1;
                 h2 <<= 1;
                 int cx = (int)(((h2 >> 10) & 0x3f0u) | ((h1 >> 9) & 0x00fu));

@@ -21,8 +21,8 @@ OnePrint's own clean-room encoder and framing code.
 
 | Model | USB VID:PID | OnePrint driver | Startup file | PrintBridge evidence |
 | --- | --- | --- | --- | --- |
-| HP LaserJet 1020 Plus | `03f0:2b17` | `hp-zjstream` | required; 126,151-byte pinned profile | baseline-tested in 2.1; newer retest pending |
-| HP LaserJet 1020 | `03f0:2b17` | `hp-zjstream` | required; 126,151-byte pinned profile | shares the 1020 path; independent device test pending |
+| HP LaserJet 1020 Plus | `03f0:2b17` | `hp-zjstream` | required; 128,999-byte pinned profile | baseline-tested in 2.1; newer retest pending |
+| HP LaserJet 1020 | `03f0:2b17` | `hp-zjstream` | required; 128,999-byte pinned profile | shares the 1020 path; independent device test pending |
 | HP LaserJet 1018 | `03f0:4117` | `hp-zjstream` | required; 129,143-byte pinned profile | experimental; device test pending |
 | HP LaserJet 1022 | `03f0:2c17` | `hp-zjstream` | none | experimental; device test pending |
 | HP LaserJet 1022n | `03f0:2d17` | `hp-zjstream` | none | experimental; device test pending |
@@ -48,7 +48,7 @@ on its 2.1 baseline). The other five rows are `needs-device-test` and are
 therefore reference material, not migrated validation claims.
 
 That tested model uses OnePrint's `hp-zjstream` path and the existing
-126,151-byte HP1020 startup-firmware profile. Its macOS/iOS path in
+128,999-byte HP1020 startup-firmware profile. Its macOS/iOS path in
 PrintBridge accepts **300 dpi** URF/PWG input and expands it 2x to the
 printer's native 600 dpi raster; OnePrint previously advertised only 600 dpi
 and rejected 300 dpi. This missing input mode has now been implemented for

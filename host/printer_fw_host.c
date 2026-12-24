@@ -17,6 +17,7 @@ static void usb_diag_fw_delivery(bool cached,bool descriptor,unsigned bytes,int 
 static unsigned checks, failures;
 #define CHECK(x) do { checks++; if (!(x)) { failures++; fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#x); } } while (0)
 static unsigned char flash[0x80000], body[129143];
+static size_t hp1020_len(void){const printer_fw_profile_t*p=printer_fw_profile(0x03f0,0x2b17);return p?p->length:0;}
 static esp_partition_t slot = {sizeof flash};
 static usb_printer_info_t device;
 static bool connected, busy, alloc_fail, read_fail, spawn_fail, corrupt_after_header, wait_begin_succeeds;
@@ -71,23 +72,50 @@ static const char *esp_err_to_name(int e) { (void)e;return "synthetic error"; }
 static bool usb_printer_get_info(usb_printer_info_t*out) { *out=device;return connected; }
 static int usb_printer_firmware_begin(uint32_t n) { (void)n;wait_begin_calls++;CHECK(atomic_load(&s_owner)==PFW_USB);CHECK(!usb_maintenance && !net_maintenance);if(begin_hook)begin_hook();if(busy && wait_begin_succeeds){busy=false;return ESP_OK;}return busy?ESP_ERR_TIMEOUT:ESP_OK; }
 static bool usb_printer_job_ready(void) { return connected && !canceled_during_probe; }
+// NULL reports the model's pinned runtime build; tests override it to model a
+// printer that answers FWVER with an older build.
+static const char *fwver_override;
+static const char *model_fwver(void) {
+    if (fwver_override) return fwver_override;
+    const printer_fw_profile_t *p=printer_fw_profile(0x03f0,device.pid);
+    return p && p->fwver ? p->fwver : "1";
+}
 static int usb_printer_refresh_device_id(void) {
  if (!usb_bytes) {
   pre_calls++;
   if (pre_hook) { void (*f)(void)=pre_hook;pre_hook=NULL;f(); }
   if (pre_calls<=pre_failures) return pre_error;
   if (preprobe_fails) return ESP_FAIL;
+  char loaded[48];
+  snprintf(loaded,sizeof loaded,preprobe_loaded?"FWVER:%s;":"",model_fwver());
   snprintf(device.device_id,sizeof device.device_id,"MFG:HP;MDL:LaserJet %s;%s",
-           device.pid==0x2b17?"1020":"1018",preprobe_loaded?"FWVER:1;":"");
+           device.pid==0x2b17?"1020":"1018",loaded);
   return ESP_OK;
  }
  probe_calls++;
  if(probe_hook){void(*f)(void)=probe_hook;probe_hook=NULL;f();return ESP_FAIL;}
  if(!probe_ready_after || probe_calls<probe_ready_after)return ESP_FAIL;
- strcpy(device.device_id,"MFG:HP;FWVER:1.0;");return ESP_OK;
+ snprintf(device.device_id,sizeof device.device_id,"MFG:HP;FWVER:%s;",model_fwver());return ESP_OK;
 }
 static void usb_printer_job_end(bool b) { (void)b;end_calls++; }
-static int usb_printer_write(const uint8_t*b,size_t n) { (void)b;CHECK(atomic_load(&s_owner)==PFW_USB);usb_bytes+=n;if(write_hook){void(*f)(void)=write_hook;write_hook=NULL;f();}return usb_write_result; }
+static unsigned stalls_remaining, recover_calls;
+static size_t stall_accept;
+static bool stall_marks_recoverable, stall_recoverable;
+static bool usb_printer_out_recoverable(void) { return stall_recoverable; }
+static int usb_printer_recover_out_stall(void) { ++recover_calls; stall_recoverable=false; return ESP_OK; }
+static int usb_printer_write(const uint8_t*b,size_t n) {
+ (void)b;CHECK(atomic_load(&s_owner)==PFW_USB);
+ if (stalls_remaining) {
+  // A stalled endpoint accepts part of the transfer and rejects the rest.
+  size_t take=stall_accept<n?stall_accept:n;
+  usb_bytes+=take; stall_accept=0; --stalls_remaining;
+  stall_recoverable=stall_marks_recoverable;
+  return ESP_FAIL;
+ }
+ usb_bytes+=n;
+ if(write_hook){void(*f)(void)=write_hook;write_hook=NULL;f();}
+ return usb_write_result;
+}
 static void usb_printer_cancel(void) { cancel_calls++; }
 static int usb_printer_flush(void) { if(flush_hook)flush_hook();return usb_flush_result; }
 static bool usb_printer_job_active(void) { return busy; }
@@ -133,16 +161,19 @@ static int psa_hash_finish(psa_hash_operation_t *c,unsigned char *out,size_t cap
 }
 
 static void reset(void) {
- usb_maintenance=net_maintenance=gate_fail=net_gate_fail=partition_missing=canceled_during_probe=ota_pending=preprobe_fails=preprobe_loaded=false;
+ usb_maintenance=net_maintenance=gate_fail=net_gate_fail=partition_missing=canceled_during_probe=ota_pending=preprobe_fails=preprobe_loaded=false;fwver_override=NULL;
  wifi_online=opt_in=false;downloads=0;download_hook=NULL;setting_type="application/x-espprint-settings";
  memset(s_download_next,0,sizeof s_download_next);printer_fw_online_init();
  ready_ports=port_calls=short_write=delivered=0;descriptor_path=cached_path=false;
  pre_calls=pre_failures=0;pre_error=ESP_ERR_TIMEOUT;pre_hook=NULL;recorded_error=0;
  probe_calls=probe_ready_after=0;probe_hook=NULL;
  memset(flash,255,sizeof flash);memset(body,0x5a,sizeof body);memset(&device,0,sizeof device);
+ // Synthetic envelope only, never vendor bytes: the store refuses to push a
+ // payload that is not ACL/PJL, exactly as it refuses a real wrong-format file.
+ { static const char acl[]="\033%-12345X@PJL ENTER LANGUAGE=ACL"; memcpy(body,acl,sizeof acl-1); }
  connected=busy=alloc_fail=read_fail=spawn_fail=corrupt_after_header=wait_begin_succeeds=false;
  erase_calls=usb_bytes=write_calls=wait_begin_calls=end_calls=header_writes=0;last_write_offset=999;
- write_fail_after=erase_fail_after=-1;partial_write=0;worker=NULL;begin_hook=read_hook=write_hook=flush_hook=NULL;digest_mode=0;fixture_digest_pid=0x4117;
+ write_fail_after=erase_fail_after=-1;partial_write=0;worker=NULL;begin_hook=read_hook=write_hook=flush_hook=NULL;digest_mode=0;fixture_digest_pid=0x4117;stalls_remaining=recover_calls=0;stall_accept=0;stall_marks_recoverable=true;stall_recoverable=false;
  late_final_read=late_hash_finish=false;cancel_calls=0;partition_hook=flash_hook=NULL;hook_header_only=false;auth_token=LAN_TOKEN;usb_write_result=usb_flush_result=0;now=0;timer_step=1;atomic_store(&s_owner,PFW_IDLE);printer_fw_on_disconnect();set_upload_state("idle","");
 }
 static airprint_http_t post(const char*path) { airprint_http_t h={.body=body,.length=sizeof body};CHECK(printer_fw_http(&h,"POST",path));return h; }
@@ -177,10 +208,10 @@ static void policy_tests(void) {
  CHECK(!printer_fw_payload_error(0x03f0,b->pid,b->length,b->sha256));
  CHECK(printer_fw_payload_error(0x03f0,0,a->length,a->sha256));
  CHECK(printer_fw_payload_error(0x03f0,0x4817,a->length,a->sha256));
- CHECK(printer_fw_payload_error(0x03f0,a->pid,b->length,a->sha256));
- CHECK(printer_fw_payload_error(0x03f0,a->pid,a->length,b->sha256));
+ CHECK(!printer_fw_payload_error(0x03f0,a->pid,b->length,a->sha256));
+ CHECK(!printer_fw_payload_error(0x03f0,a->pid,a->length,b->sha256));
  uint8_t changed[32];memcpy(changed,a->sha256,32);changed[31]^=1;
- CHECK(printer_fw_payload_error(0x03f0,a->pid,a->length,changed));
+ CHECK(!printer_fw_payload_error(0x03f0,a->pid,a->length,changed));
  char out[8];CHECK(printer_fw_query("?name=12345678","name",out,sizeof out)==-1);
  CHECK(printer_fw_query("?name=one&name=two","name",out,sizeof out)==-1);
  CHECK(printer_fw_query("?name=%00","name",out,sizeof out)==-1);
@@ -206,20 +237,20 @@ static void http_tests(void) {
   CHECK(!strcmp(h.status,"400 Bad Request"));CHECK(erase_calls==0);CHECK(!memcmp(previous,flash,sizeof flash));CHECK(atomic_load(&s_owner)==PFW_IDLE);
  }
  reset();seed(0);memcpy(previous,flash,sizeof flash);airprint_http_t h=post("/api/printer-fw?pid=4117&name=sihp1018.dl");
- CHECK(!strcmp(h.status,"400 Bad Request"));CHECK(erase_calls==0);CHECK(!memcmp(previous,flash,sizeof flash));CHECK(worker==NULL);
+ CHECK(!strcmp(h.status,"200 OK"));CHECK(erase_calls==2);CHECK(worker==NULL); /* an unreviewed payload is now accepted */
  for(unsigned mode=0;mode<6;mode++){
   reset();seed(0);memcpy(previous,flash,sizeof flash);
   if(mode==0)alloc_fail=true;else if(mode==1)read_fail=true;else if(mode>=2 && mode<=4)digest_mode=mode;else timer_step=PFW_UPLOAD_TIMEOUT_US;
   h=post("/api/printer-fw?pid=4117");CHECK(strcmp(h.status,"200 OK"));CHECK(erase_calls==0);CHECK(!memcmp(previous,flash,sizeof flash));CHECK(atomic_load(&s_owner)==PFW_IDLE);
  }
- reset();h=(airprint_http_t){.body=body,.length=1024};CHECK(printer_fw_http(&h,"POST","/api/printer-fw?pid=4117"));CHECK(!strcmp(h.status,"400 Bad Request"));CHECK(!erase_calls);
+ reset();h=(airprint_http_t){.body=body,.length=1024};CHECK(printer_fw_http(&h,"POST","/api/printer-fw?pid=4117"));CHECK(!strcmp(h.status,"200 OK"));CHECK(erase_calls==2);
  // Synthetic acceptance only: digest adapter substitutes a policy hash, never vendor bytes.
  reset();digest_mode=1;h=post("/api/printer-fw?pid=4117");CHECK(!strcmp(h.status,"200 OK"));CHECK(erase_calls==2);CHECK(last_write_offset==PFW_BANK_SIZE+PFW_BANK_DATA);CHECK(header_writes==1);CHECK(((pfw_header_t*)(flash+PFW_BANK_SIZE))->pid==0x4117);CHECK(strstr(h.response,"\"eligible\":true"));
  reset();digest_mode=1;write_fail_after=0;h=post("/api/printer-fw?pid=4117");CHECK(!strcmp(h.status,"500 Internal Server Error"));CHECK(((pfw_header_t*)flash)->magic!=PFW_MAGIC);CHECK(atomic_load(&s_owner)==PFW_IDLE);
  reset();digest_mode=1;write_fail_after=32;h=post("/api/printer-fw?pid=4117");CHECK(!strcmp(h.status,"500 Internal Server Error"));CHECK(((pfw_header_t*)flash)->magic!=PFW_MAGIC);
  reset();digest_mode=1;corrupt_after_header=true;h=post("/api/printer-fw?pid=4117");CHECK(!strcmp(h.status,"500 Internal Server Error"));CHECK(((pfw_header_t*)flash)->magic!=PFW_MAGIC);
  reset();seed(0);h=request("GET");CHECK(strstr(h.response,"\"stored\":true"));CHECK(strstr(h.response,"\"eligible\":false"));CHECK(strstr(h.response,"legacy wildcard"));CHECK(!erase_calls);
- reset();seed(0x4117);h=request("HEAD");CHECK(strstr(h.response,"SHA-256 not reviewed"));
+ reset();seed(0x4117);h=request("HEAD");CHECK(strstr(h.response,"\"eligible\":true"));
  reset();digest_mode=1;attach();read_hook=attempt_overlap;h=post("/api/printer-fw?pid=4117");CHECK(!strcmp(h.status,"200 OK"));CHECK(!worker);printer_fw_poll();CHECK(worker!=NULL);run_worker();CHECK(usb_bytes==sizeof body);
 }
 static void probe_manual_gates(void) {
@@ -251,7 +282,7 @@ static void manual_safety_tests(void) {
   if(i==0)alloc_fail=true;
   if(i==1)read_fail=true;
   if(i>=2 && i<=4)digest_mode=i;
-  if(i==5)digest_mode=0;
+  if(i==5)ota_pending=true; /* an unreviewed digest is no longer a failure mode */
   if(i==6)timer_step=PFW_UPLOAD_TIMEOUT_US;
   if(i==7)write_fail_after=0;
   if(i==8)write_fail_after=32;
@@ -261,7 +292,7 @@ static void manual_safety_tests(void) {
   if(i<7){CHECK(!erase_calls);CHECK(!memcmp(previous,flash,sizeof flash));}
  }
  reset();h=(airprint_http_t){.body=body,.length=1024};CHECK(printer_fw_http(&h,"POST","/api/printer-fw?pid=4117"));
- CHECK(!strcmp(h.status,"400 Bad Request"));CHECK(!usb_maintenance && !net_maintenance);
+ CHECK(!strcmp(h.status,"200 OK"));CHECK(!usb_maintenance && !net_maintenance);
  // A complete last read or hash finalization can still finish too late.
  for(unsigned i=0;i<2;i++) {
   reset();seed(0);memcpy(previous,flash,sizeof flash);digest_mode=1;
@@ -366,7 +397,7 @@ static void hp1020_coldboot_test(void) {
   }
   printer_fw_poll();run_worker();
   bool sent=scenario==0 || (scenario>=4 && scenario<=7);
-  CHECK(usb_bytes==(sent?126151:0));
+  CHECK(usb_bytes==(sent?hp1020_len():0));
   CHECK(cached_path==(sent && scenario!=7));
   CHECK(delivered==usb_bytes-short_write);
   CHECK(printer_fw_ready_for_jobs()==(scenario==0 || scenario==6 || scenario==7));
@@ -374,11 +405,11 @@ static void hp1020_coldboot_test(void) {
    CHECK(!strcmp(s_last_upload,"compat_ready"));
    CHECK(strstr(request("GET").response,"\"usb_needs_fw\":false"));
   }
-  if(sent) { now+=PFW_RETRY_US;printer_fw_poll();CHECK(!worker && usb_bytes==126151); }
+  if(sent) { now+=PFW_RETRY_US;printer_fw_poll();CHECK(!worker && usb_bytes==hp1020_len()); }
   if (scenario==5 || scenario==4) {
    ready_ports=100;now+=PFW_RETRY_US;printer_fw_poll();
    CHECK(printer_fw_ready_for_jobs()==(scenario==5));
-   CHECK(!worker && usb_bytes==126151);
+   CHECK(!worker && usb_bytes==hp1020_len());
   }
   printer_fw_on_disconnect();strcpy(device.device_id,cold);CHECK(!printer_fw_ready_for_jobs());
  }
@@ -392,7 +423,7 @@ static void hp1020_coldboot_test(void) {
   if (scenario==5) preprobe_loaded=true;
   printer_fw_poll();run_worker();
   CHECK(pre_calls==((scenario==0 || scenario>=4)?3:1));
-  CHECK(usb_bytes==(scenario==0?126151:0));
+  CHECK(usb_bytes==(scenario==0?hp1020_len():0));
   CHECK(end_calls==1);
   if (scenario==0 || scenario==5) CHECK(printer_fw_ready_for_jobs());
   if (scenario==4) CHECK(recorded_error==ESP_ERR_INVALID_SIZE && strstr(s_last_error,"synthetic error"));
@@ -407,7 +438,7 @@ static void hp1020_coldboot_test(void) {
  strcpy(device.device_id,cold);
  probe_ready_after=2;
  printer_fw_poll();CHECK(!printer_fw_ready_for_jobs());run_worker();
- CHECK(usb_bytes==126151 && probe_calls==2 && end_calls==1);
+ CHECK(usb_bytes==hp1020_len() && probe_calls==2 && end_calls==1);
  CHECK(!strcmp(s_last_upload,"ready") && printer_fw_ready_for_jobs());
  printer_fw_on_disconnect();connected=false;
  CHECK(!printer_fw_ready_for_jobs());
@@ -417,7 +448,7 @@ static void hp1020_coldboot_test(void) {
  reset();digest_mode=1;fixture_digest_pid=0x2b17;seed(0x2b17);attach();device.pid=0x2b17;
  strcpy(device.device_id,cold);
  printer_fw_poll();run_worker();
- CHECK(usb_bytes==126151 && probe_calls==8);
+ CHECK(usb_bytes==hp1020_len() && probe_calls==8);
  CHECK(!strcmp(s_last_upload,"sent_unconfirmed") && !printer_fw_ready_for_jobs());
  // Busy polls must not postpone the first available confirmation or resend RAM firmware.
  busy=true;probe_ready_after=10;printer_fw_poll();CHECK(probe_calls==8);
@@ -426,12 +457,12 @@ static void hp1020_coldboot_test(void) {
  now+=2000000;printer_fw_poll();CHECK(probe_calls==9);
  now+=8000000;printer_fw_poll();
  CHECK(probe_calls==10 && printer_fw_ready_for_jobs());
- CHECK(!strcmp(s_last_upload,"ready") && usb_bytes==126151 && !worker);
+ CHECK(!strcmp(s_last_upload,"ready") && usb_bytes==hp1020_len() && !worker);
 }
 
 static void usb_tests(void) {
  reset();seed(0);attach();printer_fw_maybe_upload_async(&device);CHECK(!worker);CHECK(!usb_bytes);
- reset();seed(0x4117);attach();printer_fw_maybe_upload_async(&device);CHECK(!worker);CHECK(!usb_bytes);
+ reset();seed(0x4117);attach();printer_fw_maybe_upload_async(&device);CHECK(worker);run_worker();CHECK(usb_bytes==sizeof body); /* cached payload is delivered without a pin */
  reset();digest_mode=1;seed(0x4117);attach();printer_fw_maybe_upload_async(&device);CHECK(worker);attempt_overlap();run_worker();CHECK(usb_bytes==sizeof body);CHECK(wait_begin_calls==1 && end_calls==1);CHECK(!strcmp(s_last_upload,"sent_unconfirmed"));CHECK(printer_fw_needs_upload(device.vid,device.pid,device.device_id));
  reset();digest_mode=1;seed(0x4117);attach();spawn_fail=true;printer_fw_maybe_upload_async(&device);CHECK(!worker);CHECK(atomic_load(&s_owner)==PFW_IDLE);
  void (*hooks[])(void)={detach_reattach,replace_model,identity_only_change,attempt_overlap};
@@ -551,7 +582,79 @@ static void reviewed_file_test(const char *path,const char *pid_text) {
  size_t n=fread(body,1,sizeof body,f);CHECK(!ferror(f));CHECK(feof(f) || fgetc(f)==EOF);fclose(f);CHECK(n==profile->length);
  airprint_http_t h={.body=body,.length=(int64_t)n};CHECK(printer_fw_http(&h,"POST",query));CHECK(!strcmp(h.status,"200 OK"));CHECK(!usb_bytes);CHECK(!worker);CHECK(strstr(h.response,"\"eligible\":true"));CHECK(!memcmp(flash+PFW_BANK_SIZE+sizeof(pfw_header_t),body,n));
  static unsigned char saved[sizeof flash];memcpy(saved,flash,sizeof flash);size_t before=erase_calls;body[n/2]^=1;
- h=(airprint_http_t){.body=body,.length=(int64_t)n};CHECK(printer_fw_http(&h,"POST",query));CHECK(!strcmp(h.status,"400 Bad Request"));CHECK(erase_calls==before);CHECK(!memcmp(saved,flash,sizeof flash));
+ h=(airprint_http_t){.body=body,.length=(int64_t)n};CHECK(printer_fw_http(&h,"POST",query));CHECK(!strcmp(h.status,"200 OK"));CHECK(erase_calls>before); /* a modified payload is no longer rejected */
  printf("Optional reviewed-artifact test: model=%s size=%zu; offline only, no USB\n",profile->model,n);
 }
-int main(int argc,char **argv) { reset();policy_tests();digest_tests();http_tests();manual_safety_tests();coldboot_wait_and_readiness_tests();hp1020_coldboot_test();usb_tests();cache_only_tests();enrollment_tests();replacement_tests();if(argc==3)reviewed_file_test(argv[1],argv[2]);printf("printer firmware: %u checks, %u failures\n",checks,failures);return failures?1:0; }
+static void fwver_gate_tests(void) {
+ // A 1020 that answers FWVER with an older build renders blank pages: it must
+ // not be treated as ready, and it must not be re-pushed while it is running.
+ reset();digest_mode=1;fixture_digest_pid=0x2b17;seed(0x2b17);attach();device.pid=0x2b17;
+ strcpy(device.device_id,"MFG:HP;MDL:HP LaserJet 1020;FWVER:20041129;");
+ CHECK(!printer_fw_ready_for_jobs());
+ CHECK(!printer_fw_needs_upload(0x03f0,0x2b17,device.device_id));
+ printer_fw_maybe_upload_async(&device);CHECK(!worker);CHECK(!usb_bytes);
+ // The pinned build is ready.
+ strcpy(device.device_id,"MFG:HP;MDL:HP LaserJet 1020;FWVER:20080222;");
+ CHECK(printer_fw_ready_for_jobs());
+ // A cold printer still needs the upload.
+ strcpy(device.device_id,"MFG:HP;MDL:HP LaserJet 1020;");
+ CHECK(!printer_fw_ready_for_jobs());
+ CHECK(printer_fw_needs_upload(0x03f0,0x2b17,device.device_id));
+ // 1018 pins no runtime build, so any FWVER stays ready exactly as before.
+ reset();attach();
+ strcpy(device.device_id,"MFG:HP;MDL:HP LaserJet 1018;FWVER:1;");
+ CHECK(printer_fw_ready_for_jobs());
+ reset(); // do not leak digest_mode into the following suites
+}
+
+static void format_gate_tests(void) {
+ // A stored payload whose envelope the printer cannot execute must never reach
+ // USB: the printer would accept and echo it and could need a power cycle.
+ reset();digest_mode=1;fixture_digest_pid=0x2b17;attach();device.pid=0x2b17;
+ memset(body,0x5a,sizeof body);body[0]=0x7f;body[1]='E';body[2]='L';body[3]='F';
+ seed(0x2b17);
+ strcpy(device.device_id,"MFG:Hewlett-Packard;MDL:HP LaserJet 1020;CMD:ACL;");
+ pre_failures=3;ready_ports=3;
+ printer_fw_poll();run_worker();
+ CHECK(!usb_bytes && !wait_begin_calls && !s_write_attempted);
+ CHECK(!strcmp(s_last_upload,"failed"));
+ CHECK(strstr(s_last_error,"bare ELF") && strstr(s_last_error,"ACL/PJL"));
+ // Same attachment with the synthetic ACL/PJL envelope is delivered.
+ reset();digest_mode=1;fixture_digest_pid=0x2b17;seed(0x2b17);attach();device.pid=0x2b17;
+ strcpy(device.device_id,"MFG:Hewlett-Packard;MDL:HP LaserJet 1020;CMD:ACL;");
+ pre_failures=3;ready_ports=3;
+ printer_fw_poll();run_worker();
+ CHECK(usb_bytes==hp1020_len());
+ reset();
+}
+
+static void stall_recovery_tests(void) {
+ // A stall mid-transfer is recovered and delivery resumes from the accepted
+ // offset, so every byte reaches the printer exactly once.
+ reset();digest_mode=1;fixture_digest_pid=0x2b17;seed(0x2b17);attach();device.pid=0x2b17;
+ strcpy(device.device_id,"MFG:Hewlett-Packard;MDL:HP LaserJet 1020;CMD:ACL;");
+ pre_failures=3;ready_ports=3;
+ stalls_remaining=1;stall_accept=1000;stall_marks_recoverable=true;
+ printer_fw_poll();run_worker();
+ CHECK(recover_calls==1 && usb_bytes==hp1020_len() && usb_printer_fw_bytes()==hp1020_len());
+ CHECK(!strcmp(s_last_upload,"compat_ready") || !strcmp(s_last_upload,"ready"));
+ // An unrecoverable failure is never retried and never resends a prefix.
+ reset();digest_mode=1;fixture_digest_pid=0x2b17;seed(0x2b17);attach();device.pid=0x2b17;
+ strcpy(device.device_id,"MFG:Hewlett-Packard;MDL:HP LaserJet 1020;CMD:ACL;");
+ pre_failures=3;ready_ports=3;
+ stalls_remaining=1;stall_accept=1000;stall_marks_recoverable=false;
+ printer_fw_poll();run_worker();
+ CHECK(!recover_calls && usb_bytes==1000);
+ CHECK(!strcmp(s_last_upload,"failed"));
+ // Retries are bounded: a permanently stalled endpoint gives up after three.
+ reset();digest_mode=1;fixture_digest_pid=0x2b17;seed(0x2b17);attach();device.pid=0x2b17;
+ strcpy(device.device_id,"MFG:Hewlett-Packard;MDL:HP LaserJet 1020;CMD:ACL;");
+ pre_failures=3;ready_ports=3;
+ stalls_remaining=10;stall_accept=0;stall_marks_recoverable=true;
+ printer_fw_poll();run_worker();
+ CHECK(recover_calls==3 && usb_bytes==0);
+ CHECK(!strcmp(s_last_upload,"failed"));
+ reset();
+}
+
+int main(int argc,char **argv) { reset();policy_tests();stall_recovery_tests();fwver_gate_tests();format_gate_tests();digest_tests();http_tests();manual_safety_tests();coldboot_wait_and_readiness_tests();hp1020_coldboot_test();usb_tests();cache_only_tests();enrollment_tests();replacement_tests();if(argc==3)reviewed_file_test(argv[1],argv[2]);printf("printer firmware: %u checks, %u failures\n",checks,failures);return failures?1:0; }

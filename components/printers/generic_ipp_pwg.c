@@ -19,7 +19,9 @@ static const int paper_points[][2] = {{595, 842}, {612, 792}};
 
 typedef struct {
     printer_io_t io;
-    int dpi, paper, width, height;
+    int dpi, paper, width, height, media_w, media_h, left, right, top, bottom;
+    bool scale_page;
+    int dst_x, dst_y, dst_w, dst_h, next_out;
     int src_w, src_h, bpp, next_y, lines;
     bool open, failed, have_prev;
     int repeat_count;
@@ -191,8 +193,21 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     j->io = *io;
     j->dpi = dpi;
     j->paper = paper;
-    j->width = dots(d->papers[paper].width, dpi);
-    j->height = dots(d->papers[paper].height, dpi);
+    j->media_w = dots(d->papers[paper].width, dpi);
+    j->media_h = dots(d->papers[paper].height, dpi);
+    if (d->usb_ipp) {
+        // PWG Raster carries the printable rectangle; the printer adds its
+        // own hardware margins. Scale the whole source page into that
+        // rectangle (instead of cropping) so footers and both side borders
+        // survive the DeskJet's 8.4/8.4/8.4/36 pt hardware margins.
+        j->left = dots(d->margin_left, dpi);
+        j->right = dots(d->margin_right, dpi);
+        j->top = dots(d->margin_top, dpi);
+        j->bottom = dots(d->margin_bottom, dpi);
+        j->scale_page = true;
+    }
+    j->width = j->scale_page ? j->media_w : j->media_w - j->left - j->right;
+    j->height = j->media_h - j->top - j->bottom;
     if (j->width < 1 || j->height < 1) {
         free(j);
         return NULL;
@@ -271,10 +286,47 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
     j->src_w = src_w;
     j->src_h = src_h;
     j->bpp = bpp;
+    if (j->scale_page) {
+        int fit_w = j->width, fit_h = j->height;
+        int sw = src_w, sh = src_h;
+        if ((long long)fit_w * sh <= (long long)fit_h * sw) {
+            j->dst_w = fit_w;
+            j->dst_h = (int)((long long)sh * fit_w / sw);
+        } else {
+            j->dst_h = fit_h;
+            j->dst_w = (int)((long long)sw * fit_h / sh);
+        }
+        if (j->dst_w < 1) j->dst_w = 1;
+        if (j->dst_h < 1) j->dst_h = 1;
+        // The DeskJet maps raster x=0 to its left hardware edge offset
+        // (about 8.4 pt to the left of the paper origin in our tests).
+        // Centre in the full page, then add the left hardware margin back.
+        j->dst_x = (j->width - j->dst_w) / 2 + j->left + dots(364, j->dpi);
+        // Up to ~1.4 mm of the trailing white page margin may fall outside
+        // the raster; the printed border itself still fits at 300/600 dpi.
+        if (j->dst_x + j->dst_w > j->width + dots(140, j->dpi))
+            j->dst_x = j->width - j->dst_w + dots(140, j->dpi);
+        if (j->dst_x < 0)
+            j->dst_x = 0;
+        j->dst_y = (j->height - j->dst_h) / 2;
+    } else {
+        j->dst_x = j->dst_y = 0;
+        j->dst_w = j->width;
+        j->dst_h = j->height;
+    }
+    j->next_out = j->dst_y;
     j->row_bytes = (size_t)j->width * (size_t)bpp;
     j->next_y = j->lines = 0;
     j->have_prev = false;
     j->repeat_count = 0;
+    if (j->scale_page && j->dst_y > 0) {
+        memset(j->cur_row, 0xff, j->row_bytes);
+        while (j->lines < j->dst_y) {
+            j->lines++;
+            if (submit_row(j))
+                return -1;
+        }
+    }
     return 0;
 }
 
@@ -284,12 +336,43 @@ static int page_line(void *job, int y, const uint8_t *px)
     if (!j->open || j->failed || y != j->next_y || y >= j->src_h)
         return -1;
     j->next_y++;
-    if (j->lines >= j->height)
+    if (j->scale_page) {
+        while (j->next_out < j->dst_y + j->dst_h) {
+            int yout = j->next_out;
+            int sy = (int)((long long)(yout - j->dst_y) * j->src_h / j->dst_h);
+            if (sy > y) break;
+            memset(j->cur_row, 0xff, j->row_bytes);
+            if (px) {
+                // dst_x is deliberately allowed to overhang by up to
+                // dots(140,dpi) (17 px at 300 dpi; the full A4 case is
+                // 12 px), so clip the copy. cur_row is allocated width*3
+                // bytes: the old bpp=1 copy wrote 12 bytes past the logical
+                // row_bytes but stayed in the allocation; bpp=3 wrote up to
+                // 36 bytes (51 at the guard limit) past the allocation and
+                // corrupted the heap.
+                int max_x = j->width - j->dst_x;
+                if (max_x > j->dst_w) max_x = j->dst_w;
+                for (int x = 0; x < max_x; x++) {
+                    int sx = (int)((long long)x * j->src_w / j->dst_w);
+                    memcpy(j->cur_row + (size_t)(j->dst_x + x) * (size_t)j->bpp,
+                           px + (size_t)sx * (size_t)j->bpp, (size_t)j->bpp);
+                }
+            }
+            j->lines++;
+            j->next_out++;
+            if (submit_row(j)) return -1;
+        }
+        return 0;
+    }
+    if (y < j->top || y >= j->top + j->height)
         return 0;
     memset(j->cur_row, 0xff, j->row_bytes);
     if (px) {
-        int copy_w = j->src_w < j->width ? j->src_w : j->width;
-        memcpy(j->cur_row, px, (size_t)copy_w * (size_t)j->bpp);
+        int src_x = (j->src_w >= j->media_w - 2) ? j->left : 0;
+        int src_w = j->src_w - src_x;
+        int copy_w = src_w < j->width ? src_w : j->width;
+        if (copy_w > 0)
+            memcpy(j->cur_row, px + (size_t)src_x * (size_t)j->bpp, (size_t)copy_w * (size_t)j->bpp);
     }
     j->lines++;
     return submit_row(j);
@@ -300,7 +383,7 @@ static int page_end(void *job)
     ipp_pwg_job_t *j = job;
     if (!j->open || j->failed)
         return -1;
-    while (j->lines < j->height) {
+    while (j->lines < (j->scale_page ? j->dst_y + j->dst_h : j->height)) {
         memset(j->cur_row, 0xff, j->row_bytes);
         j->lines++;
         if (submit_row(j))
@@ -392,6 +475,42 @@ const printer_driver_t generic_ipp_pwg_driver = {
     .margin_right = MARGIN_HMM,
     .margin_top = MARGIN_HMM,
     .margin_bottom = MARGIN_HMM,
+    .job_begin = job_begin,
+    .page_begin = page_begin,
+    .page_line = page_line,
+    .page_end = page_end,
+    .job_end = job_end,
+    .test_page = test_page,
+};
+
+// HP DeskJet 2700 (03f0:1853) exposes IPP/PWG over HTTP on its vendor bulk
+// interface, while usblp owns the separate 07/01/02 printer interface. The
+// same IPP/PWG encoder is used; pb_main routes io through pb_usb_ipp when
+// usb_ipp is set.
+const printer_driver_t hp_deskjet_2700_driver = {
+    .id = "hp-deskjet-2700",
+    .make_model = "HP DeskJet 2700 series",
+    .usb_mfg = "HP",
+    .usb_mdl = "DeskJet 2700 series",
+    .usb_vid = 0x03f0,
+    .usb_pid = 0x1853,
+    // Colour is back on: the 300 dpi colour crash was a row-buffer overhang
+    // in page_line (fixed in 8.65), not a colour-memory limitation.
+    .color = true,
+    .scanner = true,
+    .usb_ipp = true,
+    // 600 dpi is temporarily not advertised: its colour jobs died before
+    // the real cause was found (a streaming row-buffer overhang, fixed in
+    // 8.65, not a full-page allocation). Re-test/re-enable 600 dpi later.
+    // 300 dpi colour is verified after the 8.65 fix.
+    .resolutions = {150, 300},
+    .nresolutions = 2,
+    .papers = papers,
+    .npapers = 2,
+    .margin_left = 296,
+    .margin_right = 296,
+    .margin_top = 296,
+    .margin_bottom = 1270,
     .job_begin = job_begin,
     .page_begin = page_begin,
     .page_line = page_line,

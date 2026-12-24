@@ -86,6 +86,13 @@ esp_err_t usb_printer_raw_job_begin_interruptible(uint32_t stall_ms, usb_job_sto
 bool usb_printer_job_ready(void);
 // Buffered write; blocks while the printer is busy (it NAKs until it has room).
 // Fails if the device disappears or the job is cancelled.
+// Cold-boot firmware delivery only: true when the last bulk OUT failure can still
+// be recovered on this attachment (device present, job not cancelled).
+bool usb_printer_out_recoverable(void);
+// Clear a stalled OUT endpoint and drop bytes that were never submitted, so the
+// caller can resume from usb_printer_fw_bytes() without resending that prefix.
+// Refuses when the state is ambiguous; print data is never recovered this way.
+esp_err_t usb_printer_recover_out_stall(void);
 esp_err_t usb_printer_write(const uint8_t *data, size_t len);
 // Sends any buffered data and waits until the printer has accepted it.
 esp_err_t usb_printer_flush(void);

@@ -1069,7 +1069,7 @@ static void handle_get_target(airprint_http_t *h)
         "hp-xqx",
         "canon-capt", "canon-capt-lbp3000", "canon-capt-v3", "canon-capt-lbp6000",
         "thermal-tspl", "thermal-zpl", "thermal-escpos-80", "thermal-escpos-58",
-        "brother-mfc7360", "brother-mfc7470d", "canon-mg2500",
+        "brother-mfc7360", "brother-hl2240", "brother-hbp2260", "brother-mfc7470d", "canon-mg2500",
     };
     size_t cap = 6144;
     char *buf = malloc(cap);
@@ -1082,6 +1082,29 @@ static void handle_get_target(airprint_http_t *h)
         free(buf);
         send_json_error(h, "503 Service Unavailable", "status too large");
         return;
+    }
+    // The driver table grows with every ported family: size the buffer from the table
+    // instead of a fixed cap, otherwise /target truncates and answers 503.
+    size_t need = (size_t)n + 256;
+    for (int i = 0; printer_drivers[i]; i++) {
+        const char *did = printer_drivers[i]->id;
+        const char *dmm = printer_drivers[i]->make_model;
+        need += 2 * ((did ? strlen(did) : 0) + (dmm ? strlen(dmm) : 0)) + 64; // JSON escaping headroom
+    }
+    if (need > cap) {
+        free(buf);
+        cap = need;
+        buf = malloc(cap);
+        if (!buf) {
+            send_json_error(h, "503 Service Unavailable", "out of memory");
+            return;
+        }
+        n = printer_target_status_json(NULL, buf, cap);
+        if (n < 2) {
+            free(buf);
+            send_json_error(h, "503 Service Unavailable", "status too large");
+            return;
+        }
     }
     size_t p = (size_t)(n - 1); // overwrite trailing '}'
 #define PUT(...) (p += (size_t)snprintf(buf + p, p < cap ? cap - p : 0, __VA_ARGS__))

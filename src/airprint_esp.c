@@ -42,6 +42,7 @@
 #include "scan_target_store.h"
 #include "shared_buf.h"
 #include "status_led.h"
+#include "usb_ipp_transport.h"
 #include "usb_printer.h"
 #include "usbip_server.h"
 #include "usbip_wire.h"
@@ -70,12 +71,19 @@ static SemaphoreHandle_t s_cancel_lock;
 static int64_t s_cancel_deadline;           // protected by s_cancel_lock; zero means disarmed
 static atomic_bool s_job_running;
 static atomic_bool s_job_is_net;
+static atomic_bool s_job_is_ipp;
+static atomic_bool s_job_ipp_dirty;
 static atomic_bool s_scan_is_net;
 
 // The shared buffer takes all the PSRAM but this much, left for everything
 // else (encoder strips, raster buffers, ...)
 #define PSRAM_RESERVE (768 * 1024)
 #define SHARED_BUF_MIN (1024 * 1024)
+// A PDF print holds three things in PSRAM at once: the document itself, the
+// parsed objects (pdf_memory_bytes) and the display list of the page being
+// rendered. Anything beyond that is refused, never printed in part.
+#define PDF_SPOOL_BYTES (2 * 1024 * 1024)
+#define PDF_MEMORY_BYTES (2 * 1024 * 1024)
 
 // MODE=dev: no printer; jobs are converted, checksummed and kept in the
 // shared buffer. Scans come from the emulated scanner.
@@ -127,8 +135,12 @@ static void usb_status(void *ctx, airprint_status_t *st)
     }
     st->busy = usb_printer_job_active() && !s_job_running;     // local test page or scan
     if (!printer_fw_ready_for_jobs()) {
-        // Do not advertise Ready, but leave queued submission available.
+        // Do not advertise Ready, but leave queued submission available. The
+        // reason belongs in printer-state-reasons too: without it the printer
+        // claims 'none' while its firmware, the resource that renders a job,
+        // is not there yet (RFC 8011 5.4.12 interpreter-resource-unavailable).
         snprintf(st->message, sizeof(st->message), "Printer firmware initialization pending");
+        add_reason(st, "interpreter-resource-unavailable");
         return;
     }
     bool scanning = usb_scanner_active();
@@ -179,22 +191,37 @@ static int job_open(void *ctx)
 static int usb_job_open(const printer_driver_t *expected, airprint_stop_fn stop, void *stop_ctx)
 {
     if (management_restarting() || web_ota_busy()) return -1;
-    esp_err_t err = stop ? usb_printer_job_begin_wait(stop, stop_ctx) : usb_printer_job_begin();
-    if (err != ESP_OK) {
-        if (err == ESP_ERR_TIMEOUT && stop) {
-            ESP_LOGW(TAG, "timed out waiting for HP firmware initialization");
-            return AIRPRINT_OPEN_FW_TIMEOUT;
+    const printer_driver_t *before = print_job_usb_driver();
+    bool use_ipp = before && before->usb_ipp;
+    if (use_ipp) {
+        usb_printer_info_t info;
+        if (!usb_printer_get_info(&info) || usb_ipp_open(info.vid, info.pid, 0, 0, true) != 0) {
+            ESP_LOGW(TAG, "printer not available: IPP-over-USB open failed");
+            return -1;
         }
-        ESP_LOGW(TAG, "printer not available: %s", esp_err_to_name(err));
-        return -1;
+    } else {
+        esp_err_t err = stop ? usb_printer_job_begin_wait(stop, stop_ctx) : usb_printer_job_begin();
+        if (err != ESP_OK) {
+            if (err == ESP_ERR_TIMEOUT && stop) {
+                ESP_LOGW(TAG, "timed out waiting for HP firmware initialization");
+                return AIRPRINT_OPEN_FW_TIMEOUT;
+            }
+            ESP_LOGW(TAG, "printer not available: %s", esp_err_to_name(err));
+            return -1;
+        }
     }
     const printer_driver_t *drv = print_job_usb_driver();
-    if (!drv || drv != expected) {
-        usb_printer_job_end(false);
+    if (!drv || drv != expected || drv->usb_ipp != use_ipp) {
+        if (use_ipp)
+            usb_ipp_close();
+        else
+            usb_printer_job_end(false);
         return -1;
     }
     print_job_reset_sync();
     s_job_is_net = false;
+    s_job_is_ipp = use_ipp;
+    atomic_store(&s_job_ipp_dirty, false);
     s_job_running = true;
     return 0;
 }
@@ -215,6 +242,13 @@ static int job_write(void *ctx, const uint8_t *data, size_t len)
 {
     if (s_job_is_net)
         return net_printer_write(data, len) == 0 ? 0 : -1;
+    if (s_job_is_ipp) {
+        if (usb_ipp_write(data, len) != 0)
+            return -1;
+        if (len)
+            atomic_store(&s_job_ipp_dirty, true);
+        return 0;
+    }
     return usb_printer_write(data, len) == ESP_OK ? 0 : -1;
 }
 
@@ -222,12 +256,24 @@ static int job_sync(void *ctx, const char *what)
 {
     if (s_job_is_net)
         return net_printer_flush() == 0 ? 0 : -1;
+    if (s_job_is_ipp) {
+        // The driver's job_end may sync and then AirPrint syncs once more with
+        // what == NULL; an empty request spool is a successful flush.
+        bool pending = atomic_load(&s_job_ipp_dirty);
+        atomic_store(&s_job_ipp_dirty, false);
+        if (!pending)
+            return 0;
+        return usb_ipp_sync() == 0 ? 0 : -1;
+    }
     return print_job_sync(what);
 }
 
 static int job_read(void *ctx, uint8_t *buf, size_t cap, uint32_t timeout_ms)
 {
-    return s_job_is_net ? -1 : usb_printer_read(buf, cap, timeout_ms);
+    if (s_job_is_net)
+        return -1;
+    return s_job_is_ipp ? usb_ipp_read(buf, cap, timeout_ms)
+                        : usb_printer_read(buf, cap, timeout_ms);
 }
 
 static void disarm_job_cancel(void)
@@ -244,6 +290,10 @@ static void job_close(void *ctx, bool ok)
 {
     if (s_job_is_net) {
         net_printer_job_end_with_hook(!ok, disarm_job_cancel);
+    } else if (s_job_is_ipp) {
+        // Protocol 4 has no SOFT_RESET: release the transport and job gate.
+        disarm_job_cancel();
+        usb_ipp_close();
     } else {
         if (!ok && usb_printer_connected())
             ESP_LOGW(TAG, "job failed, resetting printer");
@@ -253,6 +303,8 @@ static void job_close(void *ctx, bool ok)
     }
     s_job_running = false;
     s_job_is_net = false;
+    s_job_is_ipp = false;
+    atomic_store(&s_job_ipp_dirty, false);
 }
 
 static void cancel_timeout(void *arg)
@@ -263,6 +315,8 @@ static void cancel_timeout(void *arg)
         ESP_LOGW(TAG, "job did not stop, aborting the transfer");
         if (s_job_is_net)
             net_printer_cancel();
+        else if (s_job_is_ipp)
+            usb_ipp_request_cancel();
         else
             usb_printer_cancel();
     }
@@ -273,6 +327,12 @@ static void cancel_timeout(void *arg)
 // printer is stuck (no paper), writes block: force-abort after a while.
 static void job_cancel(void *ctx)
 {
+    if (s_job_is_ipp) {
+        // Release a blocked HTTP response wait promptly; the transport also
+        // cancels the active USB job through usb_printer_cancel().
+        usb_ipp_request_cancel();
+        return;
+    }
     xSemaphoreTake(s_cancel_lock, portMAX_DELAY);
     esp_timer_stop(s_cancel_timer);
     s_cancel_deadline = esp_timer_get_time() + CANCEL_FORCE_MS * 1000LL;
@@ -292,6 +352,8 @@ static int queue_open(void *ctx, uint32_t id, const printer_driver_t *driver)
     return id == PRINTER_QUEUE_USB ? usb_job_open(driver, NULL, NULL) : printer_queues_open(id, driver);
 }
 
+static bool release_kept_memory(void *ctx);
+
 static bool queue_get(void *ctx, uint32_t id, airprint_queue_t *out)
 {
     if (!printer_queues_get(id, out)) return false;
@@ -299,6 +361,9 @@ static bool queue_get(void *ctx, uint32_t id, airprint_queue_t *out)
     out->cfg.web_port = s_cfg.web_port;
     out->cfg.queue_open = queue_open;
     out->cfg.job_state = job_state;
+    out->cfg.pdf_spool_bytes = s_cfg.pdf_spool_bytes;
+    out->cfg.pdf_memory_bytes = s_cfg.pdf_memory_bytes;
+    out->cfg.free_memory = release_kept_memory;
     if (id == PRINTER_QUEUE_USB) {
         out->cfg.get_status = usb_status;
         out->cfg.job_wait_open = usb_wait_open;
@@ -594,6 +659,8 @@ static bool web_http(airprint_http_t *h, const char *method, const char *path)
         pthread_attr_destroy(&attr);
     }
     if (!created) {
+        ESP_LOGW(TAG, "internal HTTP worker unavailable, largest internal block %u, path %s",
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT), path);
         if (settings) management_note_worker_failure();
         static const char busy[] = "{\"error\":\"busy\"}";
         airprint_http_send_ex(h, "503 Service Unavailable", "application/json",
@@ -780,18 +847,43 @@ static bool http_handler(void *ctx, airprint_http_t *h, const char *method, cons
     return web_http(h, method, path);
 }
 
-// Most of the PSRAM, for scans (and the dev mode print capture)
-static void alloc_shared_buf(void)
+// Most of the PSRAM, for scans (and the dev mode print capture). It is taken
+// when a job needs it and given back when it holds nothing, so a PDF print can
+// use the same memory while no scan is running.
+static uint8_t *shared_buf_alloc(size_t want, size_t *got, void *ctx)
 {
+    (void)want;
+    (void)ctx;
     size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
     size_t size = largest > PSRAM_RESERVE + SHARED_BUF_MIN ? largest - PSRAM_RESERVE : 0;
     uint8_t *buf = size ? heap_caps_malloc(size, MALLOC_CAP_SPIRAM) : NULL;
-    sbuf_init(buf, buf ? size : 0);
+    *got = buf ? size : 0;
     if (buf)
         ESP_LOGI(TAG, "shared buffer: %u KB of PSRAM (%u KB PSRAM left)", (unsigned)(size / 1024),
                  (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
     else
-        ESP_LOGW(TAG, "no PSRAM for the shared buffer: scanning disabled");
+        ESP_LOGW(TAG, "no PSRAM for the shared buffer");
+    return buf;
+}
+
+static void shared_buf_free(uint8_t *data, void *ctx)
+{
+    (void)ctx;
+    heap_caps_free(data);
+}
+
+// Asked before a PDF is buffered: a scan that is only kept for download can go.
+static bool release_kept_memory(void *ctx)
+{
+    (void)ctx;
+    return sbuf_drop_kept();
+}
+
+// application/pdf is spooled and rendered in memory, which needs PSRAM. Without
+// it PDF is neither accepted nor advertised.
+static size_t pdf_spool_limit(void)
+{
+    return heap_caps_get_total_size(MALLOC_CAP_SPIRAM) >= 4 * 1024 * 1024 ? PDF_SPOOL_BYTES : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -808,7 +900,7 @@ static esp_err_t announce(const char *hostname)
     if (has_printer && drv) {
         char product[64], urf[64];
         snprintf(product, sizeof(product), "(%s)", drv->usb_mdl);
-        printer_driver_urf(drv, urf, sizeof(urf));
+        printer_driver_urf(drv, printer_driver_duplex(drv, s_cfg.printer_id), urf, sizeof(urf));
         // Bonjour Printing / AirPrint TXT record
         mdns_txt_item_t txt[] = {
             {"txtvers", "1"},
@@ -819,7 +911,7 @@ static esp_err_t announce(const char *hostname)
             {"note", ""},
             {"adminurl", adminurl},
             {"priority", "50"},
-            {"pdl", AIRPRINT_PDL},
+            {"pdl", s_cfg.pdf_spool_bytes ? AIRPRINT_PDL_PDF : AIRPRINT_PDL},
             {"URF", urf},
             {"UUID", s_uuid},
             {"Color", drv->color ? "T" : "F"},
@@ -903,6 +995,13 @@ static void set_identity(const printer_driver_t *drv)
     s_cfg.device_id = s_device_id[i];
     s_cfg.make_model = attached ? drv->make_model : "OnePrint";
     s_cfg.driver = drv;
+    // The attached printer's own IEEE 1284 ID: it tells whether the model has a duplexer.
+    static char s_printer_id[sizeof(((usb_printer_info_t *)0)->device_id)];
+    usb_printer_info_t info;
+    s_printer_id[0] = 0;
+    if (attached && usb_printer_get_info(&info))
+        snprintf(s_printer_id, sizeof(s_printer_id), "%s", info.device_id);
+    s_cfg.printer_id = s_printer_id[0] ? s_printer_id : NULL;
 }
 
 static void set_scan_identity(void)
@@ -1071,8 +1170,11 @@ esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_j
         .queue_open = queue_open,
         .identify = identify,
         .authorize = access_control_http,
+        .pdf_spool_bytes = pdf_spool_limit(),
+        .pdf_memory_bytes = PDF_MEMORY_BYTES,
+        .free_memory = release_kept_memory,
     };
-    alloc_shared_buf();
+    sbuf_set_allocator(shared_buf_alloc, shared_buf_free, NULL);
     s_scan_cfg = (scan_config_t){
         .available = scan_available,
         .open = scan_open,

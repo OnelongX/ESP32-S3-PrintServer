@@ -39,9 +39,13 @@ done
 - 打印机必须是**刚上电的 GDI 模式**（USB 先拔掉，断电重上电，再插 USB，让热插拔事件在打印守护占用之前触发）；
 - USB 直连，不要经过 HUB；
 - `/dev/usb/lp0` 存在（`usblp` 已加载）；
-- `/etc/sihp1020.dl` 存在且为 **126,151 字节**，SHA256
-  `c14fdf0af84d1df40545eef7c7d4e2e07dd58fe933e14cc7c29697209e87cd01`
-  （与云端 `/firmware/v1/c14fdf0a….dl` 是同一份）；
+- `/etc/sihp1020.dl` 存在且为 **128,999 字节**，SHA256
+  `9a6d03c858d9cf64ba86fdbe6cf0beec1297d2e45e606162b19f3857efae4ff4`
+  （与云端 `/firmware/v1/9a6d03c8….dl` 是同一份），且必须是 **ACL/PJL** 封装
+  （开头 `1b 25 2d 31 32 33 34 35 58` = `ESC %-12345X@PJL ENTER LANGUAGE=ACL`）；
+  加载成功后设备 ID 必须是 `FWVER:20080222`。
+  **旧文件（126,151 字节 / md5 `86403c3b…` / `FWVER:20041129`）会被打印机接受并回显版本号，
+  但成像失败、只出白纸**——2026-12-24 之前 OnePrint 准入的正是这一份；
 - 上传成功后打印机会**重新枚举**（PID 变化），`/tmp/printlog` 里能看到新的 `PRODUCT=`。
 
 ## 给客户的修正版
@@ -58,15 +62,17 @@ done
 ```sh
 cp hp-gdi-30-printcheck /etc/hotplug.d/usb/30-printcheck
 chmod 755 /etc/hotplug.d/usb/30-printcheck
-ls -l /etc/sihp1020.dl     # 126151 字节
+ls -l /etc/sihp1020.dl     # 128999 字节
 ```
 
 然后断电重上电打印机（USB 拔掉），观察 `/tmp/printlog`。
 
 ## 我们的设备能做什么
 
-- 云端 `dl` 任务（0.3.177+）可以把 `sihp1020.dl` **下载到 ESP32 并校验 SHA-256**
-  （公开 URL `/firmware/v1/c14fdf0a….dl` 已验证 200），任务状态回报 `downloaded`；
-- 但 ESP32 目前**不会把 `.dl` 通过 USB 发给打印机**（`printer_fw_online` 明确只下载/存储，
-  不发送 USB 数据）。如果客户希望由我们的设备完成“下发”，需要新增 sihp 上传流程
-  （USB 复位 → 原始 bulk 写入 → 等待重新枚举），属于独立功能。
+- 设备端已能完成完整流程：按精确型号缓存固件、校验长度与 SHA-256、冷启动时通过 USB
+  下发、读取 IEEE 1284 设备 ID 确认（`src/printer_fw_store.c`）。在线获取接口已停用
+  （旧接口返回 HTTP 410），当前只接受用户上传并自动下发本地缓存。
+- 2026-12-24 起新增三道门禁：下发前校验载荷必须是 ACL/PJL 封装；1020 的就绪判据从
+  “有 `FWVER` 即可”收紧为“必须是 `FWVER:20080222`”；版本不符时不放行打印，也不在
+  打印机运行中自动重发——需要给打印机断电重上电才会重新下发。
+- 之前“ESP32 不会把 `.dl` 通过 USB 发给打印机”的说法已过期作废。

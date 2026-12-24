@@ -20,7 +20,7 @@ export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 export const PRIVATE_PATH = '/api/v1/device/';
 export const PRIVATE_MODELS = Object.freeze({
   '03f0-4117': Object.freeze({ size: 129143, hash: '5aeaca1afb6c9e0baa8f20b70b8b5c49701b6b5a97f1014ad750227d71548cf6' }),
-  '03f0-2b17': Object.freeze({ size: 126151, hash: 'c14fdf0af84d1df40545eef7c7d4e2e07dd58fe933e14cc7c29697209e87cd01' }),
+  '03f0-2b17': Object.freeze({ size: 128999, hash: '9a6d03c858d9cf64ba86fdbe6cf0beec1297d2e45e606162b19f3857efae4ff4' }),
 });
 export const PRIVATE_REGISTRY_LIMIT = 64 * 1024;
 const HEX = /^[a-f0-9]{64}$/;

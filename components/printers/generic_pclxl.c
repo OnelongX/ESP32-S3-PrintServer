@@ -454,3 +454,38 @@ const printer_driver_t hp_m153_m154_driver = {
     .job_end = job_end,
     .test_page = test_page,
 };
+
+// The DCP-L2548DW is a monochrome PCL 6 / PCL-XL model. It uses the same
+// proven raster encoder as the generic driver, but a precise identity keeps
+// IPP/mDNS and the workbench from presenting a verified USB printer as an
+// unverified generic fallback. Hardware validation (8.30): a one-page A4
+// Chinese/text/line/gray-scale test printed correctly over USB; hardware JPEG
+// scanning is implemented separately in scanner/brother_usb_jpeg.c.
+const printer_driver_t brother_dcp_l2548dw_driver = {
+    .id = "brother-dcp-l2548dw",
+    .make_model = "Brother DCP-L2548DW",
+    .usb_mfg = "Brother",
+    .usb_mdl = "DCP-L2548DW",
+    // Main's PCL-XL encoder emits no duplex page attributes, so this model must
+    // not advertise two-sided printing: the declaration has to match what the
+    // encoder actually sends.
+    .duplex = DUPLEX_NONE,
+    .usb_vid = 0x04f9,
+    .usb_pid = 0x0566,
+    .color = false,
+    .scanner = true,
+    .resolutions = {150, 300, 600},
+    .nresolutions = 3,
+    .papers = papers,
+    .npapers = 2,
+    .margin_left = MARGIN_HMM,
+    .margin_right = MARGIN_HMM,
+    .margin_top = MARGIN_HMM,
+    .margin_bottom = MARGIN_HMM,
+    .job_begin = job_begin,
+    .page_begin = page_begin,
+    .page_line = page_line,
+    .page_end = page_end,
+    .job_end = job_end,
+    .test_page = test_page,
+};

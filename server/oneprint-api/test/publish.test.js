@@ -33,7 +33,7 @@ test('adapter publication verifies binding, time, domain and artifact pin', () =
 });
 
 test('private signed manifests cannot be admitted by the public publisher', () => {
-  const artifact = { size: 126151, sha256: 'c14fdf0af84d1df40545eef7c7d4e2e07dd58fe933e14cc7c29697209e87cd01', url: '' };
+  const artifact = { size: 128999, sha256: '9a6d03c858d9cf64ba86fdbe6cf0beec1297d2e45e606162b19f3857efae4ff4', url: '' };
   artifact.url = `https://oneprint.cloud/api/v1/device/firmware/v1/${artifact.sha256}.dl`;
   const wire = manifest({ artifact });
   assert.throws(() => checkAdapter(wire, '03f0-2b17', publicKey, now), /pin/);

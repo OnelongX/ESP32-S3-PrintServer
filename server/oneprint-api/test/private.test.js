@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { createServer, sha256 } from '../server.js';
 
 const model = '03f0-2b17';
-const digest = 'c14fdf0af84d1df40545eef7c7d4e2e07dd58fe933e14cc7c29697209e87cd01';
+const digest = '9a6d03c858d9cf64ba86fdbe6cf0beec1297d2e45e606162b19f3857efae4ff4';
 const manifest = `/api/v1/device/adapters/${model}.json`;
 const artifact = `/api/v1/device/firmware/v1/${digest}.dl`;
 const token = 'a1'.repeat(32);
@@ -29,7 +29,7 @@ async function fixture(t) {
   await writeFile(join(privateDir, 'adapters', `${model}.json`), wire);
   await writeFile(join(privateDir, 'adapters', '03f0-4117.json'), wire);
   // Size is exact, but the body is not the reviewed artifact.
-  await writeFile(join(privateDir, 'firmware', `${digest}.dl`), Buffer.alloc(126151));
+  await writeFile(join(privateDir, 'firmware', `${digest}.dl`), Buffer.alloc(128999));
   await writeFile(join(dataDir, 'adapters', `${model}.json`), '{"artifact":null}\n');
   const server = createServer({ dataDir, privateDir });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));

@@ -5,8 +5,14 @@ CFLAGS += -ffp-contract=off
 BJL = ../components/canon_bjl/canon_bjl.c ../components/canon_bjl/testpage.c ../components/canon_bjl/bjl_render.c
 AIRPRINT = ../components/airprint/airprint.c ../components/airprint/ipp.c ../components/airprint/raster.c \
            ../components/airprint/events.c ../components/airprint/printer_driver.c ../components/airprint/printer_target.c
-PRINTERS = ../components/printers/printers.c ../components/printers/canon_pixma.c ../components/printers/canon_g3010.c ../components/printers/canon_capt.c ../components/printers/brother_7360.c ../components/printers/brother_7470d.c ../components/printers/brother_hl7x0.c ../components/printers/brother_models.c ../components/printers/generic_pcl5e.c ../components/printers/generic_pcl_legacy.c ../components/printers/generic_pcl_color.c ../components/printers/generic_pclxl.c ../components/printers/generic_ps.c ../components/printers/generic_pclm.c ../components/printers/hp_m125_m126.c ../components/printers/hp_deskjet1110.c ../components/printers/generic_ipp_pwg.c ../components/printers/epson_escpr.c ../components/printers/epson_lq630k.c ../components/printers/generic_spl2.c ../components/printers/jbig1_enc.c ../components/printers/hp_zjstream.c ../components/printers/hp_xqx.c ../components/printers/thermal_escpos.c ../components/printers/thermal_tspl.c ../components/printers/thermal_zpl.c ../components/printers/catalog.c
+PRINTERS = ../components/printers/printers.c ../components/printers/canon_pixma.c ../components/printers/canon_g3010.c ../components/printers/canon_capt.c ../components/printers/brother_7360.c ../components/printers/brother_7470d.c ../components/printers/brother_hl7x0.c ../components/printers/brother_models.c ../components/printers/generic_pcl5e.c ../components/printers/generic_pcl_legacy.c ../components/printers/generic_pcl_color.c ../components/printers/generic_pclxl.c ../components/printers/generic_ps.c ../components/printers/generic_pclm.c ../components/printers/hp_m125_m126.c ../components/printers/hp_deskjet1110.c ../components/printers/generic_ipp_pwg.c ../components/printers/epson_escpr.c ../components/printers/epson_lq630k.c ../components/printers/generic_spl2.c ../components/printers/jbig1_enc.c ../components/printers/hp_zjstream.c ../components/printers/hp_xqx.c ../components/printers/thermal_escpos.c ../components/printers/thermal_tspl.c ../components/printers/thermal_zpl.c ../components/printers/canon_capt_v1.c ../components/printers/canon_carps.c ../components/printers/canon_ufriilt.c ../components/printers/epson_escp2.c ../components/printers/gdi_jbig.c ../components/printers/generic_ipp_usb.c ../components/printers/generic_urf_ippusb.c ../components/printers/hp_cp1025_color.c ../components/printers/hp_pclms.c ../components/printers/hp_qpdl3_jbig1.c ../components/printers/kyocera_kpsl.c ../components/printers/oki_hiperc.c ../components/printers/pantum_pl.c ../components/printers/samsung_m2070_ref.c ../components/printers/brother_mode1030_ref.c ../components/printers/catalog.c usb_ipp_transport_host.c
 JPEG_ENC = ../components/scanner/jpeg_enc.c
+PDF = ../components/pdf/objects.c ../components/pdf/doc.c ../components/pdf/filters.c ../components/pdf/inflate.c
+# The whole renderer: the reader plus JPEG, display list, rasteriser, PWG, images and text.
+PDF_RENDER = $(PDF) ../components/pdf/jpeg.c ../components/pdf/render.c ../components/pdf/rasterize.c \
+             ../components/pdf/pwg.c ../components/pdf/image.c ../components/pdf/font.c
+# A native FreeType build (include/ + libfreetype.a) for the text path; empty = no glyphs drawn.
+PDF_FREETYPE_DIR ?=
 WEBUI = ../components/webui/webui.c ../components/webui/web_assets.c
 SCAN_CORE = ../components/scanner/pixma_scan.c $(JPEG_ENC) ../components/scanner/fake_scanner.c
 SCANNER = $(SCAN_CORE) ../components/scanner/shared_buf.c ../components/scanner/scan_service.c ../components/scanner/scan_target.c
@@ -15,7 +21,7 @@ INC = -I../components/canon_bjl/include -I../components/airprint/include -I../co
       -I../components/scanner/include -I../components/scanner -I../components/webui/include \
       -I../components/oled/include
 
-all: ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host capt_host capt_sim bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host ml1915_qpdl_host hp1110_host
+all: ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_format_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host capt_host capt_sim bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host ml1915_qpdl_host hp1110_host drivers_host
 
 bjl_host: bjl_host.c $(BJL) $(PRINTERS) $(JPEG_ENC) ../components/airprint/printer_driver.c ../components/canon_bjl/include/*.h \
           ../components/airprint/include/printer_driver.h
@@ -28,9 +34,14 @@ log_ring_host: log_ring_host.c ../components/logring/log_ring.c ../components/lo
 
 # Offline QPDL fixture: renders selected SPL2 profiles to a raw stream for
 # tools/ml1915_qpdl_verify.py (no printer and no USB involved).
-ml1915_qpdl_host: ml1915_qpdl_host.c ../components/printers/generic_spl2.c ../components/airprint/printer_driver.c
-	$(CC) $(CFLAGS) $(INC) ml1915_qpdl_host.c ../components/printers/generic_spl2.c ../components/airprint/printer_driver.c -lm -o $@
+ml1915_qpdl_host: ml1915_qpdl_host.c ../components/printers/generic_spl2.c ../components/printers/jbig1_enc.c ../components/airprint/printer_driver.c
+	$(CC) $(CFLAGS) $(INC) ml1915_qpdl_host.c ../components/printers/generic_spl2.c ../components/printers/jbig1_enc.c ../components/airprint/printer_driver.c -lm -o $@
 
+
+# Every registered driver satisfies the struct invariants, and no bench
+# reference encoder (*-ref / *-jbig1) is reachable through automatic matching.
+drivers_host: drivers_host.c $(PRINTERS) $(JPEG_ENC) $(BJL) ../components/airprint/printer_driver.c
+	$(CC) $(CFLAGS) $(INC) $^ -lm -o $@
 # Offline PCL3GUI2 colour fixture for the HP DeskJet 1110 encoder.
 hp1110_host: hp1110_host.c ../components/printers/hp_deskjet1110.c ../components/airprint/printer_driver.c
 	$(CC) $(CFLAGS) $(INC) hp1110_host.c ../components/printers/hp_deskjet1110.c ../components/airprint/printer_driver.c -lm -o $@
@@ -46,10 +57,19 @@ capt_host: capt_host.c capt_alloc.o $(BJL) $(filter-out ../components/printers/c
 capt_sim: capt_sim.c capt_host.c capt_alloc.o $(BJL) $(filter-out ../components/printers/canon_capt.c,$(PRINTERS)) $(JPEG_ENC) ../components/airprint/printer_driver.c ../components/airprint/include/printer_driver.h
 	$(CC) $(CFLAGS) $(INC) capt_sim.c capt_alloc.o $(BJL) $(filter-out ../components/printers/canon_capt.c,$(PRINTERS)) $(JPEG_ENC) ../components/airprint/printer_driver.c -lm -o $@
 
-airprint_host: airprint_host.c $(BJL) $(AIRPRINT) $(PRINTERS) $(SCANNER) $(WEBUI) $(OLED) ../components/airprint/include/*.h \
+# airprint.c renders application/pdf through components/pdf. Text needs a native
+# FreeType (PDF_FREETYPE_DIR); without it glyphs are laid out but not drawn.
+AIRPRINT_PDF_CFLAGS = -I../components/pdf/include
+AIRPRINT_PDF_LIBS =
+ifneq ($(PDF_FREETYPE_DIR),)
+AIRPRINT_PDF_CFLAGS += -DPDF_HAVE_FREETYPE -I$(PDF_FREETYPE_DIR)/include
+AIRPRINT_PDF_LIBS = $(PDF_FREETYPE_DIR)/libfreetype.a
+endif
+
+airprint_host: airprint_host.c $(BJL) $(AIRPRINT) $(PDF_RENDER) $(PRINTERS) $(SCANNER) $(WEBUI) $(OLED) ../components/airprint/include/*.h \
                ../components/airprint/*.h ../components/scanner/include/*.h ../components/webui/include/*.h \
-               ../components/oled/include/*.h
-	$(CC) $(CFLAGS) $(INC) airprint_host.c $(BJL) $(AIRPRINT) $(PRINTERS) $(SCANNER) $(WEBUI) $(OLED) -lm -lpthread -o $@
+               ../components/oled/include/*.h ../components/pdf/include/*.h
+	$(CC) $(CFLAGS) $(INC) $(AIRPRINT_PDF_CFLAGS) airprint_host.c $(BJL) $(AIRPRINT) $(PDF_RENDER) $(PRINTERS) $(SCANNER) $(WEBUI) $(OLED) $(AIRPRINT_PDF_LIBS) -lm -lpthread -o $@
 
 # the web UI (web/), built and packed when its sources changed
 ../components/webui/web_assets.c: FORCE
@@ -59,6 +79,35 @@ FORCE:
 
 ipp_out_host: ipp_out_host.c ../components/airprint/ipp.c ../components/airprint/include/ipp.h
 	$(CC) $(CFLAGS) -I../components/airprint/include $(filter %.c,$^) -o $@
+
+# PDF reader: page geometry and content streams of a document, or --fuzz.
+pdf_host: pdf_host.c $(PDF) ../components/pdf/include/pdf.h ../components/pdf/pdf_internal.h
+	$(CC) $(CFLAGS) -I../components/pdf/include $(filter %.c,$^) -o $@
+
+# PDF renderer: synthetic geometry with analytically known pixels, real
+# documents, and the PWG round trip through components/airprint/raster.c.
+# Set PDF_FREETYPE_DIR to a native FreeType build (include/ + libfreetype.a) to
+# cover the text path; without it text is laid out but not drawn. The default
+# CFLAGS carry -fsanitize=address,undefined, which not every host toolchain can
+# link, so this target uses its own flags.
+pdf_render_cflags = -std=c11 -O1 -g -Wall -Wextra -Wno-unused-parameter -ffp-contract=off \
+                    -I../components/pdf/include -I../components/pdf -I../components/airprint/include \
+                    -I../components/airprint -I../components/scanner/include
+pdf_render_libs =
+ifneq ($(PDF_FREETYPE_DIR),)
+pdf_render_cflags += -DPDF_HAVE_FREETYPE -I$(PDF_FREETYPE_DIR)/include
+pdf_render_libs = $(PDF_FREETYPE_DIR)/libfreetype.a
+endif
+
+pdf_render_host: pdf_render_host.c $(PDF_RENDER) ../components/airprint/raster.c $(JPEG_ENC) \
+                 ../components/pdf/include/pdf.h ../components/pdf/render.h
+	$(CC) $(pdf_render_cflags) pdf_render_host.c $(PDF_RENDER) ../components/airprint/raster.c $(JPEG_ENC) $(pdf_render_libs) -lm -o $@
+
+# DEFLATE round trip against vectors produced by Python's zlib.
+pdf_inflate_host: pdf_inflate_host.c $(PDF) ../components/pdf/include/pdf.h ../components/pdf/pdf_internal.h
+	$(CC) $(CFLAGS) -I../components/pdf/include -I../components/pdf $(filter %.c,$^) -o $@
+	@python3 ../tools/gen_pdf_inflate_vectors.py
+	./$@ inflate_comp.bin inflate_raw.bin
 
 scan_host: scan_host.c $(SCAN_CORE) ../components/scanner/include/*.h ../src/usb_scan_wait.h
 	$(CC) $(CFLAGS) $(INC) scan_host.c $(SCAN_CORE) -lm -o $@
@@ -84,9 +133,10 @@ mfc7360_shared_host: mfc7360_shared_host.c ../src/mfc7360_boundary.c ../src/mfc7
 raw9100_host: raw9100_host.c ../src/raw9100_session.c ../src/raw9100_session.h
 	$(CC) $(CFLAGS) -I../src raw9100_host.c ../src/raw9100_session.c -o $@
 
-net_printer_host: net_printer_host.c $(AIRPRINT) $(PRINTERS) $(JPEG_ENC) $(BJL) ../components/scanner/scan_target.c ../components/airprint/include/*.h \
-                  ../components/airprint/*.h ../components/canon_bjl/include/*.h ../components/scanner/include/*.h
-	$(CC) $(CFLAGS) $(INC) net_printer_host.c $(AIRPRINT) $(PRINTERS) $(JPEG_ENC) $(BJL) ../components/scanner/scan_target.c -lm -lpthread -o $@
+net_printer_host: net_printer_host.c $(AIRPRINT) $(PDF_RENDER) $(PRINTERS) $(JPEG_ENC) $(BJL) ../components/scanner/scan_target.c ../components/airprint/include/*.h \
+                  ../components/airprint/*.h ../components/canon_bjl/include/*.h ../components/scanner/include/*.h \
+                  ../components/pdf/include/*.h
+	$(CC) $(CFLAGS) $(INC) $(AIRPRINT_PDF_CFLAGS) net_printer_host.c $(AIRPRINT) $(PDF_RENDER) $(PRINTERS) $(JPEG_ENC) $(BJL) ../components/scanner/scan_target.c $(AIRPRINT_PDF_LIBS) -lm -lpthread -o $@
 
 brother_host: brother_host.c $(PRINTERS) $(JPEG_ENC) $(BJL) ../components/airprint/printer_driver.c
 	$(CC) $(CFLAGS) $(INC) $^ -lm -o $@
@@ -109,11 +159,14 @@ printer_fw_manifest_host: printer_fw_manifest_host.c ../src/printer_fw_manifest.
 printer_fw_online_host: printer_fw_online_host.c ../src/printer_fw_manifest.c ../src/printer_fw_manifest.h printer_fw_online_platform.h ../src/printer_fw_online.c ../src/printer_fw_online.h ../src/printer_fw_policy.c ../src/printer_fw_policy.h
 	$(CC) $(CFLAGS) $(CRYPTO_CFLAGS) -I. printer_fw_online_host.c ../src/printer_fw_policy.c ../src/printer_fw_manifest.c $(CRYPTO_LIBS) -o $@
 
-printer_fw_host: printer_fw_host.c printer_fw_test_platform.h ../src/printer_fw_store.c ../src/printer_fw_policy.c ../src/printer_fw_policy.h
-	$(CC) $(CFLAGS) -Wno-deprecated-declarations $(CRYPTO_CFLAGS) -I. printer_fw_host.c ../src/printer_fw_policy.c $(CRYPTO_LIBS) -o $@
+printer_fw_format_host: printer_fw_format_host.c ../src/printer_fw_format.c ../src/printer_fw_format.h ../src/printer_fw_policy.c ../src/printer_fw_policy.h
+	$(CC) $(CFLAGS) -I. printer_fw_format_host.c ../src/printer_fw_format.c ../src/printer_fw_policy.c -o $@
+
+printer_fw_host: printer_fw_host.c printer_fw_test_platform.h ../src/printer_fw_store.c ../src/printer_fw_policy.c ../src/printer_fw_policy.h ../src/printer_fw_format.c ../src/printer_fw_format.h
+	$(CC) $(CFLAGS) -Wno-deprecated-declarations $(CRYPTO_CFLAGS) -I. printer_fw_host.c ../src/printer_fw_policy.c ../src/printer_fw_format.c $(CRYPTO_LIBS) -o $@
 
 status_led_host: status_led_host.c ../src/led_state.h
 	$(CC) $(CFLAGS) -I../src status_led_host.c -o $@
 
 clean:
-	rm -rf ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host capt_host capt_sim capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host ml1915_qpdl_host out *.prn *.png *.raw
+	rm -rf pdf_host pdf_render_host pdf_inflate_host inflate_comp.bin inflate_raw.bin pdf_content.bin ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_format_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host capt_host capt_sim capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host ml1915_qpdl_host drivers_host out *.prn *.png *.raw

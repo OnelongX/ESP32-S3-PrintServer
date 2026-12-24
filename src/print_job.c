@@ -14,6 +14,7 @@
 #include "freertos/task.h"
 #include "printer_target.h"
 #include "sdkconfig.h"
+#include "usb_ipp_transport.h"
 #include "usb_printer.h"
 
 static const char *TAG = "print_job";
@@ -57,9 +58,11 @@ const printer_driver_t *print_job_driver(void)
 
 static const printer_driver_t *match_usb_info(const usb_printer_info_t *info)
 {
+    const printer_driver_t *d = printer_driver_match_usb(info->vid, info->pid, info->device_id, info->product);
     if (info->ipp_usb)
-        return printer_driver_find("generic-ipp-pwg");
-    return cloud_profile_driver(info, printer_driver_match_usb(info->vid, info->pid, info->device_id, info->product));
+        return d && d->usb_ipp ? d : printer_driver_find("generic-ipp-pwg");
+    d = cloud_profile_driver(info, (d && d->usb_ipp) ? NULL : d);
+    return d && !d->usb_ipp ? d : NULL;
 }
 
 const printer_driver_t *print_job_usb_driver(void)
@@ -161,6 +164,8 @@ int print_job_default_dpi(void)
 // back channel we do not know) is not waited for for minutes.
 int print_job_sync(const char *what)
 {
+    if (usb_ipp_active())
+        return usb_ipp_sync() == 0 ? 0 : -1;
     if (usb_printer_flush() != ESP_OK)
         return -1;
     if (!what)
@@ -184,6 +189,7 @@ int print_job_sync(const char *what)
 typedef struct {
     bool dry_run;
     bool net;
+    bool ipp;
     uint32_t crc, bytes;
 } test_out_t;
 
@@ -197,6 +203,8 @@ static int test_write(void *ctx, const uint8_t *data, size_t len)
     }
     if (o->net)
         return net_printer_write(data, len) == 0 ? 0 : -1;
+    if (o->ipp)
+        return usb_ipp_write(data, len) == 0 ? 0 : -1;
     return usb_printer_write(data, len) == ESP_OK ? 0 : -1;
 }
 
@@ -211,7 +219,9 @@ static int test_sync(void *ctx, const char *what)
 static int test_read(void *ctx, uint8_t *buf, size_t cap, uint32_t timeout_ms)
 {
     test_out_t *o = ctx;
-    return (o->dry_run || o->net) ? -1 : usb_printer_read(buf, cap, timeout_ms);
+    if (o->dry_run || o->net)
+        return -1;
+    return o->ipp ? usb_ipp_read(buf, cap, timeout_ms) : usb_printer_read(buf, cap, timeout_ms);
 }
 
 static void test_progress(void *ctx, int line, int lines)
@@ -253,6 +263,7 @@ esp_err_t print_job_test_page(bool dry_run, int dpi, print_stats_t *stats)
     if (!d->test_page)
         return ESP_ERR_NOT_SUPPORTED;
     bool use_net = !dry_run && printer_target_is_net();
+    bool use_ipp = false;
     esp_err_t err;
     char label[96];
     if (use_net) {
@@ -271,13 +282,24 @@ esp_err_t print_job_test_page(bool dry_run, int dpi, print_stats_t *stats)
         printer_target_get(&cfg);
         snprintf(label, sizeof(label), "NET: %s:%u", cfg.host, (unsigned)cfg.port);
     } else if (!dry_run) {
-        if ((err = usb_printer_job_begin_wait(NULL, NULL)) != ESP_OK) {
+        const printer_driver_t *usb_drv = print_job_usb_driver();
+        use_ipp = usb_drv && usb_drv->usb_ipp;
+        usb_printer_info_t info;
+        if (use_ipp) {
+            if (!usb_printer_get_info(&info) || usb_ipp_open(info.vid, info.pid, 0, 0, true) != 0) {
+                ESP_LOGE(TAG, "printer not ready: IPP-over-USB open failed");
+                return ESP_FAIL;
+            }
+        } else if ((err = usb_printer_job_begin_wait(NULL, NULL)) != ESP_OK) {
             ESP_LOGE(TAG, "printer not ready: %s", esp_err_to_name(err));
             return err;
         }
         d = print_job_usb_driver();
-        if (!d || !d->test_page) {
-            usb_printer_job_end(false);
+        if (!d || !d->test_page || d->usb_ipp != use_ipp) {
+            if (use_ipp)
+                usb_ipp_close();
+            else
+                usb_printer_job_end(false);
             return ESP_ERR_NOT_SUPPORTED;
         }
         print_job_reset_sync();
@@ -289,7 +311,7 @@ esp_err_t print_job_test_page(bool dry_run, int dpi, print_stats_t *stats)
     }
     ESP_LOGI(TAG, "%s: %s test page at %d dpi, free heap %lu", dry_run ? "dry run" : "printing", d->id, dpi,
              (unsigned long)esp_get_free_heap_size());
-    test_out_t out = {.dry_run = dry_run, .net = use_net};
+    test_out_t out = {.dry_run = dry_run, .net = use_net, .ipp = use_ipp};
     printer_io_t io = {
         .write = test_write,
         .sync = dry_run ? NULL : test_sync,
@@ -301,9 +323,13 @@ esp_err_t print_job_test_page(bool dry_run, int dpi, print_stats_t *stats)
     if (use_net) {
         net_printer_job_end(err != ESP_OK);
     } else if (!dry_run) {
-        if (err != ESP_OK && usb_printer_connected())
-            ESP_LOGW(TAG, "job aborted, resetting printer");
-        usb_printer_job_end(err != ESP_OK);
+        if (use_ipp) {
+            usb_ipp_close();
+        } else {
+            if (err != ESP_OK && usb_printer_connected())
+                ESP_LOGW(TAG, "job aborted, resetting printer");
+            usb_printer_job_end(err != ESP_OK);
+        }
     }
     stats->bytes = out.bytes;
     stats->crc32 = out.crc;

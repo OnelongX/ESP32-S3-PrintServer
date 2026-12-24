@@ -117,7 +117,7 @@ QEMU 无法覆盖的部分：QEMU 没有 OTG 控制器，USB/IP 的“真实 USB
 真机缺口（GDI 冷启动下发、CAPT USB 链路）可以用 gadget 板补齐，不需要买打印机：
 
 - `tools/virtual-printer/hp1020-ffs.c` + `run.sh`：在 Raspberry Pi Zero 等 OTG 板上以
-  `03f0:2b17` 枚举，冷启动 ID 无 `FWVER:`；收到 126151 字节 sihp payload 后重绑为
+  `03f0:2b17` 枚举，冷启动 ID 无 `FWVER:`；收到 128999 字节 sihp payload 后重绑为
   loaded（带 `FWVER:`），随后捕获 ZjStream；
 - `tools/virtual-printer/capt-ffs.c` + `run-capt.sh`：`04a9:266a`（LBP3000）骨架，
   实现 QEMU fixture 的命令/应答状态机并捕获光栅块。

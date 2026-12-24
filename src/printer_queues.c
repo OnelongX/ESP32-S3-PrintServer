@@ -51,10 +51,19 @@ static bool workbench_driver(const printer_driver_t *drv)
     return paper_flags(drv) && (printer_driver_has_dpi(drv, 300) || printer_driver_has_dpi(drv, 600));
 }
 
+// IPP-over-USB personas speak HTTP/IPP framing, which a raw 9100 socket cannot carry.
+static bool ipp_usb_persona(const printer_driver_t *drv)
+{
+    if (drv->usb_ipp)
+        return true;
+    const size_t n = strlen(drv->id);
+    return (n >= 4 && !strcmp(drv->id + n - 4, "-urf")) || strstr(drv->id, "ippusb") != NULL;
+}
+
 static bool raw_driver(const printer_driver_t *drv)
 {
     return drv && workbench_driver(drv) && strcmp(drv->id, "generic-ipp-pwg") &&
-           strncmp(drv->id, "canon-capt", 10);
+           strncmp(drv->id, "canon-capt", 10) && !ipp_usb_persona(drv);
 }
 
 static bool valid_entry(const queue_entry_t *e)

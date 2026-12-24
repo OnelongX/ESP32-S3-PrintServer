@@ -3,7 +3,9 @@
 # It checks the resource budgets that caused the 0.3.144-0.3.151 failures,
 # runs the host USB/IP tests, builds both firmware variants, builds the tray
 # app, signs the USB/IP OTA package and verifies it. The QEMU self test runs
-# when a qemu-system-xtensa binary and bash are available.
+# when a qemu-system-xtensa binary and a usable bash (PlatformIO and make
+# inside that shell) are available; otherwise the Windows boot smoke runs,
+# rebuilt from the current sources.
 #
 # Usage:  pwsh tools/preflight.ps1
 #         pwsh tools/preflight.ps1 -SkipHost -SkipTray
@@ -53,6 +55,21 @@ function Run([string]$name, [scriptblock]$body) {
     }
 }
 
+# A `bash` on PATH is not enough: on Windows it is often the WSL launcher, which
+# fails when no distribution is installed, and the shell suites also need their
+# tools inside that shell. Probe before choosing a shell path, otherwise the gate
+# fails for environment reasons instead of reporting the code.
+function Get-UsableBash([string]$Probe) {
+    $b = (Get-Command bash -ErrorAction SilentlyContinue).Source
+    if (-not $b) { return $null }
+    try {
+        & $b -c $Probe *> $null
+        if ($LASTEXITCODE -eq 0) { return $b }
+    } catch {
+    }
+    return $null
+}
+
 function Read-Utf8([string]$path) {
     if (-not (Test-Path $path)) { throw "missing $path" }
     return [IO.File]::ReadAllText($path)
@@ -88,8 +105,11 @@ Run 'static resource budgets' {
     $air = Read-Utf8 (Join-Path $root 'components/airprint/airprint.c')
     # A clean clone has no generated sdkconfig yet; check the defaults then, and
     # always check them for the switches that make a fresh build usable.
-    $sdkPath = Join-Path $root 'sdkconfig'
-    if (-not (Test-Path -LiteralPath $sdkPath)) { $sdkPath = Join-Path $root 'sdkconfig.defaults' }
+    $sdkPath = Join-Path $root 'build/sdkconfig'
+    if (-not (Test-Path -LiteralPath $sdkPath)) {
+        $sdkPath = Join-Path $root 'sdkconfig'
+        if (-not (Test-Path -LiteralPath $sdkPath)) { $sdkPath = Join-Path $root 'sdkconfig.defaults' }
+    }
     $sdk = Read-Utf8 $sdkPath
     $sdkDefaults = Read-Utf8 (Join-Path $root 'sdkconfig.defaults')
 
@@ -107,6 +127,20 @@ Run 'static resource budgets' {
     $hubStack = [int]([regex]::Match($events, 'HUB_STACK\s+\((\d+)\s*\*\s*1024\)').Groups[1].Value) * 1024
     if ($hubStack -gt 12 * 1024) {
         throw "events HUB_STACK $hubStack > 12 KB (does not fit the internal block)"
+    }
+
+    # The cloud worker runs mbedTLS and NVS writes, so its stack is internal and
+    # cannot be moved to PSRAM. It needs headroom and it must not starve the heap.
+    $cloud = Read-Utf8 (Join-Path $root 'src/cloud_control.c')
+    $cloudStack = [int]([regex]::Match($cloud, '#define\s+CLOUD_WORKER_STACK\s+\((\d+)\s*\*\s*1024\)').Groups[1].Value) * 1024
+    if ($cloudStack -lt 16 * 1024) {
+        throw "cloud CLOUD_WORKER_STACK $cloudStack < 16 KB (mbedTLS + NVS left 1196 B of 12288)"
+    }
+    if ($cloudStack -gt 20 * 1024) {
+        throw "cloud CLOUD_WORKER_STACK $cloudStack > 20 KB (an internal stack this large starves the heap)"
+    }
+    if ($cloud -notmatch 'xTaskCreateWithCaps\(worker,"cloud",CLOUD_WORKER_STACK,[^)]*MALLOC_CAP_INTERNAL') {
+        throw 'cloud worker stack is not pinned to internal RAM (xTaskCreateWithCaps + MALLOC_CAP_INTERNAL)'
     }
 
     $connStack = [int]([regex]::Match($air, 'CONN_STACK_SIZE\s+\((\d+)\s*\*\s*1024\)').Groups[1].Value) * 1024
@@ -155,7 +189,10 @@ Run 'static resource budgets' {
     if ($always -lt 8192) {
         throw "SPIRAM_MALLOC_ALWAYSINTERNAL=$always < 8192 (flash-touching tasks would get PSRAM stacks)"
     }
-    Write-Host "  OUT DMA $($outSize * $outCount) B, scan stack $scanStack B, hub $hubStack B, conn $connStack B, always-internal $always"
+    if ($sdk -notmatch 'CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y') {
+        throw 'mbedTLS allocations are internal: one cloud poll handshake can exhaust the internal heap and starve the flash-touching workers'
+    }
+    Write-Host "  OUT DMA $($outSize * $outCount) B, scan stack $scanStack B, hub $hubStack B, conn $connStack B, cloud $cloudStack B, always-internal $always, sdkconfig $sdkPath"
 }
 
 # ---------------------------------------------------------------------------
@@ -238,8 +275,8 @@ if ($E2e) {
 
 if ($HostFull) {
     Run 'host full tests' {
-        $bash = (Get-Command bash -ErrorAction SilentlyContinue).Source
-        if (-not $bash) { throw 'bash not found for the host full suite' }
+        $bash = Get-UsableBash 'command -v make >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1'
+        if (-not $bash) { throw 'no usable bash for the host full suite (needs make and python3 inside that shell)' }
         & $bash (Join-Path $Root 'tools/run_tests.sh')
         if ($LASTEXITCODE -ne 0) { throw "run_tests.sh exited $LASTEXITCODE" }
     }
@@ -271,27 +308,40 @@ if (-not $qemu) {
     $local = Join-Path (Split-Path -Parent $root) 'qemu-win\qemu\bin\qemu-system-xtensa.exe'
     if (Test-Path -LiteralPath $local) { $qemu = $local }
 }
-$bash = (Get-Command bash -ErrorAction SilentlyContinue).Source
+# qemu_selftest.sh needs a shell that really works: on Windows `bash` is often the
+# WSL launcher (fails without a distribution), and the script also needs PlatformIO
+# and make inside that shell. Probe before choosing the shell path, otherwise the
+# gate fails for environment reasons instead of reporting the code.
+$selftestProbe = 'command -v pio >/dev/null 2>&1 && command -v make >/dev/null 2>&1'
 if ($SkipQemu) {
     Skip 'QEMU self test' 'skipped by flag'
 } elseif ($QemuFull) {
     Run 'QEMU full self test' {
         if (-not $qemu) { throw 'qemu-system-xtensa not found (QEMU_XTENSA or qemu-win)' }
-        if (-not $bash) { throw 'bash not found for qemu_selftest.sh' }
-        $env:QEMU_XTENSA = $qemu
-        & $bash (Join-Path $PSScriptRoot 'qemu_selftest.sh')
-        if ($LASTEXITCODE -ne 0) { throw "qemu_selftest.sh exited $LASTEXITCODE" }
-    }
-} elseif ($qemu -and $bash) {
-    Run 'QEMU self test' {
+        $bash = Get-UsableBash $selftestProbe
+        if (-not $bash) { throw 'no usable bash for qemu_selftest.sh (needs PlatformIO and make inside that shell)' }
         $env:QEMU_XTENSA = $qemu
         & $bash (Join-Path $PSScriptRoot 'qemu_selftest.sh')
         if ($LASTEXITCODE -ne 0) { throw "qemu_selftest.sh exited $LASTEXITCODE" }
     }
 } elseif ($qemu) {
-    Run 'QEMU boot smoke' {
-        & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'qemu-smoke.ps1') -Qemu $qemu
-        if ($LASTEXITCODE -ne 0) { throw "qemu-smoke.ps1 exited $LASTEXITCODE" }
+    $bash = Get-UsableBash $selftestProbe
+    if ($bash) {
+        Run 'QEMU self test' {
+            $env:QEMU_XTENSA = $qemu
+            & $bash (Join-Path $PSScriptRoot 'qemu_selftest.sh')
+            if ($LASTEXITCODE -ne 0) { throw "qemu_selftest.sh exited $LASTEXITCODE" }
+        }
+    } else {
+        if (Get-Command bash -ErrorAction SilentlyContinue) {
+            Write-Host '  bash found but unusable for qemu_selftest.sh (no PlatformIO/make in that shell); using the Windows QEMU boot smoke' -ForegroundColor Yellow
+        }
+        Run 'QEMU boot smoke' {
+            # -Rebuild: the boot smoke must exercise the current sources, not a
+            # stale build-qemu image left behind by an earlier run.
+            & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'qemu-smoke.ps1') -Rebuild -Qemu $qemu
+            if ($LASTEXITCODE -ne 0) { throw "qemu-smoke.ps1 exited $LASTEXITCODE" }
+        }
     }
 } else {
     Skip 'QEMU self test' 'qemu-system-xtensa not found (install the Espressif Windows build or run on Linux/macOS)'

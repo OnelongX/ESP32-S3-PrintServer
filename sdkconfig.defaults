@@ -59,5 +59,11 @@ CONFIG_MDNS_PREDEF_NETIF_STA=y
 CONFIG_MDNS_PREDEF_NETIF_AP=y
 CONFIG_MDNS_TASK_CREATE_FROM_SPIRAM=y
 
-# Release TLS record buffers between reads and writes. Keep TLS allocations internal.
+# Release TLS record buffers between reads and writes.
 CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
+# TLS memory lives in PSRAM. With the default internal allocator one cloud poll
+# handshake took about 46 KB of the roughly 46 KB free internal heap, so the 12 KB
+# internal HTTP worker and the 8 KB OTA worker could not be created (503 on
+# /api/printer-fw, "OTA worker unavailable"). The stacks that write flash stay
+# internal: they are pinned with MALLOC_CAP_INTERNAL, not by this threshold.
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y

@@ -1,6 +1,12 @@
-// Brother MFC-7360-series monochrome HBP raster (PCL mode 1030).
-// Bounded-memory encoder: one row plus its predecessor, and one output band.
-// Wire interoperability reference: see docs/brother-mfc7360.md.
+// Brother monochrome lasers: HBP raster, PCL mode 1030.
+//
+// Job framing, geometry and polarity follow what Brother's own Linux filter
+// (rawtobr3) sends. One and the same binary serves DCP-7080/7080D, HL-2260/
+// 2260D, MFC-7380 and MFC-7480D (lpr 3.2.0); another one serves MFC-7360,
+// HL-2240/2240D and DCP-7060D (lpr 2.1.x). Both produce the line-delta raster
+// that brlaser uses, with 1 = black. They differ only in the page set-up.
+// Bounded memory: one row plus its predecessor, and one output band.
+// Wire interoperability reference: see docs/brother-brlaser.md.
 #include "printer_driver.h"
 
 #include <stdio.h>
@@ -8,38 +14,40 @@
 #include <string.h>
 
 #define DOT_DPI 600
-#define BAND_BYTES 4096
-#define BAND_ROWS 64
+#define BAND_BYTES 16350        // of a band, as brlaser; the official filter goes up to 16384
+#define BAND_ROWS 128
 #define MAX_ROW_BYTES 640
-#define POINT_DOTS(points) (((points) * DOT_DPI + 36) / 72)
-#define LEFT_DOTS POINT_DOTS(8)
-#define RIGHT_DOTS POINT_DOTS(8)
-#define TOP_DOTS POINT_DOTS(16)
-#define BOTTOM_DOTS POINT_DOTS(8)
+#define TOP_DOTS 100
 
 static const printer_paper_t papers[] = {
     {"A4", "iso_a4_210x297mm", 21000, 29700},
     {"Letter", "na_letter_8.5x11in", 21590, 27940},
 };
 
-extern const printer_driver_t generic_brlaser_driver, brother_7380_driver, brother_7080_driver,
-    brother_brlaser_driver;
-#define HBP_LIMIT 16350
-#define HBP_SCRATCH (3 * MAX_ROW_BYTES + 16)
 static const char uel[] = "\033%-12345X";
 static const char banner[] = "ESP32 Print Bridge";
 
 typedef struct {
+    unsigned wake;              // NUL bytes ahead of the job
+    bool pjl_paper;             // paper by PJL SET PAPER, else by PCL page size
+    int left;                   // dots left of the raster
+    int width[2], height[2];    // raster size: A4, Letter
+} brother_family_t;
+
+static const brother_family_t family_2010 = {128, true, 72, {4760, 4888}, {6815, 6400}};
+static const brother_family_t family_2014 = {0, false, 96, {4776, 4912}, {6816, 6400}};
+
+typedef struct {
     printer_io_t io;
+    const brother_family_t *family;
     int paper, scale;
-    int width, height, stride;  // printable area, at DOT_DPI
+    int width, height, stride;  // the raster, at DOT_DPI
     int src_w, src_h, bpp, next_y, rows_written;
     size_t used;
     unsigned rows;
-    bool started, page, failed, minimal;
+    bool started, page, failed;
     uint8_t previous[MAX_ROW_BYTES];
-    uint8_t *scratch;
-    uint8_t band[];
+    uint8_t band[BAND_BYTES];
 } brother_t;
 
 static int to_dots(int hundredth_mm)
@@ -62,21 +70,24 @@ static int send_text(brother_t *j, const char *s)
 static int start_job(brother_t *j)
 {
     static const uint8_t wake[128];
-    char pjl[512];
-    int n;
-    if (j->minimal)
-        n = snprintf(pjl, sizeof(pjl), "%s@PJL JOB NAME=\"%s\"\n%s@PJL\n@PJL SET PAPER = %s\n"
-            "@PJL ENTER LANGUAGE = PCL\n\033E\033&l1X\033&u600D\033*t600R\033&l0S",
-            uel, banner, uel, j->paper == 0 ? "A4" : "LETTER");
+    static const char *const names[] = {"A4", "LETTER"};
+    static const int pcl_sizes[] = {26, 2};
+    char pjl[512], paper[32] = "", size[32] = "";
+    if (j->family->pjl_paper)
+        snprintf(paper, sizeof(paper), "@PJL SET PAPER = %s\n", names[j->paper]);
     else
-        n = snprintf(pjl, sizeof(pjl),
-        "%s@PJL\n@PJL JOB NAME=\"%s\"\n%s@PJL\n"
-        "@PJL SET RAS1200MODE = FALSE\n@PJL SET RESOLUTION = 600\n"
-        "@PJL SET ECONOMODE = OFF\n@PJL SET SOURCETRAY = AUTO\n@PJL SET MEDIATYPE = PLAIN\n"
-        "@PJL SET DENSITY=0\n@PJL SET DEVBIASADJUST=0\n@PJL SET PAPER = %s\n"
-        "@PJL SET PAGEPROTECT = AUTO\n@PJL SET ORIENTATION = PORTRAIT\n@PJL ENTER LANGUAGE = PCL\n"
-        "\033E\033&l1X\033&u600D\033*t600R\033&l0S", uel, banner, uel, j->paper == 0 ? "A4" : "LETTER");
-    if (n < 0 || (size_t)n >= sizeof(pjl) || send(j, wake, sizeof(wake)) || send(j, pjl, (size_t)n))
+        snprintf(size, sizeof(size), "\033&l4096a%da6d1E", pcl_sizes[j->paper]);
+    int n = snprintf(pjl, sizeof(pjl),
+        "%s@PJL\n@PJL JOB NAME=\"%s\"\n"
+        "@PJL SET RAS1200MODE = OFF\n@PJL SET RESOLUTION = 600\n@PJL SET ECONOMODE = OFF\n"
+        "@PJL SET SOURCETRAY = AUTO\n@PJL SET MEDIATYPE = REGULAR\n@PJL SET ORIENTATION = PORTRAIT\n"
+        "%s@PJL SET PAGEPROTECT = AUTO\n@PJL ENTER LANGUAGE = PCL\n"
+        "\033E%s\033&u600D\033*t600R%s",
+        // brlaser v6.2.7+: HBP 1030m has no page buffer to flip back sides in
+        // hardware; DUPLEX_ROTATED rotates back pages in the client and uses &l2S.
+        uel, banner, paper, size, j->io.sides ? "\033&l2S" : "");
+    if (n < 0 || (size_t)n >= sizeof(pjl) || (j->family->wake && send(j, wake, j->family->wake)) ||
+        send(j, pjl, (size_t)n))
         return -1;
     j->started = true;
     return 0;
@@ -132,85 +143,50 @@ static void put_edit(brother_t *j, const uint8_t *row, unsigned from, unsigned u
     }
 }
 
-// MFC-7380 and DCP-7080: HBP mode 1030, multiple edits relative to the previous row.
-// A block always begins with an independent literal or white row.
-static unsigned hbp_extra(uint8_t *out, unsigned value, unsigned limit)
+// Offsets in mode 1030 are relative to the end of the preceding edit.
+// Try sparse edits in the reserved row space. Revert if the gain disappears.
+static void encode_changes(brother_t *j, const uint8_t *row, unsigned left, unsigned right)
 {
-    unsigned n=0;
-    if (value>=limit) {
-        value-=limit;
-        while (value>=255) { out[n++]=255; value-=255; }
-        out[n++]=(uint8_t)value;
-    }
-    return n;
-}
-
-static unsigned hbp_encode(brother_t *j, const uint8_t *row)
-{
-    uint8_t *out=j->scratch;
-    unsigned width=j->stride, pos=0, size=1;
-    while (pos<width && row && !row[pos]) ++pos;
-    if (!row || pos==width) { out[0]=255; return 1; }
-    out[0]=0;
-    pos=0;
-    const uint8_t *prev=j->previous;
-    if (j->rows)
-        while (width && prev[width-1]==row[width-1]) --width;
-    while (pos<width) {
-        unsigned base=pos;
-        if (j->rows)
-            while (pos<width && row[pos]==prev[pos]) ++pos;
-        unsigned skip=pos-base, start=pos;
-        ++out[0];
-        bool literal_all=!j->rows || out[0]==254;
-        bool run=!literal_all && pos+1<width && row[pos]==row[pos+1];
-        if (literal_all) pos=width;
-        else if (run) {
-            while (pos<width && row[pos]==row[start]) ++pos;
-        } else {
-            ++pos;
-            while (pos<width) {
-                if (pos+1<width && row[pos]==prev[pos] && row[pos+1]==prev[pos+1]) break;
-                // Keep one literal when the following two bytes already match:
-                // the next edit can then skip them instead of repeating them.
-                if (pos+2<width && row[pos]==row[pos+1] && row[pos]==row[pos+2] &&
-                    (row[pos+1]!=prev[pos+1] || row[pos+2]!=prev[pos+2])) break;
-                ++pos;
-            }
+    size_t start = j->used;
+    put_edit(j, row, left, right);
+    size_t original = j->used - start;
+    if (!j->rows || original < 8)
+        return;
+    j->used = start + 1;
+    unsigned count = 0, base = 0, pos = left;
+    while (pos < right) {
+        unsigned begin = pos, end = pos + 1;
+        while (++pos < right) {
+            if (row[pos] != j->previous[pos])
+                end = pos + 1;
+            else if (pos - end >= 4)
+                break;
         }
-        unsigned count=pos-start-(run?2:1), sm=run?3:15, cm=run?31:7;
-        out[size++]=(run?128:0) | ((skip<sm?skip:sm)<<(run?5:3)) | (count<cm?count:cm);
-        size+=hbp_extra(out+size,skip,sm);
-        size+=hbp_extra(out+size,count,cm);
-        unsigned bytes=run?1:pos-start;
-        memcpy(out+size,row+start,bytes);
-        size+=bytes;
+        if (count >= 254 || j->used + end - begin + 10 > sizeof j->band)
+            goto fallback;
+        // put_edit emits a one-edit prefix. Reuse its payload only.
+        uint8_t saved = j->band[--j->used];
+        size_t at = j->used;
+        put_edit(j, row + base, begin - base, end - base);
+        j->band[at] = saved;
+        if (j->used - start >= original)
+            goto fallback;
+        count++;
+        base = end;
+        while (pos < right && row[pos] == j->previous[pos])
+            pos++;
     }
-    return size;
-}
-
-static int hbp_row(brother_t *j,const uint8_t *row)
-{
-    if (j->rows_written%BAND_ROWS==0 && send_band(j)) return -1;
-    unsigned size=hbp_encode(j,row);
-    if (j->used+size>=HBP_LIMIT) {
-        if (send_band(j)) return -1;
-        size=hbp_encode(j,row);
-    }
-    memcpy(j->band+j->used,j->scratch,size);
-    j->used+=size;
-    if (row) memcpy(j->previous,row,j->stride);
-    else memset(j->previous,0,j->stride);
-    ++j->rows;
-    ++j->rows_written;
-    return 0;
+    j->band[start] = (uint8_t)count;
+    return;
+fallback:
+    j->used = start;
+    put_edit(j, row, left, right);
 }
 
 static int raster_row(brother_t *j, const uint8_t *row)
 {
-    if (j->scratch) return hbp_row(j,row);
     unsigned n = (unsigned)j->stride;
-    if ((j->rows == BAND_ROWS || j->used + n + 16 > BAND_BYTES) && send_band(j))
+    if ((j->rows == BAND_ROWS || j->used + n + 16 > sizeof(j->band)) && send_band(j))
         return -1;
     unsigned ink = 0;
     if (row)
@@ -227,7 +203,7 @@ static int raster_row(brother_t *j, const uint8_t *row)
                 right--;
         }
         if (left < right) {
-            put_edit(j, row, left, right);
+            encode_changes(j, row, left, right);
             memcpy(j->previous, row, n);
         } else {
             j->band[j->used++] = 0;
@@ -240,21 +216,17 @@ static int raster_row(brother_t *j, const uint8_t *row)
 
 static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dpi, int paper)
 {
-    if (!io || !io->write || !printer_driver_has_dpi(d, dpi) || paper < 0 || paper >= d->npapers)
+    if (!io || !io->write || !d->model || !printer_driver_has_dpi(d, dpi) || paper < 0 || paper >= d->npapers)
         return NULL;
-    bool extended_hbp = d == &brother_7380_driver || d == &brother_7080_driver || d == &brother_brlaser_driver;
-    brother_t *j = calloc(1, sizeof(*j) + (extended_hbp ? HBP_LIMIT + HBP_SCRATCH : BAND_BYTES));
+    brother_t *j = calloc(1, sizeof(*j));
     if (!j)
         return NULL;
-    if (extended_hbp) j->scratch=j->band+HBP_LIMIT;
     j->io = *io;
+    j->family = d->model;
     j->paper = paper;
-    // Brother DCP-7xxx class printers accept only the plain PCL job header;
-    // the MFC-7360 specific @PJL SET lines make them reject the job.
-    j->minimal = (d == &generic_brlaser_driver);
     j->scale = DOT_DPI / dpi;
-    j->width = to_dots(d->papers[paper].width) - LEFT_DOTS - RIGHT_DOTS;
-    j->height = to_dots(d->papers[paper].height) - TOP_DOTS - BOTTOM_DOTS;
+    j->width = j->family->width[paper];
+    j->height = j->family->height[paper];
     j->stride = (j->width + 7) / 8;
     if (j->height < 1 || j->stride < 1 || j->stride > MAX_ROW_BYTES) {
         free(j);
@@ -286,6 +258,7 @@ static int page_line(void *job, int y, const uint8_t *px)
     if (!j->page || j->failed || y != j->next_y || y >= j->src_h)
         return -1;
     j->next_y++;
+    const int left = j->family->left;
     uint8_t row[MAX_ROW_BYTES];
     for (int r = 0; r < j->scale; r++) {
         int sy = y * j->scale + r;
@@ -295,12 +268,12 @@ static int page_line(void *job, int y, const uint8_t *px)
         if (px) {
             memset(row, 0, (size_t)j->stride);
             for (int x = 0; x < j->width; x++) {
-                int sx = (x + LEFT_DOTS) / j->scale;
+                int sx = (x + left) / j->scale;
                 if (sx >= j->src_w)
                     break;
                 const uint8_t *p = px + sx * j->bpp;
                 unsigned gray = j->bpp == 1 ? p[0] : (77u * p[0] + 150u * p[1] + 29u * p[2] + 128u) >> 8;
-                unsigned threshold = 8u + 16u * screen[sy & 3][(x + LEFT_DOTS) & 3];
+                unsigned threshold = 8u + 16u * screen[sy & 3][(x + left) & 3];
                 if (gray < threshold)
                     row[x / 8] |= (uint8_t)(0x80u >> (x & 7));
             }
@@ -334,8 +307,10 @@ static int job_end(void *job)
     if (j->page && close_page(j))
         j->failed = true;
     if (j->started && !j->failed) {
+        // Nothing may follow the final UEL: a stray byte opens a new job, and
+        // the printer keeps showing "receiving data" for the rest of it.
         char end[96];
-        int n = snprintf(end, sizeof(end), "%s@PJL\n@PJL EOJ NAME=\"%s\"\n%s\n", uel, banner, uel);
+        int n = snprintf(end, sizeof(end), "%s@PJL EOJ NAME=\"%s\"\n%s", uel, banner, uel);
         if (n < 0 || (size_t)n >= sizeof(end) || send(j, end, (size_t)n) ||
             (j->io.sync && j->io.sync(j->io.ctx, NULL) < 0))
             j->failed = true;
@@ -389,73 +364,25 @@ static int test_page(const printer_driver_t *d, const printer_io_t *io, int dpi,
     return rc || end ? -1 : 0;
 }
 
-const printer_driver_t brother_7360_driver = {
-    .id = "brother-mfc7360",
-    .make_model = "Brother MFC-7360 series",
-    .usb_mfg = "Brother",
-    .usb_mdl = "MFC-7360",
-    .usb_vid = 0x04f9, .usb_pid = 0x024d,  // MFC-7360, verified in Brother Brsane4.ini
-    .color = false, .scanner = true,
-    .resolutions = {300, DOT_DPI}, .nresolutions = 2,  // 300 dpi input doubles to native 600 dpi
-    .papers = papers, .npapers = 2,
-    .margin_left = 282, .margin_right = 282, .margin_top = 564, .margin_bottom = 282,
-    .job_begin = job_begin, .page_begin = page_begin, .page_line = page_line, .page_end = page_end, .job_end = job_end,
-    .test_page = test_page,
-};
+#define BROTHER(symbol, name, title, model_name, pid, has_scanner, fam, l_hmm, r_hmm, b_hmm)            \
+    const printer_driver_t symbol = {                                                                   \
+        .id = name, .make_model = title, .usb_mfg = "Brother", .usb_mdl = model_name,                    \
+        .usb_vid = (pid) ? 0x04f9 : 0, .usb_pid = pid, .color = false, .scanner = has_scanner,           \
+        .resolutions = {300, DOT_DPI}, .nresolutions = 2, .papers = papers, .npapers = 2,                \
+        .margin_left = l_hmm, .margin_right = r_hmm, .margin_top = 424, .margin_bottom = b_hmm,          \
+        .duplex = DUPLEX_ROTATED, .model = &fam, .job_begin = job_begin, .page_begin = page_begin,       \
+        .page_line = page_line, .page_end = page_end, .job_end = job_end, .test_page = test_page,        \
+    }
 
-const printer_driver_t generic_brlaser_driver = {
-    .id = "generic-brlaser",
-    .make_model = "Brother Laser (Generic HBP)",
-    .usb_mfg = "Brother",
-    .usb_mdl = "Generic Laser",
-    .color = false, .scanner = false,
-    .resolutions = {300, DOT_DPI}, .nresolutions = 2,
-    .papers = papers, .npapers = 2,
-    .margin_left = 282, .margin_right = 282, .margin_top = 564, .margin_bottom = 282,
-    .job_begin = job_begin, .page_begin = page_begin, .page_line = page_line, .page_end = page_end, .job_end = job_end,
-    .test_page = test_page,
-};
-
-// MFC-7380 HBP: wire fixtures compared with Owl-Maintain/brlaser edf2770.
-const printer_driver_t brother_7380_driver = {
-    .id = "brother-mfc7380",
-    .make_model = "Brother MFC-7380 series",
-    .usb_mfg = "Brother",
-    .usb_mdl = "MFC-7380",
-    .usb_vid = 0x04f9, .usb_pid = 0x036b,  // MFC-7380, usb.ids
-    .color = false, .scanner = false,
-    .resolutions = {300, DOT_DPI}, .nresolutions = 2,  // 300 dpi input doubles to native 600 dpi
-    .papers = papers, .npapers = 2,
-    .margin_left = 282, .margin_right = 282, .margin_top = 564, .margin_bottom = 282,
-    .job_begin = job_begin, .page_begin = page_begin, .page_line = page_line, .page_end = page_end, .job_end = job_end,
-    .test_page = test_page,
-};
-
-// DCP-7080, Owl-Maintain/brlaser br7080.ppd. Match via model and HBP.
-const printer_driver_t brother_7080_driver = {
-    .id = "brother-dcp7080",
-    .make_model = "Brother DCP-7080 series",
-    .usb_mfg = "Brother",
-    .usb_mdl = "DCP-7080",
-    .color = false, .scanner = false,
-    .resolutions = {300, DOT_DPI}, .nresolutions = 2,  // 300 dpi input doubles to native 600 dpi
-    .papers = papers, .npapers = 2,
-    .margin_left = 282, .margin_right = 282, .margin_top = 564, .margin_bottom = 282,
-    .job_begin = job_begin, .page_begin = page_begin, .page_line = page_line, .page_end = page_end, .job_end = job_end,
-    .test_page = test_page,
-};
-
-// Generic profile for the remaining Owl-Maintain/brlaser model table:
-// full PJL page header and the multi-edit 64-line HBP encoder.
-const printer_driver_t brother_brlaser_driver = {
-    .id = "brother-brlaser",
-    .make_model = "Brother Laser (brlaser HBP)",
-    .usb_mfg = "Brother",
-    .usb_mdl = "brlaser HBP",
-    .color = false, .scanner = false,
-    .resolutions = {300, DOT_DPI}, .nresolutions = 2,
-    .papers = papers, .npapers = 2,
-    .margin_left = 282, .margin_right = 282, .margin_top = 564, .margin_bottom = 282,
-    .job_begin = job_begin, .page_begin = page_begin, .page_line = page_line, .page_end = page_end, .job_end = job_end,
-    .test_page = test_page,
-};
+BROTHER(brother_7360_driver, "brother-mfc7360", "Brother MFC-7360 series", "MFC-7360", 0x024d, true,
+        family_2010, 305, 546, 428);
+BROTHER(brother_hl2240_driver, "brother-hl2240", "Brother HL-2240 series", "HL-2240 series", 0x0045, false,
+        family_2010, 305, 546, 428);
+// Any other HBP printer: brlaser drives them all with this set-up.
+BROTHER(generic_brlaser_driver, "generic-brlaser", "Brother Laser (HBP)", "Generic Laser", 0, false,
+        family_2010, 305, 546, 428);
+BROTHER(brother_7380_driver, "brother-mfc7380", "Brother MFC-7380", "MFC-7380", 0x036b, false,
+        family_2014, 407, 377, 424);
+// PID 0330 is claimed by several models of this family.
+BROTHER(brother_hbp2260_driver, "brother-hbp2260", "Brother DCP-7080 / DCP-7180 / HL-2260 (HBP)", "DCP-7080", 0x0330,
+        false, family_2014, 407, 377, 424);

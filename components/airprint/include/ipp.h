@@ -16,6 +16,8 @@ extern "C" {
 #define IPP_TAG_END 0x03
 #define IPP_TAG_PRINTER 0x04
 #define IPP_TAG_UNSUPPORTED_GROUP 0x05
+#define IPP_TAG_SUBSCRIPTION 0x06
+#define IPP_TAG_EVENT_NOTIFICATION 0x07
 
 // value tags
 #define IPP_TAG_UNSUPPORTED_VALUE 0x10
@@ -52,15 +54,28 @@ extern "C" {
 #define IPP_OP_CANCEL_MY_JOBS 0x0039
 #define IPP_OP_CLOSE_JOB 0x003b
 #define IPP_OP_IDENTIFY_PRINTER 0x003c
+#define IPP_OP_CREATE_PRINTER_SUBSCRIPTIONS 0x0016
+#define IPP_OP_CREATE_JOB_SUBSCRIPTIONS 0x0017
+#define IPP_OP_GET_SUBSCRIPTION_ATTRIBUTES 0x0018
+#define IPP_OP_GET_SUBSCRIPTIONS 0x0019
+#define IPP_OP_RENEW_SUBSCRIPTION 0x001a
+#define IPP_OP_CANCEL_SUBSCRIPTION 0x001b
+#define IPP_OP_GET_NOTIFICATIONS 0x001c
 
 // status codes
 #define IPP_OK 0x0000
 #define IPP_OK_IGNORED 0x0001
+#define IPP_OK_IGNORED_SUBSCRIPTIONS 0x0003
+#define IPP_OK_EVENTS_COMPLETE 0x0007
 #define IPP_BAD_REQUEST 0x0400
 #define IPP_NOT_POSSIBLE 0x0404
 #define IPP_NOT_FOUND 0x0406
+#define IPP_REQUEST_ENTITY_TOO_LARGE 0x0408
+#define IPP_REQUEST_VALUE_TOO_LONG 0x0409
 #define IPP_DOCUMENT_FORMAT_NOT_SUPPORTED 0x040a
 #define IPP_ATTRIBUTES_NOT_SUPPORTED 0x040b
+#define IPP_CHARSET_NOT_SUPPORTED 0x040d
+#define IPP_CONFLICTING_ATTRIBUTES 0x040e
 #define IPP_COMPRESSION_NOT_SUPPORTED 0x040f
 #define IPP_DOCUMENT_FORMAT_ERROR 0x0411
 #define IPP_INTERNAL_ERROR 0x0500
@@ -76,6 +91,7 @@ extern "C" {
 
 typedef struct {
     uint8_t group;              // delimiter tag the attribute belongs to
+    bool group_start;           // first attribute after a delimiter tag
     uint8_t tag;                // value tag
     const char *name;           // not NUL terminated, see name_len
     uint16_t name_len;          // 0 for additional values of the previous attribute

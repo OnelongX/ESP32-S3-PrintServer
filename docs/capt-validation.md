@@ -2,6 +2,22 @@
 
 日期：2026-12-05（Asia/Shanghai）。书面规格经用户“确认”后实施。
 
+## 2026-12-25 参考侧 v2/v3 移植（当前状态，取代下方 2026-12-05 记录）
+
+本轮把参考侧 `oneprint/lite` 的 v2/v3 驱动主体移植进 `canon_capt.c`，用户已明确接受它会改动已验证的成功路径字节。下方 2026-12-05 的记录描述移植前的实现，不再描述当前代码。
+
+- 握手：新增 `capt_go_online`、`capt_reserve`（被拒后回线重试一次）、`capt_release`（取消或失败时释放预约并发 JOB_END）、`capt_read_input_status`。数据分片改为 `0xFF00`，读超时 15 s。
+- 应答：短于 36 字节的状态应答不再判失败，而是把作业切到 ACK-only 模式；压缩 BCD 长度只在 IDENT 应答上接受。
+- 编码：`canon-capt-lbp3000` 改用参考侧官方位编码器，边距 96/120，官方页参数与 Hi-SCoA 参数，末尾补一个 EOB band；band 行数取 128（官方为 256），单个作业约 210 KB band 缓冲。
+- 宣告：四个变体都宣告 `{300, 600}` dpi，300 dpi 输入缩放到 600 dpi 页面。
+- 保留主仓状态位映射：bit7=busy、bit4=uninit、bit2=buffer-full、bit1=缺纸、status1 bit14=缺纸。bit9 主仓此前未解释，按参考侧新增为「需要输入」。参考侧的 `error-stays` 在此映射下没有对应位，已去掉。
+- 用户接受的回退：无回读通道的作业在写任何字节前被拒绝；`page_begin`/`page_line` 参数校验失败不再锁存，`job_end` 可能补白并打印该页后返回成功；完成等待在解码计数前进后经过有界宽限期即接受，即使 `received != decoding`；buffer-full 等待被移除。设备计数回绕到 0 时被视为「解码器无页」，该页会停滞。
+- 移植适配：25 ms 判别读改用 `printer_io_t` 契约（`>0` 字节、`0` 超时、`<0` 链路错误），不再依赖 ESP-IDF 不会设置的 `errno`；`bad-reply` 现在标记链路失步，`capt_release` 不再继续写。
+- 验证：`host/capt_host` 1945 checks / 0 failures（基线已重钉），`tools/test_capt_sim.py` 2 项 OK，`tools/test_capt_evidence.py` 6 项 OK。`docs/capt-evidence.json` 中 `canon-capt-lbp3000` 的 `independent_reference` 降为 `not-established`、`firmware_emulator` 降为 `not-tested`，因为此前的 captdriver band 比对与 `qemu_bridge_smoke.py --lbp3000` 结果描述的是移植前的编码器与握手。
+- 未验证：没有实机，移植后的字节、300 dpi 路径与 ACK-only 模式都没有出纸或真实应答证据。
+
+
+
 ## 本轮修改
 
 沿用现有 `printer_driver_t` 和四组 `capt_variant_t`，不增加平行驱动框架、型号别名或固件运行依赖。

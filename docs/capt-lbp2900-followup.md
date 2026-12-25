@@ -39,8 +39,8 @@ claim to have fixed the physical print failure.
 
 ## Verification
 
-- Host CAPT regression: `host/capt_host` 1,940 checks, 0 failures.
-- Synthetic CAPT simulator tests: 2/2; output baselines unchanged.
+- Host CAPT regression: `host/capt_host` 1,945 checks, 0 failures (re-pinned after the reference v2/v3 port).
+- Synthetic CAPT simulator tests: 2/2; output baselines re-pinned against the ported driver.
 - `host/bjl_host selftest`: `OK (0 failures)`.
 - N16R8 build and QEMU boot smoke were rerun after the changes (see
   `WORKTREE.md` for exact sizes and results).

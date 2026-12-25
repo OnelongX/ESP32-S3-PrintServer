@@ -1,18 +1,18 @@
 {
   "schema_version": 1,
-  "recorded_date": "2026-12-05",
+  "recorded_date": "2026-12-25",
   "claims_physical_compatibility": false,
   "source_base_commit": "fa6730e",
-  "source_state": "CAPT scope pinned by SHA256; the 2026-12-25 port of oneprint/lite cancellation and error-path reporting left every validated success-path stream byte-identical (host/capt_host FNV baselines and capt_sim SHA-256 unchanged)",
+  "source_state": "CAPT scope pinned by SHA256. The 2026-12-25 port of the reference oneprint/lite v2/v3 driver intentionally changed every validated success-path stream: a go-online/reserve/release handshake, reference status polling, 0xFF00 data chunks, the official LBP3000 band encoder with 128-line bands and an EOB band, and a new 300 dpi advertisement. host/capt_host FNV baselines and capt_sim goldens were re-pinned against the ported driver; no physical CAPT device was involved.",
   "sources": [
     {
       "path": "components/printers/canon_capt.c",
-      "sha256": "63c632665bb104a967227fe464e803c6fa54b0f9aca1c58b5a50ec8abf4af4d6",
+      "sha256": "7711f1b16335fb77e9244eebf091a070ef471b1f5bc1fdf49b7dcef275339942",
       "provenance": "Local shared CAPT implementation and four preexisting variant constants; not independent protocol evidence."
     },
     {
       "path": "host/capt_host.c",
-      "sha256": "67dbca0e18630e99bad3bb3c253f6b0dd6c1343d735b8abbd1999047c6e213bf",
+      "sha256": "5151d911e06cca8ed8b750e8574329fffbc97585473d9381470ad68b6efe93ab",
       "provenance": "Deterministic public-callback regression fixture with pre-fix healthy FNV baselines; synthetic transport, not a protocol oracle."
     }
   ],
@@ -33,6 +33,10 @@
         "dpi": [
           600
         ],
+        "advertised_dpi": [
+          300,
+          600
+        ],
         "papers": [
           "A4",
           "Letter"
@@ -48,11 +52,11 @@
         },
         "encoder_regression": {
           "status": "passed",
-          "evidence": "host/capt_host: deterministic pre-fix single-page FNV baselines, unchanged after fixes"
+          "evidence": "host/capt_host: deterministic single-page FNV baselines re-pinned against the ported driver (all four variants, A4 and Letter, fragment 0/1/6); they no longer describe the pre-port stream"
         },
         "synthetic_transport": {
           "status": "passed",
-          "evidence": "host/capt_host: A4/Letter, fragmentation, multiband/multipage, absent change flags, nonzero/wrapped counters, independent delayed/stalled receive/decode/out/completion, bounded fault/allocator checks"
+          "evidence": "host/capt_host: A4/Letter, fragmentation, multiband/multipage, absent change flags, nonzero and zero-wrapping counters, delayed/stalled receive/decode/out/completion, bounded fault/allocator checks, ACK-only short-status mode, job release on failure, refused no-backchannel jobs"
         },
         "independent_reference": {
           "status": "not-established",
@@ -69,7 +73,10 @@
       },
       "limitations": [
         "Registry identity is not a physically observed identity or proof of compatibility.",
-        "Synthetic ACK/status replies intentionally avoid the unresolved binary/BCD reply-length ambiguity.",
+        "Reply lengths are read as binary; packed BCD is only accepted on the IDENT reply. A status reply shorter than 36 bytes switches the job to ACK-only mode instead of failing it.",
+        "300 dpi is advertised for all four profiles but only host-exercised for canon-capt-lbp3000.",
+        "The reference handshake drops the buffer-full wait and no longer latches rejected page arguments, so a rejected line can still end in a padded printed page.",
+        "A job without a back channel is refused before any byte is written.",
         "No claim of AirPrint/web/RAW end-to-end acceptance on this physical model.",
         "No runtime external protocol converter; this ledger is an offline development artifact."
       ]
@@ -90,6 +97,10 @@
         "dpi": [
           600
         ],
+        "advertised_dpi": [
+          300,
+          600
+        ],
         "papers": [
           "A4",
           "Letter"
@@ -105,19 +116,19 @@
         },
         "encoder_regression": {
           "status": "passed",
-          "evidence": "host/capt_host: deterministic pre-fix single-page FNV baselines, unchanged after fixes"
+          "evidence": "host/capt_host: deterministic single-page FNV baselines re-pinned against the ported driver (all four variants, A4 and Letter, fragment 0/1/6); they no longer describe the pre-port stream"
         },
         "synthetic_transport": {
           "status": "passed",
-          "evidence": "host/capt_host: A4/Letter, fragmentation, multiband/multipage, absent change flags, nonzero/wrapped counters, independent delayed/stalled receive/decode/out/completion, bounded fault/allocator checks; 88-byte XSTATUS in binary and BCD, intact and 6+64+18, reject A2A0 missing the job ID or with the reservation error bit 0x80 set despite a complete ID field"
+          "evidence": "host/capt_host: A4/Letter, fragmentation, multiband/multipage, absent change flags, nonzero and zero-wrapping counters, delayed/stalled receive/decode/out/completion, bounded fault/allocator checks, ACK-only short-status mode, job release on failure, refused no-backchannel jobs; 128-line official bands with the EOB band, 65280-byte chunking on a noisy page, 300 dpi fit rendering, 88-byte XSTATUS whole and split, IDENT-only BCD lengths, rejected A2A0 reservation with one go-online retry"
         },
         "independent_reference": {
-          "status": "partial",
-          "evidence": "Hi-SCoA band comparison to captdriver 175f8ff4464591feb67728c7752ac752c7b48d43: 673 exact, 27 differences limited to reference trailing padding. Independent decoder reproduces the two full synthetic A4 rasters captured from QEMU byte for byte; not a Canon USB capture. The captured cold-start control milestones also match the experimental reference sequence, not its timing or all transport behavior. Loopback probe uses one of two published LBP3000 IDENT replies (studycapt 422fa8423c3595e5f67f600387eece03497a0494); ReserveUnit error-bit handling cross-checked against ValdikSS/captdriver 892f320c019974a5b737e000fcc2c8582264a131. No Windows driver runtime trace."
+          "status": "not-established",
+          "evidence": "No independent comparison exists for the shipped LBP3000 stream. The earlier evidence compared the pre-port Hi-SCoA band encoder against captdriver 175f8ff4464591feb67728c7752ac752c7b48d43 (673 exact, 27 differences limited to reference trailing padding) and cross-checked ReserveUnit error-bit handling against ValdikSS/captdriver 892f320c019974a5b737e000fcc2c8582264a131. canon-capt-lbp3000 no longer uses that encoder: it emits the reference official bit encoder, and the handshake adds a reserve retry and a go-online block. The retained fallback encoder is still used by the other three variants."
         },
         "firmware_emulator": {
-          "status": "synthetic-pass",
-          "evidence": "tools/qemu_bridge_smoke.py --lbp3000: unchanged two-page web/IPP output and controls; missing IDENT, short XSTATUS and both missing and rejected job reservation replies abort; RAW back-channel negative case; injected identity and synthetic peer, no USB OTG."
+          "status": "not-tested",
+          "evidence": "The earlier tools/qemu_bridge_smoke.py --lbp3000 result predates this port, and its expectations (short XSTATUS and a rejected job reservation abort the job) no longer hold. It was not re-run."
         },
         "physical": {
           "status": "not-tested",
@@ -126,7 +137,10 @@
       },
       "limitations": [
         "Registry identity is not a physically observed identity or proof of compatibility.",
-        "Selected binary/BCD lengths and splits pass; arbitrary stream fragmentation can still make the reply length ambiguous. No physical LBP3000 length convention observed.",
+        "Reply lengths are read as binary; packed BCD is only accepted on the IDENT reply. A status reply shorter than 36 bytes switches the job to ACK-only mode instead of failing it.",
+        "Bands are 128 lines instead of the official 256, so the stream is not byte-comparable to an official LBP3000 capture; one job holds about 210 KB of band and compressed-band buffers.",
+        "The reference handshake drops the buffer-full wait and no longer latches rejected page arguments, so a rejected line can still end in a padded printed page.",
+        "A job without a back channel is refused before any byte is written.",
         "No claim of AirPrint/web/RAW end-to-end acceptance on this physical model.",
         "No runtime external protocol converter; this ledger is an offline development artifact."
       ]
@@ -147,6 +161,10 @@
         "dpi": [
           600
         ],
+        "advertised_dpi": [
+          300,
+          600
+        ],
         "papers": [
           "A4",
           "Letter"
@@ -162,11 +180,11 @@
         },
         "encoder_regression": {
           "status": "passed",
-          "evidence": "host/capt_host: deterministic pre-fix single-page FNV baselines, unchanged after fixes"
+          "evidence": "host/capt_host: deterministic single-page FNV baselines re-pinned against the ported driver (all four variants, A4 and Letter, fragment 0/1/6); they no longer describe the pre-port stream"
         },
         "synthetic_transport": {
           "status": "passed",
-          "evidence": "host/capt_host: A4/Letter, fragmentation, multiband/multipage, absent change flags, nonzero/wrapped counters, independent delayed/stalled receive/decode/out/completion, bounded fault/allocator checks"
+          "evidence": "host/capt_host: A4/Letter, fragmentation, multiband/multipage, absent change flags, nonzero and zero-wrapping counters, delayed/stalled receive/decode/out/completion, bounded fault/allocator checks, ACK-only short-status mode, job release on failure, refused no-backchannel jobs"
         },
         "independent_reference": {
           "status": "not-established",
@@ -183,7 +201,10 @@
       },
       "limitations": [
         "Registry identity is not a physically observed identity or proof of compatibility.",
-        "Synthetic ACK/status replies intentionally avoid the unresolved binary/BCD reply-length ambiguity.",
+        "Reply lengths are read as binary; packed BCD is only accepted on the IDENT reply. A status reply shorter than 36 bytes switches the job to ACK-only mode instead of failing it.",
+        "300 dpi is advertised for all four profiles but only host-exercised for canon-capt-lbp3000.",
+        "The reference handshake drops the buffer-full wait and no longer latches rejected page arguments, so a rejected line can still end in a padded printed page.",
+        "A job without a back channel is refused before any byte is written.",
         "No claim of AirPrint/web/RAW end-to-end acceptance on this physical model.",
         "No runtime external protocol converter; this ledger is an offline development artifact."
       ]
@@ -204,6 +225,10 @@
         "dpi": [
           600
         ],
+        "advertised_dpi": [
+          300,
+          600
+        ],
         "papers": [
           "A4",
           "Letter"
@@ -219,11 +244,11 @@
         },
         "encoder_regression": {
           "status": "passed",
-          "evidence": "host/capt_host: deterministic pre-fix single-page FNV baselines, unchanged after fixes"
+          "evidence": "host/capt_host: deterministic single-page FNV baselines re-pinned against the ported driver (all four variants, A4 and Letter, fragment 0/1/6); they no longer describe the pre-port stream"
         },
         "synthetic_transport": {
           "status": "passed",
-          "evidence": "host/capt_host: A4/Letter, fragmentation, multiband/multipage, absent change flags, nonzero/wrapped counters, independent delayed/stalled receive/decode/out/completion, bounded fault/allocator checks"
+          "evidence": "host/capt_host: A4/Letter, fragmentation, multiband/multipage, absent change flags, nonzero and zero-wrapping counters, delayed/stalled receive/decode/out/completion, bounded fault/allocator checks, ACK-only short-status mode, job release on failure, refused no-backchannel jobs"
         },
         "independent_reference": {
           "status": "not-established",
@@ -240,7 +265,10 @@
       },
       "limitations": [
         "Registry identity is not a physically observed identity or proof of compatibility.",
-        "Synthetic ACK/status replies intentionally avoid the unresolved binary/BCD reply-length ambiguity.",
+        "Reply lengths are read as binary; packed BCD is only accepted on the IDENT reply. A status reply shorter than 36 bytes switches the job to ACK-only mode instead of failing it.",
+        "300 dpi is advertised for all four profiles but only host-exercised for canon-capt-lbp3000.",
+        "The reference handshake drops the buffer-full wait and no longer latches rejected page arguments, so a rejected line can still end in a padded printed page.",
+        "A job without a back channel is refused before any byte is written.",
         "No claim of AirPrint/web/RAW end-to-end acceptance on this physical model.",
         "No runtime external protocol converter; this ledger is an offline development artifact."
       ]

@@ -88,13 +88,13 @@ OnePrint 优先由 **ESP32-S3 在本地转换**打印协议；匹配内置驱动
 | **Brother HL-720/730** | Ghostscript `gdevhl7x` 风格 HBP/GDI 流；300/600 dpi、A4/Letter 单面 | 合成流已解码回像素；实机出纸未验证（[说明](docs/brother-brlaser.md)） |
 | **较老的 Brother PCL 机型** | command-set 匹配失败时，Gutenprint model=2/3/6 表项分别回退到通用 PCL2/PCL3/PCL6 | 回退 profile 仍属试验性；HL-720/730 使用独立的试验性 `brother-hl7x0` profile（[说明](docs/brother-brlaser.md)） |
 | **Brother 彩色 PCL 激光机** | Gutenprint 5.3.6 彩色机型 HL-2400CeN、HL-2600CN、HL-3400CN、HL-3450CN、HL-4040CN，走 `generic-pcl-color` | RGB 彩色路径；仅完成合成 300/600 dpi 验证（[说明](docs/brother-brlaser.md)） |
-| **Canon CAPT LBP 系列** | 独立双向 USB CAPT v2/v3 驱动 | 合成协议与回归测试覆盖，逐款实机验收待完成（[记录](docs/capt-validation.md)） |
+| **Canon CAPT LBP 系列** | 独立双向 USB CAPT v2/v3 驱动，300 与 600 dpi，必须有回读通道 | 合成协议与回归测试覆盖（基线已在参考侧 v2/v3 移植后重钉），逐款实机验收待完成（[记录](docs/capt-validation.md)） |
 | **HP 主机驱动型激光打印机** | ZjStream / ZjStream Pro / XQX 编码器 | 逐型号实验性支持；冷启动文件仅准入 1018/1020（[说明](#hp-冷启动固件)） |
 | **标准协议 / 热敏标签机** | PCL5e、PCL-XL、PostScript L2、PCLm、IPP/PWG、Brother HBP、ESC/P-R、SPL2、ESC/POS、TSPL、ZPL II | 协议或型号匹配不是逐款实机验证（[审计](docs/printer-compatibility.md)） |
 | **Samsung / Xerox / Dell QPDL v3** | 600 dpi 黑白 QPDL v3：19 款 Samsung、Xerox Phaser 3140/3155、Dell B1160/B1163/B1165 | 仅匹配器与样张覆盖；实机出纸和逐型号边距未验证（[说明](docs/qpdl-v3-family.md)） |
 | **SPLC / SPL-C 彩色激光** | 没有原生彩色 SPLC 编码器；设备存在 IPP-over-USB 7/1/4 时可走 URF/PWG | 不宣称彩色驱动支持；没有 IPP-over-USB 的设备仍为未匹配（[说明](docs/splc-color.md)） |
 | **oneprint/lite 迁移：Canon UFR II LT / UFR II** | `canon-lbp6030`（LBP6030/6040/6018L/6230）、`canon-ufrii-jbig`（MF3010，含扫描）、`canon-ufrii-jbig600`（LBP151/161/252/MF4360，双面）；300/600 dpi 黑白 | 自研 CPCA v2 + JBIG1 分带；仅主机编译与驱动表不变量检查，无实机出纸 |
-| **oneprint/lite 迁移：Canon CARPS 与 CAPT v1** | `canon-carps`（MF3110/MF5700/imageCLASS D300）、`canon-capt-v1`（LBP-810/1120/1210/3200） | CAPT v1 独立成文件，主仓已验证的四个 CAPT v2/v3 变体未改动；无实机出纸 |
+| **oneprint/lite 迁移：Canon CARPS 与 CAPT v1** | `canon-carps`（MF3110/MF5700/imageCLASS D300）、`canon-capt-v1`（LBP-810/1120/1210/3200） | CAPT v1 独立成文件；四个 CAPT v2/v3 变体已在参考侧 v2/v3 移植后重钉基线；无实机出纸 |
 | **oneprint/lite 迁移：Epson ESC/P2 喷墨** | `epson-escp2`，360/720 dpi 彩色，恒定 O(row) 内存 | 面向没有 ESC/P-R 的老 L 系列；无实机出纸 |
 | **oneprint/lite 迁移：JBIG 主机驱动型激光（foo2zjs 血统）** | `ricoh-ddst`、`xerox-hbpl2`、`xerox-hbpl2-color`、`hp-clj2600`、`km-lavaflow`、`km-opl`、`hp-cp1025-color`；600 dpi | 分帧与边距沿用 CUPS foo2zjs 驱动；整页平面缓冲（见内存说明）；无实机出纸 |
 | **oneprint/lite 迁移：Kyocera KPSL / Pantum PL / OKI HIPERC** | `kyocera-kpsl`（双面）、`pantum-pl`、`oki-hiperc`（彩色，双面） | `oki-hiperc` 仍宣告 300/600 dpi 彩色；彩色页所需 CMY 平面放不进当前空闲 PSRAM 时，会在产生任何页面数据之前拒绝该作业（`color-out-of-memory`），黑白不受影响；无实机出纸 |

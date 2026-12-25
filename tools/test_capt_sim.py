@@ -21,7 +21,7 @@ def packets(data):
         if len(data) - off < 4:
             raise AssertionError("short CAPT command header")
         cmd, size = struct.unpack_from("<HH", data, off)
-        if not 4 <= size <= min(16384, len(data) - off):
+        if not 4 <= size <= min(65536, len(data) - off):
             raise AssertionError("invalid CAPT command length")
         yield cmd, data[off + 4:off + size]
         off += size
@@ -44,14 +44,14 @@ class CaptSimTests(unittest.TestCase):
 
     def test_all_variants_and_papers(self):
         golden = {
-            (0, 0): (34352, "d3eefb98e18b0803"),
-            (0, 1): (33024, "91b7e43e20e9e380"),
-            (1, 0): (34334, "91deaffd1ff0c6b9"),
-            (1, 1): (33006, "7a8f1270bca2c81a"),
-            (2, 0): (34332, "e9e628b7091bdc41"),
-            (2, 1): (33004, "323d33121a7b8d02"),
-            (3, 0): (34342, "f77b151c03160f88"),
-            (3, 1): (33014, "505113fab8d6c96b"),
+            (0, 0): (34332, "7deedc3282f9a051"),
+            (0, 1): (33004, "436ee6a96f9bf16a"),
+            (1, 0): (35034, "30d11dda104c11dd"),
+            (1, 1): (33742, "fd15f152764ff914"),
+            (2, 0): (34328, "47ae2f94f5897287"),
+            (2, 1): (33000, "c73b9ee46d1faf1c"),
+            (3, 0): (34338, "a3cb5a49be844846"),
+            (3, 1): (33010, "b32e28d7ac805f15"),
         }
         for key, expected in golden.items():
             report, data = self.run_sim(*key, 1)

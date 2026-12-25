@@ -86,17 +86,18 @@ class CaptEvidenceTests(unittest.TestCase):
             for key in ("matching", "encoder_regression", "synthetic_transport"):
                 self.assertEqual(validation[key]["status"], "passed")
                 self.assertTrue(validation[key]["evidence"])
-            lbp3000 = p["driver_id"] == "canon-capt-lbp3000"
-            self.assertEqual(validation["independent_reference"]["status"],
-                             "partial" if lbp3000 else "not-established")
-            self.assertEqual(validation["firmware_emulator"]["status"],
-                             "synthetic-pass" if lbp3000 else "not-tested")
+            # The 2026-12-25 reference v2/v3 port replaced the LBP3000 encoder and
+            # the handshake, so the earlier partial reference and the QEMU smoke
+            # result no longer describe the shipped stream.
+            self.assertEqual(validation["independent_reference"]["status"], "not-established")
+            self.assertEqual(validation["firmware_emulator"]["status"], "not-tested")
             self.assertEqual(validation["physical"]["status"], "not-tested")
 
     def test_conditions_do_not_overclaim_input_or_capabilities(self):
         for p in self.ledger["profiles"]:
             c = p["conditions"]
             self.assertEqual(c["dpi"], [600])
+            self.assertEqual(c["advertised_dpi"], [300, 600])
             self.assertEqual(c["papers"], ["A4", "Letter"])
             self.assertEqual(c["output"], "monochrome")
             self.assertEqual(c["path"], "native-public-driver-callbacks")

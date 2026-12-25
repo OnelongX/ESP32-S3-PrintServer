@@ -49,7 +49,7 @@ catalog_host: catalog_host.c ../components/printers/catalog.c ../components/prin
 	$(CC) $(CFLAGS) $(INC) -I../components/printers catalog_host.c ../components/printers/catalog.c -o $@
 
 capt_alloc.o: ../components/printers/canon_capt.c ../components/airprint/include/printer_driver.h
-	$(CC) $(CFLAGS) $(INC) -DCAPT_POLL_SLEEP_MS=0 -Dmalloc=capt_test_malloc -Dcalloc=capt_test_calloc -Dfree=capt_test_free -c $< -o $@
+	$(CC) $(CFLAGS) $(INC) -DCAPT_POLL_SLEEP_US=0 -Dmalloc=capt_test_malloc -Dcalloc=capt_test_calloc -Dfree=capt_test_free -c $< -o $@
 
 capt_host: capt_host.c capt_alloc.o $(BJL) $(filter-out ../components/printers/canon_capt.c,$(PRINTERS)) $(JPEG_ENC) ../components/airprint/printer_driver.c ../components/airprint/include/printer_driver.h
 	$(CC) $(CFLAGS) $(INC) capt_host.c capt_alloc.o $(BJL) $(filter-out ../components/printers/canon_capt.c,$(PRINTERS)) $(JPEG_ENC) ../components/airprint/printer_driver.c -lm -o $@

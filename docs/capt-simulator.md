@@ -44,8 +44,8 @@ host/capt_sim 1 0 2 out/capt-sim-lbp3000.capt
 The last stdout line is JSON:
 
 ```json
-{"variant":1,"paper":"a4","pages":2,"bytes":68424,
- "fnv1a":"9240fc7277cce727","checks":... ,"failures":0}
+{"variant":1,"paper":"a4","pages":2,"bytes":69816,
+ "fnv1a":"39e8c5fb6aecb5c5","checks":... ,"failures":0}
 ```
 
 ## Verification
@@ -73,8 +73,8 @@ existing host baselines.
 - Hi-SCoA pixel decoding still requires the independent decoder and the
   LBP3000 QEMU fixture.
 - No actual CAPT printer has been used for acceptance.
-- The full `capt_host` fixture now runs on the MinGW host build: **1940 checks,
-  0 failures**. The host build compiles with `CAPT_POLL_SLEEP_MS=0` so synthetic
-  counter-stall tests do not spend wall time in the driver's 100 ms poll; the
+- The full `capt_host` fixture now runs on the MinGW host build: **1945 checks,
+  0 failures**. The host build compiles with `CAPT_POLL_SLEEP_US=0` so synthetic
+  counter-stall tests do not spend wall time in the driver's 20 ms poll; the
   device build keeps the real default. A zero-read guard also bounds a stalled
   synthetic read instead of hanging the fixture.

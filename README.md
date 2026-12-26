@@ -17,6 +17,14 @@
 
 </div>
 
+### Contact OnePrint
+
+For printer compatibility, firmware updates or scanning support, scan the QR code to contact us. Visit the [OnePrint project homepage](https://oneprint.cloud/) for the latest project information.
+
+<p align="center">
+  <img src="site/assets/wechat-qrcode.png" alt="OnePrint contact QR code" width="260" />
+</p>
+
 > [!WARNING]
 > **Development candidate, not a customer-qualified release.** See [CMakeLists.txt](CMakeLists.txt) for the source version; this is not a release announcement or a statement about the firmware on your board. Full native/QEMU integration still has [known failures](#current-status-and-known-issues). Host tests, catalog matches and emulation do not establish physical printer compatibility. Use only on a trusted LAN.
 

@@ -17,6 +17,14 @@
 
 </div>
 
+### 联系 OnePrint
+
+如果遇到打印机适配、固件升级或扫描问题，可以扫描二维码联系我们。也可以访问 [OnePrint 项目主页](https://oneprint.cloud/) 查看最新项目动态。
+
+<p align="center">
+  <img src="site/assets/wechat-qrcode.png" alt="OnePrint 联系二维码" width="260" />
+</p>
+
 > [!WARNING]
 > **当前是开发候选，不是已完成客户验收的发布版。** 源码版本以 [CMakeLists.txt](CMakeLists.txt) 为准，不代表已有同版本正式发布包，也不代表板子已升级。完整 native/QEMU 集成仍有[已知失败](#当前状态与已知问题)；目录匹配、单元测试和仿真不能代替实机出纸验收。仅限可信局域网使用。
 

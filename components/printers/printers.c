@@ -930,6 +930,8 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
             return &canon_ufrii_jbig_driver;
     }
     if (vid == 0x04b8) {
+        if (pid == 0x0081) // Epson L805 Series, ESC/P-R
+            return &epson_escpr_driver;
         if (pid == 0x1142)
             return &epson_l3110_urf_driver;
         if (pid == 0x1143)
@@ -944,6 +946,8 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
             return &epson_escp2_driver;                      // L220/L360 Series
     }
     if (vid == 0x03f0) {
+        if (pid == 0x6417 || pid == 0x6617) // HP LaserJet 5200 / 5200L, PCL-XL
+            return &generic_pclxl_driver;
         if (pid == 0x0b2a || pid == 0x122a)                  // CP1025 / CP1025nw
             return &hp_cp1025_color_driver;
         if (pid == 0x3a17 || pid == 0x2e17 || pid == 0x4717) // CLJ 1600, 2600n, CP1215

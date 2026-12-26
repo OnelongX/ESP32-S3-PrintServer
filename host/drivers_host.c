@@ -224,6 +224,30 @@ static void check_pclxl_duplex(void)
         fail(d, "a short-edge job sent the long-edge binding");
 }
 
+static void check_reference_matches(void)
+{
+    const printer_driver_t *pcl5 = printer_driver_find("generic-pcl5e");
+    const printer_driver_t *pclxl = printer_driver_find("generic-pclxl");
+    const printer_driver_t *ps = printer_driver_find("generic-ps");
+    if (!pcl5 || pcl5->npapers < 3 || strcmp(pcl5->papers[2].pwg, "iso_a3_297x420mm"))
+        fail(pcl5, "PCL5e A3 paper is not advertised");
+    if (!pclxl || pclxl->npapers < 3 || strcmp(pclxl->papers[2].pwg, "iso_a3_297x420mm"))
+        fail(pclxl, "PCL-XL A3 paper is not advertised");
+    if (!ps || ps->npapers < 3 || strcmp(ps->papers[2].pwg, "iso_a3_297x420mm"))
+        fail(ps, "PostScript A3 paper is not advertised");
+
+    const printer_driver_t *d = printer_driver_match_usb(0x03f0, 0x6417, "", "HP LaserJet 5200");
+    if (d != pclxl)
+        fail(pclxl, "HP LaserJet 5200 did not select PCL-XL");
+    d = printer_driver_match_usb(0x04b8, 0x0081, "", "EPSON L805 Series");
+    if (!d || strcmp(d->id, "epson-escpr"))
+        fail(d, "Epson L805 did not select ESC/P-R");
+    d = printer_driver_match_usb(0x04e8, 0x9991,
+        "MFG:Samsung;CMD:SPLC,FWV;MDL:CLP-310;", "CLP-310");
+    if (!d || strcmp(d->id, "samsung-qpdl-color5"))
+        fail(d, "Samsung CLP-310 did not select color QPDL v5");
+}
+
 
 int main(void)
 {
@@ -294,6 +318,7 @@ int main(void)
 
     check_oki_hiperc();
     check_pclxl_duplex();
+    check_reference_matches();
 
     printf("%d drivers, %d failures\n", n, failures);
     return failures ? 1 : 0;

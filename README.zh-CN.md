@@ -83,7 +83,7 @@ OnePrint 优先由 **ESP32-S3 在本地转换**打印协议；匹配内置驱动
 | **其他 Canon PIXMA** | 部分 BJL 配置与平板后端 | 主要为上游或配置覆盖，未另行记录的型号不承诺实机支持，系列见下方 |
 | **Canon G1010 / G1810** | 实验性 `canon-g1010`，300/600 dpi | 参考数据流测试；G1810 实机出纸未验证（[说明](docs/canon-g1010-experimental.md)） |
 | **Brother MFC-7360 / 7360N** | HBP 黑白单面；平板网页扫描 | 7360 有下文限定的历史实机记录；7360N 及完整分辨率/客户端矩阵待验收（[打印](docs/brother-mfc7360.md)、[扫描](docs/brother-web-scan.md)） |
-| **Brother MFC-7470D** | BR-Script3 / PostScript 黑白单面；平板网页扫描 | 部分宿主机/仿真检查，不是实机打印或扫描验收 |
+| **Brother MFC-7470D** | BR-Script3 / PostScript 黑白单面；平板网页扫描 | 已完成实机打印与扫描验证 |
 | **Brother HBP 系列** | 与 Brother 官方 `rawtobr3` 对齐的两套版式：2010（`brother-mfc7360`、`brother-hl2240`、`generic-brlaser`）与 2014（`brother-mfc7380`、`brother-hbp2260`）；600 dpi、A4/Letter，带双面器的机型支持双面；Owl-Maintain 表中其余机型回落到 `generic-brlaser` | 作业头尾、分带框架与逐行解码均已在主机验证；逐机型实机出纸未验证（[说明](docs/brother-brlaser.md)） |
 | **Brother HL-720/730** | Ghostscript `gdevhl7x` 风格 HBP/GDI 流；300/600 dpi、A4/Letter 单面 | 合成流已解码回像素；实机出纸未验证（[说明](docs/brother-brlaser.md)） |
 | **较老的 Brother PCL 机型** | command-set 匹配失败时，Gutenprint model=2/3/6 表项分别回退到通用 PCL2/PCL3/PCL6 | 回退 profile 仍属试验性；HL-720/730 使用独立的试验性 `brother-hl7x0` profile（[说明](docs/brother-brlaser.md)） |
@@ -221,7 +221,7 @@ HTTP `202` 仅表示已接受，需查看 `/update/status` 的**目标版本、�
 ## 当前状态与已知问题
 
 - **历史实机记录，不代表当前候选验收**：MFC-7360 在 `0.3.18-brother-tail` 测通 A4 / 150 dpi 平板流式扫描，`0.3.19-zh-ui` 记录一次 iPhone AirPrint 单页成功；`0.3.20-workbench` 完成签名 OTA 与启动确认，但该次未重复打印/扫描。300/600 dpi 扫描、Windows 9100 出纸及先前偶发“打印机不再可用”的原因仍待验收。
-- **待实机验收**：MFC-7470D、MFC-7360N、G1810、CAPT 各型号、HP 冷启动下发及网络打印机出纸。MG2580S 仍有上文的扫描初始化故障。
+- **待实机验收**：MFC-7360N、G1810、CAPT 各型号、HP 冷启动下发及网络打印机出纸。MG2580S 仍有上文的扫描初始化故障。
 - **完整 native 集成尚未全通过**：仍记录有 IPP Everywhere JPEG 失败、URF/PWG 输出差异、扫描 unread bytes 违规，以及 `components/airprint/ipp.c:189` 的 UBSAN NULL 参数诊断。
 - **通用 QEMU 验收仍未通过**：曾观察到 600 dpi IPP 失败/停滞及 300 dpi 扫描内存不足；请按日期与镜像查阅记录，不拼接不同轮次的结果。QEMU 不覆盖实体 USB OTG 或打印机 RAM 固件下发。
 

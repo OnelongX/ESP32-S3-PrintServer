@@ -23,6 +23,7 @@ extern const printer_driver_t brother_7360_driver, brother_7380_driver, brother_
     generic_pclxl_color_driver, generic_ps_driver, generic_pclm_driver,
     hp_m153_m154_driver, hp_m125_m126_driver, generic_ipp_pwg_driver, epson_escpr_driver, epson_lq630k_driver, generic_spl2_driver,
     hp_laser_mfp_1136_driver, hp_deskjet1110_driver, hp_zjstream_driver, hp_zjstream_pro_driver,
+    samsung_qpdl_color1_driver, samsung_qpdl_color2_driver, samsung_qpdl_color5_driver, samsung_qpdl_color620_driver,
     samsung_ml1915_driver, samsung_ml191x_252x_driver, dell_b1163_driver, xerox_phaser_3140_driver,
     hp_xqx_driver, thermal_escpos_80_driver, thermal_escpos_58_driver, thermal_tspl_driver, thermal_zpl_driver;
 
@@ -51,7 +52,8 @@ const printer_driver_t *const printer_drivers[] = {
     &generic_pclxl_color_driver, &generic_ps_driver,
     &generic_pclm_driver, &hp_m153_m154_driver, &hp_m125_m126_driver, &generic_ipp_pwg_driver, &epson_escpr_driver, &epson_lq630k_driver, &generic_spl2_driver,
     &hp_laser_mfp_1136_driver, &hp_deskjet1110_driver,
-    &samsung_ml1915_driver, &samsung_ml191x_252x_driver, &dell_b1163_driver, &xerox_phaser_3140_driver,`r`n    &samsung_qpdl_color1_driver, &samsung_qpdl_color2_driver, &samsung_qpdl_color5_driver, &samsung_qpdl_color620_driver,
+    &samsung_ml1915_driver, &samsung_ml191x_252x_driver, &dell_b1163_driver, &xerox_phaser_3140_driver,
+    &samsung_qpdl_color1_driver, &samsung_qpdl_color2_driver, &samsung_qpdl_color5_driver, &samsung_qpdl_color620_driver,
     &hp_zjstream_driver, &hp_zjstream_pro_driver, &hp_xqx_driver, &thermal_escpos_80_driver,
     &thermal_escpos_58_driver, &thermal_tspl_driver, &thermal_zpl_driver,
     // New driver families merged from the reference bridge.

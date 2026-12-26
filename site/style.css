@@ -124,6 +124,12 @@ h2 { font-size: clamp(30px, 3.45vw, 52px); font-weight: 790; line-height: 1.23; 
 .compat-summary strong { display:block; color:var(--green); font:750 clamp(22px,3vw,34px)/1 var(--mono); letter-spacing:-.06em; }
 .compat-summary span { display:block; margin-top:8px; font-weight:750; }
 .compat-summary small { display:block; margin-top:5px; color:var(--muted); font-size:12px; }
+.catalog-preview { margin:0 0 16px; padding:18px 20px; border:1px solid var(--line); border-radius:var(--radius); background:#fbfcf7; }
+.catalog-head { display:flex; align-items:baseline; justify-content:space-between; gap:16px; margin-bottom:13px; }
+.catalog-head h3 { font-size:17px; }
+.catalog-head span { color:var(--muted); font-size:12px; }
+.model-chips { display:flex; flex-wrap:wrap; gap:8px; }
+.model-chips span { padding:7px 10px; border:1px solid #dce5d8; border-radius:999px; color:#3b5d4b; background:#f1f6ed; font-size:12px; }
 .model { display: flex; flex-direction: column; min-width: 0; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; background: var(--surface); }
 .model-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: clamp(15px, 2vw, 23px); background: #ecf3e8; }
 .model-head .icon-box { width: 40px; height: 40px; flex: none; border: 1px solid #d2dfd0; background: #f9fcf6; }
@@ -215,6 +221,8 @@ h2 { font-size: clamp(30px, 3.45vw, 52px); font-weight: 790; line-height: 1.23; 
   .section-head { margin-bottom: 17px; }
   .cards, .compat, .queue-panel, .setup-panel, .faq { grid-template-columns: 1fr; }
   .compat-summary { grid-template-columns: 1fr 1fr; }
+  .catalog-head { display:block; }
+  .catalog-head span { display:block; margin-top:5px; }
   .queue-panel { gap: 18px; padding: 19px; border-radius: 21px; }
   .demo { padding: 11px; }
   .job { gap: 8px; padding: 8px; }

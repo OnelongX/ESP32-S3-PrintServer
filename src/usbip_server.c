@@ -697,7 +697,6 @@ static void proxy_worker(void *arg)
     for (;;) {
         size_t n = xStreamBufferReceive(s_proxy_sb, buf, sizeof(buf), pdMS_TO_TICKS(200));
         if (n) {
-            usbip_eoj_feed(&s_proxy_eoj, buf, n);
             size_t done = 0;
             while (done < n) {
                 if (!proxy_connect()) {
@@ -713,6 +712,9 @@ static void proxy_worker(void *arg)
                     proxy_close();
                     continue;
                 }
+                // Connecting resets the job parser. Feed only the bytes accepted
+                // by this socket, including the first write and any short writes.
+                usbip_eoj_feed(&s_proxy_eoj, buf + done, (size_t)w);
                 done += (size_t)w;
             }
             if (done) s_proxy_last_out = xTaskGetTickCount();

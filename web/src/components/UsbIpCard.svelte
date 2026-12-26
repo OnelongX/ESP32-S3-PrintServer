@@ -52,7 +52,7 @@
   const canAttach = $derived(live?.state === 'ready' && address && !aclMissing);
 </script>
 
-<section class="card card-pad usbip" aria-labelledby="usbip-heading">
+<section class="card card-pad usbip" id="usbip" aria-labelledby="usbip-heading">
   <div class="row wrap">
     <div class="row grow"><Usb size={20} aria-hidden="true" /><h2 id="usbip-heading">虚拟 USB（USB/IP）</h2></div>
     <span class="pill {status?.[1] ?? ''}" role="status">{status?.[0] ?? (!device.online

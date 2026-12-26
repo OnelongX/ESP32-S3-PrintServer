@@ -528,13 +528,36 @@ static void setup_page(airprint_http_t *h, const setup_networks_t *list)
 
 static bool setup_http(airprint_http_t *h, const char *method, const char *path)
 {
+    // Phones and laptops probe these URLs immediately after joining an AP.
+    // Return a real redirect so the captive-portal assistant opens the local
+    // setup page instead of waiting for an Internet response.
+    if (!strcmp(method, "GET") &&
+        (!strcmp(path, "/generate_204") || !strcmp(path, "/hotspot-detect.html") ||
+         !strcmp(path, "/connecttest.txt") || !strcmp(path, "/ncsi.txt"))) {
+        struct sockaddr_storage local;
+        if (airprint_http_local_sockaddr(h, &local) && local.ss_family == AF_INET &&
+            ((struct sockaddr_in *)&local)->sin_addr.s_addr == inet_addr(WIFI_SETUP_IP)) {
+            airprint_http_send_ex(h, "302 Found", "text/plain; charset=utf-8",
+                                  "Location: http://" WIFI_SETUP_IP "/\r\n",
+                                  "OnePrint setup\n", 15);
+            return true;
+        }
+    }
     if (!strcmp(method, "GET") && !strcmp(path, "/setup")) {
         wifi_portal_request_scan();
         // Scan directly so the page lists networks on the LAN too, not only
         // while the provisioning task is running on the hotspot.
         static setup_networks_t scanned;
         memset(&scanned, 0, sizeof scanned);
-        if (wifi_scan_nearby(&scanned) == ESP_OK && scanned.count)
+        esp_err_t scan_err = wifi_scan_nearby(&scanned);
+        // A scan can be rejected while the AP has just changed channel. One
+        // immediate retry avoids showing an empty list until the user submits
+        // the manual form and comes back later.
+        if (scan_err != ESP_OK) {
+            memset(&scanned, 0, sizeof scanned);
+            scan_err = wifi_scan_nearby(&scanned);
+        }
+        if (scan_err == ESP_OK && scanned.count)
             setup_page(h, &scanned);
         else
             setup_page(h, wifi_portal_last_networks());

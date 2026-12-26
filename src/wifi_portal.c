@@ -366,10 +366,10 @@ static esp_err_t manage_page(httpd_req_t *r, const char *status, const char *mes
 {
     if (begin(r,status,false) != ESP_OK) return ESP_FAIL;
     SEND("<h1>热点管理</h1>"); if (*message) SEND(message);
-    SEND("<p>修改打印桥的配网热点密码，不影响家里的 Wi-Fi。新密码下次开启热点时生效。</p>"
+    SEND("<p>修改打印桥的配网热点密码，不影响家里的 Wi-Fi。首次热点默认开放，设置后下次开启热点时使用新密码。</p>"
          "<form action=/manage method=post autocomplete=off>");
     if (token(r)!=ESP_OK) return ESP_FAIL;
-    SEND("<label>当前热点密码<input name=current type=password required minlength=8 maxlength=63 autocomplete=current-password></label>"
+    SEND("<label>当前热点密码<input name=current type=password minlength=8 maxlength=63 autocomplete=current-password placeholder=首次设置时留空></label>"
          "<label>新热点密码<input name=replacement type=password required minlength=8 maxlength=63 autocomplete=new-password></label>"
          "<small>8–63 个可打印 ASCII 字符。</small><label>确认新密码<input name=confirm type=password required minlength=8 maxlength=63 autocomplete=new-password></label>"
          "<button>保存热点密码</button></form><a href=/>返回配网</a>");
@@ -414,7 +414,7 @@ static esp_err_t manage_save(httpd_req_t *r)
     for (size_t i = 0; i < sizeof(saved); ++i)
         diff |= (unsigned char)saved[i] ^ (unsigned char)change.current[i];
     wifi_setup_clear(saved, sizeof(saved));
-    if (err == ESP_OK && diff)
+    if (err == ESP_OK && s_private_ap && diff)
         err = ESP_ERR_INVALID_ARG;
     else if (err == ESP_OK)
         err = wifi_setup_ap_save(change.replacement);

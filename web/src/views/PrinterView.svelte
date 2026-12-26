@@ -407,6 +407,7 @@
         </button>
         <button class="btn" onclick={chooseFile} disabled={!device.online}><FolderOpen size={17} /> 从本地文件打印</button>
         <button class="btn ghost" onclick={identify} disabled={!device.online}><Lightbulb size={17} /> 闪灯定位</button>
+        <a class="btn ghost" href="#usbip-heading">USB/IP 连接设置</a>
       </div>
       <input bind:this={input} type="file" accept="application/pdf,image/*" hidden onchange={upload} />
     </div>

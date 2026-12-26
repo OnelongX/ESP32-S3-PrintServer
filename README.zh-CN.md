@@ -287,3 +287,5 @@ python tools/qemu_bridge_smoke.py <path-to-qemu-system-xtensa> --check-timeout
 ## 许可证与致谢
 
 项目采用 [MIT License](LICENSE)。协议研究参考 [Gutenprint](https://gimp-print.sourceforge.io/) 与 [SANE](http://www.sane-project.org/)；内嵌 JPEG DCT 改编自 Independent JPEG Group 的 `jfdctint.c`。网页使用 [Svelte](https://svelte.dev/)（MIT）、[PDF.js](https://mozilla.github.io/pdf.js/)（Apache-2.0）。第三方打印机 RAM 固件另受其使用权约束，不随项目分发。
+
+\n

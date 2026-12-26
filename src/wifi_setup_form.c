@@ -241,7 +241,8 @@ bool wifi_setup_ap_parse(const char *body, size_t len, const char *token, wifi_s
                          {"replacement", change.replacement, sizeof(change.replacement)},
                          {"confirm", confirm, sizeof(confirm)} };
     bool ok = out && wifi_setup_parse_fields(body, len, WIFI_SETUP_AP_FORM_MAX, token, fields, 3) &&
-              wifi_setup_ap_password_valid(change.current) && wifi_setup_ap_password_valid(change.replacement) &&
+              (!change.current[0] || wifi_setup_ap_password_valid(change.current)) &&
+              wifi_setup_ap_password_valid(change.replacement) &&
               !strcmp(change.replacement, confirm);
     if (ok) *out = change;
     wifi_setup_clear(&change, sizeof(change));

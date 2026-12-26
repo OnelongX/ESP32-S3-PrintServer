@@ -16,6 +16,7 @@ esp_err_t usb_host_device_addr_list_fill(int list_len, uint8_t *addrs, int *coun
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <setjmp.h>
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s\n", __LINE__, #expr); exit(1); } } while (0)
 #define OK(fn) do { CHECK((fn) == ESP_OK); } while (0)
@@ -46,6 +47,10 @@ static bool enum_exchange, stalled_recv, block_send, fail_large_alloc, fail_all_
 static unsigned write_waits, complete_during_send;
 static bool revoke_during_send;
 static bool cancel_after_import, cancel_on_events;
+static jmp_buf worker_done;
+static const char *worker_parts[2];
+static unsigned worker_index;
+static bool worker_running;
 
 static void expect_snapshot(const char *state, bool listening)
 {
@@ -82,6 +87,7 @@ static bool access_control_allows_usbip(const struct sockaddr_storage *peer,
 }
 static int fake_send(int fd, const void *data, size_t n, int flags)
 {
+    if (worker_running && n > 3) n = 3; // force partial loopback writes
     CHECK(fd == 1 && (flags == 0 || flags == MSG_DONTWAIT));
     if (block_send || write_waits) {
         if (write_waits) --write_waits;
@@ -250,12 +256,12 @@ static uint32_t fake_inet_addr(const char *s) { (void)s; return 0x0100007f; }
 static int fake_socket(int domain, int type, int protocol)
 {
     (void)domain, (void)type, (void)protocol;
-    return -1; // the proxy never opens a real 9100 socket in this test
+    return worker_running ? 1 : -1;
 }
 static int fake_connect(int fd, const void *addr, int len)
 {
     (void)fd, (void)addr, (void)len;
-    return -1;
+    return worker_running ? 0 : -1;
 }
 static int fake_close(int fd) { (void)fd; return 0; }
 static uint8_t streamed[300 * 1024];
@@ -275,8 +281,40 @@ static size_t fake_stream_send(StreamBufferHandle_t sb, const void *data, size_t
 }
 static size_t fake_stream_receive(StreamBufferHandle_t sb, void *data, size_t len, TickType_t wait)
 {
-    (void)sb, (void)data, (void)len, (void)wait;
+    CHECK(worker_running && sb == (StreamBufferHandle_t)1 && wait > 0);
+    if (worker_index < 2 && worker_parts[worker_index]) {
+        const char *part = worker_parts[worker_index++];
+        size_t n = strlen(part);
+        CHECK(n && n <= len);
+        memcpy(data, part, n);
+        return n;
+    }
+    // Stop the infinite worker loop after it closes the simulated 9100 socket.
+    if (s_proxy_fd < 0) longjmp(worker_done, 1);
+    ticks += wait;
+    CHECK(ticks <= pdMS_TO_TICKS(6000));
     return 0;
+}
+
+static void check_proxy_job(const char *first, const char *second, bool marked)
+{
+    worker_parts[0] = first;
+    worker_parts[1] = second;
+    worker_index = 0;
+    wr = ticks = 0;
+    worker_running = true;
+    s_proxy_sb = (StreamBufferHandle_t)1;
+    atomic_store(&s_proxy_active, true);
+    if (!setjmp(worker_done)) proxy_worker(NULL);
+    CHECK(wr == strlen(first) + (second ? strlen(second) : 0));
+    CHECK(!memcmp(output, first, strlen(first)));
+    if (second) CHECK(!memcmp(output + strlen(first), second, strlen(second)));
+    unsigned idle_ms = marked ? 250 : 5000;
+    CHECK(ticks >= pdMS_TO_TICKS(idle_ms) && ticks < pdMS_TO_TICKS(idle_ms + 200));
+    proxy_finish();
+    s_proxy_sb = NULL;
+    worker_running = false;
+    wr = ticks = 0;
 }
 static void fake_stream_reset(StreamBufferHandle_t sb) { (void)sb; }
 
@@ -408,6 +446,10 @@ static void wire_input(size_t offset, uint16_t op)
 
 int main(void)
 {
+    check_proxy_job("page\r\n@PJL EOJ\r\n", NULL, true);
+    check_proxy_job("raw %%EOF", NULL, false);
+    check_proxy_job("page\r\n@PJL E", "OJ\r\n", true);
+    check_proxy_job("%!PS-Adobe-3.0\n", "showpage\n%%EOF\n", true);
     s_client = &dev_token;
     ticks = 0;
     CHECK(open_device(6));

@@ -21,6 +21,13 @@ endif()
 target_add_binary_data(${COMPONENT_LIB} "${ota_dir}/ota_page.html" BINARY)
 target_include_directories(${COMPONENT_LIB} PRIVATE "${ota_dir}")
 
+# PlatformIO's SCons build can skip ESP-IDF's generated binary-data assembly
+# rule. Generate it during configure so clean PlatformIO builds are reliable.
+execute_process(COMMAND "${CMAKE_COMMAND}" -D "DATA_FILE=${ota_dir}/ota_page.html"
+    -D "SOURCE_FILE=${build_dir}/ota_page.html.S" -D FILE_TYPE=BINARY
+    -P "$ENV{IDF_PATH}/tools/cmake/scripts/data_file_embed_asm.cmake"
+    COMMAND_ERROR_IS_FATAL ANY)
+
 # Optional: link a reviewed HP LaserJet 1020 printer firmware into the image and
 # seed an empty printer-firmware slot with it at boot. The blob stays out of the
 # source tree; point this at a local file. Without it the build is unchanged.

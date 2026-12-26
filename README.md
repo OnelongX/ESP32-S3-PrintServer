@@ -48,7 +48,7 @@ Use an **ESP32-S3-N16R8** board (16 MB Flash, 8 MB Octal PSRAM), a suitable supp
 
 ### 2. Join Wi-Fi
 
-1. On an unconfigured board, connect to **`OnePrint-Setup-XXXXXX`**, initial WPA2 password **`12345678`**. Keep the connection if your phone reports no internet.
+1. On an unconfigured board, connect to **`OnePrint-Setup-XXXXXX`**, the initial hotspot is open with no password; set one later in hotspot management. Keep the connection if your phone reports no internet.
 2. Open **`http://192.168.4.1/`**, select a **2.4 GHz** Wi-Fi network and submit its credentials. Failed connection attempts do not replace the saved working configuration.
 3. While the setup hotspot is active, use **`/manage`** to change its default password. If setup has already closed the hotspot, reopen it with BOOT as described below.
 4. Rejoin the same LAN as the bridge. Open the IP shown by setup, or **`http://oneprint.local/`** when `.local` resolution is available.
@@ -284,3 +284,5 @@ Start with the [compatibility audit](docs/printer-compatibility.md), model-speci
 ## License and acknowledgements
 
 [MIT License](LICENSE). Protocol research references [Gutenprint](https://gimp-print.sourceforge.io/) and [SANE](http://www.sane-project.org/); embedded JPEG DCT is adapted from Independent JPEG Group's `jfdctint.c`. The workbench uses [Svelte](https://svelte.dev/) (MIT) and [PDF.js](https://mozilla.github.io/pdf.js/) (Apache-2.0). Third-party printer RAM firmware has separate usage rights and is not included.
+
+\n

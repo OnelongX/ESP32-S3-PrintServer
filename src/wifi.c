@@ -141,7 +141,7 @@ static void build_ap_config(wifi_config_t *ap)
     int ssid_len = snprintf((char *)ap->ap.ssid, sizeof(ap->ap.ssid), "OnePrint-Setup-%02X%02X%02X",
                             mac[3], mac[4], mac[5]);
     ap->ap.ssid_len = (uint8_t)ssid_len;
-    ap->ap.authmode = WIFI_AUTH_WPA2_PSK;
+    ap->ap.authmode = ap->ap.password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
     ap->ap.channel = 0;  // follow the station channel in APSTA
     ap->ap.max_connection = 4;  // printing hotspot: several phones at once
     ap->ap.pmf_cfg.capable = true;
@@ -156,6 +156,21 @@ static esp_err_t setup_ap(void)
     if (err == ESP_OK) err = esp_wifi_set_mode(WIFI_MODE_APSTA);
     if (err == ESP_OK) err = esp_wifi_set_config(WIFI_IF_AP, &ap);
     if (err == ESP_OK) err = esp_wifi_start();
+    if (err == ESP_OK && s_ap_netif) {
+        // Advertise the portal through DHCP option 114. Android, iOS and
+        // recent Windows builds use this before issuing their HTTP probe.
+        static const char portal_uri[] = "http://" WIFI_SETUP_IP "/";
+        esp_err_t dhcp = esp_netif_dhcps_stop(s_ap_netif);
+        if (dhcp == ESP_OK || dhcp == ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED) {
+            dhcp = esp_netif_dhcps_option(s_ap_netif, ESP_NETIF_OP_SET,
+                                          ESP_NETIF_CAPTIVEPORTAL_URI,
+                                          (void *)portal_uri, sizeof(portal_uri) - 1);
+            if (dhcp == ESP_OK)
+                dhcp = esp_netif_dhcps_start(s_ap_netif);
+        }
+        if (dhcp != ESP_OK)
+            ESP_LOGW(TAG, "captive portal DHCP option unavailable: %s", esp_err_to_name(dhcp));
+    }
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "Wi-Fi setup: SSID %s; page: http://" WIFI_SETUP_IP "/", (char *)ap.ap.ssid);
     }
@@ -178,8 +193,13 @@ static bool wait_for_netif_state(esp_netif_t *ap, bool up)
 // stays responsive. The same task serializes scans with connection trials.
 esp_err_t wifi_scan_nearby(setup_networks_t *list)
 {
+    // In APSTA the radio may still be completing a channel switch when the
+    // browser first opens /setup. Stop a stale scan and use a longer dwell so
+    // weak 2.4 GHz beacons are not missed on that first page load.
+    (void)esp_wifi_scan_stop();
     wifi_scan_config_t cfg = {.scan_type = WIFI_SCAN_TYPE_ACTIVE,
-                              .scan_time.active = {.min = 30, .max = 100}};
+                              .show_hidden = true,
+                              .scan_time.active = {.min = 80, .max = 300}};
     esp_err_t err = esp_wifi_scan_start(&cfg, true);
     if (err != ESP_OK) return err;
     uint16_t count = 0;

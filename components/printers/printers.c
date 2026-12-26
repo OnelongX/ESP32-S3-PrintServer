@@ -690,10 +690,15 @@ static bool match_qpdl(uint16_t vid, const char *mfg, const char *name, const ch
     bool dell = (!vid || vid == 0x413c) && (mfg[0] ? !strncasecmp(mfg, "Dell", 4) : vid);
     bool hp = (!vid || vid == 0x03f0) &&
               (mfg[0] ? !strncasecmp(mfg, "HP", 2) || !strncasecmp(mfg, "Hewlett-Packard", 15) : vid);
-    if (((samsung || xerox) && any_model(name, color_splc)) || (hp && has_substr_ci(name, "Neverstop"))) {
-        *out = NULL;
-        return true;
-    }
+    static const char *const color_v1[] = {"CLP-500", "CLP-510", "CLP-550", "Phaser 6100", NULL};
+    static const char *const color_v2[] = {"CLP-200", "CLP-300", "CLP-600", "CLX-2160", "CLX-2170", "CLX-3160", "Phaser 6110", NULL};
+    static const char *const color_v5[] = {"CLP-310", "CLP-315", "CLP-320", "CLP-325", "CLP-610", "CLX-3170", "CLX-3175", "CLX-3180", "CLX-3185", "1230c", "1235cn", NULL};
+    static const char *const color_620[] = {"CLP-360", "CLP-365", "CLP-620", NULL};
+    if ((samsung || xerox || dell) && any_model(name, color_620)) { *out = &samsung_qpdl_color620_driver; return true; }
+    if ((samsung || xerox) && any_model(name, color_v1)) { *out = &samsung_qpdl_color1_driver; return true; }
+    if ((samsung || xerox) && any_model(name, color_v2)) { *out = &samsung_qpdl_color2_driver; return true; }
+    if ((samsung || dell) && any_model(name, color_v5)) { *out = &samsung_qpdl_color5_driver; return true; }
+    if (hp && has_substr_ci(name, "Neverstop")) { *out = NULL; return true; }
     const printer_driver_t *d = NULL;
     if ((samsung && any_model(name, v3_2020)) || (xerox && any_model(name, x2020)) || (hp && any_model(name, hp2020)))
         d = &samsung_m2020_driver;

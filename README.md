@@ -25,6 +25,15 @@ For printer compatibility, firmware updates or scanning support, scan the QR cod
   <img src="site/assets/wechat-qrcode.png" alt="OnePrint contact QR code" width="260" />
 </p>
 
+### Support the open-source project
+
+If OnePrint helps you, you can support project maintenance through WeChat Pay or Alipay.
+
+<p align="center">
+  <img src="site/assets/wechat-pay-qrcode.png" alt="WeChat Pay QR code" width="220" />
+  <img src="site/assets/alipay-qrcode.png" alt="Alipay QR code" width="220" />
+</p>
+
 > [!WARNING]
 > **Development candidate, not a customer-qualified release.** See [CMakeLists.txt](CMakeLists.txt) for the source version; this is not a release announcement or a statement about the firmware on your board. Full native/QEMU integration still has [known failures](#current-status-and-known-issues). Host tests, catalog matches and emulation do not establish physical printer compatibility. Use only on a trusted LAN.
 

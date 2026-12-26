@@ -25,6 +25,15 @@
   <img src="site/assets/wechat-qrcode.png" alt="OnePrint 联系二维码" width="260" />
 </p>
 
+### 支持开源项目
+
+如果 OnePrint 对你有帮助，欢迎通过微信支付或支付宝支持项目维护。
+
+<p align="center">
+  <img src="site/assets/wechat-pay-qrcode.png" alt="微信支付二维码" width="220" />
+  <img src="site/assets/alipay-qrcode.png" alt="支付宝二维码" width="220" />
+</p>
+
 > [!WARNING]
 > **当前是开发候选，不是已完成客户验收的发布版。** 源码版本以 [CMakeLists.txt](CMakeLists.txt) 为准，不代表已有同版本正式发布包，也不代表板子已升级。完整 native/QEMU 集成仍有[已知失败](#当前状态与已知问题)；目录匹配、单元测试和仿真不能代替实机出纸验收。仅限可信局域网使用。
 

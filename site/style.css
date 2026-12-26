@@ -173,6 +173,15 @@ h2 { font-size: clamp(30px, 3.45vw, 52px); font-weight: 790; line-height: 1.23; 
 .closing .signal { background: #5b8446; }
 .closing h2 { margin-bottom: 8px; }
 .closing h2, .setup-copy h2 { font-size: clamp(30px, 3.1vw, 47px); }
+.contact-card { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: clamp(25px, 6vw, 90px); margin-top: 22px; padding: clamp(24px, 4vw, 48px); border: 1px solid var(--line); border-radius: 26px; background: #f5f8ef; }
+.contact-copy { max-width: 600px; }
+.contact-copy h2 { margin-bottom: 12px; font-size: clamp(30px, 3.1vw, 47px); }
+.contact-copy h2 em { color: var(--green); font-style: normal; }
+.contact-copy > p:not(.eyebrow) { max-width: 35em; color: var(--muted); }
+.contact-copy .text-link { margin-top: 18px; }
+.wechat-card { display: grid; justify-items: center; gap: 10px; margin: 0; padding: 13px; border: 1px solid #d4e0cc; border-radius: 17px; background: var(--surface); box-shadow: 0 12px 25px -18px #17332255; }
+.wechat-card img { display: block; width: clamp(150px, 17vw, 210px); height: auto; aspect-ratio: 1; object-fit: contain; border-radius: 7px; }
+.wechat-card figcaption { color: var(--ink); font-size: 13px; font-weight: 750; }
 .footer { display: flex; justify-content: space-between; align-items: center; gap: 18px; padding-block: 35px; color: var(--muted); font-size: 12px; }
 .footer .brand { font-size: 22px; color: var(--ink); }
 .footer p { margin-top: 5px; }
@@ -234,6 +243,8 @@ h2 { font-size: clamp(30px, 3.45vw, 52px); font-weight: 790; line-height: 1.23; 
   .setup-panel, .closing { border-radius: 21px; }
   .faq { gap: 17px; }
   .closing { margin-top: 53px; flex-direction: column; align-items: flex-start; }
+  .contact-card { grid-template-columns: 1fr; gap: 20px; margin-top: 16px; }
+  .wechat-card { justify-self: start; }
   .footer { flex-direction: column; align-items: flex-start; }
 }
 @media (max-width: 350px) {

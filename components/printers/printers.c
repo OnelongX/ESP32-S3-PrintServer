@@ -683,8 +683,6 @@ static bool match_qpdl(uint16_t vid, const char *mfg, const char *name, const ch
     bool samsung = (!vid || vid == 0x04e8) && (mfg[0] ? !strncasecmp(mfg, "Samsung", 7) : vid);
     bool xerox = (!vid || vid == 0x0924) && (mfg[0] ? !strncasecmp(mfg, "Xerox", 5) : vid);
     static const char *const toshiba_lexmark[] = {"STUDIO180S", "STUDIO 180S", "X215", NULL};
-    static const char *const color_splc[] = {"CLP-", "CLX-", "C410", "C430", "C460", "C480",
-        "Phaser 6100", "Phaser 6110", NULL};
     bool toshiba = (!vid || vid == 0x0930) && (mfg[0] ? !strncasecmp(mfg, "Toshiba", 7) : vid);
     bool lexmark = (!vid || vid == 0x043d) && (mfg[0] ? !strncasecmp(mfg, "Lexmark", 7) : vid);
     bool dell = (!vid || vid == 0x413c) && (mfg[0] ? !strncasecmp(mfg, "Dell", 4) : vid);

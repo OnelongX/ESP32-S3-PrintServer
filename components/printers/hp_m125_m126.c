@@ -203,8 +203,8 @@ static int strip(pclms_t *j)
     j->rle[j->rle_len++] = 128; // EOD for this image stream only.
     if (object(j, ++j->nobj) ||
         emit(j, "<<\n/Width %d\n/ColorSpace /DeviceGray\n/Height %d\n/Filter /RunLengthDecode\n"
-                "/Subtype /Image\n/Length %zu\n/Type /XObject\n/BitsPerComponent 8\n/Name /%sStrip\n>>\nstream\n",
-             j->width, j->band_lines, j->rle_len, j->white_band ? "White" : "Color") ||
+                "/Subtype /Image\n/Length %lu\n/Type /XObject\n/BitsPerComponent 8\n/Name /%sStrip\n>>\nstream\n",
+             j->width, j->band_lines, (unsigned long)j->rle_len, j->white_band ? "White" : "Color") ||
         write_bytes(j, j->rle, j->rle_len) || text(j, "\nendstream\nendobj\n") ||
         object(j, ++j->nobj) || text(j, "<<\n/Length 14\n>>\nstream\nq /image Do Q\nendstream\nendobj\n"))
         return -1;

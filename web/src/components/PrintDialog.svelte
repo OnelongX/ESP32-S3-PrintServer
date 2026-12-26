@@ -50,7 +50,9 @@
   let loadError = $state('');
   let copies = $state(1);
   let range = $state('');
-  let paper = $state<PaperId>(saved.paper || defaultPaper());
+  const initPaper = (): PaperId =>
+    saved.paper === 'a4' || saved.paper === 'letter' || saved.paper === 'a3' ? saved.paper : defaultPaper();
+  let paper = $state<PaperId>(initPaper());
   let orientation = $state<Orientation>('auto');
   // a scan prints at its real size (a copy); anything else fits the page
   // svelte-ignore state_referenced_locally
@@ -111,7 +113,8 @@
   $effect(() => {
     if (!queue) return;
     if (!queue.color) gray = true;
-    if (!(queue.papers & (paper === 'a4' ? 1 : 2))) paper = queue.papers & 1 ? 'a4' : 'letter';
+    const paperBit = paper === 'a4' ? 1 : paper === 'letter' ? 2 : 16;
+    if (!(queue.papers & paperBit)) paper = queue.papers & 1 ? 'a4' : queue.papers & 2 ? 'letter' : 'a3';
     if (!(dpi === 300 ? queue.dpi300 : queue.dpi600)) dpi = queue.dpi600 ? 600 : 300;
   });
 
@@ -408,6 +411,7 @@
           <div class="seg">
             <button class:on={paper === 'a4'} disabled={!!queue && !(queue.papers & 1)} onclick={() => (paper = 'a4')}>A4</button>
             <button class:on={paper === 'letter'} disabled={cups || (!!queue && !(queue.papers & 2))} onclick={() => (paper = 'letter')}>美式信纸</button>
+            <button class:on={paper === 'a3'} disabled={!!queue && !(queue.papers & 16)} onclick={() => (paper = 'a3')}>A3</button>
           </div>
         </div>
         <div class="field">

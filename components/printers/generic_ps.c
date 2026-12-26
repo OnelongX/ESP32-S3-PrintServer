@@ -14,8 +14,9 @@
 static const printer_paper_t papers[] = {
     {"A4", "iso_a4_210x297mm", 21000, 29700},
     {"Letter", "na_letter_8.5x11in", 21590, 27940},
+    {"A3", "iso_a3_297x420mm", 29700, 42000},
 };
-static const int paper_points[][2] = {{595, 842}, {612, 792}};
+static const int paper_points[][2] = {{595, 842}, {612, 792}, {842, 1191}};
 
 typedef struct {
     printer_io_t io;
@@ -272,7 +273,7 @@ const printer_driver_t generic_ps_driver = {
     .resolutions = {150, 300, 600},
     .nresolutions = 3,
     .papers = papers,
-    .npapers = 2,
+    .npapers = 3,
     .margin_left = MARGIN_HMM,
     .margin_right = MARGIN_HMM,
     .margin_top = MARGIN_HMM,

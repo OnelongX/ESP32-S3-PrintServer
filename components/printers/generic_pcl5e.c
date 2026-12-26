@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MAX_ROW_BYTES 640
+#define MAX_ROW_BYTES 896
 #define MARGIN_PT 12
 #define MARGIN_HMM 423
 #define UEL "\033%-12345X"
@@ -15,8 +15,9 @@
 static const printer_paper_t papers[] = {
     {"A4", "iso_a4_210x297mm", 21000, 29700},
     {"Letter", "na_letter_8.5x11in", 21590, 27940},
+    {"A3", "iso_a3_297x420mm", 29700, 42000},
 };
-static const int pcl_paper_codes[] = {26, 2}; // PCL5e: 26 = A4, 2 = Letter
+static const int pcl_paper_codes[] = {26, 2, 27}; // PCL5e: 26 = A4, 2 = Letter, 27 = A3
 
 typedef struct {
     printer_io_t io;
@@ -262,7 +263,7 @@ const printer_driver_t generic_pcl5e_driver = {
     .resolutions = {300, 600},
     .nresolutions = 2,
     .papers = papers,
-    .npapers = 2,
+    .npapers = 3,
     .margin_left = MARGIN_HMM,
     .margin_right = MARGIN_HMM,
     .margin_top = MARGIN_HMM,

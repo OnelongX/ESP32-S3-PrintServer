@@ -55,11 +55,16 @@ enum {
     ATTR_ERROR_REPORT = 0x8f,
 };
 
-static const printer_paper_t papers[] = {
+static const printer_paper_t papers_a3[] = {
+    {"A4", "iso_a4_210x297mm", 21000, 29700},
+    {"Letter", "na_letter_8.5x11in", 21590, 27940},
+    {"A3", "iso_a3_297x420mm", 29700, 42000},
+};
+static const printer_paper_t papers_a4_letter[] = {
     {"A4", "iso_a4_210x297mm", 21000, 29700},
     {"Letter", "na_letter_8.5x11in", 21590, 27940},
 };
-static const uint8_t pxl_media_sizes[] = {2, 0}; // eA4Paper = 2, eLetterPaper = 0
+static const uint8_t pxl_media_sizes[] = {2, 0, 5}; // eA4Paper = 2, eLetterPaper = 0, eA3Paper = 5
 
 typedef struct {
     printer_io_t io;
@@ -397,8 +402,8 @@ const printer_driver_t generic_pclxl_driver = {
     .scanner = false,
     .resolutions = {150, 300, 600},
     .nresolutions = 3,
-    .papers = papers,
-    .npapers = 2,
+    .papers = papers_a3,
+    .npapers = 3,
     .margin_left = MARGIN_HMM,
     .margin_right = MARGIN_HMM,
     .margin_top = MARGIN_HMM,
@@ -420,8 +425,8 @@ const printer_driver_t generic_pclxl_color_driver = {
     .scanner = false,
     .resolutions = {150, 300, 600},
     .nresolutions = 3,
-    .papers = papers,
-    .npapers = 2,
+    .papers = papers_a3,
+    .npapers = 3,
     .margin_left = MARGIN_HMM,
     .margin_right = MARGIN_HMM,
     .margin_top = MARGIN_HMM,
@@ -447,7 +452,7 @@ const printer_driver_t hp_m153_m154_driver = {
     .scanner = false,
     .resolutions = {600},
     .nresolutions = 1,
-    .papers = papers,
+    .papers = papers_a4_letter,
     .npapers = 2,
     .margin_left = MARGIN_HMM,
     .margin_right = MARGIN_HMM,
@@ -482,7 +487,7 @@ const printer_driver_t brother_dcp_l2548dw_driver = {
     .scanner = true,
     .resolutions = {150, 300, 600},
     .nresolutions = 3,
-    .papers = papers,
+    .papers = papers_a4_letter,
     .npapers = 2,
     .margin_left = MARGIN_HMM,
     .margin_right = MARGIN_HMM,

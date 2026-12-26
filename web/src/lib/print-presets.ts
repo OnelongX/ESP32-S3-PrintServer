@@ -22,7 +22,7 @@ export const MAX_PRESETS = 8;
 export const MAX_NAME = 24;
 export const PRESET_STORAGE_KEY = 'printPresets.v1';
 
-const PAPERS: PaperId[] = ['a4', 'letter'];
+const PAPERS: PaperId[] = ['a4', 'letter', 'a3'];
 const FITS: Fit[] = ['fit', 'fill', 'actual'];
 const ORIENTATIONS: Orientation[] = ['auto', 'portrait', 'landscape'];
 

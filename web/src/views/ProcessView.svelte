@@ -197,6 +197,7 @@
       <div class="seg">
         <button class:on={paper === 'a4'} onclick={() => (paper = 'a4')}>A4</button>
         <button class:on={paper === 'letter'} onclick={() => (paper = 'letter')}>美式信纸</button>
+        <button class:on={paper === 'a3'} onclick={() => (paper = 'a3')}>A3</button>
         <button class:on={paper === 'original'} onclick={() => (paper = 'original')}>按裁剪尺寸</button>
       </div>
     </div>

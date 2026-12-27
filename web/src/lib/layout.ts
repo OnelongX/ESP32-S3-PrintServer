@@ -1,7 +1,7 @@
 // Paper sizes and where content goes on the sheet. Units: PostScript points
 // (1/72 in), origin top left, y down.
 
-export type PaperId = 'a4' | 'letter' | 'a3';
+export type PaperId = 'a4' | 'letter' | 'a3' | 'label100';
 export type Fit = 'fit' | 'fill' | 'actual';
 export type Orientation = 'auto' | 'portrait' | 'landscape';
 export type Rotation = 0 | 90 | 180 | 270; // clockwise
@@ -9,6 +9,7 @@ export type Rotation = 0 | 90 | 180 | 270; // clockwise
 export const PAPERS: Record<PaperId, { name: string; w: number; h: number; wIn: number; hIn: number }> = {
   a4: { name: 'A4', w: (210 / 25.4) * 72, h: (297 / 25.4) * 72, wIn: 210 / 25.4, hIn: 297 / 25.4 },
   letter: { name: 'Letter', w: 612, h: 792, wIn: 8.5, hIn: 11 },
+  label100: { name: '100 × 150 mm', w: (100 / 25.4) * 72, h: (150 / 25.4) * 72, wIn: 100 / 25.4, hIn: 150 / 25.4 },
   a3: { name: 'A3', w: (297 / 25.4) * 72, h: (420 / 25.4) * 72, wIn: 297 / 25.4, hIn: 420 / 25.4 },
 };
 

@@ -187,6 +187,11 @@ try {
         const request = req.postDataBuffer();
         assert.equal(request.readUInt16BE(2), OP.PRINT_JOB);
         assert.ok(request.includes(Buffer.from('UNIRAST')));
+        if (queues.queues[0].driver==='aiyin-t300') {
+          const offset=request.indexOf('UNIRAST');
+          assert.deepEqual([request[offset+12],...[24,28,32].map(n=>request.readUInt32BE(offset+n))],
+            [8,1181,1772,300]);
+        }
         if (printPosts <= 2) assert.equal(request.readUInt32BE(request.indexOf('UNIRAST')+32),300);
         assert.ok(request.includes(Buffer.from(`ipp://workbench.test${path}`)));
         return route.fulfill({contentType:'application/ipp',body:Buffer.from(encodeRequest(0, [], [
@@ -348,6 +353,15 @@ try {
     await second.getByRole('button',{name:'打印',exact:true}).click();
     await second.waitFor({state:'hidden'});
     assert.equal(printPosts,1);
+    Object.assign(queues.queues[0],{name:'AiYin T300',driver:'aiyin-t300',papers:32,dpi600:false});
+    queues.defaultDpi=600;
+    const labelDialog=await show('T300.png');
+    await labelDialog.getByRole('button',{name:'标签 100 × 150 mm'}).waitFor();
+    assert.ok(await labelDialog.getByRole('button',{name:'标准 · 600 dpi'}).isDisabled());
+    await labelDialog.getByRole('button',{name:'打印',exact:true}).click();
+    await labelDialog.waitFor({state:'hidden'});
+    assert.equal(printPosts,2);
+    queues.defaultDpi=300;
     await page.goto('http://workbench.test/#/settings');
     await quality.getByRole('button',{name:'高清 · 600 dpi'}).click();
     await quality.getByRole('button',{name:'高清 · 600 dpi',pressed:true}).waitFor();

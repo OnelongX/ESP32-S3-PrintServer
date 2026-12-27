@@ -18,7 +18,7 @@ typedef struct {
     printer_io_t io;
     int dpi, paper, paper_w, paper_h, margin, print_w, print_h;
     int src_w, src_h, bpp, next_y, page_no;
-    bool open, failed;
+    bool open, failed, l1110;
     uint8_t *row_rgb;
     uint8_t *rle_buf;
     size_t row_bytes, rle_cap;
@@ -160,9 +160,17 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     j->io = *io;
     j->dpi = dpi;
     j->paper = paper;
+    j->l1110 = !strcmp(d->id, "epson-l1110-escpr");
     j->paper_w = (d->papers[paper].width * dpi + 2539) / 2540;
     j->paper_h = (d->papers[paper].height * dpi + 2539) / 2540;
     j->margin = (MARGIN_HMM * dpi) / 2540;
+    // ESC/P-R L1110 Series uses the same 360 dpi engine grid for both
+    // 300 dpi mobile jobs and native raster. A4 matches the Epson PPD output.
+    if (j->l1110) {
+        j->paper_w = paper == 0 ? 2976 : 3060;
+        j->paper_h = paper == 0 ? 4209 : 3960;
+        j->margin = 42;
+    }
     j->print_w = j->paper_w - 2 * j->margin;
     j->print_h = j->paper_h - 2 * j->margin;
     if (j->print_w < 1 || j->print_h < 1 || (size_t)j->print_w * 3u > 0xFFFFu) {
@@ -199,18 +207,21 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     put_be16(setj + 10, (uint16_t)j->margin);
     put_be32(setj + 12, (uint32_t)j->print_w);
     put_be32(setj + 16, (uint32_t)j->print_h);
-    setj[20] = (dpi == 360) ? 0 : 2;
+    setj[20] = (j->l1110 || dpi == 360) ? 0 : 2;
     setj[21] = 0; // bidirectional
 
+    static const uint8_t us5[] = {5, 0}, us8[] = {8, 0}, seti[10] = {0};
     if (out_append(j, ejl_exit, sizeof(ejl_exit) - 1) || out_append(j, esc_init, sizeof(esc_init)) ||
         out_append(j, remote_enter, sizeof(remote_enter) - 1) ||
         remote1_cmd(j, "JS", js_data, sizeof(js_data)) ||
         remote1_cmd(j, "JH", jh_data, sizeof(jh_data) - 1) ||
         remote1_cmd(j, "HD", hd_data, sizeof(hd_data)) ||
         remote1_cmd(j, "PP", pp_data, sizeof(pp_data)) ||
+        (j->l1110 && (remote1_cmd(j, "US", us5, sizeof us5) || remote1_cmd(j, "US", us8, sizeof us8))) ||
         out_append(j, remote_exit, sizeof(remote_exit)) ||
         out_append(j, escpr_enter, sizeof(escpr_enter) - 1) ||
         escpr_cmd(j, 'q', "setq", setq, sizeof(setq)) ||
+        (j->l1110 && escpr_cmd(j, 'q', "seti", seti, sizeof seti)) ||
         escpr_cmd(j, 'j', "setj", setj, sizeof(setj))) {
         free(j->row_rgb);
         free(j->rle_buf);
@@ -227,6 +238,7 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
         return -1;
     j->page_no++;
     uint8_t pnum = (uint8_t)(j->page_no > 99 ? 99 : j->page_no);
+    if (j->l1110) pnum = 0;
     if (escpr_cmd(j, 'p', "sttp", NULL, 0) || escpr_cmd(j, 'p', "setn", &pnum, 1))
         return -1;
     j->open = true;
@@ -243,11 +255,25 @@ static int page_line(void *job, int y, const uint8_t *px)
     if (!j->open || j->failed || y != j->next_y || y >= j->src_h)
         return -1;
     j->next_y++;
-    if (!px || y < j->margin || y >= j->margin + j->print_h)
+    int first = y, end = y + 1;
+    if (j->l1110 && j->dpi == 300) {
+        first = (y * 6 + 4) / 5;
+        end = ((y + 1) * 6 + 4) / 5;
+    }
+    if (!px || end <= j->margin || first >= j->margin + j->print_h)
         return 0;
+    if (first < j->margin) first = j->margin;
+    if (end > j->margin + j->print_h) end = j->margin + j->print_h;
 
     memset(j->row_rgb, 0xff, j->row_bytes);
-    if (j->src_w > j->margin) {
+    if (j->l1110 && j->dpi == 300) {
+        for (int x = 0; x < j->print_w; ++x) {
+            int sx = (x + j->margin) * 5 / 6;
+            if (sx >= j->src_w) break;
+            if (j->bpp == 3) memcpy(j->row_rgb + 3*x, px + 3*sx, 3);
+            else memset(j->row_rgb + 3*x, px[sx], 3);
+        }
+    } else if (j->src_w > j->margin) {
         int copy_w = j->src_w - j->margin;
         if (copy_w > j->print_w)
             copy_w = j->print_w;
@@ -277,11 +303,16 @@ static int page_line(void *job, int y, const uint8_t *px)
     put_le32(dsnd_hdr + 2, (uint32_t)(7 + plen));
     memcpy(dsnd_hdr + 6, "dsnd", 4);
     put_be16(dsnd_hdr + 10, 0);
-    put_be16(dsnd_hdr + 12, (uint16_t)(y - j->margin));
+
     dsnd_hdr[14] = use_rle ? 1 : 0;
     put_be16(dsnd_hdr + 15, (uint16_t)plen);
 
-    return out_append(j, dsnd_hdr, sizeof(dsnd_hdr)) || out_append(j, payload, plen) ? -1 : 0;
+    for (int row = first; row < end; ++row) {
+        put_be16(dsnd_hdr + 12, (uint16_t)(row - j->margin));
+        if (out_append(j, dsnd_hdr, sizeof dsnd_hdr) || out_append(j, payload, plen))
+            return -1;
+    }
+    return 0;
 }
 
 static int page_end(void *job)
@@ -305,7 +336,7 @@ static int job_end(void *job)
         static const uint8_t remote_exit[4] = {0x1b, 0x00, 0x00, 0x00};
         if (escpr_cmd(j, 'j', "endj", NULL, 0) || out_append(j, esc_init, sizeof(esc_init)) ||
             out_append(j, remote_enter, sizeof(remote_enter) - 1) ||
-            remote1_cmd(j, "LD", NULL, 0) || remote1_cmd(j, "JE", NULL, 0) ||
+            (!j->l1110 && remote1_cmd(j, "LD", NULL, 0)) || remote1_cmd(j, "JE", NULL, 0) ||
             out_append(j, remote_exit, sizeof(remote_exit)) || out_flush(j) ||
             (j->io.sync && j->io.sync(j->io.ctx, NULL) < 0))
             j->failed = true;
@@ -362,6 +393,18 @@ static int test_page(const printer_driver_t *d, const printer_io_t *io, int dpi,
     int end = job_end(j);
     return rc || end ? -1 : 0;
 }
+
+const printer_driver_t epson_l1110_driver = {
+    .id = "epson-l1110-escpr",
+    .make_model = "Epson L1110 Series (ESC/P-R)",
+    .usb_mfg = "EPSON", .usb_mdl = "L1110 Series",
+    .color = true, .resolutions = {300, 360}, .nresolutions = 2,
+    .papers = papers, .npapers = 2,
+    .margin_left = MARGIN_HMM, .margin_right = MARGIN_HMM,
+    .margin_top = MARGIN_HMM, .margin_bottom = MARGIN_HMM,
+    .job_begin = job_begin, .page_begin = page_begin, .page_line = page_line,
+    .page_end = page_end, .job_end = job_end, .test_page = test_page,
+};
 
 const printer_driver_t epson_escpr_driver = {
     .id = "epson-escpr",

@@ -86,7 +86,9 @@
   const queue = $derived(queues?.queues.find((q) => q.id === queueId));
   const usbDestination = $derived(queueId === 0 ? device.target?.mode !== 'net' : queue?.mode==='usb');
   const cups = $derived(cupsReady && usbDestination && (mismatch || (!queueId && !queues?.queues.some(q => q.mode === 'usb'))));
-  const caps = $derived(queue ?? queues);
+  const mediaQueue = $derived(queue ?? (!queueId && usbDestination ? queues?.queues.find(q => q.mode === 'usb') : undefined));
+  const labelOnly = $derived(!cups && mediaQueue?.papers === 32);
+  const caps = $derived(mediaQueue ?? queues);
   const dpi = $derived.by((): 300 | 600 => {
     const preferred = chosenDpi ?? queues?.defaultDpi ?? 600;
     if (caps?.dpi300 === false) return 600;
@@ -129,7 +131,13 @@
   });
 
   $effect(() => {
-    if (!queue) return;
+    if (labelOnly) {
+      gray = true;
+      paper = 'label100';
+      return;
+    }
+    if (paper === 'label100') paper = 'a4';
+    if (cups || !queue) return;
     if (!queue.color) gray = true;
     const paperBit = paper === 'a4' ? 1 : paper === 'letter' ? 2 : 16;
     if (!(queue.papers & paperBit)) paper = queue.papers & 1 ? 'a4' : queue.papers & 2 ? 'letter' : 'a3';
@@ -307,10 +315,10 @@
   function applyPreset(name: string) {
     const p = presets.find((x) => x.name === name);
     if (!p) return;
-    paper = p.paper;
+    paper = labelOnly ? 'label100' : p.paper;
     fit = p.fit;
     orientation = p.orientation;
-    gray = p.gray;
+    gray = labelOnly || p.gray;
     chosenDpi = p.dpi;
   }
 
@@ -429,9 +437,13 @@
         <div class="field">
           <span class="label">纸张</span>
           <div class="seg">
+            {#if labelOnly}
+              <button class="on" disabled>标签 100 × 150 mm</button>
+            {:else}
             <button class:on={paper === 'a4'} disabled={!!queue && !(queue.papers & 1)} onclick={() => (paper = 'a4')}>A4</button>
             <button class:on={paper === 'letter'} disabled={cups || (!!queue && !(queue.papers & 2))} onclick={() => (paper = 'letter')}>美式信纸</button>
             <button class:on={paper === 'a3'} disabled={!!queue && !(queue.papers & 16)} onclick={() => (paper = 'a3')}>A3</button>
+            {/if}
           </div>
         </div>
         <div class="field">
@@ -453,7 +465,7 @@
         <div class="field">
           <span class="label">色彩</span>
           <div class="seg">
-            <button class:on={!gray} disabled={!!queue && !queue.color} onclick={() => (gray = false)}>彩色</button>
+            <button class:on={!gray} disabled={labelOnly || (!!queue && !queue.color)} onclick={() => (gray = false)}>彩色</button>
             <button class:on={gray} onclick={() => (gray = true)}>黑白</button>
           </div>
         </div>

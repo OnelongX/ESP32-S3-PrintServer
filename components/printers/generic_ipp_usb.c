@@ -121,12 +121,15 @@ static int exchange(job_t *j, unsigned op, uint8_t *rx, const uint8_t **body)
     size_t got = 0;
     for (;;) {
         int r = got < MAX_REPLY ? j->io.read(j->io.ctx, rx + got, MAX_REPLY - got, REPLY_TIMEOUT_MS) : 0;
-        if (r <= 0)
+        if (r < 0)
+            return fail(j, "link-lost", (int)op, 0);
+        if (!r)
             break;
         got += (size_t)r;
     }
     // version 1.x/2.x, status, request-id 1
-    if (got < 8 || rx[0] < 1 || rx[0] > 2)
+    if (got < 9 || rx[0] < 1 || rx[0] > 2 || rx[4] || rx[5] || rx[6] || rx[7] != 1 ||
+        rx[got - 1] != 3)
         return fail(j, "bad-reply", (int)op, 0);
     int status = rx[2] << 8 | rx[3];
     if (status >= 0x0100)
@@ -181,22 +184,25 @@ static void take_value(caps_t *c, const char *name, size_t nl, uint8_t tag, cons
     }
 }
 
-static void parse_caps(caps_t *c, const uint8_t *b, size_t n)
+static bool parse_caps(caps_t *c, const uint8_t *b, size_t n)
 {
     const char *name = "";
     size_t nl = 0;
     for (size_t i = 8; i < n;) {
         uint8_t tag = b[i++];
         if (tag == 3)
-            return;
-        if (tag < 0x10)
+            return i == n;
+        if (tag < 0x10) {
+            name = NULL;
+            nl = 0;
             continue;
+        }
         if (n - i < 2)
-            return;
+            return false;
         size_t len = (size_t)(b[i] << 8 | b[i + 1]);
         i += 2;
         if (n - i < len + 2)
-            return;
+            return false;
         if (len) {  // an empty name is a further value of the same attribute
             name = (const char *)b + i;
             nl = len;
@@ -205,10 +211,12 @@ static void parse_caps(caps_t *c, const uint8_t *b, size_t n)
         len = (size_t)(b[i] << 8 | b[i + 1]);
         i += 2;
         if (n - i < len)
-            return;
+            return false;
+        if (!nl) return false;
         take_value(c, name, nl, tag, b + i, len);
         i += len;
     }
+    return false;
 }
 
 static int ask_printer(job_t *j)
@@ -227,8 +235,8 @@ static int ask_printer(job_t *j)
     const uint8_t *body = NULL;
     int got = post_head(j, n) || j->io.write(j->io.ctx, b, n) < 0 ? fail(j, "link-lost", OP_GET_ATTRS, 0)
                                                                   : exchange(j, OP_GET_ATTRS, b, &body);
-    if (got > 0)
-        parse_caps(&j->caps, body, (size_t)got);
+    if (got > 0 && !parse_caps(&j->caps, body, (size_t)got))
+        got = fail(j, "bad-reply", OP_GET_ATTRS, 0);
     free(b);
     return got > 0 ? 0 : -1;
 }

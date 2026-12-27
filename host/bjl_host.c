@@ -1019,6 +1019,18 @@ static int cmd_selftest(void)
             const printer_driver_t *d = printer_drivers[k];
             if (lite_ported(d->id))
                 continue;    // ported from oneprint/lite: covered by drivers_host.c
+            if (!strcmp(d->id, "epson-l1110-escpr")) {
+                CHECK(printer_driver_match(0x04b8,0x00a8,"MFG:EPSON;MDL:L1110 Series;CMD:ESCPL2,ESCPR1;")==d,
+                      "L1110 native ESC/P-R");
+                CHECK(!printer_driver_match(0x04b8,0x00a8,"MFG:EPSON;MDL:L1110 Series;CMD:ESCPL2K;"),
+                      "L1110 requires ESC/P-R");
+                continue;
+            }
+            if (!strcmp(d->id, "aiyin-t300")) {
+                CHECK(printer_driver_match(0x353d,0x121a,"MFG:AiYin ;MDL:T300;CMD:TSP;")==d, "T300 TSPL");
+                CHECK(!printer_driver_match(0,0,"MFG:AiYin;MDL:T300;CMD:TSP;"), "TSP needs USB identity");
+                continue;
+            }
             if (!strcmp(d->id, "brother-hbp2260")) {
                 CHECK(printer_driver_match(0x04f9,0,"MDL:DCP-7080;CMD:PJL,HBP;")==d, "7080 HBP");
                 CHECK(!printer_driver_match(0x04f9,0,"MDL:DCP-7080;CMD:GDI;"), "7080 GDI alone");

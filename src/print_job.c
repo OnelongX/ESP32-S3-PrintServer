@@ -50,9 +50,11 @@ const printer_driver_t *print_job_driver(void)
     return d ? d : configured_driver();
 }
 
-static const printer_driver_t *match_usb_info(const usb_printer_info_t *info)
+const printer_driver_t *print_job_match_usb(const usb_printer_info_t *info)
 {
     const printer_driver_t *d = printer_driver_match_usb(info->vid, info->pid, info->device_id, info->product);
+    if (info->ipp_usb && !info->ipp_usb_vendor && printer_g3030_ipp(info->vid, info->pid, info->device_id))
+        return printer_driver_find("generic-ipp-usb");
     if (info->ipp_usb)
         return d && d->usb_ipp ? d : printer_driver_find("generic-ipp-pwg");
     d = cloud_profile_driver(info, (d && d->usb_ipp) ? NULL : d);
@@ -62,7 +64,7 @@ static const printer_driver_t *match_usb_info(const usb_printer_info_t *info)
 const printer_driver_t *print_job_usb_driver(void)
 {
     usb_printer_info_t info;
-    return usb_printer_get_info(&info) ? match_usb_info(&info) : NULL;
+    return usb_printer_get_info(&info) ? print_job_match_usb(&info) : NULL;
 }
 
 static const char *scan_model_for(const usb_printer_info_t *info, const printer_driver_t *driver)
@@ -74,7 +76,7 @@ static const char *scan_model_for(const usb_printer_info_t *info, const printer_
 const char *print_job_usb_scan_model(void)
 {
     usb_printer_info_t info;
-    return usb_printer_get_info(&info) ? scan_model_for(&info, match_usb_info(&info)) : NULL;
+    return usb_printer_get_info(&info) ? scan_model_for(&info, print_job_match_usb(&info)) : NULL;
 }
 
 bool print_job_usb_status_http(airprint_http_t *h, const char *method, const char *path)
@@ -94,7 +96,7 @@ bool print_job_usb_status_http(airprint_http_t *h, const char *method, const cha
     char json[768];
     const uint32_t generation = usb_printer_generation();
     if (usb_printer_get_info(&info)) {
-        const printer_driver_t *driver = match_usb_info(&info);
+        const printer_driver_t *driver = print_job_match_usb(&info);
         const char *scan = scan_model_for(&info, driver);
         if (generation == usb_printer_generation()) {
             const char *model = info.product[0] ? info.product : driver ? driver->make_model : scan;
@@ -129,7 +131,7 @@ bool print_job_printer_ready(void)
 
 void print_job_set_printer(const usb_printer_info_t *info)
 {
-    const printer_driver_t *d = match_usb_info(info);
+    const printer_driver_t *d = print_job_match_usb(info);
     s_attached = d;
     print_job_reset_sync();
     usb_diag_driver(info->vid, info->pid, d);

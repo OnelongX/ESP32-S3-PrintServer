@@ -7,7 +7,7 @@
 #include <string.h>
 
 #define BAND_ROWS 32
-#define MAX_STRIDE 128
+#define MAX_STRIDE 152 // 100 mm at 300 dpi plus byte alignment
 
 static const printer_paper_t papers[] = {
     {"4x6", "na_index-4x6_4x6in", 10160, 15240},
@@ -18,7 +18,7 @@ static const printer_paper_t papers[] = {
 
 typedef struct {
     printer_io_t io;
-    int dpi, paper, margin_x, margin_y, width, height, stride;
+    int dpi, width_mm, height_mm, margin_x, margin_y, width, height, stride;
     int src_w, src_h, bpp, next_y;
     int band_y0, band_rows;
     bool open, failed, band_has_ink;
@@ -68,7 +68,8 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
         return NULL;
     j->io = *io;
     j->dpi = dpi;
-    j->paper = paper;
+    j->width_mm = (d->papers[paper].width + 50) / 100;
+    j->height_mm = (d->papers[paper].height + 50) / 100;
     j->margin_x = dots(d->margin_left, dpi);
     j->margin_y = dots(d->margin_top, dpi);
     j->width = dots(d->papers[paper].width, dpi) - 2 * j->margin_x;
@@ -86,10 +87,9 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
     tspl_job_t *j = job;
     if (j->open || j->failed || src_w < 1 || src_w > 20000 || src_h < 1 || src_h > 30000 || (bpp != 1 && bpp != 3))
         return -1;
-    int w_mm = (papers[j->paper].width + 50) / 100;
-    int h_mm = (papers[j->paper].height + 50) / 100;
     char hdr[96];
-    int n = snprintf(hdr, sizeof(hdr), "SIZE %d mm, %d mm\r\nGAP 2 mm, 0 mm\r\nDIRECTION 1\r\nCLS\r\n", w_mm, h_mm);
+    int n = snprintf(hdr, sizeof(hdr), "SIZE %d mm, %d mm\r\nGAP 2 mm, 0 mm\r\nDIRECTION 1\r\nCLS\r\n",
+                     j->width_mm, j->height_mm);
     if (n < 0 || (size_t)n >= sizeof(hdr) || send(j, hdr, (size_t)n))
         return -1;
     j->open = true;
@@ -201,6 +201,17 @@ static int test_page(const printer_driver_t *d, const printer_io_t *io, int dpi,
     int end = job_end(j);
     return rc || end ? -1 : 0;
 }
+
+// AiYinEx Linux 3.3.6.628, T300.ppd: TSPL, 300 dpi, default 100 x 150 mm.
+const printer_driver_t aiyin_t300_driver = {
+    .id = "aiyin-t300",
+    .make_model = "AiYin T300 (TSPL 300 dpi)",
+    .usb_mfg = "AiYin", .usb_mdl = "T300",
+    .resolutions = {300}, .nresolutions = 1,
+    .papers = &papers[1], .npapers = 1,
+    .job_begin = job_begin, .page_begin = page_begin, .page_line = page_line,
+    .page_end = page_end, .job_end = job_end, .test_page = test_page,
+};
 
 const printer_driver_t thermal_tspl_driver = {
     .id = "thermal-tspl",

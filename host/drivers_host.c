@@ -228,12 +228,189 @@ static void check_pclxl_duplex(void)
         fail(d, "a short-edge job sent the long-edge binding");
 }
 
+typedef struct {
+    big_sink_t tx;
+    uint8_t rx[128];
+    size_t off, len;
+    int exchanges, mode;
+} ipp_fixture_t;
+
+static int ipp_reply(void *ctx, const char *what)
+{
+    ipp_fixture_t *f = ctx;
+    const uint8_t ok[] = {2,0,0,0,0,0,0,1,3};
+    memcpy(f->rx, ok, sizeof ok);
+    f->len = sizeof ok;
+    f->off = 0;
+    if (++f->exchanges == 1) {
+        const char *fmt = f->mode == 1 ? "image/urf" : f->mode == 2 ? "application/pdf" : "image/pwg-raster";
+        const char *name = "document-format-supported";
+        size_t n = 8;
+        f->rx[n++] = 4;
+        f->rx[n++] = 0x49;
+        f->rx[n++] = 0;
+        f->rx[n++] = (uint8_t)strlen(name);
+        memcpy(f->rx+n,name,strlen(name));
+        n += strlen(name);
+        f->rx[n++] = 0;
+        f->rx[n++] = (uint8_t)strlen(fmt);
+        memcpy(f->rx+n,fmt,strlen(fmt));
+        n += strlen(fmt);
+        f->rx[n++] = 3;
+        f->len = f->mode == 3 ? n-1 : n;
+        if (f->mode == 4) f->rx[7] = 2;
+    } else if (f->mode == 5) {
+        f->rx[2] = 5;
+        f->rx[3] = 7;
+    }
+    return what && !strcmp(what,"IPP") ? 0 : -1;
+}
+
+static int ipp_read(void *ctx, uint8_t *buf, size_t cap, uint32_t ms)
+{
+    ipp_fixture_t *f = ctx;
+    size_t n = f->len - f->off;
+    if (n > 7) n = 7;
+    if (n > cap) n = cap;
+    memcpy(buf,f->rx+f->off,n);
+    f->off += n;
+    return (int)n;
+}
+
+// Decode a complete 360 dpi A4 printable area independently of the encoder.
+// The gradient and coloured edges expose missed rows, channel swaps and clipping.
+static uint8_t l1110_pattern(int x, int y, int channel)
+{
+    return (uint8_t)((x / 144 + 31 * y + 63 * channel) % 251);
+}
+
+static bool l1110_pixels(const uint8_t *buf, size_t len, int dpi, int bpp)
+{
+    int first = find_seq(buf, len, (const uint8_t *)"dsnd", 4);
+    if (first < 6) return false;
+    size_t pos = (size_t)first - 6;
+    for (int y = 0; y < 4125; y++) {
+        if (len - pos < 17) return false;
+        const uint8_t *h = buf + pos;
+        size_t size = h[15] * 256u + h[16];
+        if (memcmp(h, "\x1b" "d", 2) || memcmp(h + 6, "dsnd", 4) ||
+            h[2] + 256u * h[3] != size + 7 || h[4] || h[5] || h[10] || h[11] ||
+            h[12] * 256 + h[13] != y || h[14] != 1 || size > len - pos - 17)
+            return false;
+        pos += 17;
+        size_t end = pos + size;
+        int x = 0;
+        while (pos < end) {
+            int ctrl = buf[pos++];
+            int count = ctrl < 128 ? ctrl + 1 : 257 - ctrl;
+            size_t bytes = ctrl < 128 ? 3u * count : 3u;
+            if (ctrl == 128 || bytes > end - pos || x + count > 2892) return false;
+            for (int i = 0; i < count; i++, x++) {
+                const uint8_t *pixel = buf + pos + (ctrl < 128 ? 3 * i : 0);
+                for (int c = 0; c < 3; c++) {
+                    if (pixel[c] != l1110_pattern((x + 42) * dpi / 360, (y + 42) * dpi / 360,
+                                                   bpp == 1 ? 0 : c))
+                        return false;
+                }
+            }
+            pos += bytes;
+        }
+        if (x != 2892) return false;
+    }
+    return len - pos >= 10 && !memcmp(buf + pos + 6, "endp", 4);
+}
+
+static void check_l1110_raster(int dpi, int bpp)
+{
+    const printer_driver_t *d = printer_driver_find("epson-l1110-escpr");
+    big_sink_t s = {.buf = pclxl_stream, .cap = sizeof pclxl_stream};
+    printer_io_t io = {.ctx = &s, .write = big_write};
+    int w = dpi == 300 ? 2480 : 2976, h = dpi == 300 ? 3508 : 4209;
+    uint8_t line[2976 * 3];
+    void *job = d ? d->job_begin(d, &io, dpi, 0) : NULL;
+    if (!job) {
+        fail(d, "L1110 A4 job");
+        return;
+    }
+    int rc = d->page_begin(job, w, h, bpp);
+    for (int y = 0; y < h && !rc; y++) {
+        for (int x = 0; x < w; x++)
+            for (int c = 0; c < bpp; c++)
+                line[bpp * x + c] = l1110_pattern(x, y, c);
+        rc = d->page_line(job, y, line);
+    }
+    if (!rc) rc = d->page_end(job);
+    if (d->job_end(job) || rc || !l1110_pixels(s.buf, s.len, dpi, bpp))
+        fail(d, "L1110 A4 raster geometry or pixel values");
+}
+
+static void check_field_streams(void)
+{
+    const printer_driver_t *ipp = printer_driver_find("generic-ipp-usb");
+    if (!ipp || !ipp->usb_ipp || !printer_g3030_ipp(0x04a9,0x1105,"MFG:Canon;MDL:G3030 series;CMD:IVEC;") ||
+        printer_g3030_ipp(0x04a9,0x183a,"MFG:Canon;MDL:G3030 series;CMD:IVEC;") ||
+        printer_g3030_ipp(0x04a9,0x1105,"MFG:Canon;MDL:G3010 series;CMD:IVEC;")) {
+        fail(ipp,"G3030 IPP identity");
+        return;
+    }
+    for (int mode=0; mode<6; mode++) {
+        ipp_fixture_t f = {.tx={.buf=pclxl_stream,.cap=sizeof pclxl_stream}, .mode=mode};
+        printer_io_t io = {.ctx=&f,.write=big_write,.read=ipp_read,.sync=ipp_reply};
+        int result = ipp->test_page(ipp,&io,300,NULL);
+        const char *magic = mode == 1 ? "UNIRAST" : "RaS2";
+        if ((result == 0) != (mode < 2) || f.exchanges != ((mode<2 || mode==5) ? 2 : 1) ||
+            (mode<2 && find_seq(f.tx.buf,f.tx.len,(const uint8_t *)magic,strlen(magic)) < 0))
+            fail(ipp,"IPP capability/print exchange");
+    }
+    static const struct { const char *id, *seq, *end; } cases[] = {
+        {"aiyin-t300","BITMAP 0,288,148,32,0,","PRINT 1,1\r\n"},
+        {"epson-l1110-escpr","setj","endj"},
+        {"canon-ufrii-jbig600","\xcd\xca\x10","\xcd\xca\x10"}
+    };
+    for (size_t i=0;i<sizeof cases/sizeof cases[0];i++) {
+        const printer_driver_t *d = printer_driver_find(cases[i].id);
+        big_sink_t sink = {.buf=pclxl_stream,.cap=sizeof pclxl_stream};
+        printer_io_t io = {.ctx=&sink,.write=big_write};
+        if (!d || d->test_page(d,&io,300,NULL) || !sink.len || sink.len>=sink.cap) {
+            fail(d,"field test page");
+            continue;
+        }
+        const uint8_t epson[] = {'s','e','t','j',0,0,0x0b,0xa0,0,0,0x10,0x71,0,42,0,42,0,0,0x0b,0x4c,0,0,0x10,0x1d,0,0};
+        if ((i==1 ? find_seq(sink.buf,sink.len,epson,sizeof epson) :
+             find_seq(sink.buf,sink.len,(const uint8_t *)cases[i].seq,strlen(cases[i].seq))) < 0 ||
+            find_seq(sink.buf,sink.len,(const uint8_t *)cases[i].end,strlen(cases[i].end)) < 0)
+            fail(d,"field stream envelope");
+        if (i==0 && (memcmp(sink.buf,"SIZE 100 mm, 150 mm",19) || printer_driver_has_dpi(d,203)))
+            fail(d,"T300 media");
+        if (i==2) {
+            size_t at=0;
+            int op=0, packets=0;
+            while (at+20<=sink.len && !memcmp(sink.buf+at,"\xcd\xca\x10",3)) {
+                op=sink.buf[at+4]*256+sink.buf[at+5];
+                if (op==0x1a) packets++;
+                at+=20+sink.buf[at+8]*256+sink.buf[at+9];
+            }
+            if (at!=sink.len || op!=0x13 || !packets) fail(d,"MF4700 CPCA packet boundaries");
+        }
+    }
+}
+
 static void check_field_matches(void)
 {
     static const struct {
         uint16_t vid, pid;
         const char *id, *product, *driver;
     } cases[] = {
+        {0x04a9, 0x2774, "MFG:Canon;MDL:MF4700 Series;CMD:LIPSLX,CPCA;", NULL, "canon-ufrii-jbig600"},
+        {0x04a9, 0x2774, "MFG:Canon;MDL:MF4700 Series;CMD:CPCA;", NULL, NULL},
+        {0x04a9, 0x2774, "MFG:Canon;MDL:MF4700 Series;CMD:LIPSLX,CPCA2;", NULL, NULL},
+        {0x04a9, 0x1105, "MFG:Canon;MDL:G3030 series;CMD:IVEC;", NULL, NULL},
+        {0x353d, 0x121a, "MFG:AiYin ;MDL:T300;CMD:TSP;", NULL, "aiyin-t300"},
+        {0x353d, 0x121a, "MFG:AiYin;MDL:T200;CMD:TSP;", NULL, NULL},
+        {0x353d, 0x121a, "MFG:Other;MDL:T300;CMD:TSP;", NULL, NULL},
+        {0x353d, 0x121b, "MFG:AiYin;MDL:T300;CMD:TSP;", NULL, NULL},
+        {0x04b8, 0x00a8, "MFG:EPSON;MDL:L1110 Series;CMD:ESCPL2,BDC,D4,D4PX,ESCPR1,END4;", NULL, "epson-l1110-escpr"},
+        {0x04b8, 0x00a8, "MFG:EPSON;MDL:L1110 Series;CMD:ESCPR10;", NULL, NULL},
         {0x04f9, 0x02fc, "MFG:Brother;MDL:DCP-J100;CMD:HBP,BRPJL;", NULL, NULL},
         {0x04f9, 0x02fc, "CMD:HBP,BRPJL;", NULL, NULL},
         {0x04f9, 0, "CMD:HBP;", "Brother MFC-J200", NULL},
@@ -348,6 +525,10 @@ int main(void)
     check_oki_hiperc();
     check_pclxl_duplex();
     check_field_matches();
+    check_field_streams();
+    check_l1110_raster(300, 3);
+    check_l1110_raster(300, 1);
+    check_l1110_raster(360, 3);
     check_reference_matches();
 
     printf("%d drivers, %d failures\n", n, failures);

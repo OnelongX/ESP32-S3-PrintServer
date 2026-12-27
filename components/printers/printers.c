@@ -21,11 +21,11 @@ extern const printer_driver_t brother_7360_driver, brother_7380_driver, brother_
     generic_pcl2_driver, generic_pcl3_driver, generic_pcl5e_driver, generic_pcl6_driver, generic_pcl_color_driver,
     generic_pclxl_driver,
     generic_pclxl_color_driver, generic_ps_driver, generic_pclm_driver,
-    hp_m153_m154_driver, hp_m125_m126_driver, generic_ipp_pwg_driver, epson_escpr_driver, epson_lq630k_driver, generic_spl2_driver,
+    hp_m153_m154_driver, hp_m125_m126_driver, generic_ipp_pwg_driver, epson_escpr_driver, epson_l1110_driver, epson_lq630k_driver, generic_spl2_driver,
     hp_laser_mfp_1136_driver, hp_deskjet1110_driver, hp_zjstream_driver, hp_zjstream_pro_driver,
     samsung_qpdl_color1_driver, samsung_qpdl_color2_driver, samsung_qpdl_color5_driver, samsung_qpdl_color620_driver,
     samsung_ml1915_driver, samsung_ml191x_252x_driver, dell_b1163_driver, xerox_phaser_3140_driver,
-    hp_xqx_driver, thermal_escpos_80_driver, thermal_escpos_58_driver, thermal_tspl_driver, thermal_zpl_driver;
+    hp_xqx_driver, thermal_escpos_80_driver, thermal_escpos_58_driver, thermal_tspl_driver, aiyin_t300_driver, thermal_zpl_driver;
 
 extern const printer_driver_t canon_capt_v1_driver, canon_carps_driver, canon_lbp6030_driver, canon_ufrii_jbig_driver,
     canon_ufrii_jbig600_driver, epson_escp2_driver, kyocera_kpsl_driver, oki_hiperc_driver, pantum_pl_driver,
@@ -50,12 +50,12 @@ const printer_driver_t *const printer_drivers[] = {
     &generic_pcl2_driver, &generic_pcl3_driver, &generic_pcl5e_driver, &generic_pcl6_driver, &generic_pcl_color_driver,
     &generic_pclxl_driver,
     &generic_pclxl_color_driver, &generic_ps_driver,
-    &generic_pclm_driver, &hp_m153_m154_driver, &hp_m125_m126_driver, &generic_ipp_pwg_driver, &epson_escpr_driver, &epson_lq630k_driver, &generic_spl2_driver,
+    &generic_pclm_driver, &hp_m153_m154_driver, &hp_m125_m126_driver, &generic_ipp_pwg_driver, &epson_escpr_driver, &epson_l1110_driver, &epson_lq630k_driver, &generic_spl2_driver,
     &hp_laser_mfp_1136_driver, &hp_deskjet1110_driver,
     &samsung_ml1915_driver, &samsung_ml191x_252x_driver, &dell_b1163_driver, &xerox_phaser_3140_driver,
     &samsung_qpdl_color1_driver, &samsung_qpdl_color2_driver, &samsung_qpdl_color5_driver, &samsung_qpdl_color620_driver,
     &hp_zjstream_driver, &hp_zjstream_pro_driver, &hp_xqx_driver, &thermal_escpos_80_driver,
-    &thermal_escpos_58_driver, &thermal_tspl_driver, &thermal_zpl_driver,
+    &thermal_escpos_58_driver, &thermal_tspl_driver, &aiyin_t300_driver, &thermal_zpl_driver,
     // New driver families merged from the reference bridge.
     &canon_capt_v1_driver, &canon_carps_driver, &canon_lbp6030_driver, &canon_ufrii_jbig_driver,
     &canon_ufrii_jbig600_driver, &epson_escp2_driver, &kyocera_kpsl_driver, &oki_hiperc_driver,
@@ -347,6 +347,10 @@ static bool is_hbp_tok(const char *t, size_t len)
 {
     return tok_eq(t, len, "HBP");
 }
+
+static bool is_escpr1_tok(const char *t, size_t len) { return tok_eq(t, len, "ESCPR1") || tok_eq(t, len, "ESCPR"); }
+static bool is_lipslx_tok(const char *t, size_t len) { return tok_eq(t, len, "LIPSLX"); }
+static bool is_cpca_tok(const char *t, size_t len) { return tok_eq(t, len, "CPCA"); }
 
 static bool is_tspl_tok(const char *t, size_t len)
 {
@@ -810,6 +814,32 @@ static bool hp_m125_m126_model(const char *name)
 const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, const char *device_id,
                                                 const char *usb_product)
 {
+    if (vid == 0x04b8 && pid == 0x00a8) {
+        char mfg[32], mdl[64], cmd[128];
+        if (!device_id_field(device_id, "MFG", "MANUFACTURER", mfg, sizeof mfg) ||
+            !device_id_field(device_id, "MDL", "MODEL", mdl, sizeof mdl) ||
+            !device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof cmd))
+            return NULL;
+        if (same_model(without_prefix(mdl, "EPSON "), "L1110"))
+            return !strcasecmp(mfg, "EPSON") && cmd_has_token(cmd, is_escpr1_tok)
+                       ? &epson_l1110_driver : NULL;
+    }
+    // The observed series strings are shared. TSP is not a global TSPL alias.
+    if ((vid == 0x353d && pid == 0x121a) || (vid == 0x04a9 && pid == 0x2774)) {
+        char mfg[32], mdl[64], cmd[128];
+        if (!device_id_field(device_id, "MFG", "MANUFACTURER", mfg, sizeof mfg) ||
+            !device_id_field(device_id, "MDL", "MODEL", mdl, sizeof mdl) ||
+            !device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof cmd))
+            return NULL;
+        if (vid == 0x353d)
+            return !strcasecmp(mfg, "AiYin") && !strcasecmp(mdl, "T300") &&
+                   (!strcasecmp(cmd, "TSP") || !strcasecmp(cmd, "TSPL") || !strcasecmp(cmd, "TSPL2"))
+                       ? &aiyin_t300_driver : NULL;
+        if (same_model(without_prefix(mdl, "Canon "), "MF4700"))
+            return !strcasecmp(mfg, "Canon") && cmd_has_token(cmd, is_lipslx_tok) && cmd_has_token(cmd, is_cpca_tok)
+                       ? &canon_ufrii_jbig600_driver : NULL;
+        // Individual MF47xx model names retain their existing match below.
+    }
     // GDI describes host rendering, not the wire format. Require the exact
     // HBP token before switching from the generic to the full brlaser header.
     const printer_driver_t *m7380 = &brother_7380_driver;
@@ -1293,7 +1323,7 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
         uint16_t expected_vid = d->usb_vid;
         if (!expected_vid && d->usb_mfg && !strcasecmp(d->usb_mfg, canon->usb_mfg))
             expected_vid = canon->usb_vid;
-        if (d != &brother_hbp2260_driver && d != &brother_hl2240_driver && d != m7380 && d != lq &&
+        if (d != &epson_l1110_driver && d != &aiyin_t300_driver && d != &brother_hbp2260_driver && d != &brother_hl2240_driver && d != m7380 && d != lq &&
             d != brother && d != brother_ps && d != canon && d != &canon_g1010_driver &&
             d != hp_color && d != hp_mono && d != &samsung_ml1915_driver && d != &samsung_ml191x_252x_driver &&
             d != &dell_b1163_driver && d != &xerox_phaser_3140_driver &&
@@ -1364,6 +1394,18 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
     if (match_qpdl(vid, mfg, eff_name, device_id, &fallback))
         return fallback;
     return NULL;
+}
+
+// IVEC alone does not imply IPP, PWG raster or an available scanner.
+bool printer_g3030_ipp(uint16_t vid, uint16_t pid, const char *device_id)
+{
+    char mfg[32], mdl[64], cmd[128];
+    return vid == 0x04a9 && pid == 0x1105 &&
+           device_id_field(device_id, "MFG", "MANUFACTURER", mfg, sizeof mfg) &&
+           device_id_field(device_id, "MDL", "MODEL", mdl, sizeof mdl) &&
+           device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof cmd) &&
+           !strcasecmp(mfg, "Canon") && same_model(without_prefix(mdl, "Canon "), "G3030") &&
+           !strcasecmp(cmd, "IVEC");
 }
 
 const printer_driver_t *printer_driver_match(uint16_t vid, uint16_t pid, const char *device_id)

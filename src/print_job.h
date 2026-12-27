@@ -23,6 +23,8 @@ typedef struct {
 // The driver of the last printer plugged in, else the one chosen in
 // menuconfig ("Printer server" menu).
 const printer_driver_t *print_job_driver(void);
+// Resolve one snapshot identically for job dispatch, diagnostics and cloud reports.
+const printer_driver_t *print_job_match_usb(const usb_printer_info_t *info);
 // No fallback: NULL for disconnected or unsupported hardware.
 const printer_driver_t *print_job_usb_driver(void);
 // USB scanner identity if the scan interface is usable (independent of print match).

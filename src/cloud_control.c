@@ -871,9 +871,7 @@ static void cloud_poll(void) {
     json_escape(ed,sizeof ed,d);
     json_escape(ec,sizeof ec,c);
     if(!c[0]&&has_command_field(i.device_id))strcpy(c,"?invalid");
-    const printer_driver_t *drv = i.ipp_usb ? printer_driver_find("generic-ipp-pwg") :
-        cloud_profile_driver(&i, printer_driver_match_usb(i.vid,i.pid,i.device_id,i.product));
-    if(!i.vid)drv=NULL;
+    const printer_driver_t *drv = i.vid ? print_job_match_usb(&i) : NULL;
     if(!atomic_load(&usbip_mode))check_driver(drv,h);
     char probe[100]="null";
     if(drv&&probe_cache.driver==drv&&!memcmp(h,probe_cache.identity,32))

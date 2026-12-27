@@ -43,6 +43,7 @@ static unsigned paper_flags(const printer_driver_t *drv)
         if (!strcmp(drv->papers[i].pwg, "iso_a4_210x297mm")) flags |= 1;
         if (!strcmp(drv->papers[i].pwg, "na_letter_8.5x11in")) flags |= 2;
         if (!strcmp(drv->papers[i].pwg, "iso_a3_297x420mm")) flags |= 16;
+        if (!strcmp(drv->papers[i].pwg, "om_label-100x150_100x150mm")) flags |= 32;
     }
     return flags;
 }

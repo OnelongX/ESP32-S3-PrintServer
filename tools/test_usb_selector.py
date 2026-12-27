@@ -61,6 +61,34 @@ int main(void) {
 
 
 class UsbSelector(unittest.TestCase):
+    def test_standard_ipp_requires_both_bulk_endpoints_on_one_interface(self):
+        source = (ROOT / "src/usb_printer.c").read_text(encoding="utf8")
+        selector = source[source.index("static bool find_ipp_usb_interface("):
+                          source.index("static bool find_vendor_ipp_interface(")]
+        cases = r"""
+#define IFACE(n,c,p) {4,0,c,1,p,n,0}
+#define BULK(ep) {5,0,0,0,0,0,0,2,ep,64}
+int main(void) {
+ uint8_t i,a,o,n;
+ // G3030 field endpoints, synthetic 7/1/4 descriptor and legacy raw interface.
+ usb_config_desc_t cfg[]={{0,7},IFACE(0,7,2),BULK(1),BULK(129),IFACE(2,7,4),BULK(12),BULK(141)};
+ assert(find_ipp_usb_interface(cfg,&i,&a,&o,&n));
+ assert(i==2 && a==0 && o==12 && n==141);
+ cfg[4].bInterfaceProtocol=2;
+ assert(!find_ipp_usb_interface(cfg,&i,&a,&o,&n));
+ cfg[4].bInterfaceProtocol=4;
+ cfg[6].bmAttributes=3;
+ assert(!find_ipp_usb_interface(cfg,&i,&a,&o,&n));
+ usb_config_desc_t split[]={{0,5},IFACE(1,7,4),BULK(12),IFACE(2,7,4),BULK(141)};
+ assert(!find_ipp_usb_interface(split,&i,&a,&o,&n));
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "standard.exe"
+            subprocess.run(["gcc", "-std=c11", "-x", "c", "-", "-o", str(exe)],
+                           input=STUB + selector + cases, text=True, check=True)
+            subprocess.run([str(exe)], check=True)
+
     def test_selection(self):
         source = (ROOT / "src/usb_printer.c").read_text(encoding="utf8")
         selector = source[source.index("static int proto_rank("):

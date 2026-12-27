@@ -1636,6 +1636,18 @@ static void *pdf_render_thread(void *arg)
         }
         pdf_close(doc);
     }
+    if (st != PDF_OK) {
+#ifdef ESP_PLATFORM
+        LOGW("PDF render failed: status %d (%s), internal free %u largest %u, PSRAM free %u largest %u",
+             st, pdf_strerror(st),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+#else
+        LOGW("PDF render failed: status %d (%s)", st, pdf_strerror(st));
+#endif
+    }
     pj->status = st;
     return NULL;
 }
@@ -1645,6 +1657,21 @@ static void *pdf_render_thread(void *arg)
 static int render_pdf(pipe_t *p, const uint8_t *data, size_t len, size_t max_memory, int *pdf_status)
 {
     pdf_job_t pj = {.p = p, .data = data, .len = len, .max_memory = max_memory, .status = PDF_OK};
+#ifdef ESP_PLATFORM
+    // The IPP connection thread is normally created with a PSRAM stack, but
+    // esp_pthread's configuration is not inherited unless inherit_cfg is set.
+    // Configure this child explicitly so the 64 KB PDF stack never consumes
+    // the small, fragmented internal RAM pool.
+    esp_pthread_cfg_t pcfg = esp_pthread_get_default_config();
+    pcfg.stack_size = PDF_STACK_SIZE;
+    pcfg.stack_alloc_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    pcfg.pin_to_core = 1;
+    pcfg.inherit_cfg = false;
+    esp_err_t cfg_err = esp_pthread_set_cfg(&pcfg);
+    if (cfg_err != ESP_OK) {
+        LOGW("cannot configure PDF render stack (%s)", esp_err_to_name(cfg_err));
+    }
+#endif
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, PDF_STACK_SIZE);
@@ -1652,7 +1679,16 @@ static int render_pdf(pipe_t *p, const uint8_t *data, size_t len, size_t max_mem
     int rc = pthread_create(&th, &attr, pdf_render_thread, &pj);
     pthread_attr_destroy(&attr);
     if (rc != 0) {
+#ifdef ESP_PLATFORM
+        LOGW("cannot start the PDF render thread (%d): internal free %u largest %u, PSRAM free %u largest %u",
+             rc,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+#else
         LOGW("cannot start the PDF render thread (%d)", rc);
+#endif
         *pdf_status = PDF_ERR_MEMORY;
         return 0;
     }

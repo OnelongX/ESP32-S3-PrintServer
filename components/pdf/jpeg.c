@@ -428,6 +428,7 @@ static void jpg_free(jpg_t *j)
 static int jpg_pick_scale(int width, int height, int need_w, int need_h, size_t max_bytes, int comps, int *scale)
 {
     static const int scales[4] = {8, 4, 2, 1};
+    int fallback = 0;
     for (int i = 0; i < 4; i++) {
         int s = scales[i];
         int w = (width + s - 1) / s;
@@ -435,15 +436,17 @@ static int jpg_pick_scale(int width, int height, int need_w, int need_h, size_t 
         size_t bytes = (size_t)w * (size_t)h * (size_t)comps;
         if (bytes > max_bytes)
             continue;
+        // Keep the highest resolution that fits. This is the fallback for a
+        // camera image whose source resolution is larger than the page target.
+        fallback = s;
         if ((need_w <= 0 || w >= need_w) && (need_h <= 0 || h >= need_h)) {
             *scale = s;
             return PDF_OK;
         }
-        // nothing smaller will reach the requested size: keep the largest that fits
-        if (i == 3) {
-            *scale = s;
-            return PDF_OK;
-        }
+    }
+    if (fallback) {
+        *scale = fallback;
+        return PDF_OK;
     }
     return PDF_ERR_MEMORY;
 }

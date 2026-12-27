@@ -74,6 +74,9 @@ static atomic_bool s_job_is_net;
 static atomic_bool s_job_is_ipp;
 static atomic_bool s_job_ipp_dirty;
 static atomic_bool s_scan_is_net;
+static atomic_int s_setup_scan_state;
+static setup_networks_t s_setup_scan_networks;
+static TaskHandle_t s_setup_scan_task;
 
 // The shared buffer takes all the PSRAM but this much, left for everything
 // else (encoder strips, raster buffers, ...)
@@ -83,7 +86,7 @@ static atomic_bool s_scan_is_net;
 // parsed objects (pdf_memory_bytes) and the display list of the page being
 // rendered. Anything beyond that is refused, never printed in part.
 #define PDF_SPOOL_BYTES (2 * 1024 * 1024)
-#define PDF_MEMORY_BYTES (2 * 1024 * 1024)
+#define PDF_MEMORY_BYTES (4 * 1024 * 1024)
 
 // MODE=dev: no printer; jobs are converted, checksummed and kept in the
 // shared buffer. Scans come from the emulated scanner.
@@ -490,11 +493,64 @@ static void setup_reboot_task(void *arg)
     vTaskDelay(pdMS_TO_TICKS(800));
     esp_restart();
 }
+
+static void setup_scan_task(void *arg)
+{
+    (void)arg;
+    setup_networks_t result = {0};
+    esp_err_t err = wifi_scan_nearby(&result);
+    if (err == ESP_OK)
+        s_setup_scan_networks = result;
+    atomic_store(&s_setup_scan_state, err == ESP_OK ? WIFI_PORTAL_SCAN_READY : WIFI_PORTAL_SCAN_ERROR);
+    s_setup_scan_task = NULL;
+    vTaskDelete(NULL);
+}
+
+static wifi_portal_scan_status_t setup_scan_status(void)
+{
+    return wifi_setup_active() ? wifi_portal_scan_status() :
+           (wifi_portal_scan_status_t)atomic_load(&s_setup_scan_state);
+}
+
+static const setup_networks_t *setup_scan_networks(void)
+{
+    return wifi_setup_active() ? wifi_portal_last_networks() : &s_setup_scan_networks;
+}
+
+static void setup_scan_request(void)
+{
+    if (wifi_setup_active()) {
+        wifi_portal_request_scan();
+        return;
+    }
+    int expected = WIFI_PORTAL_SCAN_READY;
+    if (!atomic_compare_exchange_strong(&s_setup_scan_state, &expected, WIFI_PORTAL_SCAN_PENDING)) {
+        expected = WIFI_PORTAL_SCAN_ERROR;
+        if (!atomic_compare_exchange_strong(&s_setup_scan_state, &expected, WIFI_PORTAL_SCAN_PENDING))
+            return;
+    }
+    if (xTaskCreate(setup_scan_task, "setup_scan", 4096, NULL, 3, &s_setup_scan_task) != pdPASS)
+        atomic_store(&s_setup_scan_state, WIFI_PORTAL_SCAN_ERROR);
+}
+
 static void setup_page(airprint_http_t *h, const setup_networks_t *list)
 {
     static char body[8192];
+    static const setup_networks_t empty_networks;
+    wifi_portal_scan_status_t scan = setup_scan_status();
+    const bool searching = scan == WIFI_PORTAL_SCAN_PENDING || scan == WIFI_PORTAL_SCAN_BUSY;
+    // The provisioning task owns the result buffer while a scan is running.
+    // Never render it concurrently from the main HTTP server.
+    if (searching)
+        list = &empty_networks;
     int n = snprintf(body, sizeof body, "%s%s", wifi_portal_page_head(), wifi_portal_page_shell());
-    n += snprintf(body + n, sizeof body - n, "<h1>连接无线网络</h1><p>选择打印桥要加入的 2.4 GHz Wi-Fi。</p>");
+    n += snprintf(body + n, sizeof body - n,
+        "<h1>连接无线网络</h1><p>选择打印桥要加入的 2.4 GHz Wi-Fi。</p>"
+        "<div class=links><button type=button id=scan-wifi %s>%s</button>"
+        "<span id=scan-status role=status>%s</span></div>",
+        searching ? "disabled" : "",
+        searching ? "正在扫描…" : "扫描 Wi-Fi",
+        searching ? "正在后台搜索附近网络…" : "打开页面不会自动扫描");
     if (list->count) {
         n += snprintf(body + n, sizeof body - n,
             "<form action=/setup/connect method=post autocomplete=off><fieldset><legend>附近网络</legend><div class=nets>");
@@ -514,13 +570,23 @@ static void setup_page(airprint_http_t *h, const setup_networks_t *list)
             "<small>开放网络无需密码。</small><button>连接并保存</button></form>");
     } else {
         n += snprintf(body + n, sizeof body - n,
-            "<p class=tip>没有找到可用网络，请靠近路由器或手动输入。</p>"
+            "<p class=tip id=network-empty>%s</p>"
             "<form action=/setup/connect method=post autocomplete=off>"
             "<label for=ssid>网络名称</label><input id=ssid name=ssid required maxlength=32 autocapitalize=none spellcheck=false>"
             "<label for=pw>Wi-Fi 密码</label><input id=pw name=password type=password maxlength=63>"
-            "<small>开放网络无需密码。</small><button>连接并保存</button></form>");
+            "<small>开放网络无需密码。</small><button>连接并保存</button></form>",
+            scan == WIFI_PORTAL_SCAN_ERROR ? "搜索没有完成，请重试或手动输入。" :
+            searching ? "正在搜索附近网络，请稍候…" : "尚未扫描。点击上方按钮搜索，或直接手动输入。");
     }
-    n += snprintf(body + n, sizeof body - n, "<div class=links><a href=/setup>重新搜索</a></div><hr><a href=/>返回工作台</a>");
+    n += snprintf(body + n, sizeof body - n,
+        "<hr><a href=/>返回工作台</a>"
+        "<script>(function(){const b=document.getElementById('scan-wifi'),s=document.getElementById('scan-status');"
+        "if(!b)return;b.onclick=function(){b.disabled=true;b.textContent='正在扫描…';s.textContent='正在后台搜索附近网络…';"
+        "fetch('/setup/scan',{method:'POST'}).then(function(){poll()}).catch(function(){b.disabled=false;b.textContent='扫描 Wi-Fi';s.textContent='扫描请求失败，请重试';});};"
+        "function poll(){fetch('/setup/scan-status',{cache:'no-store'}).then(function(r){return r.json()}).then(function(x){"
+        "if(x.state==='pending'||x.state==='busy'){setTimeout(poll,500);return;}location.reload();"
+        "}).catch(function(){setTimeout(poll,1000);});}"
+        "})();</script>");
     n += snprintf(body + n, sizeof body - n, "%s", wifi_portal_page_foot());
     if (n < 0) n = 0;
     airprint_http_send(h, "200 OK", "text/html; charset=utf-8", body, (size_t)n);
@@ -533,34 +599,34 @@ static bool setup_http(airprint_http_t *h, const char *method, const char *path)
     // setup page instead of waiting for an Internet response.
     if (!strcmp(method, "GET") &&
         (!strcmp(path, "/generate_204") || !strcmp(path, "/hotspot-detect.html") ||
-         !strcmp(path, "/connecttest.txt") || !strcmp(path, "/ncsi.txt"))) {
-        struct sockaddr_storage local;
-        if (airprint_http_local_sockaddr(h, &local) && local.ss_family == AF_INET &&
-            ((struct sockaddr_in *)&local)->sin_addr.s_addr == inet_addr(WIFI_SETUP_IP)) {
-            airprint_http_send_ex(h, "302 Found", "text/plain; charset=utf-8",
-                                  "Location: http://" WIFI_SETUP_IP "/\r\n",
-                                  "OnePrint setup\n", 15);
-            return true;
-        }
+         !strcmp(path, "/connecttest.txt") || !strcmp(path, "/ncsi.txt") ||
+         !strcmp(path, "/success.txt") || !strcmp(path, "/canonical.html") ||
+         !strcmp(path, "/mobile/status.php") || !strcmp(path, "/fwlink"))) {
+        airprint_http_send_ex(h, "302 Found", "text/plain; charset=utf-8",
+                              "Location: http://" WIFI_SETUP_IP "/\r\n",
+                              "OnePrint setup\n", 15);
+        return true;
     }
     if (!strcmp(method, "GET") && !strcmp(path, "/setup")) {
-        wifi_portal_request_scan();
-        // Scan directly so the page lists networks on the LAN too, not only
-        // while the provisioning task is running on the hotspot.
-        static setup_networks_t scanned;
-        memset(&scanned, 0, sizeof scanned);
-        esp_err_t scan_err = wifi_scan_nearby(&scanned);
-        // A scan can be rejected while the AP has just changed channel. One
-        // immediate retry avoids showing an empty list until the user submits
-        // the manual form and comes back later.
-        if (scan_err != ESP_OK) {
-            memset(&scanned, 0, sizeof scanned);
-            scan_err = wifi_scan_nearby(&scanned);
+        setup_page(h, setup_scan_networks());
+        return true;
+    }
+    if (!strcmp(method, "POST") && !strcmp(path, "/setup/scan")) {
+        setup_scan_request();
+        airprint_http_send(h, "202 Accepted", "application/json", "{\"state\":\"pending\"}", 19);
+        return true;
+    }
+    if (!strcmp(method, "GET") && !strcmp(path, "/setup/scan-status")) {
+        const char *state = "ready";
+        switch (setup_scan_status()) {
+        case WIFI_PORTAL_SCAN_PENDING: state = "pending"; break;
+        case WIFI_PORTAL_SCAN_BUSY: state = "busy"; break;
+        case WIFI_PORTAL_SCAN_ERROR: state = "error"; break;
+        case WIFI_PORTAL_SCAN_READY: default: break;
         }
-        if (scan_err == ESP_OK && scanned.count)
-            setup_page(h, &scanned);
-        else
-            setup_page(h, wifi_portal_last_networks());
+        char json[96];
+        int len = snprintf(json, sizeof json, "{\"state\":\"%s\"}", state);
+        airprint_http_send(h, "200 OK", "application/json", json, (size_t)len);
         return true;
     }
     if (!strcmp(method, "POST") && !strcmp(path, "/setup/connect")) {
@@ -599,8 +665,12 @@ static bool setup_http(airprint_http_t *h, const char *method, const char *path)
             msg = "<p>参数无效（SSID 1–32 字节，密码 8–63 字节或留空）。</p><p><a href=/setup>返回</a></p>";
         }
         static char body[8192];  // the portal page chrome is ~3.5 KB
+        const char *refresh = ok
+            ? "<meta http-equiv=refresh content=\"2;url=/setup\"><script>setTimeout(function(){location.href='/setup'},2000);</script>"
+            : "";
         int len = snprintf(body, sizeof body,
-            "%s%s<h1>配网</h1>%s%s", wifi_portal_page_head(), wifi_portal_page_shell(), msg, wifi_portal_page_foot());
+            "%s%s%s<h1>配网</h1>%s%s", wifi_portal_page_head(), refresh,
+            wifi_portal_page_shell(), msg, wifi_portal_page_foot());
         airprint_http_send(h, ok ? "202 Accepted" : "400 Bad Request", "text/html; charset=utf-8", body, (size_t)len);
         return true;
     }
@@ -1132,6 +1202,8 @@ static int network_status_json(void *ctx, char *buf, size_t n)
 
 esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_job_state)(bool printing))
 {
+    atomic_store(&s_setup_scan_state, WIFI_PORTAL_SCAN_READY);
+    memset(&s_setup_scan_networks, 0, sizeof s_setup_scan_networks);
     s_identity_lock = xSemaphoreCreateMutex();
     if (!s_identity_lock)
         return ESP_ERR_NO_MEM;
@@ -1257,6 +1329,15 @@ esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_j
     // plugged in while this started is caught up here
     if (err != ESP_OK)
         return err;
+    // The project can start mDNS after STA already has an address. Explicitly
+    // enable the station IPv4 interface so Bonjour/AirPrint queries are heard
+    // on the LAN even when the normal netif event happened before mdns_init().
+    esp_netif_t *sta_netif = wifi_station_netif();
+    if (sta_netif) {
+        err = mdns_netif_action(sta_netif, MDNS_EVENT_ENABLE_IP4 | MDNS_EVENT_ANNOUNCE_IP4);
+        if (err != ESP_OK)
+            ESP_LOGW(TAG, "cannot enable mDNS on STA: %s", esp_err_to_name(err));
+    }
     // Advertise the USB/IP listener where the listener is known to be up.
     // AirUSB and its Windows app discover the standard _usbip._tcp service on
     // port 3240; the project-specific _oneprint-usbip service is optional.
@@ -1280,8 +1361,11 @@ esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_j
         set_identity(print_job_driver());
     set_scan_identity();
     s_identity_ready = true;
-    if (strcmp(MODE, "dev") == 0 || print_job_active_driver() || scan_available(NULL))
+    if (strcmp(MODE, "dev") == 0 || print_job_active_driver() || scan_available(NULL)) {
         err = announce(hostname);
+        if (err == ESP_OK && sta_netif)
+            err = mdns_netif_action(sta_netif, MDNS_EVENT_ANNOUNCE_IP4);
+    }
     xSemaphoreGive(s_identity_lock);
     return err;
 }

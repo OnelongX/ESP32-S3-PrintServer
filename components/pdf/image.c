@@ -204,7 +204,10 @@ int pdf_image_prepare(pdf_render_t *r, pdf_obj_t *xobj, const float dev[6], int 
     // Decoded image bytes are not kept in the document: a page with many
     // images would otherwise hold all of them until pdf_close().
     if (jpeg) {
-        st = pdf_jpeg_decode(data, len, need_w, need_h, 6u << 20, &op->img);
+        // Keep the decoded image below the largest reliable PSRAM block on
+        // N16R8 boards. The decoder will choose a lower JPEG scale when the
+        // source photo is larger than the printable page.
+        st = pdf_jpeg_decode(data, len, need_w, need_h, 3u << 20, &op->img);
         if (owned)
             pdf_stream_buf_free(doc, data, len);
         else

@@ -38,7 +38,7 @@ async function fetchAuth(url: string, init: RequestInit): Promise<Response> {
   let headers = { ...authHeaders(), ...(init.headers as Record<string, string> | undefined) };
   let r = await fetch(url, { ...init, headers });
   if (r.status === 401 && typeof window !== 'undefined' && typeof window.prompt === 'function') {
-    const entered = window.prompt('此打印桥已启用局域网访问口令，请输入口令：');
+    const entered = window.prompt('此设备已启用局域网访问口令，请输入口令：');
     if (entered && entered.trim()) {
       const clean = entered.trim();
       try {
@@ -262,7 +262,7 @@ export async function cancelScan() {
   try {
     const r = await fetchAuth('/scan/cancel', { method: 'POST', signal: controller.signal });
     if (!r.ok) throw new Error(scanResponse(await r.text(), r.status));
-    if ((await r.json()).ok !== true) throw new Error('打印桥未确认收到取消请求');
+    if ((await r.json()).ok !== true) throw new Error('设备未确认收到取消请求');
   } finally {
     clearTimeout(timeout);
   }
@@ -273,5 +273,5 @@ export function scanProgress(st: ScanState | null): number {
 }
 
 export function sourceLabel(s: string): string {
-  return s === 'button' ? '打印桥按键' : s === 'escl' ? '电脑（AirScan）' : '网页';
+  return s === 'button' ? '设备按键' : s === 'escl' ? '电脑（AirScan）' : '网页';
 }

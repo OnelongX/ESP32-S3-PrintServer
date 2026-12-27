@@ -67,7 +67,7 @@
 </script>
 
 <div class="light" class:detail>
-  <span class="label"><Lightbulb size={18} aria-hidden="true" /><span>RGB 状态灯{#if detail}<small>通过灯光显示打印桥的工作状态</small>{/if}</span></span>
+  <span class="label"><Lightbulb size={18} aria-hidden="true" /><span>RGB 状态灯{#if detail}<small>通过灯光显示设备的工作状态</small>{/if}</span></span>
   {#if login}
     <a href="#/settings/access">登录管理员</a>
   {:else if error && !light}

@@ -14,7 +14,7 @@
     {/each}
   {/each}
   <div class="foot">
-    <a href="#/maintenance"><i><Cpu size={21}/></i><span class="grow">OnePrint 打印桥<small>{version ? '固件 ' + version : '维护与更新'}</small></span><ChevronRight size={15}/></a>
+    <a href="#/maintenance"><i><Cpu size={21}/></i><span class="grow">OnePrint<small>{version ? '固件 ' + version : '维护与更新'}</small></span><ChevronRight size={15}/></a>
   </div>
 </nav>
 <nav class="bottom" aria-label="快捷导航">

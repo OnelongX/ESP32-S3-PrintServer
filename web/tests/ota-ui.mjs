@@ -89,7 +89,7 @@ try {
     assert.equal(await page.getByRole('link', {name: '返回工作台'}).getAttribute('href'), '/#/');
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     assert.equal(await page.locator('body').evaluate(el => getComputedStyle(el).backgroundColor),
-      colorScheme === 'dark' ? 'rgb(16, 18, 22)' : 'rgb(242, 246, 243)');
+      colorScheme === 'dark' ? 'rgb(16, 18, 22)' : 'rgb(244, 247, 248)');
     if (process.env.PREVIEW_DIR) {
       await mkdir(process.env.PREVIEW_DIR, {recursive: true});
       await page.screenshot({path: join(process.env.PREVIEW_DIR, `ota-${name}.png`), fullPage: true});

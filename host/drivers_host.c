@@ -2,6 +2,8 @@
 // that the bench-reference encoders (*-ref / *-jbig1) are never auto-selected.
 // Run after any change to printers.c or to a driver struct.
 #include "printer_driver.h"
+#include "../src/remote_print.h"
+#include <stdlib.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -455,8 +457,43 @@ static void check_reference_matches(void)
 }
 
 
+typedef struct { size_t sent; bool fail, stop; } remote_test_t;
+static bool rp_stop(void *ctx) { return ((remote_test_t *)ctx)->stop; }
+static int rp_write(void *ctx, const uint8_t *p, size_t n)
+{
+    remote_test_t *s = ctx;
+    if (s->fail || !p) return -1;
+    s->sent += n;
+    return (int)n;
+}
+
+static void check_remote_print(void)
+{
+    uint8_t row[RP_WIDTH], *bits = calloc(3, RP_PAGE);
+    if (!bits) { fail(NULL, "remote allocation"); return; }
+    memset(bits + 310 * 600, 255, 310 * 24);
+    const char *ids[] = {"brother-mfc7470d", "brother-mfc7360"};
+    if (rp_valid_size(0) || rp_valid_size(RP_PAGE-1) || rp_valid_size(4*RP_PAGE) ||
+        rp_supported(printer_driver_find("generic-ps"))) fail(NULL, "remote input guards");
+    for (int i=0; i<2; i++) {
+        const printer_driver_t *d = printer_driver_find(ids[i]);
+        remote_test_t s = {0};
+        printer_io_t io = {.ctx=&s,.write=rp_write};
+        if (rp_render(d,&io,bits,3*RP_PAGE,row,rp_stop) || s.sent < 100)
+            fail(d,"remote three-page output");
+        s.stop = true;
+        s.sent = 0;
+        if (!rp_render(d,&io,bits,RP_PAGE,row,rp_stop) || s.sent) fail(d,"remote cancel");
+        s.stop = false;
+        s.fail = true;
+        if (!rp_render(d,&io,bits,RP_PAGE,row,rp_stop)) fail(d,"remote USB write failure");
+    }
+    free(bits);
+}
+
 int main(void)
 {
+    check_remote_print();
     int n = 0;
     for (int i = 0; printer_drivers[i]; i++) {
         const printer_driver_t *d = printer_drivers[i];

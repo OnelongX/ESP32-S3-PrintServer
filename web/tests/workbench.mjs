@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { encodeRequest, OP } from '../src/lib/ipp.ts';
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEUlEQVR4nGNQMnYJTStngFAAFtUDl8OfiBsAAAAASUVORK5CYII=', 'base64');
 const browser = await chromium.launch(process.env.BROWSER_EXE ? { executablePath: process.env.BROWSER_EXE } : {channel:'chrome'});
-const initial = { access:{enabled:false,count:0}, network:{mode:'dhcp',ipv4:'192.168.1.52',hostname:'demo-bridge'}, printer:{name:'演示打印桥', model:'Brother MFC-7360', connected:true, state:'idle', message:'Ready', jobs:[], reasons:[], supplies:[]}, scan:{ scanner:true,state:'idle',recent:false,last:0 }, target:{ mode:'usb', host:'', port:9100, driver:'generic-pcl5e', probe:'idle', error:'' }, scan_target:{ mode:'usb', host:'', port:80, root:'/eSCL', probe:'idle', model:'', error:'' } };
+const initial = { access:{enabled:false,count:0}, network:{mode:'dhcp',ipv4:'192.168.1.52',hostname:'demo-bridge'}, printer:{name:'演示设备', model:'Brother MFC-7360', connected:true, state:'idle', message:'Ready', jobs:[], reasons:[], supplies:[]}, scan:{ scanner:true,state:'idle',recent:false,last:0 }, target:{ mode:'usb', host:'', port:9100, driver:'generic-pcl5e', probe:'idle', error:'' }, scan_target:{ mode:'usb', host:'', port:80, root:'/eSCL', probe:'idle', model:'', error:'' } };
 try {
  for (const [name,width,height] of [['mobile',390,844],['desktop',1280,830]]) {
   const page = await browser.newPage({viewport:{width,height},colorScheme:'light',locale:'en-US'});
@@ -21,6 +21,7 @@ try {
   let fwPosts=0, autoPosts=0, retryPosts=0;
   let fwStatus={auto_enabled:false,auto_attempts:0,download_state:'idle',download_received:0,download_total:0,download_error:'',supported:true,stored:true,vid:0x03f0,pid:0,name:'legacy.dl',size:129143,crc32:'12345678',usb_needs_fw:false,last_upload:'idle',last_error:'',busy:false,eligible:false,model:'',blocked_reason:'legacy wildcard firmware blocked; re-upload with an explicit model'};
   let pollReply=null, polls=0, ippState=7, printPosts=0, cancelStatus=503, cancelPosts=0;
+  let remotePrint=false;
   const settingsToken = '1'.repeat(32);
   let adminAuthenticated=false;
   const adminCsrf='2'.repeat(32);
@@ -75,6 +76,15 @@ try {
           return route.fulfill({status:200,json:{...fwStatus,busy:true}});
         }
         return route.fulfill({status:200,json:fwStatus});
+    }
+    if (u.origin==='http://workbench.test' && path==='/api/settings/cloud') {
+      assert.ok(adminAuthenticated);
+      if(req.method()==='POST'){
+        assert.equal(req.headers()['content-type'],'application/x-espprint-settings');
+        assert.equal(req.postData(),settingsToken+'\n'+(remotePrint?'print-off':'print-on'));
+        remotePrint=!remotePrint;
+      }
+      return route.fulfill({json:{enabled:true,online:true,remotePrint}});
     }
     if (u.origin==='http://workbench.test' && path==='/api/settings/admin') {
       if(req.method()==='GET') return route.fulfill({json:{enabled:true,authenticated:adminAuthenticated,available:true,csrf:adminCsrf}});
@@ -252,7 +262,7 @@ try {
   assert.match(await page.locator('.sidebar .brand').innerText(), /OnePrint/);
   assert.match(await page.locator('.topbar').textContent(), /OnePrint/);
   const main=page.locator('main'); const push=s=>page.evaluate(data=>window.stream.dispatchEvent(new MessageEvent('state',{data:JSON.stringify(data)})),s);
-  await main.getByText('正在读取打印桥状态…').waitFor();
+  await main.getByText('正在读取设备状态…').waitFor();
   await push(initial); await main.getByRole('heading',{name:initial.printer.model}).waitFor();
   await main.getByText('打印机就绪').waitFor();
   await main.getByText('暂无任务记录').waitFor();
@@ -277,7 +287,7 @@ try {
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth && document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth));
   const light = main.getByRole('switch',{name:'RGB 状态灯'});
   const checkLight = enabled => main.locator('[role="switch"][aria-checked="'+enabled+'"]:enabled').waitFor();
-  const noVirtualUsb = async () => assert.doesNotMatch(await main.innerText(), /USB\/IP|虚拟\s*USB|3240|usbip\.exe|远程|云支持|云服务|设备登记码/i);
+  const noVirtualUsb = async () => assert.doesNotMatch(await main.innerText(), /USB\/IP|虚拟\s*USB|3240|usbip\.exe|远程(?!打印)|云支持|云服务|设备登记码/i);
   await checkLight(true);
   await noVirtualUsb();
   await main.locator('.quick button[aria-pressed=true]').waitFor();
@@ -481,7 +491,7 @@ try {
     assert.equal(await page.title(), label + ' · OnePrint');
     if (route==='printer') {
       await main.getByRole('link',{name:'打印机管理'}).click();
-      const net = main.locator('section').filter({has:page.getByRole('heading',{name:'打印桥网络'})});
+      const net = main.locator('section').filter({has:page.getByRole('heading',{name:'网络设置'})});
       await net.getByText(`发现名称：${initial.printer.name}`, {exact:true}).waitFor();
       await net.getByText('IPv4：192.168.1.52 · 自动获取（DHCP）', {exact:true}).waitFor();
       await net.getByText('局域网名称：demo-bridge.local', {exact:true}).waitFor();
@@ -805,7 +815,7 @@ try {
   await main.getByText('Generic PCL5e Laser').waitFor();
   await push({...initial,scan:{...initial.scan,reconnect_usb:true,scanner:false}});await main.getByText(/USB 传输未结束/).waitFor();
   await push({...initial,scan:{...initial.scan,state:'failed',phase:'StartJob'}});await main.getByText(/上次扫描失败（初始化扫描作业）/).waitFor();
-  await page.evaluate(()=>window.stream.onerror());await main.getByText('打印桥正在重连').waitFor();assert.equal(await main.getByText(initial.printer.model).count(),0);
+  await page.evaluate(()=>window.stream.onerror());await main.getByRole('region',{name:'设备状态'}).getByText('正在重连').waitFor();assert.equal(await main.getByText(initial.printer.model).count(),0);
   pollReply={...initial,printer:{...initial.printer,model:'轮询状态样例'}};
   await main.getByRole('heading',{name:'轮询状态样例'}).waitFor();
   const pollCount=polls;
@@ -818,6 +828,11 @@ try {
   await main.getByRole('heading',{name:'恢复设置'}).waitFor();
   if(process.env.PREVIEW_DIR) await page.getByRole('button',{name:'关闭提示'}).evaluateAll(buttons=>buttons.forEach(b=>b.click()));
   await shot('maintenance');
+  page.once('dialog',d=>d.accept());
+  await main.getByRole('button',{name:'开启远程打印'}).click();
+  await main.getByRole('button',{name:'关闭远程打印'}).click();
+  await main.getByRole('button',{name:'开启远程打印'}).waitFor();
+  assert.equal(remotePrint,false);
   await noVirtualUsb();
   const originalUrl=page.url();
   await page.evaluate(()=>window.originMarker='scan-tab-still-alive');

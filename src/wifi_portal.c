@@ -323,7 +323,7 @@ static esp_err_t home(httpd_req_t *r)
         SEND("<h1>正在连接路由器</h1><p class=tip>正在验证 Wi-Fi、获取 IP 并保存配置，请保持连接配网热点。页面会自动刷新，请不要关闭设备电源。</p>");
     } else {
         SEND(manual ? "<h1>手动添加网络</h1><p>输入隐藏网络或未列出网络的名称。</p>" :
-                      "<h1>连接无线网络</h1><p>选择打印桥要加入的 2.4 GHz Wi-Fi。</p>");
+                      "<h1>连接无线网络</h1><p>选择设备要加入的 2.4 GHz Wi-Fi。</p>");
         if (st == FAILED) {
             char failure[420];
             snprintf(failure, sizeof(failure),
@@ -474,7 +474,7 @@ static esp_err_t manage_page(httpd_req_t *r, const char *status, const char *mes
 {
     if (begin(r,status,false) != ESP_OK) return ESP_FAIL;
     SEND("<h1>热点管理</h1>"); if (*message) SEND(message);
-    SEND("<p>修改打印桥的配网热点密码，不影响家里的 Wi-Fi。首次热点默认开放，设置后下次开启热点时使用新密码。</p>"
+    SEND("<p>修改设备的配网热点密码，不影响家里的 Wi-Fi。首次热点默认开放，设置后下次开启热点时使用新密码。</p>"
          "<form action=/manage method=post autocomplete=off>");
     if (token(r)!=ESP_OK) return ESP_FAIL;
     SEND("<label>当前热点密码<input name=current type=password minlength=8 maxlength=63 autocomplete=current-password placeholder=首次设置时留空></label>"

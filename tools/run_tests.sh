@@ -21,6 +21,7 @@ make -C host -s
 host/log_ring_host
 host/catalog_host
 host/drivers_host
+host/shared_buf_host
 host/bjl_host selftest
 python3 tools/test_lq630k.py
 for driver in canon-g3010-ivec hp-laserjet-m125-m126; do

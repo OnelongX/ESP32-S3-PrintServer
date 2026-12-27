@@ -5,8 +5,8 @@
 *{box-sizing:border-box}body{max-width:740px;margin:auto;padding:18px 16px 40px}a,button{color:var(--accent);font:inherit}a{display:inline-flex;align-items:center;min-height:44px}h1{margin:12px 0;font-size:1.9rem}h2,p{margin:0}h2{font-size:1.1rem}.hero{background:#124d42;color:white;padding:18px 20px;border-radius:16px}.hero small{color:#d5eadf}.hero strong{display:block;font-size:1.2rem;overflow-wrap:anywhere}section{margin:18px 0}.row{display:flex;align-items:center;justify-content:space-between;gap:10px}button{padding:8px 14px;min-height:44px;border:1px solid var(--line);border-radius:10px;background:var(--card);cursor:pointer}button:disabled{opacity:.65}.note,time{color:var(--muted);font-size:.85rem}.note{margin:6px 0}ol{list-style:none;margin:10px 0;padding:0;background:var(--card);border:1px solid var(--line);border-radius:14px}li{padding:11px 15px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}li:last-child{border:0}time{display:block;font-variant-numeric:tabular-nums}li.bad{border-inline-start:3px solid #c07924}
 </style>
 <a href="/#/">← 返回工作台</a><h1>USB 诊断</h1><div class="hero"><small>打印接口 / 驱动</small><strong id="current">正在读取…</strong><span id="live" role="status"></span><p id="verification"></p></div>
-<section><div class="row"><h2>最近事件</h2><button id="refresh" type="button">立即刷新</button></div><p id="meta" class="note">时间从打印桥本次开机算起，最新在前。</p><ol id="events"></ol></section>
-<p class="note">换机时保持打印桥通电，只更换打印机 USB 线。页面打开时每 3 秒读取一次；即使没开页面，设备也会在内存中记录。仅保留最近 32 条，重启后清空。</p>
+<section><div class="row"><h2>最近事件</h2><button id="refresh" type="button">立即刷新</button></div><p id="meta" class="note">时间从本次开机算起，最新在前。</p><ol id="events"></ol></section>
+<p class="note">换机时保持 OnePrint 通电，只更换打印机 USB 线。页面打开时每 3 秒读取一次；即使没开页面，设备也会在内存中记录。仅保留最近 32 条，重启后清空。</p>
 <script>
 'use strict';
 const el = id => document.getElementById(id);

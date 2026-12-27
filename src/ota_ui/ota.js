@@ -30,6 +30,14 @@ function fileKind(file) {
   return '';
 }
 
+let selectedVersion = '';
+function newer(candidate, current) {
+  try {
+    const a=numbers(candidate), b=numbers(current);
+    const i=a.findIndex((n,j)=>n!==b[j]);
+    return i>=0 && a[i]>b[i];
+  } catch { return false; }
+}
 function canInstall(s, kind, pin) {
   if (!s || s.guard === 'uploading') return false;
   if (kind === 'signed') return s.verify === 'valid';
@@ -53,7 +61,8 @@ function render() {
   image.disabled = busy;
   image.closest('.file-row').classList.toggle('inactive', busy);
   code.disabled = busy;
-  $('go').disabled = busy || !canInstall(status, kind, code.value);
+  $('go').disabled = busy || !canInstall(status, kind, code.value) ||
+    (kind === 'signed' && !newer(selectedVersion, status.version));
   $('code-field').hidden = kind !== 'raw';
 }
 
@@ -106,11 +115,12 @@ $('check').addEventListener('click', async () => {
     status = await readState();
     offer = await onlineCheck(status.version);
     message(offer ? `发现新版本 ${offer.version}，可下载并安装。` : '当前没有可用的稳定版更新。');
-  } catch { message('检查失败，请确认打印桥在线，且浏览器可访问 oneprint.cloud。', 'error'); }
+  } catch { message('检查失败，请确认设备在线，且浏览器可访问 oneprint.cloud。', 'error'); }
   finally { finish(); }
 });
 
-image.addEventListener('change', () => {
+image.addEventListener('change', async () => {
+  selectedVersion = '';
   const file = image.files[0], kind = fileKind(file);
   code.value = '';
   $('file-name').textContent = file?.name ?? '尚未选择文件';
@@ -120,7 +130,23 @@ image.addEventListener('change', () => {
   if (!file) message('尚未开始更新。');
   else if (!kind) message('请选择 .espota 签名包或 .bin 应用镜像。', 'error');
   else if (kind === 'raw') message('请在设备上解锁手动更新，并输入串口显示的 8 位验证码。');
-  else message('已选择签名包，可以上传到设备校验。');
+  else {
+    render();
+    try {
+      if(file.size<4236||file.size>4194444) throw Error();
+      const header=new TextDecoder().decode(await file.slice(0,40).arrayBuffer());
+      if(image.files[0]!==file)return;
+      if(!header.startsWith('ESPSIGN1'))throw Error();
+      const version=header.slice(8).split('\0')[0];
+      numbers(version);
+      selectedVersion=version;
+      if(status&&!newer(version,status.version))
+        message(`目标版本 ${version} 不高于当前 ${status.version}，请选择更新的签名包。`,'error');
+      else message('已选择签名包，可以上传到设备校验。');
+    } catch {
+      if(image.files[0]===file) message('签名包大小或版本信息无效，请重新选择。','error');
+    }
+  }
   render();
 });
 code.addEventListener('input', render);
@@ -192,14 +218,11 @@ $('upload').addEventListener('submit', async e => {
   try {
     status = await readState();
     if (!canInstall(status, kind, pin)) throw Error('设备尚未就绪，请确认启动状态或重新解锁。');
-    if (!confirm('确认上传固件？校验通过后打印桥会重启。')) { message('已取消更新。'); return; }
+    if(kind==='signed'&&!newer(selectedVersion,status.version))throw Error('请选择高于当前版本的签名包。');
+    if (!confirm('确认上传固件？校验通过后设备会重启。')) { message('已取消更新。'); return; }
     code.value = '';
     const signed = kind === 'signed';
-    let expected = '';
-    if (signed) {
-      const header = new TextDecoder().decode(await file.slice(0, 40).arrayBuffer());
-      expected = header.startsWith('ESPSIGN1') ? header.slice(8).split('\0')[0] : '';
-    }
+    const expected = signed ? selectedVersion : '';
     await upload(signed ? file : new Blob([pin, file]), signed, status, expected);
   } catch (err) { message(err.message || '更新失败，请检查设备状态后再试。', 'error'); }
   finally { finish(); }
@@ -211,7 +234,7 @@ $('install').addEventListener('click', async () => {
   try {
     status = await readState();
     if (!canInstall(status, 'signed')) throw Error('设备尚未就绪，请等待启动确认或当前更新结束。');
-    if (!confirm(`确认下载安装 ${release.version}？更新会重启打印桥。`)) { message('已取消更新。'); return; }
+    if (!confirm(`确认下载安装 ${release.version}？更新会重启设备。`)) { message('已取消更新。'); return; }
     message('正在下载官方签名包…');
     const data = await onlinePackage(release);
     await upload(data, true, status, release.version);

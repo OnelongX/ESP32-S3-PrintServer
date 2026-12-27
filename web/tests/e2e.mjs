@@ -49,7 +49,7 @@ try {
 
   await page.goto(BASE + '/');
   await page.getByRole('heading', { name: '工作台' }).waitFor();
-  await page.locator('main').getByText('打印桥在线').waitFor();
+  await page.locator('main').getByText('在线').waitFor();
   await page.locator('main a[href="#/printer"]').click();
   await page.getByRole('heading', { name: /Canon MG2500/ }).waitFor();
   await page.locator('main a[href="#/printers"]').click();
@@ -105,11 +105,11 @@ try {
   const other = await ctx2.newPage();
   watch(other, 'second browser');
   await other.goto(BASE + '/#/scanner');
-  await other.getByText('打印桥在线').waitFor();
+  await other.getByText('在线').waitFor();
   const tab2 = await ctx.newPage();
   watch(tab2, 'second tab');
   await tab2.goto(BASE + '/#/files');
-  await tab2.getByText('打印桥在线').waitFor();
+  await tab2.getByText('在线').waitFor();
   const scanCount = (pg) =>
     pg.evaluate(async () => {
       const all = await new Promise((res) => {
@@ -124,7 +124,7 @@ try {
   const scansBefore = await scanCount(page);
   if (PID) {
     process.kill(PID, 'SIGUSR1');
-    await other.getByText(/由打印桥按键启动/).waitFor({ timeout: 20000 });
+    await other.getByText(/由设备按键启动/).waitFor({ timeout: 20000 });
     await other.waitForTimeout(1500);
     await shot(other, 'button-scan');
     await other.getByText('扫描件已保存到本地文件').waitFor({ timeout: 120000 });
@@ -231,7 +231,7 @@ try {
   watch(mp, 'phone');
   await mp.goto(BASE + '/');
   await mp.locator('main .desk').waitFor();
-  await mp.locator('main').getByText('打印桥在线').waitFor();
+  await mp.locator('main').getByText('在线').waitFor();
   await shot(mp, 'phone-home');
   await mp.getByRole('link', { name: /网页扫描/ }).click();
   await mp.getByRole('button', { name: /^开始扫描$/ }).waitFor();

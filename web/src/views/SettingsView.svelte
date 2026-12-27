@@ -9,6 +9,9 @@
   import PrintQuality from '../components/PrintQuality.svelte';
   import StatusLight from '../components/StatusLight.svelte';
   import { requestSettings, SettingsError } from '../lib/settings';
+  import DeviceSupport from '../components/DeviceSupport.svelte';
+  import MessageSquare from '@lucide/svelte/icons/message-square';
+  import RemotePrint from '../components/RemotePrint.svelte';
   import RecoverySettings from '../components/RecoverySettings.svelte';
   import { device } from '../lib/device.svelte';
 
@@ -16,7 +19,8 @@
   const tabs = [
     {id:'', label:'打印与灯光', icon:Sliders},
     {id:'network', label:'名称与网络', icon:Wifi},
-    {id:'access', label:'账号与访问', icon:Shield}
+    {id:'access', label:'账号与访问', icon:Shield},
+    {id:'support',label:'扫码与反馈',icon:MessageSquare}
   ];
   const selected = $derived(tabs.find(t=>t.id===tab)?.id ?? '');
 
@@ -81,7 +85,7 @@
 
   $effect(()=>{
     if(loading || loadError || !unlocked) return;
-    if ((maintenance || selected === 'network') && !network && !loadingNetwork && !failedNetwork) void loadNetwork();
+    if ((maintenance || selected === 'network' || selected === 'support') && !network && !loadingNetwork && !failedNetwork) void loadNetwork();
     if (!maintenance && selected === 'access' && !access && !accessUnavailable && !loadingAccess) void loadAccess();
   });
 
@@ -119,7 +123,7 @@
       }
 
     } catch {
-      loadError = '无法读取设置。请确认打印桥在线，并已使用支持工作台设置的固件。';
+      loadError = '无法读取设置。请确认设备在线，并已使用支持工作台设置的固件。';
     } finally {
       loading = false;
     }
@@ -156,7 +160,7 @@
       networkNote = '打印机发现名称最多 63 个 UTF-8 字节。';
       return;
     }
-    if (!window.confirm('如有变更，保存后打印桥将重启并短暂断开。确定保存吗？')) return;
+    if (!window.confirm('如有变更，保存后设备将重启并短暂断开。确定保存吗？')) return;
     savingNetwork = true;
     const { token, mode, ip, mask, gateway, dns, name, hostname, defaultHostname } = network;
     try {
@@ -169,7 +173,7 @@
         const target = mode === 'static' ? ip.trim() : `${hostname.trim() || defaultHostname}.local`;
         reconnect = `http://${target}/#/settings`;
         restarting = true;
-        networkNote = '已保存，打印桥正在重启。请等设备重新上线后打开下面的地址。';
+        networkNote = '已保存，设备正在重启。请等设备重新上线后打开下面的地址。';
       } else networkNote = '当前设置没有变化，无需重启。';
     } catch (err) {
       networkError = true;
@@ -252,7 +256,7 @@
 <div class="settings">
   {#if maintenance}
     <section class="card card-pad">
-      <h2>打印桥固件</h2>
+      <h2>OnePrint 固件</h2>
       <div class="fw row wrap">
         <Cpu size={32}/>
         <strong class="grow">OnePrint {version}</strong>
@@ -318,19 +322,25 @@
       <button class="btn" type="button" disabled={rebootBusy} onclick={() => void rebootDevice()}>{rebootBusy ? '正在重启…' : '重启设备'}</button>
     </section>
     {/if}
-    {#if unlocked && (maintenance || selected==='network')}
+    {#if unlocked && (maintenance || selected==='network' || selected==='support')}
     {#if failedNetwork}
       <div class="card card-pad"><p role="alert">无法读取网络与恢复设置。</p><button class="btn" onclick={loadNetwork}>重试</button></div>
     {:else if !network}
       <p role="status">正在读取设置…</p>
+    {:else if selected==='support' && !maintenance}
+      <div class="support-panels">
+        <div><RemotePrint csrf={network.token} /></div>
+        <DeviceSupport csrf={network.token} />
+      </div>
     {:else if maintenance}
+      <RemotePrint csrf={network.token} />
       <RecoverySettings csrf={network.token} />
     {:else}
     <section class="card card-pad" aria-labelledby="network-heading">
       <div class="row wrap"><h2 class="grow" id="network-heading">名称与网络</h2>
         <a class="btn" href="/setup"><Wifi size={16}/>切换 Wi-Fi</a>
       </div>
-      <p class="muted small">当前地址：{device.network?.ipv4 || '—'}　·　名称或网络改动需重启打印桥，不会更改 Wi-Fi 密码。</p>
+      <p class="muted small">当前地址：{device.network?.ipv4 || '—'}　·　名称或网络改动需重启设备，不会更改 Wi-Fi 密码。</p>
       <form onsubmit={saveNetwork}>
         <fieldset disabled={savingNetwork || savingAccess || restarting}>
           <div class="fields">
@@ -402,7 +412,7 @@
           </div>
         </fieldset>
       </form>
-      {#if !access.currentMac}<small class="muted">未识别到当前设备的 MAC。可手动填入；如果打印桥无法识别该设备，请改用 IP 规则。</small>{/if}
+      {#if !access.currentMac}<small class="muted">未识别到当前设备的 MAC。可手动填入；如果设备无法识别该设备，请改用 IP 规则。</small>{/if}
       {#if accessNote}<p role={accessError ? 'alert' : 'status'}>{accessNote}</p>{/if}
       <small class="muted">白名单只限制打印和扫描。MAC 可被冒用，不是管理鉴权。{admin?.enabled ? '管理操作需管理员登录。' : '当前未启用管理员保护，仅限可信网络使用。'}</small>
     </section>
@@ -414,13 +424,17 @@
 </div>
 
 <style>
+  .support-panels{display:grid;gap:18px;grid-template-columns:repeat(auto-fit,minmax(min(100%,350px),1fr));align-items:start}
+  .support-panels>div{display:grid;gap:18px;min-width:0}
+  .support-panels :global(.card){min-width:0}
   nav{display:flex;gap:32px;border-bottom:1px solid var(--border)}
   nav a{display:flex;align-items:center;gap:8px;color:var(--muted);padding:0 4px 15px;min-height:44px;text-decoration:none}
   nav a[aria-current]{color:var(--accent);font-weight:650;box-shadow:0 3px var(--accent)}
   .fw{background:var(--accent-soft);border-radius:14px;padding:18px;overflow-wrap:anywhere}
   a.btn{text-decoration:none}
   @media(max-width:760px){
-    nav{gap:4px;justify-content:space-between}
+    nav{gap:4px;justify-content:space-between;flex-wrap:wrap}
+    nav a :global(svg){display:none}
     nav a{font-size:clamp(11px,3.3vw,14px);padding:0 1px 9px;gap:5px}
   }
   .settings { margin: auto; display: grid; gap: 18px; }

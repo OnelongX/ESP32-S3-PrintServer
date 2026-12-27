@@ -366,7 +366,7 @@
     {/if}
     {#if st?.button}
       <p class="muted small hint">
-        短按打印桥上的扫描按键也可扫描（{st.button.paper === 'letter' ? '美式信纸' : 'A4'}，{st.button.dpi} dpi）。
+        短按设备上的扫描按键也可扫描（{st.button.paper === 'letter' ? '美式信纸' : 'A4'}，{st.button.dpi} dpi）。
         已打开的工作台会接收扫描件。
       </p>
     {/if}

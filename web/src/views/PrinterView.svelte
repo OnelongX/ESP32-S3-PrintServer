@@ -179,7 +179,7 @@
     try {
       const r = await identifyPrinter();
       if (!statusOk(r.status)) throw new Error(statusText(r));
-      toast('打印桥指示灯正在闪蓝光', 'ok');
+      toast('设备指示灯正在闪蓝光', 'ok');
     } catch (e) {
       toast(`识别失败：${displayError(e, '请检查连接')}`, 'error');
     }
@@ -381,7 +381,7 @@
           <p class="muted small">尚未匹配可用的打印驱动。配置好的电脑驱动仍可尝试 RAW 9100。扫描：{usb.scan ? '可用' : '未匹配扫描驱动'}。</p>
         {/if}
       {:else}
-        <p class="muted small">接入打印桥的 USB Host 接口并打开打印机电源即可自动识别，无需授权或手选。</p>
+        <p class="muted small">接入设备的 USB Host 接口并打开打印机电源即可自动识别，无需授权或手选。</p>
       {/if}
     </section>
   {/if}
@@ -590,7 +590,7 @@
 
   {#if device.network}
     <section class="card card-pad tips">
-      <h2>打印桥网络</h2>
+      <h2>网络设置</h2>
       <p class="small">发现名称：{p?.name ?? '—'}</p>
       <p class="small">IPv4：{device.network.ipv4 || '未连接'} · {device.network.mode === 'static' ? '静态 IPv4' : '自动获取（DHCP）'}</p>
       <p class="small">局域网名称：{device.network.hostname}.local</p>
@@ -606,7 +606,7 @@
     <p class="muted small">
       iPhone、iPad 和 Mac 可通过 AirPrint 打印，Android 可通过系统「默认打印服务（Mopria）」打印；
       若手头打印机只带老式网口/无 AirPrint，可直接在上方切换为「网络打印机（TCP 9100）」转发。
-      短按打印桥扫描按键可扫描一页，双击打印测试页，长按可取消作业。
+      短按设备扫描按键可扫描一页，双击打印测试页，长按可取消作业。
     </p>
   </section>
   {/if}

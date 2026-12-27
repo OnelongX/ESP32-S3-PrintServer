@@ -67,7 +67,7 @@ const TARGET_ERRORS: Labels = {
   'localhost not allowed': '不能使用 localhost 本机回环地址',
   'disallowed ip': '不能使用本机回环、广播或组播 IP',
   'disallowed address': '不能使用受限网络地址',
-  'cannot target bridge itself': '不能指向打印桥自身的局域网 IP',
+  'cannot target bridge itself': '不能指向设备自身的局域网 IP',
   'invalid port': '端口必须在 1 到 65535 之间',
   'unknown printer driver': '不支持所选打印协议驱动',
   'https required': '该扫描仪强制要求 HTTPS（当前仅支持局域网 HTTP eSCL）',

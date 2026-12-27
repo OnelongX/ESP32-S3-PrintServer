@@ -240,7 +240,7 @@ async function fetchAuth(url: string, init: RequestInit): Promise<Response> {
     throw new Error('请先在设备设置中登录管理员账户。');
   }
   if (r.status === 401 && typeof window !== 'undefined' && typeof window.prompt === 'function') {
-    const entered = window.prompt('此打印桥已启用局域网访问口令，请输入口令：');
+    const entered = window.prompt('此设备已启用局域网访问口令，请输入口令：');
     if (entered && entered.trim()) {
       const clean = entered.trim();
       try {
@@ -528,7 +528,7 @@ export async function updatePrintQueue(token: string, action: 'save' | 'delete',
   const errors: Record<string, string> = {
     invalid_queue: '名称、地址、端口或驱动不正确，请检查后重试。', duplicate_target: '这个地址和端口已添加。',
     unknown_queue: '打印机列表已更改，请刷新后重试。', queue_limit: '已达到网络打印机数量上限。',
-    busy: '打印桥正在维护或打印，请稍后重试。', save_failed: '写入设备配置失败。', unauthorized: '局域网访问口令不正确。',
+    busy: '设备正在维护或打印，请稍后重试。', save_failed: '写入设备配置失败。', unauthorized: '局域网访问口令不正确。',
   };
   throw new Error(errors[js?.error] ?? `无法保存打印机配置（HTTP ${r.status}）`);
 }

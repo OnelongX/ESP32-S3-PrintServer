@@ -1,4 +1,5 @@
 <script lang="ts">
+  import HomeSupport from '../components/HomeSupport.svelte';
   import ArrowUpRight from '@lucide/svelte/icons/arrow-up-right';
   import ChevronRight from '@lucide/svelte/icons/chevron-right';
   import Usb from '@lucide/svelte/icons/usb';
@@ -46,7 +47,7 @@
           {#if net}<Wifi size={15}/>网络连接{:else}<Usb size={15}/>USB 连接{/if}
         {/if}
       </div>
-      <h2>{device.online ? state.model : 'OnePrint 打印桥'}</h2>
+      <h2>{device.online ? state.model : 'OnePrint'}</h2>
       <div class="lan">
         <Wifi size={16}/>内网 IP
         {#if ip}<a href={'http://' + ip + '/'}>{ip}<ArrowUpRight size={15} aria-hidden="true" /></a>
@@ -58,6 +59,7 @@
       <a href="#/scanner"><ScanLine size={20}/>网页扫描</a>
     </div>
   </section>
+  <HomeSupport />
   {#if problem}
     <div class="notice" role="status">{networkWarning ? '网络打印机暂不可用，请检查连接与打印机状态。' : state.activity}
       {#if device.online}<a href="#/printers">打印机管理</a>{/if}

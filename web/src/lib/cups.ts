@@ -119,7 +119,7 @@ const errors: Record<string, string> = {
   no_reviewed_driver: '当前打印机没有可用的在线驱动，或连接已发生变化。',
   converter_busy: '转换服务正在处理其他作业，请稍后再试。',
   invalid_pdf: '在线转换文件无效或超过 2 MB。',
-  usb_busy: '打印桥正在扫描或打印，请稍后再试。',
+  usb_busy: '设备正在扫描或打印，请稍后再试。',
   usb_unconfirmed: '无法确认 USB 发送结果，请先检查打印机是否出纸，避免重复打印。',
   cloud_unavailable: '在线转换暂不可用。',
   conversion_failed: '后台转换未完成，请稍后再试。',

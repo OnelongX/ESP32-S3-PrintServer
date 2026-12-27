@@ -6,7 +6,7 @@ const messages: Record<string, string> = {
   invalid_network: '请检查名称格式、IP、掩码和网关。静态 IP 必须与网关同网段，且不能与网关或配网地址相同。',
   access_setup_only: '请连接设备配网热点后修改白名单。',
   invalid_access: '请检查是否有重复或无效的 IP / MAC。每台设备需填写名称，并至少选择一种权限；开启时至少添加一台设备。',
-  busy: '打印桥正在工作或更新固件，请空闲后再保存。',
+  busy: '设备正在工作或更新固件，请空闲后再保存。',
   save_failed: '设备未能保存设置，请稍后重试。',
   network_unavailable: '暂时无法读取网络配置，请稍后重试。',
 };

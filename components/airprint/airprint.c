@@ -1837,6 +1837,23 @@ static bool start_pdf_worker(pdf_work_t *w)
 
 // Reads the whole document into memory. Returns 0, or an IPP status; *too_large
 // when the body does not fit in the configured spool.
+// The PDF queue is optional. Never satisfy it from the internal heap needed
+// by USB, Wi-Fi and TLS if PSRAM is exhausted or fragmented.
+static uint8_t *pdf_spool_resize(uint8_t *buf, size_t previous, size_t next)
+{
+#if defined(ESP_PLATFORM) && !defined(PRINTSERVER_QEMU_SELFTEST)
+    const size_t reserve = 2u * 1024 * 1024;
+    const uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    size_t available = heap_caps_get_free_size(caps);
+    if (next > previous && (available < reserve || next - previous > available - reserve))
+        return NULL;
+    return heap_caps_realloc(buf, next, caps);
+#else
+    (void)previous;
+    return realloc(buf, next);
+#endif
+}
+
 static int spool_document(doc_reader_t *rd, size_t limit, uint8_t **out, size_t *out_len, bool *too_large)
 {
     *out = NULL;
@@ -1861,7 +1878,7 @@ static int spool_document(doc_reader_t *rd, size_t limit, uint8_t **out, size_t 
         return IPP_REQUEST_ENTITY_TOO_LARGE;
     }
 
-    uint8_t *buf = AP_MALLOC_BULK(cap);
+    uint8_t *buf = pdf_spool_resize(NULL, 0, cap);
     if (!buf)
         return IPP_INTERNAL_ERROR;
     size_t len = 0;
@@ -1891,7 +1908,7 @@ static int spool_document(doc_reader_t *rd, size_t limit, uint8_t **out, size_t 
         len += (size_t)k;
         if (len == cap && cap < limit && !c->body_eof) {
             size_t next = cap > limit / 2 ? limit : cap * 2;
-            uint8_t *nb = AP_REALLOC_BULK(buf, next);
+            uint8_t *nb = pdf_spool_resize(buf, cap, next);
             if (!nb) {
                 free(buf);
                 return IPP_INTERNAL_ERROR;
@@ -1901,7 +1918,7 @@ static int spool_document(doc_reader_t *rd, size_t limit, uint8_t **out, size_t 
         }
     }
     if (len && len < cap) {
-        uint8_t *trimmed = AP_REALLOC_BULK(buf, len);
+        uint8_t *trimmed = pdf_spool_resize(buf, cap, len);
         if (trimmed)
             buf = trimmed;
     }
@@ -1937,7 +1954,7 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
             cfg->free_memory(cfg->ctx);
         bool too_large = false;
         pthread_mutex_lock(&s_lock);
-        size_t used = s_active != j ? s_active->buffered : 0;
+        size_t used = s_active && s_active != j ? s_active->buffered : 0;
         pthread_mutex_unlock(&s_lock);
         size_t limit = cfg->pdf_spool_bytes;
         size_t available = used < limit ? limit - used : 0;

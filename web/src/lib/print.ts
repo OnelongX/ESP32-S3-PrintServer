@@ -110,7 +110,7 @@ export function sendJob(
         reject(e);
       }
     };
-    xhr.onerror = () => reject(new Error('与打印桥的连接已中断'));
+    xhr.onerror = () => reject(new Error('与设备的连接已中断'));
     xhr.onabort = () => reject(canceled());
     const abort = () => xhr.abort();
     xhr.onloadend = () => signal.removeEventListener('abort', abort);

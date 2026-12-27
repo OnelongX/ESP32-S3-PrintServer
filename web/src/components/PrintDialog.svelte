@@ -167,12 +167,12 @@
   const selected = $derived(parseRanges(range, count));
   const p = $derived(device.printer);
   const blocker = $derived.by(() => {
-    if (!device.online) return '无法连接打印桥。';
+    if (!device.online) return '无法连接设备。';
     if (loadingQueues) return '正在读取打印机列表…';
     if (queueError) return queueError;
     if (!cups && caps?.dpi300 === false && caps.dpi600 === false) return '当前打印机不支持网页打印的 300 或 600 dpi。';
     if (!Number.isInteger(copies) || copies < 1 || copies > 99) return '请输入有效份数。';
-    if (p?.active) return '打印桥正在处理其他打印作业。';
+    if (p?.active) return '设备正在处理其他打印作业。';
     if (usbDestination && checkingOffer) return '正在确认驱动…';
     if (usbDestination && mismatch && !cups) return '为避免使用错误驱动，暂停提交。请重新确认打印机。';
     if (queueId && !queue) return '所选打印机不再可用。';
@@ -185,7 +185,7 @@
       if ((selected?.length ?? 0) * copies > cupsMaxSheets) return '在线转换每次最多 8 页（含份数）。';
       return '';
     }
-    if (!p?.connected) return queues?.queues.length ? '默认打印机不可用，请选择其他目标。' : '打印桥未连接打印机。';
+    if (!p?.connected) return queues?.queues.length ? '默认打印机不可用，请选择其他目标。' : '设备未连接打印机。';
     if (device.target?.mode !== 'net' && device.scan?.reconnect_usb) return '请拔插打印机的 USB 线后重试。';
     if (device.target?.mode === 'net' && p.state === 'processing') return '默认打印机正在处理其他作业。';
     return '';

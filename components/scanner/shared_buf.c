@@ -11,7 +11,7 @@ static sbuf_free_fn s_free;
 static void *s_alloc_ctx;
 static sbuf_user_t s_writer;      // holds write access
 static sbuf_user_t s_owner;       // whose content the buffer holds
-static size_t s_len;
+static size_t s_len, s_limit;
 static int s_readers;
 
 // Drops the content and gives an on-demand buffer back. The caller holds the
@@ -61,6 +61,14 @@ size_t sbuf_size(void)
 
 uint8_t *sbuf_acquire(sbuf_user_t user, size_t *size)
 {
+    return sbuf_acquire_sized(user, 0, size);
+}
+
+uint8_t *sbuf_acquire_sized(sbuf_user_t user, size_t want, size_t *size)
+{
+    if (!size) return NULL;
+    *size = 0;
+    if (user != SBUF_SCAN && user != SBUF_PRINT) return NULL;
     pthread_mutex_lock(&s_lock);
     if (s_writer != SBUF_NONE || s_readers > 0) {
         pthread_mutex_unlock(&s_lock);
@@ -70,23 +78,25 @@ uint8_t *sbuf_acquire(sbuf_user_t user, size_t *size)
         // A fresh block for every user: kept content never pins memory.
         drop_locked();
         size_t got = 0;
-        uint8_t *p = s_alloc(0, &got, s_alloc_ctx);
-        if (!p || !got) {
+        uint8_t *p = s_alloc(want, &got, s_alloc_ctx);
+        if (!p || !got || (want && got != want)) {
+            if (p && s_free) s_free(p, s_alloc_ctx);
             pthread_mutex_unlock(&s_lock);
             return NULL;
         }
         s_data = p;
         s_size = got;
         s_owned = true;
-    } else if (!s_data) {
+    } else if (!s_data || want > s_size) {
         pthread_mutex_unlock(&s_lock);
         return NULL;
     }
+    s_limit = want ? want : s_size;
     s_writer = user;
     s_owner = SBUF_NONE;
     s_len = 0;
     uint8_t *p = s_data;
-    *size = s_size;
+    *size = want ? want : s_size;
     pthread_mutex_unlock(&s_lock);
     return p;
 }
@@ -94,10 +104,11 @@ uint8_t *sbuf_acquire(sbuf_user_t user, size_t *size)
 void sbuf_release(sbuf_user_t user, size_t content_len)
 {
     pthread_mutex_lock(&s_lock);
-    if (s_writer == user) {
+    if (user != SBUF_NONE && s_writer == user) {
+        if (content_len > s_limit) content_len = 0;
         s_writer = SBUF_NONE;
         s_owner = content_len ? user : SBUF_NONE;
-        s_len = content_len <= s_size ? content_len : 0;
+        s_len = content_len;
         // A streamed or failed scan has no content. Only relinquish a
         // dynamic allocation, never the caller's reusable fixed buffer.
         if (!content_len && s_owned)
@@ -109,7 +120,7 @@ void sbuf_release(sbuf_user_t user, size_t content_len)
 const uint8_t *sbuf_read_begin(sbuf_user_t user, size_t *len)
 {
     pthread_mutex_lock(&s_lock);
-    if (s_writer == SBUF_NONE && s_owner == user && s_len) {
+    if (len && s_writer == SBUF_NONE && s_owner == user && s_len) {
         s_readers++;
         const uint8_t *p = s_data;
         *len = s_len;
@@ -142,7 +153,8 @@ bool sbuf_drop_kept(void)
     bool freed = false;
     if (s_writer == SBUF_NONE && s_readers == 0 && s_data) {
         freed = s_owned;
-        drop_locked();
+        if (s_owned) drop_locked();
+        else { s_owner = SBUF_NONE; s_len = 0; }
     }
     pthread_mutex_unlock(&s_lock);
     return freed;

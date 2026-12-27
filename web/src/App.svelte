@@ -65,7 +65,7 @@
             <a class="network" href="#/settings/network"><Wifi size={17}/>{device.network.ipv4}</a>
           {/if}
           <span class:online={device.online} title={device.polling ? '定时刷新' : undefined}>
-            <i></i>打印桥{device.online ? '在线' : device.reconnecting ? '正在重连' : '连接中'}
+            <i></i>{device.online ? '在线' : device.reconnecting ? '正在重连' : '连接中'}
           </span>
           <a class="gear" href="#/settings" aria-label="设备设置"><Settings size={19}/></a>
         </div>

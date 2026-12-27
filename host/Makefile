@@ -22,7 +22,7 @@ INC = -I../components/canon_bjl/include -I../components/airprint/include -I../co
       -I../components/scanner/include -I../components/scanner -I../components/webui/include \
       -I../components/oled/include
 
-all: ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_format_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host capt_host capt_sim bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host ml1915_qpdl_host hp1110_host drivers_host
+all: shared_buf_host ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_format_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host capt_host capt_sim bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host ml1915_qpdl_host hp1110_host drivers_host
 
 bjl_host: bjl_host.c $(BJL) $(PRINTERS) $(JPEG_ENC) ../components/airprint/printer_driver.c ../components/canon_bjl/include/*.h \
           ../components/airprint/include/printer_driver.h
@@ -41,8 +41,11 @@ ml1915_qpdl_host: ml1915_qpdl_host.c ../components/printers/generic_spl2.c ../co
 
 # Every registered driver satisfies the struct invariants, and no bench
 # reference encoder (*-ref / *-jbig1) is reachable through automatic matching.
-drivers_host: drivers_host.c $(PRINTERS) $(JPEG_ENC) $(BJL) ../components/airprint/printer_driver.c
-	$(CC) $(CFLAGS) $(INC) $^ -lm -o $@
+drivers_host: drivers_host.c $(PRINTERS) $(JPEG_ENC) $(BJL) ../components/airprint/printer_driver.c ../src/remote_print.h
+	$(CC) $(CFLAGS) $(INC) $(filter %.c,$^) -lm -o $@
+
+shared_buf_host: shared_buf_host.c ../components/scanner/shared_buf.c ../components/scanner/include/shared_buf.h
+	$(CC) $(CFLAGS) $(INC) $(filter %.c,$^) -lpthread -o $@
 # Offline PCL3GUI2 colour fixture for the HP DeskJet 1110 / 1210 encoder.
 hp1110_host: hp1110_host.c ../components/printers/hp_deskjet1110.c ../components/airprint/printer_driver.c
 	$(CC) $(CFLAGS) $(INC) hp1110_host.c ../components/printers/hp_deskjet1110.c ../components/airprint/printer_driver.c -lm -o $@

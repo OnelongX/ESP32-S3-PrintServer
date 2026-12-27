@@ -40,7 +40,7 @@ export function overview({ online, reconnecting, printer: p, scan: s, target, sc
     const usb = !online || !p ? '待确认' : target.probe === 'failed' ? `网络未通 · ${target.host}` : `网络 ${target.host}:${target.port}`;
     const model = online && p?.connected ? p.model || '网络打印机' : '网络打印机';
     let activity: string;
-    if (!online) activity = reconnecting ? '暂时收不到设备状态，请确认手机或电脑仍在同一局域网。' : '正在读取打印桥状态…';
+    if (!online) activity = reconnecting ? '暂时收不到设备状态，请确认手机或电脑仍在同一局域网。' : '正在读取设备状态…';
     else if (!scanIsNet && s?.reconnect_usb) activity = 'USB 传输未结束，请拔插扫描仪的 USB 线后再试。';
     else if (!p) activity = '暂未收到打印机状态。';
     else if (p.state === 'processing' && s?.state === 'scanning') activity = '正在并行网络打印与扫描';
@@ -54,7 +54,7 @@ export function overview({ online, reconnecting, printer: p, scan: s, target, sc
   const usb = !online || !p ? '待确认' : p.connected ? '已匹配' : '未匹配';
   const model = online && p?.connected ? p.model || 'USB 打印机' : '未检测到打印机';
   let activity: string;
-  if (!online) activity = reconnecting ? '暂时收不到设备状态，请确认手机或电脑仍在同一局域网。' : '正在读取打印桥状态…';
+  if (!online) activity = reconnecting ? '暂时收不到设备状态，请确认手机或电脑仍在同一局域网。' : '正在读取设备状态…';
   else if (!scanIsNet && s?.reconnect_usb) activity = 'USB 传输未结束，请拔插打印机的 USB 线后再试。';
   else if (!p) activity = '暂未收到打印机状态。';
   else if (!p.connected) activity = '未匹配到打印驱动，可打开「USB 诊断」查看设备是否已枚举。';

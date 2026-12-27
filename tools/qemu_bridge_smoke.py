@@ -1775,6 +1775,27 @@ def test_cloud_auto(web, debug, log_text, folder, cups_fixture=None):
             assert f'QEMU_RAW bytes={len(out)} crc32={zlib.crc32(out):08x} abort=0' in log_text()
             wait(lambda:api('cups')[1],lambda d:any(j['device']==ref and j['state']=='usb_sent' for j in d['jobs']))
             print('PASS signed streaming CUPS transport, synthetic USB CRC and signed receipt')
+            assert not local()['remotePrint']
+            assert post('print-on')==200 and local()['remotePrint']
+            wait(view,lambda d:d['devices'][0]['report'].get('remotePrint')=='cups')
+            assert not view()['devices'][0]['remote']
+            job=next(j['id'] for j in api('cups')[1]['jobs'] if j['state']=='usb_sent')
+            assert api('action',{'action':'confirm_cups_print','id':ref,'job':job,'verdict':'passed'})[0]==200
+            device=view()['devices'][0]
+            assert device['grade']=='cups_verified' and device['remote']['format']=='cups'
+            import uuid
+            key=str(uuid.uuid4())
+            start=len(log_text())
+            code,_,result=http(CLOUD_PORT,'POST','/api/v1/control/admin/remote',sample,'application/pdf',
+                extra_headers={'Authorization':'Bearer '+token,'X-Print-Device':ref,'X-Print-Job':key,
+                               'X-Print-Target':device['remote']['target']})
+            assert code==201,(code,result)
+            data=wait(view,lambda d:d['remoteJobs'][0]['state'] not in ('queued','offered','printing'))
+            assert data['remoteJobs'][0]['state']=='sent',data['remoteJobs'][0]
+            assert log_text()[start:].count(f'QEMU_RAW bytes={len(out)} crc32={zlib.crc32(out):08x} abort=0')==1
+            assert api('remote-review',{'id':key,'action':'paper_verified'})[0]==200
+            assert post('print-off')==200 and not local()['remotePrint']
+            print('PASS remote print: opt-in, CUPS approval, signed fetch/start, exactly one USB CRC and receipt')
         reboot()
         assert wait(local,lambda s:s['online'])['flags']==7
         assert post('off')==200

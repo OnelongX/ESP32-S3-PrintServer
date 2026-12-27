@@ -6,14 +6,14 @@
   const states: Record<UsbIpState, [label: string, tone: string, next: string]> = {
     disabled: ['未启用', '', '虚拟 USB 已关闭。可在设备设置中启用。'],
     start_failed: ['启动失败', 'err', '端口或 USB 主机初始化未完成。请先查看设备日志；电脑端重试不能修复服务启动失败。'],
-    network_paused: ['局域网连接暂不可用', 'warn', '请等待打印桥恢复 Wi-Fi，或退出配网模式后再连接。'],
-    wait_usb: ['等待 USB 设备', 'warn', '请打开打印机电源，用 USB 线直接连接打印桥的 USB Host 口，不要经过 USB 集线器。'],
-    ready: ['等待电脑挂载', 'ok', '打印桥已识别 USB 设备。请在获准的电脑上列出设备，再执行挂载。'],
+    network_paused: ['局域网连接暂不可用', 'warn', '请等待设备恢复 Wi-Fi，或退出配网模式后再连接。'],
+    wait_usb: ['等待 USB 设备', 'warn', '请打开打印机电源，用 USB 线直接连接设备的 USB Host 口，不要经过 USB 集线器。'],
+    ready: ['等待电脑挂载', 'ok', '设备已识别 USB 设备。请在获准的电脑上列出设备，再执行挂载。'],
     waiting: ['等待本地作业完成', 'busy', '挂载请求已进入打印／扫描队列，当前作业完成后自动交接 USB。'],
     restoring: ['正在恢复本地服务', 'busy', '电脑已断开，正在恢复本地打印和扫描，排队作业会继续执行。'],
-    attaching: ['正在挂载', 'busy', '打印桥正在处理挂载请求，请等候，不要重复连接。'],
+    attaching: ['正在挂载', 'busy', '设备正在处理挂载请求，请等候，不要重复连接。'],
     attached: ['已建立透传会话', 'ok', '请在 Windows 设备管理器中核对打印机，再用原厂驱动分别验证打印和扫描。'],
-    disconnecting: ['正在断开并恢复 USB', 'busy', '请等待打印桥重新识别 USB 设备后再挂载。'],
+    disconnecting: ['正在断开并恢复 USB', 'busy', '请等待设备重新识别 USB 设备后再挂载。'],
     maintenance: ['设备维护中', 'warn', '维护期间不接受新挂载，请等操作结束。'],
     replug: ['USB 未恢复', 'err', '断开清理未完成；若状态持续不变，请重新插拔打印机 USB 线。'],
   };
@@ -31,13 +31,13 @@
     busy: ['挂载时 USB 正被占用', '等待维护或清理结束；不要重复挂载。'],
     protocol: ['收到不完整或不兼容的 USB/IP 请求', '确认客户端是 USB/IP 客户端，而不是 RAW 9100 或 IPP。'],
     port_reset: ['客户端请求端口复位，当前固件未执行', '这不是普通打印错误。若原厂驱动在挂载后无法工作，请先记录此状态并复测；当前固件不会假装完成端口复位。'],
-    handshake_timeout: ['USB/IP 握手超时', '确认电脑和打印桥都在同一局域网，再重试列出设备。'],
+    handshake_timeout: ['USB/IP 握手超时', '确认电脑和设备都在同一局域网，再重试列出设备。'],
     tcp_read: ['TCP 请求中断或未收完整', '检查电脑连接、Wi-Fi 信号及防火墙。'],
     tcp_write: ['无法向电脑发送 USB/IP 响应', '检查电脑客户端是否仍在运行、网络是否稳定。'],
     tcp_write_timeout: ['电脑长时间未接收 USB/IP 数据', '检查电脑客户端和 Wi-Fi；确认扫描软件未卡住，再重连。'],
     control_timeout: ['USB 控制请求超时', '检查打印机状态和 USB 线，再试原厂驱动。'],
     out_timeout: ['USB 写入超时', '检查打印机是否缺纸、卡纸或离线。'],
-    cancel_failed: ['USB 请求未能正常取消', '等待打印桥重新枚举，恢复后再挂载。'],
+    cancel_failed: ['USB 请求未能正常取消', '等待设备重新枚举，恢复后再挂载。'],
     usb_transfer: ['USB 数据传输异常', '检查线材和设备状态，用原厂驱动复测。'],
     local_handback: ['电脑空闲，USB 已交回本地队列', '检测到本地打印/扫描在排队，且电脑 30 秒没有 USB 请求；本地作业继续执行，重新挂载即可交回电脑。'],
     memory: ['USB/IP 传输内存不足', '等待其他工作完成后再试，仍失败时查看设备日志。'],
@@ -71,11 +71,11 @@
       <div class="diagnosis small">
         {#if lastError}<p><strong>{live.lastError === 'local_handback' ? '最近事件' : '最近故障'}：{lastError[0]}</strong>。{lastError[1]}</p>{/if}
         {#if live.lastDenied === 'subnet'}
-          <p><strong>最近拒绝：不在允许的 IPv4 子网</strong>。电脑应连接打印桥所在的局域网，而不是配网热点或访客网络。</p>
+          <p><strong>最近拒绝：不在允许的 IPv4 子网</strong>。电脑应连接设备所在的局域网，而不是配网热点或访客网络。</p>
         {:else if live.lastDenied === 'allowlist'}
           <p><strong>最近拒绝：白名单未放行</strong>。检查这台电脑的同一条规则是否同时允许打印和扫描。</p>
         {/if}
-        <p class="muted">这是整台打印桥的历史记录，不一定来自当前电脑；成功建立新会话或重启后清除。</p>
+        <p class="muted">这是这台设备的历史记录，不一定来自当前电脑；成功建立新会话或重启后清除。</p>
       </div>
     {/if}
     {#if live.listening && live.state !== 'disabled'}
@@ -91,9 +91,9 @@
         <summary>Windows 连接与断开</summary>
         <ol class="small">
           <li>安装适合电脑架构的签名版 <a href="https://github.com/vadimgrn/usbip-win2/releases" target="_blank" rel="noreferrer">usbip-win2</a>，不必关闭驱动签名保护。</li>
-          <li>电脑和打印桥必须在同一 IPv4 子网。白名单启用时，同一条 IP 或 MAC 规则须同时允许打印和扫描，可在设备设置中修改。</li>
+          <li>电脑和设备必须在同一 IPv4 子网。白名单启用时，同一条 IP 或 MAC 规则须同时允许打印和扫描，可在设备设置中修改。</li>
           {#if live.discovery}
-            <li>可在电脑上运行仓库的 <code>python tools/oneprint_usbip.py</code>，搜索并选择打印桥，无需手输 IP。首次需安装依赖 <code>python -m pip install zeroconf</code>。</li>
+            <li>可在电脑上运行仓库的 <code>python tools/oneprint_usbip.py</code>，搜索并选择设备，无需手输 IP。首次需安装依赖 <code>python -m pip install zeroconf</code>。</li>
           {/if}
           <li>手动连接时，先列出设备，确认列表里有总线号 <code>{live.busid}</code>，再挂载。
             {#if canAttach && address}
@@ -117,7 +117,7 @@
   {:else if device.online}
     <p class="muted small">当前固件未提供 USB/IP 状态，无法确认 TCP 3240 是否监听。更新支持此状态的固件后可在这里查看。</p>
   {:else}
-    <p class="muted small">恢复与打印桥的连接后，才会显示当前地址和挂载状态。</p>
+    <p class="muted small">恢复与设备的连接后，才会显示当前地址和挂载状态。</p>
   {/if}
 </section>
 

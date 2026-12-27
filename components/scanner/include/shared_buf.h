@@ -37,6 +37,8 @@ size_t sbuf_size(void);
 // Exclusive write access. NULL while someone else writes or reads it, or when
 // no memory can be had.
 uint8_t *sbuf_acquire(sbuf_user_t user, size_t *size);
+// A bounded writer requests exactly want bytes, or fails before consuming any data.
+uint8_t *sbuf_acquire_sized(sbuf_user_t user, size_t want, size_t *size);
 // Ends the write access; content_len bytes stay readable as `user`'s content.
 // With nothing kept, an on-demand buffer is freed here.
 void sbuf_release(sbuf_user_t user, size_t content_len);

@@ -5,6 +5,7 @@
 #include "log_capture.h"
 #include "usb_diag.h"
 #include "print_job.h"
+#include "remote_print.h"
 #include "airprint_esp.h"
 #include "scan_service.h"
 #include "shared_buf.h"
@@ -95,7 +96,7 @@ static atomic_uint mode;
 static bool polling; // Protected by settings_lock.
 static atomic_bool started;
 static atomic_bool online;
-static atomic_bool cups_busy;
+static atomic_bool cups_busy, remote_enabled, sync_print_consent;
 static atomic_bool usbip_mode;
 static atomic_uint cups_generation;
 static atomic_uint cups_ready_until;
@@ -814,9 +815,18 @@ static void dl_fetch(const char *id,const char *sha) {
              stored?", stored for the printer":profile?", not a pinned printer firmware":"");
     result(id,ok?"downloaded":"failed");
 }
+static void remote_print(const char *,const char *,const char *,const char *,const char *);
 static void command(char *s) {
     char *ctx=NULL,*type=strtok_r(s," ",&ctx),*id=strtok_r(NULL," ",&ctx),*arg=strtok_r(NULL," ",&ctx);
     if(!type)return;
+    if(!strcmp(type,"rprint")) {
+        char *bytes=strtok_r(NULL," ",&ctx),*gen=strtok_r(NULL," ",&ctx),*kind=strtok_r(NULL," ",&ctx);
+        if(!strtok_r(NULL," ",&ctx)&&!atomic_exchange(&cups_busy,true)) {
+            remote_print(id,arg,bytes,gen,kind);
+            atomic_store(&cups_busy,false);
+        }
+        return;
+    }
     if(!strcmp(type,"catalog")) {
         char *size=strtok_r(NULL," ",&ctx);
         if(!id||!arg||!size||strtok_r(NULL," ",&ctx))return;
@@ -898,6 +908,11 @@ static void cloud_poll(void) {
     char r[100]="null";
     if(result_id[0])snprintf(r,sizeof r,"{\"id\":\"%s\",\"state\":\"%s\"}",result_id,result_state);
     int n=snprintf(body,CAP,"{\"cupsFallback\":%s,\"version\":\"%s\",\"uptime\":%u,\"heap\":%u,\"rssi\":%d,\"otaValid\":%s,\"allowOta\":%s,\"allowProfile\":%s,\"printer\":{\"vid\":%u,\"pid\":%u,\"mfg\":\"%s\",\"mdl\":\"%s\",\"cmd\":\"%s\",\"driver\":\"%s\",\"identity\":\"%s\"}%s,\"print\":\"%s\",\"scan\":\"%s\",\"diagnostics\":%s,\"result\":%s,\"scanner\":%s,\"boot\":\"%s\",\"usbGeneration\":%u,\"catalog\":%u,\"probe\":%s}",atomic_load(&usbip_mode)?"false":"true",esp_app_get_description()->version,(unsigned)(esp_timer_get_time()/1000000),(unsigned)esp_get_free_heap_size(),wifi_rssi(),valid?"true":"false",enabled(2)?"true":"false",enabled(4)?"true":"false",i.vid,i.pid,em,ed,ec,drv?drv->id:"",hx,fw,state(a.job.state),state(scan.state),diag,r,print_job_usb_scan_model()?"true":"false",boot_id,(unsigned)usb_generation,(unsigned)catalog_version,probe);
+    if(n>0&&n<CAP&&atomic_load(&remote_enabled)&&!atomic_load(&usbip_mode)&&!printer_target_is_net()&&
+       i.vid&&!i.ipp_usb&&(rp_supported(drv)||!drv)) {
+        int extra=snprintf(body+n-1,CAP-n+1,",\"remotePrint\":\"%s\"}",drv?"mono":"cups");
+        n=extra>0?n-1+extra:CAP;
+    }
     free(diag);
     diag=NULL;
     if(n<=0||n>=CAP||!enabled(0)||usb_generation!=usb_printer_generation())goto done;
@@ -983,13 +998,17 @@ static void poll_if_enabled(void) {
     polling=run;
     xSemaphoreGive(settings_lock);
     if(run) {
-        if((m!=CLOUD_READY&&atomic_load(&online)&&bound_id[0])||register_cloud(m))cloud_poll();
+        if((m!=CLOUD_READY&&atomic_load(&online)&&bound_id[0])||register_cloud(m)) {
+            atomic_store(&sync_print_consent,false);
+            cloud_poll();
+        }
         xSemaphoreTake(settings_lock,portMAX_DELAY);
         polling=false;
         xSemaphoreGive(settings_lock);
     }
 }
 #endif
+#include "cloud_support.inc"
 static void worker(void *arg) {
     (void)arg;
     unsigned wait_s=30;
@@ -998,7 +1017,7 @@ static void worker(void *arg) {
 #ifdef PRINTSERVER_QEMU_CLOUD_TEST
         if(!atomic_load(&mode))atomic_store(&online,false);
         else poll_if_enabled();
-        vTaskDelay(pdMS_TO_TICKS(4000));  // Keep the server's real poll rate limit.
+        unsigned delay_ms=4000;  // Keep the server's real poll rate limit.
 #else
         if(!atomic_load(&mode)||!wifi_connected()){atomic_store(&online,false);wait_s=30;}
 #ifndef PRINTSERVER_QEMU_SELFTEST
@@ -1019,8 +1038,17 @@ static void worker(void *arg) {
         (void)cloud_poll;
 #endif
         // Jitter avoids all devices retrying in lockstep after an outage.
-        vTaskDelay(pdMS_TO_TICKS((wait_s+(esp_random()%5u))*1000u));
+        unsigned delay_ms=(wait_s+(esp_random()%5u))*1000u;
 #endif
+        const int64_t start_wait=esp_timer_get_time();
+        int64_t until=start_wait+(int64_t)delay_ms*1000;
+        while(esp_timer_get_time()<until) {
+            // Sync opt-in promptly while respecting the server's 3s poll floor.
+            if(atomic_load(&sync_print_consent)&&atomic_load(&online)&&
+               esp_timer_get_time()-start_wait>=4000000&&!is_busy()&&!atomic_load(&cups_busy))break;
+            support_step();
+            vTaskDelay(pdMS_TO_TICKS(500));
+        }
     }
 }
 void cloud_set_usbip(bool on) {
@@ -1043,6 +1071,8 @@ void cloud_start(bool (*busy)(void),bool (*enter)(void),void (*leave)(void)) {
     }
     catalog_load();
     atomic_store(&mode,config.mode);
+    uint8_t allow=0;
+    atomic_store(&remote_enabled,load("print_optin",&allow,sizeof allow)&&allow==1);
     uint8_t p[PROFILE_SIZE];
     if(load("profile",p,sizeof p)&&verify_profile(p)) {
         portENTER_CRITICAL(&lock);
@@ -1076,9 +1106,9 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
         else if(m&&time(NULL)<=1735689600)link="waiting_time";
 #endif
         const long long age=m&&cloud_last_success_us?(esp_timer_get_time()-cloud_last_success_us)/1000000:-1;
-        snprintf(s,sizeof s,"{\"enabled\":%s,\"flags\":%u,\"online\":%s,\"autoRegistration\":true,\"autoManaged\":%s,\"registration\":\"%s\",\"deviceRef\":\"%s\",\"cloudLink\":\"%s\",\"lastCloudSuccessAgo\":%lld}",
+        snprintf(s,sizeof s,"{\"enabled\":%s,\"flags\":%u,\"online\":%s,\"autoRegistration\":true,\"autoManaged\":%s,\"registration\":\"%s\",\"deviceRef\":\"%s\",\"cloudLink\":\"%s\",\"lastCloudSuccessAgo\":%lld,\"remotePrint\":%s}",
                  m?"true":"false",m&7,(m&1)&&atomic_load(&online)?"true":"false",m&CLOUD_AUTO?"true":"false",
-                 !m?"off":r==REG_REVOKED?"revoked":r==REG_PENDING?"pending":(m&1)?"approved":"waiting",ref,link,age);
+                 !m?"off":r==REG_REVOKED?"revoked":r==REG_PENDING?"pending":(m&1)?"approved":"waiting",ref,link,age,atomic_load(&remote_enabled)?"true":"false");
         reply(h,"200 OK",s);
         return true;
     }
@@ -1088,8 +1118,10 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
         return true;
     }
     int64_t n=airprint_http_body_length(h);
-    char b[224];
-    if(n<=0||n>=sizeof b||airprint_http_read_body(h,b,n)!=n) {
+    char small[224];
+    char *b=n>0&&n<sizeof small?small:n>0&&n<=2200?heap_caps_malloc(n+1,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT):NULL;
+    if(!b||airprint_http_read_body(h,b,n)!=n) {
+        if(b&&b!=small)free(b);
         airprint_http_close_after_response(h);
         reply(h,"400 Bad Request","{}");
         return true;
@@ -1097,10 +1129,29 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
     b[n]=0;
     size_t l=strlen(csrf);
     if((size_t)n<=l||strncmp(b,csrf,l)||b[l]!='\n'||strlen(b)!=n) {
+        if(b!=small)free(b);
         reply(h,"403 Forbidden","{}");
         return true;
     }
     char *v=b+l+1;
+    if(!strncmp(v,"support:",8)) {
+        support_local(h,v+8);
+        if(b!=small){erase(b,n);free(b);}
+        return true;
+    }
+    if(b!=small){free(b);reply(h,"400 Bad Request","{}");return true;}
+    if(!strcmp(v,"print-on")||!strcmp(v,"print-off")) {
+        uint8_t allow=!strcmp(v,"print-on");
+        if(LAN_TOKEN[0]&&!airprint_token_matches(LAN_TOKEN,airprint_http_auth_token(h))) {
+            reply(h,"403 Forbidden","{}"); return true;
+        }
+        if(allow&&!atomic_load(&mode)){reply(h,"409 Conflict","{}");return true;}
+        if(!save("print_optin",&allow,sizeof allow)){reply(h,"500 Internal Server Error","{}");return true;}
+        if(atomic_exchange(&remote_enabled,allow!=0)!=(allow!=0))atomic_store(&sync_print_consent,true);
+        if(!allow&&support_slot&&support_slot->invite)support_clear();
+        reply(h,"200 OK",allow?"{\"remotePrint\":true}":"{\"remotePrint\":false}");
+        return true;
+    }
     if(!strcmp(v,"off")||!strcmp(v,"on")) {
         bool off=!strcmp(v,"off");
         if(!off&&LAN_TOKEN[0]&&!airprint_token_matches(LAN_TOKEN,airprint_http_auth_token(h))) {
@@ -1118,14 +1169,18 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
         cloud_config_t next=config;
         next.mode=off?0:CLOUD_READY;
         if(off) {
+            support_clear();
             grant_until=0;
+            atomic_store(&remote_enabled,false);
+            atomic_store(&sync_print_consent,false);
             atomic_store(&mode,0); // Fail closed even if persistence fails.
             atomic_store(&registration,REG_NONE);
             cloud_reset_contact();
             atomic_store(&cups_ready_until,0);
             atomic_store(&online,false);
         }
-        bool ok=save("config",&next,sizeof next);
+        uint8_t denied=0;
+        bool ok=(!off||save("print_optin",&denied,sizeof denied))&&save("config",&next,sizeof next);
         if(ok) {
             config.mode=next.mode; // No concurrent change to the bearer bytes.
             atomic_store(&mode,next.mode);
@@ -1203,6 +1258,14 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
     }
     cloud_config_t next=config;
     next.mode=f;
+    if(rotate) {
+        uint8_t denied=0;
+        atomic_store(&remote_enabled,false);
+        if(!save("print_optin",&denied,sizeof denied)){
+            erase(&next,sizeof next);
+            reply(h,"500 Internal Server Error","{}");return true;
+        }
+    }
     if(rotate||!has_bearer(&next))esp_fill_random(next.bearer,sizeof next.bearer);
     char t[65],enroll[65],s[144];
     uint8_t hash[32];
@@ -1302,6 +1365,8 @@ static esp_err_t cups_sink_begin(usb_job_stop_fn stop,void *ctx)
 #define cups_sink_end usb_printer_job_end
 #endif
 
+#include "remote_print.inc"
+
 static const char *cups_send(airprint_http_t *h,unsigned generation,int64_t n,bool *sent)
 {
     usb_printer_info_t i;
@@ -1360,7 +1425,7 @@ static const char *cups_send(airprint_http_t *h,unsigned generation,int64_t n,bo
     owns_usb=true;
     stage="download";
     size_t cap;
-    spool=sbuf_acquire(SBUF_PRINT,&cap);
+    spool=sbuf_acquire_sized(SBUF_PRINT,(size_t)len,&cap);
     if(!spool||len>cap)goto cleanup;
     error="conversion_failed";
     esp_http_client_set_timeout_ms(c,8000);
@@ -1389,7 +1454,7 @@ static const char *cups_send(airprint_http_t *h,unsigned generation,int64_t n,bo
 cleanup:
     if(!*sent)ESP_LOGW("cloud","CUPS job stopped at %s (%d)",stage,c?esp_http_client_get_status_code(c):0);
     if(c)esp_http_client_cleanup(c);
-    if(spool)sbuf_release(SBUF_PRINT,0);
+    if(spool){erase(spool,cap);sbuf_release(SBUF_PRINT,0);}
     if(owns_usb)cups_sink_end(wrote_usb&&!*sent);
     free(block);
     psa_hash_abort(&upload);

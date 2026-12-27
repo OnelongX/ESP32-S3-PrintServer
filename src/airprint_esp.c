@@ -507,7 +507,7 @@ static void setup_page(airprint_http_t *h)
     // Stream immutable fragments. The SSID list is fetched only on demand.
     const char *parts[] = {
         wifi_portal_page_head(), wifi_portal_page_shell(),
-        "<h1>连接无线网络</h1><p>选择打印桥要加入的 2.4 GHz Wi-Fi。</p>"
+        "<h1>连接无线网络</h1><p>选择设备要加入的 2.4 GHz Wi-Fi。</p>"
         "<form action=/setup/connect method=post autocomplete=off>",
         wifi_picker_html,
         "<label for=pw>Wi-Fi 密码</label><input id=pw name=password type=password maxlength=64 aria-describedby=hint>"
@@ -914,10 +914,18 @@ static bool http_handler(void *ctx, airprint_http_t *h, const char *method, cons
 // use the same memory while no scan is running.
 static uint8_t *shared_buf_alloc(size_t want, size_t *got, void *ctx)
 {
-    (void)want;
     (void)ctx;
     size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
     size_t size = largest > PSRAM_RESERVE + SHARED_BUF_MIN ? largest - PSRAM_RESERVE : 0;
+    // Keep room for TLS and the printer encoder. Never fall back to internal RAM.
+    if (want) {
+        const size_t reserve = 2 * 1024 * 1024;
+        size_t available = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+        if (want > 4 * 1024 * 1024 || want > size || available < reserve + want)
+            size = 0;
+        else
+            size = want;
+    }
     uint8_t *buf = size ? heap_caps_malloc(size, MALLOC_CAP_SPIRAM) : NULL;
     *got = buf ? size : 0;
     if (buf)

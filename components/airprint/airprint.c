@@ -1626,7 +1626,13 @@ static void *pdf_render_thread(void *arg)
     pdf_limits_t lim = {.max_memory = pj->max_memory, .max_pages = 0};
     int st = pdf_open(&doc, pj->data, pj->len, &lim);
     if (st == PDF_OK) {
-        int dpi = d->resolutions[d->nresolutions - 1];     // the driver's default
+        // PDF jobs originate from mobile AirPrint clients and are commonly
+        // camera/image documents. Use the driver's fast/default resolution
+        // for this conversion path. The MFC-7470D advertises 300,600 dpi,
+        // where 300 dpi cuts the pixel workload to one quarter while keeping
+        // text output suitable for normal documents. RAW/9100 jobs keep their
+        // own data and are unaffected by this choice.
+        int dpi = d->resolutions[0];
         int pages = pdf_page_count(doc);
         for (int i = 0; i < pages; i++) {
             st = pdf_render_page(doc, i, dpi, d->color, &pdf_sink, pj->p);

@@ -14,12 +14,14 @@ export type ScanPaper = 'a4' | 'letter' | 'card';
 export interface ScanOptions {
   gray?: boolean;
   clean?: boolean;
+  adf?: boolean;
 }
 
 function scanQuery(paper: ScanPaper, dpi: number, opts?: ScanOptions): string {
   const q = new URLSearchParams({ paper, dpi: String(dpi) });
   if (opts?.gray) q.set('gray', '1');
   if (opts?.clean) q.set('clean', '1');
+  if (opts?.adf) q.set('source', 'adf');
   return q.toString();
 }
 

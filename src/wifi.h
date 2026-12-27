@@ -26,6 +26,8 @@ bool wifi_connected(void);
 bool wifi_configured(void);
 bool wifi_setup_active(void);
 bool wifi_get_ip(char *buf, size_t n);
+// The station netif used by mDNS and AirPrint discovery.
+esp_netif_t *wifi_station_netif(void);
 // Blocking scan for the setup page (also usable outside the hotspot).
 esp_err_t wifi_scan_nearby(setup_networks_t *list);
 // Network byte order; exact station address and a unicast peer on its IPv4 subnet.

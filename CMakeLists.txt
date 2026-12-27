@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16.0)
 # explicit version: ESP-IDF otherwise runs `git describe`, which fails in a
 # repository without commits
-set(PROJECT_VER "0.4.56")
+set(PROJECT_VER "0.5.6")
 list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/src")
 list(REMOVE_DUPLICATES EXTRA_COMPONENT_DIRS)
 option(PRINTSERVER_QEMU_ADMIN_TEST "Enable private setup AP in QEMU admin regression" OFF)
@@ -33,6 +33,7 @@ if(PRINTSERVER_USBIP_IMPORT)
 endif()
 if(PRINTSERVER_QEMU_SELFTEST)
     target_compile_definitions(__idf_src PRIVATE PRINTSERVER_QEMU_SELFTEST)
+    target_compile_definitions(__idf_airprint PRIVATE PRINTSERVER_QEMU_SELFTEST)
     if(PRINTSERVER_QEMU_ADMIN_TEST)
         target_compile_definitions(__idf_src PRIVATE PRINTSERVER_QEMU_ADMIN_TEST)
     endif()

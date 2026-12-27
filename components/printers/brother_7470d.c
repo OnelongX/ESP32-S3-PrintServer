@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MAX_ROW_BYTES 640
+#define MAX_ROW_BYTES 852  // ceil((7016 - 2 * 100) / 8), A4 landscape at 600 dpi
 #define MARGIN_PT 12
 #define MARGIN_HMM 423
 #define UEL "\033%-12345X"
@@ -19,7 +19,8 @@ static const int paper_points[][2] = {{595, 842}, {612, 792}};
 
 typedef struct {
     printer_io_t io;
-    int paper, margin, width, height, stride;
+    int paper, margin, sheet_w, sheet_h;
+    int width, height, stride;
     int src_w, src_h, bpp, next_y, lines, pages;
     bool open, failed;
     uint8_t row[MAX_ROW_BYTES];
@@ -136,10 +137,9 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     j->io = *io;
     j->paper = paper;
     j->margin = MARGIN_PT * dpi / 72;
-    j->width = dots(d->papers[paper].width, dpi) - 2 * j->margin;
-    j->height = dots(d->papers[paper].height, dpi) - 2 * j->margin;
-    j->stride = (j->width + 7) / 8;
-    if (j->height < 1 || j->stride < 1 || j->stride > MAX_ROW_BYTES ||
+    j->sheet_w = dots(d->papers[paper].width, dpi);
+    j->sheet_h = dots(d->papers[paper].height, dpi);
+    if (j->sheet_w <= 2 * j->margin || (j->sheet_h - 2 * j->margin + 7) / 8 > MAX_ROW_BYTES ||
         text(j, UEL "@PJL JOB NAME=\"ESP32 Print Bridge\"\r\n@PJL ENTER LANGUAGE = POSTSCRIPT\r\n"
                 "%!PS-Adobe-3.0\n%%LanguageLevel: 2\n%%DocumentData: Clean7Bit\n%%Pages: (atend)\n%%EndComments\n")) {
         free(j);
@@ -154,6 +154,20 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
     if (j->open || j->failed || src_w < 1 || src_w > 20000 || src_h < 1 || src_h > 30000 || (bpp != 1 && bpp != 3))
         return -1;
     int w = paper_points[j->paper][0], h = paper_points[j->paper][1];
+    // Keep incoming rows in scan order. PostScript maps portrait user space
+    // to the source with x'=W*y, y'=H*x for a 90 degree counterclockwise turn.
+    // Always derive from sheet geometry again for mixed-orientation jobs.
+    bool landscape = src_w > src_h && src_w > j->sheet_w;
+    j->width = (landscape ? j->sheet_h : j->sheet_w) - 2 * j->margin;
+    j->height = (landscape ? j->sheet_w : j->sheet_h) - 2 * j->margin;
+    j->stride = (j->width + 7) / 8;
+    if (j->stride < 1 || j->stride > MAX_ROW_BYTES || j->height < 1)
+        return -1;
+    char matrix[80];
+    if (landscape)
+        snprintf(matrix, sizeof matrix, "0 %d %d 0 0 0", j->height, j->width);
+    else
+        snprintf(matrix, sizeof matrix, "%d 0 0 -%d 0 %d", j->width, j->height, j->height);
     char head[640];
     int n = snprintf(head, sizeof(head),
         "%%%%Page: %d %d\n<< /PageSize [%d %d] /Duplex false >> setpagedevice\n"
@@ -162,10 +176,10 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
         "{ /a85 currentfile /ASCII85Decode filter def\n"
         "  /rl a85 /RunLengthDecode filter def\n"
         "  << /ImageType 1 /Width %d /Height %d /BitsPerComponent 1 /Decode [0 1]\n"
-        "     /ImageMatrix [%d 0 0 -%d 0 %d] /DataSource rl >> image\n"
+        "     /ImageMatrix [%s] /DataSource rl >> image\n"
         "  rl closefile a85 flushfile\n"
         "} exec\n", j->pages + 1, j->pages + 1, w, h, MARGIN_PT, MARGIN_PT,
-        w - 2 * MARGIN_PT, h - 2 * MARGIN_PT, j->width, j->height, j->width, j->height, j->height);
+        w - 2 * MARGIN_PT, h - 2 * MARGIN_PT, j->width, j->height, matrix);
     if (n < 0 || (size_t)n >= sizeof(head) || append(j, head, (size_t)n))
         return -1;
     j->open = true;
@@ -285,7 +299,7 @@ static int test_page(const printer_driver_t *d, const printer_io_t *io, int dpi,
 const printer_driver_t brother_7470d_driver = {
     .id = "brother-mfc7470d", .make_model = "Brother MFC-7470D",
     .usb_mfg = "Brother", .usb_mdl = "MFC-7470D", .usb_vid = 0x04f9, .usb_pid = 0x0271,
-    .color = false, .scanner = true,
+    .color = false, .scanner = true, .landscape_raster = true,
     .resolutions = {300, 600}, .nresolutions = 2,
     .papers = papers, .npapers = 2,
     .margin_left = MARGIN_HMM, .margin_right = MARGIN_HMM,

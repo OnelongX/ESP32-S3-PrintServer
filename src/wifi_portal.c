@@ -1,4 +1,5 @@
 #include "wifi_portal.h"
+#include "wifi.h"
 #include "wifi_setup_store.h"
 #include "access_control.h"
 #include "admin_auth.h"
@@ -11,6 +12,7 @@
 
 #include "esp_http_server.h"
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "esp_idf_version.h"
 #include "esp_random.h"
 #include "esp_system.h"
@@ -27,12 +29,14 @@ static esp_netif_t *s_sta;
 static uint32_t s_ap_ip;
 static char s_token[WIFI_SETUP_TOKEN_BYTES + 1];
 static char s_ip[16];
+static char s_error[96];
 static wifi_setup_config_t s_next;
 static wifi_setup_network_t s_current;
 static bool s_has_wifi, s_reuse_wifi, s_physical, s_private_ap;
 static char s_default_host[WIFI_SETUP_HOST_MAX + 1], s_default_name[WIFI_SETUP_NAME_MAX + 1];
 static atomic_int s_state;
 enum { FORM, STAGING, QUEUED, TESTING, FAILED, SAVED };
+static const char *TAG = "wifi_portal";
 
 static esp_err_t open_ap_client(httpd_handle_t server, int fd)
 {
@@ -75,7 +79,7 @@ static void headers(httpd_req_t *r)
     httpd_resp_set_hdr(r, "X-Content-Type-Options", "nosniff");
     httpd_resp_set_hdr(r, "Referrer-Policy", "no-referrer");
     httpd_resp_set_hdr(r, "Content-Security-Policy",
-                      "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+                      "default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
 }
 
 static esp_err_t text(httpd_req_t *r, const char *status, const char *message)
@@ -86,13 +90,13 @@ static esp_err_t text(httpd_req_t *r, const char *status, const char *message)
     return httpd_resp_sendstr(r, message);
 }
 
-// The HTTP task alone requests a refresh and reads published results. Only
-// the provisioning task writes while SCAN_PENDING/BUSY: no page references
-// the rows in those states. Reopening the form reuses the last snapshot.
+// Port 80 and the provisioning server share one radio scan. The lock covers
+// admission and snapshot copies only. No HTTP or radio calls while held.
 enum { SCAN_PENDING, SCAN_BUSY, SCAN_READY, SCAN_ERROR };
-static atomic_int s_scan;
+static atomic_int s_scan = SCAN_READY;
+static portMUX_TYPE s_scan_lock = portMUX_INITIALIZER_UNLOCKED;
 static setup_networks_t s_networks;
-static int64_t s_refresh_after; // HTTP task only, monotonic microseconds
+static int64_t s_refresh_after;
 
 void wifi_portal_add_network(setup_networks_t *list, const char *ssid, int rssi, bool secure)
 {
@@ -118,17 +122,56 @@ void wifi_portal_add_network(setup_networks_t *list, const char *ssid, int rssi,
     list->rows[k].secure = secure;
 }
 
-void wifi_portal_poll_scan(esp_err_t (*scan)(setup_networks_t *))
+static void run_scan(esp_err_t (*scan)(setup_networks_t *))
 {
-    int state = atomic_load(&s_state), expected = SCAN_PENDING;
-    if ((state != FORM && state != FAILED) || !atomic_compare_exchange_strong(&s_scan, &expected, SCAN_BUSY)) return;
+    int expected = SCAN_PENDING;
+    if (!atomic_compare_exchange_strong(&s_scan, &expected, SCAN_BUSY)) return;
+    // Readers skip the result buffer from admission until publication.
     s_networks.count = 0;
     esp_err_t err = scan(&s_networks);
     atomic_store(&s_scan, err == ESP_OK ? SCAN_READY : SCAN_ERROR);
 }
 
-// Static CSS and small HTML chunks: no internet, JS, large stack page or
-// web-asset filesystem needed. The CSP still disallows all scripts.
+void wifi_portal_poll_scan(esp_err_t (*scan)(setup_networks_t *))
+{
+    int state = atomic_load(&s_state);
+    if (state == FORM || state == FAILED) run_scan(scan);
+}
+
+static void setup_scan_task(void *arg)
+{
+    (void)arg;
+    run_scan(wifi_scan_nearby);
+    vTaskDelete(NULL);
+}
+
+esp_err_t wifi_portal_request_scan(bool standalone)
+{
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_scan_lock);
+    int provisioning = atomic_load(&s_state);
+    if (!standalone && provisioning != FORM && provisioning != FAILED) {
+        portEXIT_CRITICAL(&s_scan_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    int state = atomic_load(&s_scan);
+    bool busy = state == SCAN_PENDING || state == SCAN_BUSY;
+    bool start = !busy && now >= s_refresh_after;
+    if (start) {
+        s_refresh_after = now + 5000000;
+        atomic_store(&s_scan, SCAN_PENDING);
+    }
+    portEXIT_CRITICAL(&s_scan_lock);
+    if (busy) return ESP_OK;
+    if (!start) return ESP_ERR_TIMEOUT;
+    // During provisioning the existing Wi-Fi task serializes scans with trials.
+    if (standalone && xTaskCreate(setup_scan_task, "setup_scan", 8192, NULL, 3, NULL) != pdPASS) {
+        atomic_store(&s_scan, SCAN_ERROR);
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
 static const char head[] = "<!doctype html><html lang=zh-CN><head><meta charset=utf-8>"
     "<meta name=viewport content='width=device-width,initial-scale=1'><meta name=color-scheme content=light>"
     "<title>无线设置 · OnePrint</title><style>"
@@ -148,27 +191,51 @@ static const char head[] = "<!doctype html><html lang=zh-CN><head><meta charset=
     ".tip,[role=alert],[role=status]{padding:.7rem .9rem;background:#eef7f3;border-radius:.55rem}"
     "[role=alert]{background:#fff1e5;color:#793b18}:focus-visible{outline:3px solid #238e84;outline-offset:2px}"
     "fieldset{padding:0;border:0;margin:1rem 0;min-width:0}legend{font-weight:700;margin-bottom:.45rem}"
-    ".nets{max-height:16rem;overflow-y:auto}.net{margin:0 0 .35rem;position:relative;cursor:pointer}.net input{"
-    "position:absolute;left:.85rem;top:50%;transform:translateY(-50%);width:18px;height:18px;margin:0;accent-color:#086652}"
-    ".item{display:flex;gap:.65rem;align-items:center;justify-content:space-between;border:1px solid #cadad4;"
-    "border-radius:.7rem;padding:.7rem .8rem .7rem 2.65rem;min-height:48px}.net input:checked+.item{background:#e6f5ee;"
-    "border-color:#17705b}.net input:focus-visible+.item{outline:2px solid #17705b;outline-offset:-2px}"
-    ".item b{white-space:pre-wrap;overflow-wrap:anywhere;min-width:0}.item small{white-space:nowrap;font-size:.74rem;font-weight:500}"
     "hr{border:0;border-top:1px solid #dae5e0;margin:.6rem 0 1rem}"
     "small,footer{color:#52686b}footer{font-size:.8rem;text-align:center}</style>";
-static const char shell[] = "</head><body><main><div class=brand><span class=mark aria-hidden=true>OP</span>"
-    "OnePrint<span class=chip>本地配网</span></div><section>";
+static const char shell[] = "</head><body><main><section>";
 static const char foot[] = "</section><footer>OnePrint · 无线设置</footer></main></body></html>";
 
 static esp_err_t chunk(httpd_req_t *r, const char *s) { return httpd_resp_sendstr_chunk(r, s); }
 #define SEND(s) do { if (chunk(r, (s)) != ESP_OK) return ESP_FAIL; } while (0)
+const char *wifi_portal_saved_ip(void)
+{
+    return atomic_load(&s_state) == SAVED && s_ip[0] ? s_ip : NULL;
+}
+
+bool wifi_portal_connecting(void)
+{
+    int st = atomic_load(&s_state);
+    return st == QUEUED || st == TESTING || st == STAGING;
+}
+
+void wifi_portal_success_html(char *html, size_t capacity, const char *ip)
+{
+    snprintf(html, capacity,
+             "<h1>配网成功</h1>"
+             "<p>已连接 Wi-Fi，2 秒后自动打开工作台。</p>"
+             "<p class=tip>内网 IP<br><a id=lan href='http://%s/' style='font-size:1.45rem;font-weight:700'>%s</a></p>"
+             "<p>如果未能打开，请连接同一 Wi-Fi，再点击上方地址。</p>"
+             "<hr><small>仍连接 OnePrint 热点时，也可打开 <a href='http://" WIFI_SETUP_IP "/'>" WIFI_SETUP_IP "</a></small>"
+             "<script>setTimeout(function(){location.replace(document.getElementById('lan').href)},2000)</script>",
+             ip, ip);
+}
+
 static esp_err_t begin(httpd_req_t *r, const char *status, bool refresh)
 {
     headers(r);
     httpd_resp_set_status(r, status);
     httpd_resp_set_type(r, "text/html; charset=utf-8");
     SEND(head);
-    if (refresh) SEND("<meta http-equiv=refresh content=2>");
+    if (refresh) {
+        if (atomic_load(&s_state) == SAVED && s_ip[0]) {
+            char meta[96];
+            snprintf(meta, sizeof(meta), "<noscript><meta http-equiv=refresh content='2;url=http://%s/'></noscript>", s_ip);
+            SEND(meta);
+        } else {
+            SEND("<meta http-equiv=refresh content=2>");
+        }
+    }
     return chunk(r, shell);
 }
 static esp_err_t end(httpd_req_t *r)
@@ -193,6 +260,21 @@ static void html_escape(char *out, const char *value)
         else *d++ = *value;
     }
     *d = 0;
+}
+
+static void json_escape(char *out, size_t cap, const char *value)
+{
+    size_t used = 0;
+    for (; value && *value && used + 2 < cap; ++value) {
+        unsigned char c = (unsigned char)*value;
+        if (c == '"' || c == '\\') {
+            if (used + 2 >= cap) break;
+            out[used++] = '\\'; out[used++] = (char)c;
+        } else if (c >= 32 && c != 127) {
+            out[used++] = (char)c;
+        }
+    }
+    out[used] = 0;
 }
 
 static esp_err_t setup_field(httpd_req_t *r, const char *key, const char *label, const char *value,
@@ -230,52 +312,38 @@ static esp_err_t home(httpd_req_t *r)
 {
     if (!local_host(r)) return text(r, "403 Forbidden", "请直接打开 http://" WIFI_SETUP_IP ":8080/ 进入配网。");
     bool manual = r->user_ctx != NULL;
-    int st = atomic_load(&s_state), scan = atomic_load(&s_scan);
+    int st = atomic_load(&s_state);
     bool form = st == FORM || st == FAILED;
-    bool searching = scan == SCAN_PENDING || scan == SCAN_BUSY;
-    if (begin(r, "200 OK", form ? !manual && searching : st != SAVED) != ESP_OK) return ESP_FAIL;
+    if (begin(r, "200 OK", !form) != ESP_OK) return ESP_FAIL;
     if (st == SAVED) {
-        char ip[200];
-        snprintf(ip, sizeof(ip), "<h1>配网成功</h1><p>请切回刚才选择的 Wi-Fi，再打开打印桥。</p><a href='http://%s/'>http://%s/</a>", s_ip, s_ip);
-        SEND(ip);
-        SEND("<p>请记下 IP。若换回原 Wi-Fi 后无法打开，可长按 BOOT 约 6 秒重新配网并切回 DHCP。</p>");
+        char success[WIFI_SUCCESS_HTML_CAP];
+        wifi_portal_success_html(success, sizeof success, s_ip);
+        SEND(success);
     } else if (!form) {
-        SEND("<h1>正在连接路由器</h1><p class=tip>请保持连接配网热点，结果会自动更新。如果热点短暂断开，请重新加入。</p>");
+        SEND("<h1>正在连接路由器</h1><p class=tip>正在验证 Wi-Fi、获取 IP 并保存配置，请保持连接配网热点。页面会自动刷新，请不要关闭设备电源。</p>");
     } else {
         SEND(manual ? "<h1>手动添加网络</h1><p>输入隐藏网络或未列出网络的名称。</p>" :
                       "<h1>连接无线网络</h1><p>选择打印桥要加入的 2.4 GHz Wi-Fi。</p>");
-        if (st == FAILED) SEND("<p role=alert>未能连接或保存，原配置未更改。请检查 Wi-Fi 密码、地址模式和路由器设置后重试。</p>");
-        bool choices = !manual && scan == SCAN_READY && s_networks.count;
-        if (manual || choices) {
-            SEND("<form action=/configure method=post autocomplete=off>");
-            if (token(r) != ESP_OK) return ESP_FAIL;
-            if (manual) SEND("<label for=ssid>网络名称</label><input id=ssid name=ssid required maxlength=32 autocapitalize=none spellcheck=false>");
-            else {
-                SEND("<fieldset><legend>附近网络</legend><div class=nets>");
-                for (unsigned i = 0; i < s_networks.count; i++) {
-                    const setup_network_t *net = &s_networks.rows[i];
-                    char safe[32 * 6 + 1], row[640]; html_escape(safe, net->ssid);
-                    snprintf(row, sizeof(row), "<label class=net><input type=radio name=ssid required value=\"%s\"><span class=item><b>%s</b><small>%s · %s</small></span></label>",
-                             safe, safe, net->rssi >= -60 ? "信号强" : net->rssi >= -75 ? "信号中" : "信号弱", net->secure ? "加密" : "开放");
-                    SEND(row);
-                }
-                SEND("</div></fieldset>");
-            }
-            SEND("<label for=pw>Wi-Fi 密码</label><input id=pw name=password type=password maxlength=64 aria-describedby=hint><small id=hint>开放网络无需密码。</small><details><summary>高级：IPv4 与设备名称</summary>");
-            if (network_fields(r) != ESP_OK) return ESP_FAIL;
-            SEND("</details><button>连接并保存</button></form>");
-        } else if (searching) SEND("<p class=tip role=status>正在搜索附近网络，请稍候…</p>");
-        else SEND(scan == SCAN_ERROR ? "<p class=tip>搜索没有完成，请重新搜索或手动添加。</p>" : "<p class=tip>没有找到可用网络，请靠近路由器或手动添加。</p>");
-        SEND("<div class=links>");
-        if (manual) SEND("<a href=/>返回附近网络</a>");
-        else {
-            SEND("<a href=/manual>手动添加 / 隐藏网络</a>");
-            if (!searching) {
-                SEND("<form action=/rescan method=post>"); if (token(r) != ESP_OK) return ESP_FAIL;
-                SEND("<button class=link>重新搜索</button></form>");
-            }
+        if (st == FAILED) {
+            char failure[420];
+            snprintf(failure, sizeof(failure),
+                     "<p role=alert><b>配网失败，原配置未更改。</b><br>失败原因：%s</p>"
+                     "<p class=tip>请检查 Wi-Fi 名称、密码、信号强度和地址模式，然后重新提交。</p>",
+                     s_error[0] ? s_error : "未知错误");
+            SEND(failure);
         }
-        SEND("</div><hr>");
+        SEND("<form action=/configure method=post autocomplete=off>");
+        if (token(r) != ESP_OK) return ESP_FAIL;
+        if (manual)
+            SEND("<label for=ssid>网络名称</label><input id=ssid name=ssid required maxlength=32 autocapitalize=none spellcheck=false>");
+        else
+            SEND(wifi_picker_html);
+        SEND("<label for=pw>Wi-Fi 密码</label><input id=pw name=password type=password maxlength=64 aria-describedby=hint>"
+             "<small id=hint>开放网络无需密码。</small><details><summary>高级：IPv4 与设备名称</summary>");
+        if (network_fields(r) != ESP_OK) return ESP_FAIL;
+        SEND("</details><button>连接并保存</button></form>");
+        if (manual) SEND("<a href=/>返回附近网络</a>");
+        SEND("<hr>");
         if (s_has_wifi) SEND("<p><a href=/network>修改已保存网络的 IP 与设备名称</a></p><p><a href=/access>设备访问控制</a></p>");
         SEND("<a href=/manage>热点管理 · 修改热点密码</a>");
         if (s_physical) SEND("<p><a href=/admin>工作台管理员设置</a></p>");
@@ -319,16 +387,56 @@ static esp_err_t rescan(httpd_req_t *r)
     if (!read_form(r, body, sizeof(body), &err)) return err;
     if (r->content_len != sizeof(body) || memcmp(body,"token=",6) || memcmp(body+6,s_token,WIFI_SETUP_TOKEN_BYTES))
         return text(r,"403 Forbidden","请重新打开配网页后再试。");
-    int st = atomic_load(&s_state), sc = atomic_load(&s_scan);
+    int st = atomic_load(&s_state);
     if (st != FORM && st != FAILED) return text(r,"409 Conflict","正在连接无线网络，请稍候。");
-    int64_t now = esp_timer_get_time();
-    if ((sc == SCAN_READY || sc == SCAN_ERROR) && now >= s_refresh_after) {
-        s_refresh_after = now + 5000000;
-        atomic_store(&s_scan,SCAN_PENDING);
-    }
+    char accept[48];
+    bool json = httpd_req_get_hdr_value_str(r, "Accept", accept, sizeof accept) == ESP_OK &&
+                !strcmp(accept, "application/json");
+    esp_err_t result = wifi_portal_request_scan(false);
+    if (json && result != ESP_OK) return text(r, "429 Too Many Requests", "请稍等几秒再扫描。");
     headers(r);
-    httpd_resp_set_status(r,"303 See Other"); httpd_resp_set_hdr(r,"Location","/");
+    if (json) {
+        httpd_resp_set_type(r, "application/json");
+        httpd_resp_set_status(r, "202 Accepted");
+        return httpd_resp_sendstr(r, "{\"state\":\"pending\"}");
+    }
+    httpd_resp_set_status(r,"303 See Other");
+    httpd_resp_set_hdr(r,"Location","/");
     return httpd_resp_send(r,NULL,0);
+}
+
+size_t wifi_portal_scan_json(char *body, size_t capacity)
+{
+    static const char *const states[] = {"pending", "busy", "ready", "error"};
+    setup_networks_t copy = {0};
+    portENTER_CRITICAL(&s_scan_lock);
+    int state = atomic_load(&s_scan);
+    if (state == SCAN_READY) copy = s_networks;
+    portEXIT_CRITICAL(&s_scan_lock);
+
+    int n = snprintf(body, capacity, "{\"state\":\"%s\",\"networks\":[", states[state]);
+    if (n < 0 || (size_t)n + 3 > capacity) return 0;
+    for (unsigned i = 0; i < copy.count; ++i) {
+        char safe[66];
+        json_escape(safe, sizeof safe, copy.rows[i].ssid);
+        int written = snprintf(body + n, capacity - n, "%s{\"ssid\":\"%s\",\"rssi\":%d,\"secure\":%s}",
+                               i ? "," : "", safe, copy.rows[i].rssi, copy.rows[i].secure ? "true" : "false");
+        if (written < 0 || (size_t)n + written + 3 > capacity) return 0;
+        n += written;
+    }
+    memcpy(body + n, "]}", 3);
+    return n + 2;
+}
+
+static esp_err_t scan_status(httpd_req_t *r)
+{
+    if (!local_host(r)) return text(r, "403 Forbidden", "请直接打开配网页面。");
+    char body[WIFI_SCAN_JSON_CAP];
+    size_t n = wifi_portal_scan_json(body, sizeof body);
+    if (!n) return text(r, "500 Internal Server Error", "读取网络列表失败。");
+    headers(r);
+    httpd_resp_set_type(r, "application/json; charset=utf-8");
+    return httpd_resp_send(r, body, n);
 }
 
 static esp_err_t queue_config(httpd_req_t *r, wifi_setup_config_t *cfg, bool reuse_wifi)
@@ -414,7 +522,9 @@ static esp_err_t manage_save(httpd_req_t *r)
     for (size_t i = 0; i < sizeof(saved); ++i)
         diff |= (unsigned char)saved[i] ^ (unsigned char)change.current[i];
     wifi_setup_clear(saved, sizeof(saved));
-    if (err == ESP_OK && s_private_ap && diff)
+    // An open AP starts with an empty key. After the first save, further
+    // changes must match the stored key even before the next AP restart.
+    if (err == ESP_OK && diff)
         err = ESP_ERR_INVALID_ARG;
     else if (err == ESP_OK)
         err = wifi_setup_ap_save(change.replacement);
@@ -741,8 +851,11 @@ esp_err_t wifi_portal_start(esp_netif_t *ap, esp_netif_t *sta, const wifi_setup_
     }
     wifi_setup_clear(random, sizeof(random));
     atomic_store(&s_state, FORM);
-    atomic_store(&s_scan, SCAN_PENDING);
-    s_refresh_after = 0;
+    s_ip[0] = 0;
+    s_error[0] = 0;
+    // Do not occupy the radio while the setup page is opening. The user can
+    // request a scan explicitly, and the provisioning task will run it in the
+    // background after the HTTP response has already reached the client.
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 8080;  // 80 stays free for the main web on the AP
     config.open_fn = open_ap_client;
@@ -766,6 +879,7 @@ esp_err_t wifi_portal_start(esp_netif_t *ap, esp_netif_t *sta, const wifi_setup_
     static const bool manual_mode = true;
     const httpd_uri_t manual = {.uri = "/manual", .method = HTTP_GET, .handler = home, .user_ctx = (void *)&manual_mode};
     const httpd_uri_t refresh = {.uri = "/rescan", .method = HTTP_POST, .handler = rescan};
+    const httpd_uri_t scan = {.uri = "/scan-status", .method = HTTP_GET, .handler = scan_status};
     const httpd_uri_t post = {.uri = "/configure", .method = HTTP_POST, .handler = configure};
     const httpd_uri_t manager = {.uri = "/manage", .method = HTTP_GET, .handler = manage};
     const httpd_uri_t manager_post = {.uri = "/manage", .method = HTTP_POST, .handler = manage_save};
@@ -781,6 +895,7 @@ esp_err_t wifi_portal_start(esp_netif_t *ap, esp_netif_t *sta, const wifi_setup_
     err = httpd_register_uri_handler(s_http, &index);
     if (err == ESP_OK) err = httpd_register_uri_handler(s_http, &manual);
     if (err == ESP_OK) err = httpd_register_uri_handler(s_http, &refresh);
+    if (err == ESP_OK) err = httpd_register_uri_handler(s_http, &scan);
     if (err == ESP_OK)
         err = httpd_register_uri_handler(s_http, &post);
     if (err == ESP_OK)
@@ -809,25 +924,22 @@ bool wifi_portal_take(wifi_setup_config_t *out, bool *reuse_wifi)
     *reuse_wifi = s_reuse_wifi;
     wifi_setup_clear(&s_next, sizeof(s_next));
     atomic_store(&s_state, TESTING);
+    // A connection submitted while a scan was queued takes priority.
+    portENTER_CRITICAL(&s_scan_lock);
+    if (atomic_load(&s_scan) == SCAN_PENDING) atomic_store(&s_scan, SCAN_READY);
+    portEXIT_CRITICAL(&s_scan_lock);
     return true;
 }
 
 // Main-web setup page (port 80): queue a manual SSID/password. The validation
 // matches the portal form; the provisioning loop performs the trial.
-bool wifi_portal_submit_manual(const char *ssid, const char *password)
+bool wifi_portal_submit_manual(const wifi_setup_credentials_t *credentials)
 {
-    if (atomic_load(&s_state) == TESTING)
-        return false;
-    size_t len = ssid ? strlen(ssid) : 0;
-    if (len == 0 || len >= sizeof s_next.credentials.ssid)
-        return false;
-    size_t plen = password ? strlen(password) : 0;
-    if (plen >= sizeof s_next.credentials.password || (plen && plen < 8))
-        return false;
-    wifi_setup_config_t cfg = {.network = s_current};
-    snprintf(cfg.credentials.ssid, sizeof cfg.credentials.ssid, "%s", ssid);
-    snprintf(cfg.credentials.password, sizeof cfg.credentials.password, "%s", password ? password : "");
-    s_next = cfg;
+    int previous = atomic_load(&s_state);
+    if ((previous != FORM && previous != FAILED) ||
+        !atomic_compare_exchange_strong(&s_state, &previous, STAGING)) return false;
+    s_next = (wifi_setup_config_t){.network = s_current, .credentials = *credentials};
+    s_reuse_wifi = false;
     atomic_store(&s_state, QUEUED);
     return true;
 }
@@ -836,32 +948,16 @@ bool wifi_portal_submit_manual(const char *ssid, const char *password)
 const char *wifi_portal_page_head(void) { return head; }
 const char *wifi_portal_page_shell(void) { return shell; }
 const char *wifi_portal_page_foot(void) { return foot; }
-void wifi_portal_escape(char *out, size_t cap, const char *value)
+void wifi_portal_result(bool success, const char *ip, const char *reason)
 {
-    char *d = out;
-    for (; *value && (size_t)(d - out) + 7 < cap; ++value) {
-        const char *esc = *value == '&' ? "&amp;" : *value == '<' ? "&lt;" : *value == '>' ? "&gt;" :
-                          *value == '"' ? "&quot;" : *value == 39 ? "&#39;" : NULL;
-        if (esc) { size_t n = strlen(esc); memcpy(d, esc, n); d += n; }
-        else *d++ = *value;
-    }
-    *d = 0;
-}
-
-const setup_networks_t *wifi_portal_last_networks(void)
-{
-    return &s_networks;
-}
-
-void wifi_portal_request_scan(void)
-{
-    atomic_store(&s_scan, SCAN_PENDING);
-}
-
-void wifi_portal_result(bool success, const char *ip)
-{
-    if (success)
+    if (success) {
         snprintf(s_ip, sizeof(s_ip), "%s", ip);
+        s_error[0] = 0;
+        ESP_LOGI(TAG, "Wi-Fi provisioning succeeded, station IP %s", s_ip);
+    } else {
+        snprintf(s_error, sizeof(s_error), "%s", reason && *reason ? reason : "未知错误");
+        ESP_LOGW(TAG, "Wi-Fi provisioning failed: %s", s_error);
+    }
     atomic_store(&s_state, success ? SAVED : FAILED);
 }
 

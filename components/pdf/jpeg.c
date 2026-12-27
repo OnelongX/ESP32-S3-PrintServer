@@ -20,7 +20,7 @@ typedef struct {
 typedef struct {
     int id, h, v, tq, td, ta;
     int dc_pred;
-    uint8_t *buf;             // samples of the whole component, scaled
+    uint8_t *buf;             // one scaled MCU row
     int w, hgt;               // buffer size in samples
 } jpg_comp_t;
 
@@ -425,15 +425,36 @@ static void jpg_free(jpg_t *j)
     }
 }
 
-static int jpg_pick_scale(int width, int height, int need_w, int need_h, size_t max_bytes, int comps, int *scale)
+static int jpg_pick_scale(const jpg_t *j, int need_w, int need_h, size_t max_bytes, int comps, int *scale)
 {
     static const int scales[4] = {8, 4, 2, 1};
     int fallback = 0;
+    int max_h = 1, max_v = 1;
+    for (int i = 0; i < j->ncomp; i++) {
+        if (j->comp[i].h > max_h)
+            max_h = j->comp[i].h;
+        if (j->comp[i].v > max_v)
+            max_v = j->comp[i].v;
+    }
     for (int i = 0; i < 4; i++) {
         int s = scales[i];
-        int w = (width + s - 1) / s;
-        int h = (height + s - 1) / s;
+        int w = (j->width + s - 1) / s;
+        int h = (j->height + s - 1) / s;
+        int n = 8 / s;
+        int mcus_x = (j->width + 8 * max_h - 1) / (8 * max_h);
+        if ((size_t)w * h > max_bytes / comps)
+            continue;
         size_t bytes = (size_t)w * (size_t)h * (size_t)comps;
+        for (int c = 0; c < j->ncomp; c++) {
+            size_t cw = (size_t)mcus_x * (size_t)j->comp[c].h * (size_t)n;
+            size_t ch = (size_t)j->comp[c].v * (size_t)n;
+            if (cw && ch > SIZE_MAX / cw)
+                return PDF_ERR_MEMORY;
+            size_t plane = cw * ch;
+            if (bytes > SIZE_MAX - plane)
+                return PDF_ERR_MEMORY;
+            bytes += plane;
+        }
         if (bytes > max_bytes)
             continue;
         // Keep the highest resolution that fits. This is the fallback for a
@@ -454,6 +475,12 @@ static int jpg_pick_scale(int width, int height, int need_w, int need_h, size_t 
 int pdf_jpeg_decode(const uint8_t *data, size_t len, int need_w, int need_h, size_t max_bytes,
                     pdf_image_t *out)
 {
+    return pdf_jpeg_decode_ex(data, len, need_w, need_h, max_bytes, true, NULL, NULL, out);
+}
+
+int pdf_jpeg_decode_ex(const uint8_t *data, size_t len, int need_w, int need_h, size_t max_bytes,
+                       bool color, int (*tick)(void *), void *user, pdf_image_t *out)
+{
     memset(out, 0, sizeof(*out));
     if (!data || len < 4)
         return PDF_ERR_FORMAT;
@@ -468,6 +495,8 @@ int pdf_jpeg_decode(const uint8_t *data, size_t len, int need_w, int need_h, siz
     bool have_sof = false, have_sos = false;
     int st = jpg_parse(&j, &have_sof, &have_sos);
     if (st != PDF_OK) {
+        if (st == PDF_ERR_UNSUPPORTED)
+            st = pdf_progressive_jpeg_decode(data, len, max_bytes, tick, user, out);
         jpg_free(&j);
         return st;
     }
@@ -476,9 +505,13 @@ int pdf_jpeg_decode(const uint8_t *data, size_t len, int need_w, int need_h, siz
         return PDF_ERR_FORMAT;
     }
 
-    int comps = j.ncomp == 1 ? 1 : 3;
+    if (j.ncomp == 2)
+        return PDF_ERR_UNSUPPORTED;
+    bool rgb_ids = j.comp[0].id == 'R' && j.comp[1].id == 'G' && j.comp[2].id == 'B';
+    bool luma = !color && j.ncomp == 3 && j.adobe_transform != 0 && !rgb_ids;
+    int comps = j.ncomp == 1 || luma ? 1 : 3;
     int scale = 1;
-    st = jpg_pick_scale(j.width, j.height, need_w, need_h, max_bytes, comps, &scale);
+    st = jpg_pick_scale(&j, need_w, need_h, max_bytes, comps, &scale);
     if (st != PDF_OK) {
         jpg_free(&j);
         return st;
@@ -500,7 +533,7 @@ int pdf_jpeg_decode(const uint8_t *data, size_t len, int need_w, int need_h, siz
     for (int i = 0; i < j.ncomp; i++) {
         jpg_comp_t *c = &j.comp[i];
         c->w = mcus_x * c->h * n;
-        c->hgt = mcus_y * c->v * n;
+        c->hgt = c->v * n;
         c->buf = calloc((size_t)c->w * (size_t)c->hgt, 1);
         c->dc_pred = 0;
         if (!c->buf) {
@@ -522,6 +555,11 @@ int pdf_jpeg_decode(const uint8_t *data, size_t len, int need_w, int need_h, siz
     bool ok = true;
 
     for (int my = 0; my < mcus_y && ok; my++) {
+        if (!(my % 8) && tick && tick(user)) {
+            free(dst);
+            jpg_free(&j);
+            return PDF_ERR_STOPPED;
+        }
         for (int mx = 0; mx < mcus_x && ok; mx++) {
             if (j.restart_interval && mcu_count && mcu_count % j.restart_interval == 0) {
                 j.bitcnt = 0;
@@ -543,76 +581,78 @@ int pdf_jpeg_decode(const uint8_t *data, size_t len, int need_w, int need_h, siz
                             break;
                         }
                         int bx = (mx * c->h + h) * n;
-                        int by = (my * c->v + v) * n;
-                        if (bx + n <= c->w && by + n <= c->hgt)
+                        int by = v * n;
+                        if ((!luma || !i) && bx + n <= c->w && by + n <= c->hgt)
                             jpg_idct(coef, c->buf + (size_t)by * c->w + bx, c->w, n);
                     }
                 }
             }
             mcu_count++;
         }
+        if (!ok)
+            break;
+        // Finish this strip before reusing its component planes.
+        int y0 = my * max_v * n;
+        for (int y = y0; y < out_h && y < y0 + max_v * n; y++) {
+            for (int x = 0; x < out_w; x++) {
+                uint8_t s[JPG_MAX_COMP];
+                for (int i = 0; i < (luma ? 1 : j.ncomp); i++) {
+                    const jpg_comp_t *c = &j.comp[i];
+                    int sx = x * c->h / max_h;
+                    int sy = (y - y0) * c->v / max_v;
+                    if (sx >= c->w)
+                        sx = c->w - 1;
+                    if (sy >= c->hgt)
+                        sy = c->hgt - 1;
+                    s[i] = c->buf[(size_t)sy * c->w + sx];
+                }
+                uint8_t *o = dst + ((size_t)y * out_w + x) * comps;
+                if (comps == 1) {
+                    o[0] = s[0];
+                } else if (j.ncomp == 3) {
+                    if (j.adobe_transform == 0 || rgb_ids) {
+                        o[0] = s[0];
+                        o[1] = s[1];
+                        o[2] = s[2];
+                    } else {
+                        float yv = s[0], cb = (float)s[1] - 128.0f, cr = (float)s[2] - 128.0f;
+                        int r = (int)(yv + 1.402f * cr + 0.5f);
+                        int g = (int)(yv - 0.344136f * cb - 0.714136f * cr + 0.5f);
+                        int b = (int)(yv + 1.772f * cb + 0.5f);
+                        o[0] = (uint8_t)(r < 0 ? 0 : (r > 255 ? 255 : r));
+                        o[1] = (uint8_t)(g < 0 ? 0 : (g > 255 ? 255 : g));
+                        o[2] = (uint8_t)(b < 0 ? 0 : (b > 255 ? 255 : b));
+                    }
+                } else {
+                    // 4 components: Adobe CMYK with inverted samples, or YCCK. In
+                    // both cases the stored sample is (1 - ink), so the output is
+                    // (1 - C)(1 - K) and the fourth sample supplies (1 - K).
+                    float r, g, b;
+                    if (j.adobe_transform == 2) {
+                        float yv = s[0], cb = (float)s[1] - 128.0f, cr = (float)s[2] - 128.0f;
+                        r = yv + 1.402f * cr;
+                        g = yv - 0.344136f * cb - 0.714136f * cr;
+                        b = yv + 1.772f * cb;
+                    } else {
+                        r = (float)s[0];
+                        g = (float)s[1];
+                        b = (float)s[2];
+                    }
+                    float f = (float)s[3] / 255.0f;
+                    int ri = (int)(r * f + 0.5f), gi = (int)(g * f + 0.5f), bi = (int)(b * f + 0.5f);
+                    o[0] = (uint8_t)(ri < 0 ? 0 : (ri > 255 ? 255 : ri));
+                    o[1] = (uint8_t)(gi < 0 ? 0 : (gi > 255 ? 255 : gi));
+                    o[2] = (uint8_t)(bi < 0 ? 0 : (bi > 255 ? 255 : bi));
+                }
+            }
+        }
+
     }
 
     if (!ok) {
         free(dst);
         jpg_free(&j);
         return PDF_ERR_FORMAT;
-    }
-
-    // assemble the output, upsampling components to full size
-    for (int y = 0; y < out_h; y++) {
-        for (int x = 0; x < out_w; x++) {
-            uint8_t s[JPG_MAX_COMP];
-            for (int i = 0; i < j.ncomp; i++) {
-                const jpg_comp_t *c = &j.comp[i];
-                int sx = x * c->h / max_h;
-                int sy = y * c->v / max_v;
-                if (sx >= c->w)
-                    sx = c->w - 1;
-                if (sy >= c->hgt)
-                    sy = c->hgt - 1;
-                s[i] = c->buf[(size_t)sy * c->w + sx];
-            }
-            uint8_t *o = dst + ((size_t)y * out_w + x) * comps;
-            if (j.ncomp == 1) {
-                o[0] = s[0];
-            } else if (j.ncomp == 3) {
-                bool rgb_ids = j.comp[0].id == 0x52 && j.comp[1].id == 0x47 && j.comp[2].id == 0x42;
-                if (j.adobe_transform == 0 || rgb_ids) {
-                    o[0] = s[0];
-                    o[1] = s[1];
-                    o[2] = s[2];
-                } else {
-                    float yv = s[0], cb = (float)s[1] - 128.0f, cr = (float)s[2] - 128.0f;
-                    int r = (int)(yv + 1.402f * cr + 0.5f);
-                    int g = (int)(yv - 0.344136f * cb - 0.714136f * cr + 0.5f);
-                    int b = (int)(yv + 1.772f * cb + 0.5f);
-                    o[0] = (uint8_t)(r < 0 ? 0 : (r > 255 ? 255 : r));
-                    o[1] = (uint8_t)(g < 0 ? 0 : (g > 255 ? 255 : g));
-                    o[2] = (uint8_t)(b < 0 ? 0 : (b > 255 ? 255 : b));
-                }
-            } else {
-                // 4 components: Adobe CMYK with inverted samples, or YCCK. In
-                // both cases the stored sample is (1 - ink), so the output is
-                // (1 - C)(1 - K) and the fourth sample supplies (1 - K).
-                float r, g, b;
-                if (j.adobe_transform == 2) {
-                    float yv = s[0], cb = (float)s[1] - 128.0f, cr = (float)s[2] - 128.0f;
-                    r = yv + 1.402f * cr;
-                    g = yv - 0.344136f * cb - 0.714136f * cr;
-                    b = yv + 1.772f * cb;
-                } else {
-                    r = (float)s[0];
-                    g = (float)s[1];
-                    b = (float)s[2];
-                }
-                float f = (float)s[3] / 255.0f;
-                int ri = (int)(r * f + 0.5f), gi = (int)(g * f + 0.5f), bi = (int)(b * f + 0.5f);
-                o[0] = (uint8_t)(ri < 0 ? 0 : (ri > 255 ? 255 : ri));
-                o[1] = (uint8_t)(gi < 0 ? 0 : (gi > 255 ? 255 : gi));
-                o[2] = (uint8_t)(bi < 0 ? 0 : (bi > 255 ? 255 : bi));
-            }
-        }
     }
 
     jpg_free(&j);

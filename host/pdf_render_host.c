@@ -1064,6 +1064,186 @@ static int tp_tick(void *user)
 
 static const pdf_sink_t tick_sink = {tp_begin, tp_line, tp_end, tp_tick};
 
+// A red/blue PNG-Up image bigger than the parser budget. Stored DEFLATE
+// blocks keep this test independent of libz. Neither scanlines nor block
+// headers line up with the inflater window. Include a partial final tile.
+static void t_streamed_photo(void)
+{
+    enum { W = 2051, H = 1551, STRIDE = 1 + W * 3 };
+    buf_t z = {0};
+    const uint8_t header[] = {0x78, 1};
+    buf_add(&z, header, sizeof(header));
+    unsigned a = 1, b = 0;
+    for (int y = 0; y < H; y++) {
+        uint8_t row[STRIDE] = {2};
+        if (!y || y == H / 2)
+            for (int x = 0; x < W; x++) {
+                row[1+3*x] = y ? 1 : 255;
+                row[3+3*x] = y ? 255 : 0;
+            }
+        const uint8_t block[] = {y == H-1, STRIDE & 255, STRIDE >> 8,
+                                 255 - (STRIDE & 255), 255 - (STRIDE >> 8)};
+        buf_add(&z, block, sizeof(block));
+        buf_add(&z, row, sizeof(row));
+        for (int x = 0; x < STRIDE; x++) {
+            a = (a + row[x]) % 65521;
+            b = (b + a) % 65521;
+        }
+    }
+    uint8_t check[] = {b >> 8, b & 255, a >> 8, a & 255};
+    buf_add(&z, check, sizeof(check));
+    fixture_t f = {.mediabox = "[0 0 72 72]", .resources = "/XObject << /Im 5 0 R >>",
+                   .content = "q 72 0 0 72 0 0 cm /Im Do Q", .nobj = 1};
+    f.obj_dict[0] = "/Type /XObject /Subtype /Image /Width 2051 /Height 1551 "
+                    "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter [/Fl] "
+                    "/DecodeParms [<< /Predictor 15 /Columns 2051 /Colors 3 >>]";
+    f.obj_data[0] = z.p;
+    f.obj_len[0] = z.n;
+    buf_t pdf = {0};
+    build_pdf(&f, &pdf);
+    pdf_doc_t *doc = NULL;
+    int st = pdf_open(&doc, pdf.p, pdf.n, NULL);
+    CHECK(st == PDF_OK, "stream image open: %d", st);
+    if (doc) {
+        tick_t t = {.stop_after = 2};
+        st = pdf_render_page(doc, 0, 600, false, &tick_sink, &t);
+        CHECK(st == PDF_ERR_STOPPED && !t.page.pages, "stream cancel before page: %d", st);
+        page_free(&t.page);
+        for (int color = 0; color < 2; color++) {
+            page_t p = {0};
+            st = pdf_render_page(doc, 0, 600, color, &cap_sink, &p);
+            CHECK(st == PDF_OK && p.lines == 600, "stream render: %d, lines %d", st, p.lines);
+            check_px("stream red", &p, 20, 10, color ? 255 : 77, color ? 0 : 77, color ? 0 : 77, 1);
+            check_px("stream blue", &p, 550, 580, color ? 0 : 29, color ? 0 : 29, color ? 255 : 29, 1);
+            page_free(&p);
+        }
+        pdf_close(doc);
+    }
+    free(pdf.p);
+    // An Android-style soft mask must not send the RGB image back through
+    // full-stream inflation. This mask uses a different resolution.
+    static const uint8_t alpha[] = {0, 255};
+    const char *plain = f.obj_dict[0];
+    f.obj_dict[0] = "/Type /XObject /Subtype /Image /Width 2051 /Height 1551 "
+                    "/ColorSpace /MobileRGB /BitsPerComponent 8 /Filter /FlateDecode "
+                    "/ImageMask false /SMask 6 0 R "
+                    "/DecodeParms << /Predictor 15 /Columns 2051 /Colors 3 >>";
+    f.resources = "/XObject << /Im 5 0 R >> /ColorSpace << /MobileRGB /DeviceRGB >>";
+    f.obj_dict[1] = "/Type /XObject /Subtype /Image /Width 2 /Height 1 "
+                    "/ColorSpace /DeviceGray /BitsPerComponent 8";
+    f.obj_data[1] = alpha;
+    f.obj_len[1] = sizeof(alpha);
+    f.nobj = 2;
+    pdf = (buf_t){0};
+    build_pdf(&f, &pdf);
+    page_t masked = {0};
+    st = render(&pdf, 0, 600, false, &masked);
+    CHECK(st == PDF_OK && masked.lines == 600, "stream mask status %d", st);
+    check_px("masked left", &masked, 120, 120, 255, 255, 255, 0);
+    check_px("masked top right", &masked, 480, 120, 77, 77, 77, 1);
+    check_px("masked bottom right", &masked, 480, 480, 29, 29, 29, 1);
+    page_free(&masked);
+    free(pdf.p);
+
+    // A truncated mask must stop before page_begin instead of silently
+    // printing pixels that were supposed to be transparent.
+    f.obj_len[1] = 1;
+    pdf = (buf_t){0};
+    build_pdf(&f, &pdf);
+    st = render(&pdf, 0, 600, false, &masked);
+    CHECK(st == PDF_ERR_FORMAT && !masked.pages, "truncated alpha: %d", st);
+    page_free(&masked);
+    free(pdf.p);
+
+    f.nobj = 1;
+    f.obj_dict[0] = plain;
+    z.p[7] = 5; // invalid PNG row filter
+    pdf = (buf_t){0};
+    build_pdf(&f, &pdf);
+    doc = NULL;
+    st = pdf_open(&doc, pdf.p, pdf.n, NULL);
+    CHECK(st == PDF_OK, "broken stream open: %d", st);
+    if (doc) {
+        page_t p = {0};
+        st = pdf_render_page(doc, 0, 600, false, &cap_sink, &p);
+        CHECK(st == PDF_ERR_FORMAT && !p.pages && !strcmp(pdf_error_stage(doc), "pdf-flate-image"),
+              "broken stream: status %d, stage %s", st, pdf_error_stage(doc));
+        pdf_close(doc);
+        page_free(&p);
+    }
+    free(pdf.p);
+    free(z.p);
+}
+
+// Check gray image sampling on top of a nonuniform background. A repeated
+// source row can be copied only if none of its pixels depend on that background.
+static void t_gray_transforms(void)
+{
+    static const float transforms[][6] = {
+        {0.125f, 0, 0, 0.125f, -0.2f, -0.1f},
+        {-0.125f, 0, 0, -0.125f, 4.2f, 3.1f},
+        {0, 0.1f, -0.166f, 0, 4.2f, -0.1f},
+        {0, -0.1f, 0.166f, 0, -0.2f, 3.1f},
+    };
+    uint8_t source[] = {0, 17, 127, 255, 212, 64, 112, 9, 98, 199, 123, 233};
+    uint8_t alpha[] = {0, 16, 128, 255, 255, 255, 255, 255, 42, 0, 255, 1};
+    pdf_op_t ops[2] = {
+        {.type = PDF_OP_FILL, .bbox = {0, 5, 38, 18}, .clip = {0, 0, 38, 28}},
+        {.type = PDF_OP_IMAGE, .bbox = {0, 0, 38, 28}, .clip = {2, 1, 36, 26},
+         .img = {.width = 4, .height = 3, .comps = 1, .data = source}},
+    };
+    pdf_pt_t pts[] = {{0,5}, {38,5}, {38,18}, {0,18}};
+    int count = 4;
+    ops[0].path = (pdf_path_t){.pts = pts, .npts = 4, .sub = &count, .nsub = 1};
+    pdf_render_t r = {.width = 38, .height = 28, .page = 1, .dpi = 600, .ops = ops, .nops = 2};
+    for (size_t i = 0; i < sizeof(transforms)/sizeof(transforms[0]); i++) {
+        memcpy(ops[1].m, transforms[i], sizeof(ops[1].m));
+        for (int mask = 0; mask < 2; mask++) {
+            ops[1].alpha = mask ? alpha : NULL;
+            page_t p = {0};
+            int st = pdf_render_run(&r, 1, &cap_sink, &p);
+            CHECK(st == PDF_OK && p.lines == 28, "gray transform %d", st);
+            int bad = 0;
+            for (int y = 0; p.px && y < 28; y++) {
+                for (int x = 0; x < 38; x++) {
+                    int expected = y >= 5 && y < 18 ? 0 : 255;
+                    float u, v;
+                    pdf_mat_apply(ops[1].m, x + 0.5f, y + 0.5f, &u, &v);
+                    if (x >= 2 && x < 36 && y >= 1 && y < 26 && u >= 0 && u < 4 && v >= 0 && v < 3) {
+                        int pos = (int)v * 4 + (int)u;
+                        expected += (source[pos] - expected) * (mask ? alpha[pos] : 255) / 255;
+                    }
+                    bad += p.px[y * 38 + x] != expected;
+                }
+            }
+            CHECK(!bad, "gray transform %d mask %d: %d differing pixels", (int)i, mask, bad);
+            page_free(&p);
+        }
+    }
+}
+
+static void t_indexed_photo(void)
+{
+    // 1-bit indexed pixels, MSB first. Each row is padded to a full byte.
+    static const uint8_t indices[] = {0x40, 0xa0};
+    fixture_t f = {.mediabox = "[0 0 90 60]", .resources = "/XObject << /Im 5 0 R >>",
+                   .content = "q 90 0 0 60 0 0 cm /Im Do Q", .nobj = 1};
+    f.obj_dict[0] = "/Type /XObject /Subtype /Image /Width 3 /Height 2 "
+                    "/ColorSpace [/Indexed /DeviceRGB 1 <FF000000FF00>] /BitsPerComponent 1";
+    f.obj_data[0] = indices;
+    f.obj_len[0] = sizeof(indices);
+    buf_t pdf = {0};
+    build_pdf(&f, &pdf);
+    page_t p = {0};
+    int st = render(&pdf, 0, 72, true, &p);
+    CHECK(st == PDF_OK && p.lines == 60, "packed palette status %d", st);
+    check_px("indexed red", &p, 15, 15, 255, 0, 0, 0);
+    check_px("indexed green", &p, 45, 15, 0, 255, 0, 0);
+    check_px("indexed second row", &p, 75, 45, 0, 255, 0, 0);
+    page_free(&p);
+    free(pdf.p);
+}
+
 static void t_tick(void)
 {
     // Enough operators to pass the interpreter's tick interval several times.
@@ -1140,6 +1320,9 @@ int main(int argc, char **argv)
     t_stroke();
     t_rotate();
     t_image();
+    t_streamed_photo();
+    t_indexed_photo();
+    t_gray_transforms();
     t_jpeg();
     t_bands();
     t_form();

@@ -892,6 +892,13 @@ static int cmd_selftest(void)
             {0x04a9, 0x9995, "MFG:Canon;MDL:LBP6018;", "canon-capt-lbp6000"},
             {0x04a9, 0x9994, "MFG:Canon;CMD:CAPT;MDL:LBP9999;", "canon-capt"},
             {0x03f0, 0x9993, "MFG:HP;CMD:CAPT;MDL:Other;", NULL},
+            {0x03f0, 0x8c4a, "MFG:HP;CMD:SPL,QPDL;MDL:HP Laser 107w;", "hp-qpdl3-jbig1"},
+            {0x03f0, 0xf32a, "MFG:HP;CMD:SPL,QPDL;MDL:HP Laser MFP 136w;", "hp-qpdl3-jbig1"},
+            // A shared HP PID without an explicit model keeps the reviewed
+            // Samsung-derived fallback and must not claim the HP profile.
+            {0x03f0, 0x8c4a, "MFG:HP;CMD:SPL,QPDL;MDL:HP Laser 108w;", "samsung-m2020"},
+            {0x03f0, 0x1853, "MFG:HP;MDL:DeskJet 2700 series;CMD:IPP;", "hp-deskjet-2700"},
+            {0x03f0, 0x8f2a, "MFG:HP;MDL:HP LaserJet M15w;CMD:IPP;", "hp-m15w"},
             {0x03f0, 0x3d17, "", "hp-xqx"},
             {0x03f0, 0x3e17, "", "hp-xqx"},
             {0x03f0, 0x4817, "", "hp-xqx"},
@@ -920,8 +927,13 @@ static int cmd_selftest(void)
             {0x0924, 0x9990, "MFG:Xerox;CMD:PostScript Le;", NULL},
             {0x043d, 0x9990, "MFG:Lexmark;CMD:PCL 6 Emulation XYZ;", NULL},
             {0x04b8, 0x003b, "", NULL},
-            // Never falsely map inkjet PCL3GUI, XPS-only, or Epson ESCPL2 to laser drivers
-            {0x03f0, 0x4444, "MFG:HP;CMD:LDL,MLC,PML,PCL3GUI;MDL:DeskJet 2130;", NULL},
+            // DeskJet 2130 is an explicit PCL3GUI inkjet profile. It must
+            // select the tested colour host-raster encoder, while unrelated
+            // PCL3GUI identities remain unmatched below.
+            {0x03f0, 0x4444, "MFG:HP;CMD:LDL,MLC,PML,PCL3GUI;MDL:DeskJet 2130;", "hp-deskjet1110"},
+            {0x03f0, 0x4446, "MFG:HP;CMD:PCL3GUI,PJL;MDL:DeskJet 2135;", "hp-deskjet1110"},
+            // Never falsely map an unrelated inkjet PCL3GUI identity.
+            {0x03f0, 0x4447, "MFG:HP;CMD:PCL3GUI;MDL:DeskJet 930C;", NULL},
             {0x03f0, 0x4445, "MFG:HP;CMD:PCL3,DYN;MDL:DeskJet 930C;", NULL},
             {0x04f9, 0x5555, "MFG:Brother;CMD:XPS;MDL:Some XPS Printer;", NULL},
             {0x04b8, 0x0800, "MFG:EPSON;CMD:ESCPL2,BDC,D4;MDL:L3110 Series;", NULL},

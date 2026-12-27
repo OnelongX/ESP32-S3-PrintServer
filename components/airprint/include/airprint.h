@@ -101,6 +101,8 @@ struct airprint_queue {
 
 // Starts the listener thread. The config must stay valid.
 int airprint_start(const airprint_config_t *cfg);
+// Includes document reception and buffered jobs waiting for the backend.
+bool airprint_jobs_pending(void);
 
 // --- responses from http_handler
 // A complete response; extra_headers are full "Name: value\r\n" lines or NULL.

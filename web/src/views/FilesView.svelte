@@ -196,7 +196,7 @@
 >
   <div class="head row wrap">
     <div class="grow">
-      <h1>本地文件</h1>
+
       <p class="muted small">仅保存在此浏览器 · {files.list.length} 个文件 · {formatSize(total)}</p>
     </div>
     {#if files.list.length}
@@ -502,9 +502,7 @@
     pointer-events: none;
   }
   @media (max-width: 760px) {
-    .head h1 {
-      display: none;
-    }
+
     .grid {
       grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
       gap: 12px;

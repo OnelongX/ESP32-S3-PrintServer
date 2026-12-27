@@ -19,7 +19,11 @@ static void fail(const printer_driver_t *d, const char *what)
 
 static bool is_reference_encoder(const printer_driver_t *d)
 {
-    return d->id && (strstr(d->id, "-ref") || strstr(d->id, "-jbig1"));
+    // HP Laser 107 / MFP 136 now have an exact, protocol-gated production
+    // match. Other bench-only JBIG1 profiles remain excluded from automatic
+    // selection through the -jbig1 suffix.
+    return d->id && (strstr(d->id, "-ref") ||
+                     (strstr(d->id, "-jbig1") && strcmp(d->id, "hp-qpdl3-jbig1")));
 }
 
 static void device_id_of(const printer_driver_t *d, char *out, size_t n)
@@ -224,6 +228,31 @@ static void check_pclxl_duplex(void)
         fail(d, "a short-edge job sent the long-edge binding");
 }
 
+static void check_field_matches(void)
+{
+    static const struct {
+        uint16_t vid, pid;
+        const char *id, *product, *driver;
+    } cases[] = {
+        {0x04f9, 0x02fc, "MFG:Brother;MDL:DCP-J100;CMD:HBP,BRPJL;", NULL, NULL},
+        {0x04f9, 0x02fc, "CMD:HBP,BRPJL;", NULL, NULL},
+        {0x04f9, 0, "CMD:HBP;", "Brother MFC-J200", NULL},
+        {0, 0, "MFG:Brother;MDL:DCP-J100;CMD:HBP;", NULL, NULL},
+        {0x04f9, 0x006d, "MFG:Brother;MDL:HL-2260D;CMD:PJL,HBP;", NULL, "brother-hbp2260"},
+        {0x04f9, 0x0368, "MFG:Brother;MDL:DCP-7080;CMD:PJL,HBP;", NULL, "brother-hbp2260"},
+        {0x04f9, 0x0271, "MFG:Brother;MDL:MFC-7470D;CMD:PJL,PCL,PCLXL;", NULL, "brother-mfc7470d"},
+        {0x04f9, 0x024d, "MFG:Brother;MDL:MFC-7360;CMD:PJL,HBP;", NULL, "brother-mfc7360"},
+        {0x04b8, 0x0038, "MFG:EPSON;MDL:L300 Series;CMD:ESCPL2,BDC,D4,D4PX;", NULL, "epson-escp2"},
+        {0x04b8, 0x007b, "MFG:EPSON;MDL:L310 Series;CMD:ESCPL2,BDC,D4,D4PX,END4;", NULL, "epson-escp2"},
+        {0x17ef, 0x561c, "MFG:Lenovo;MDL:M7605D;CMD:PJL,HBP;", NULL, NULL},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        const printer_driver_t *d = printer_driver_match_usb(cases[i].vid, cases[i].pid, cases[i].id, cases[i].product);
+        if (cases[i].driver ? (!d || strcmp(d->id, cases[i].driver)) : d != NULL)
+            fail(d, cases[i].id);
+    }
+}
+
 static void check_reference_matches(void)
 {
     const printer_driver_t *pcl5 = printer_driver_find("generic-pcl5e");
@@ -244,8 +273,8 @@ static void check_reference_matches(void)
         fail(d, "Epson L805 did not select ESC/P-R");
     d = printer_driver_match_usb(0x04e8, 0x9991,
         "MFG:Samsung;CMD:SPLC,FWV;MDL:CLP-310;", "CLP-310");
-    if (!d || strcmp(d->id, "samsung-qpdl-color5"))
-        fail(d, "Samsung CLP-310 did not select color QPDL v5");
+    if (d)
+        fail(d, "SPLC/SPL-C must not select the legacy color QPDL encoder without IPP capabilities");
 }
 
 
@@ -318,6 +347,7 @@ int main(void)
 
     check_oki_hiperc();
     check_pclxl_duplex();
+    check_field_matches();
     check_reference_matches();
 
     printf("%d drivers, %d failures\n", n, failures);

@@ -261,6 +261,36 @@ static int paeth(int a, int b, int c)
     return pb <= pc ? b : c;
 }
 
+int pdf_png_predict_row(uint8_t filter, uint8_t *row, const uint8_t *prev, size_t len, size_t bpp)
+{
+    switch (filter) {
+    case 0: break;
+    case 1:
+        for (size_t i = bpp; i < len; i++)
+            row[i] = (uint8_t)(row[i] + row[i - bpp]);
+        break;
+    case 2:
+        for (size_t i = 0; i < len; i++)
+            row[i] = (uint8_t)(row[i] + prev[i]);
+        break;
+    case 3:
+        for (size_t i = 0; i < len; i++) {
+            int left = i >= bpp ? row[i - bpp] : 0;
+            row[i] = (uint8_t)(row[i] + (left + prev[i]) / 2);
+        }
+        break;
+    case 4:
+        for (size_t i = 0; i < len; i++) {
+            int left = i >= bpp ? row[i - bpp] : 0;
+            int upper_left = i >= bpp ? prev[i - bpp] : 0;
+            row[i] = (uint8_t)(row[i] + paeth(left, prev[i], upper_left));
+        }
+        break;
+    default: return PDF_ERR_FORMAT;
+    }
+    return PDF_OK;
+}
+
 int pdf_apply_predictor(uint8_t *data, size_t len, size_t *out_len, int predictor, int colors, int bpc, int columns)
 {
     *out_len = len;
@@ -308,34 +338,7 @@ int pdf_apply_predictor(uint8_t *data, size_t len, size_t *out_len, int predicto
         const uint8_t *src = data + r * stride;
         uint8_t filter = src[0];
         memcpy(cur, src + 1, row_len);
-        switch (filter) {
-        case 0:
-            break;
-        case 1:
-            for (size_t i = bpp; i < row_len; i++)
-                cur[i] = (uint8_t)(cur[i] + cur[i - bpp]);
-            break;
-        case 2:
-            for (size_t i = 0; i < row_len; i++)
-                cur[i] = (uint8_t)(cur[i] + prev[i]);
-            break;
-        case 3:
-            for (size_t i = 0; i < row_len; i++) {
-                int left = i >= bpp ? cur[i - bpp] : 0;
-                cur[i] = (uint8_t)(cur[i] + ((left + prev[i]) / 2));
-            }
-            break;
-        case 4:
-            for (size_t i = 0; i < row_len; i++) {
-                int a = i >= bpp ? cur[i - bpp] : 0;
-                int c = i >= bpp ? prev[i - bpp] : 0;
-                cur[i] = (uint8_t)(cur[i] + paeth(a, prev[i], c));
-            }
-            break;
-        default:
-            status = PDF_ERR_FORMAT;
-            break;
-        }
+        status = pdf_png_predict_row(filter, cur, prev, row_len, bpp);
         if (status != PDF_OK)
             break;
         memcpy(data + r * row_len, cur, row_len);

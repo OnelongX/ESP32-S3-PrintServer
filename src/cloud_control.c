@@ -382,22 +382,7 @@ const printer_driver_t *cloud_profile_driver(const usb_printer_info_t *i,const p
 static bool enabled(unsigned bit) {
     return (atomic_load(&mode)&(1|bit))==(1|bit);
 }
-// The reference shown to operators is not the bearer or the enrollment hash.
-static bool registration_id(char out[28]) {
-    char secret[65], seed[100];
-    uint8_t first[32], second[32];
-    if(!token(secret))return false;
-    bool ok=digest(secret,64,first);
-    erase(secret,sizeof secret);
-    if(!ok)return false;
-    const char prefix[]="OnePrint registration v1:";
-    memcpy(seed,prefix,sizeof prefix-1);
-    hex(seed+sizeof prefix-1,first,sizeof first);
-    if(!digest(seed,sizeof prefix-1+64,second))return false;
-    memcpy(out,"op-",3);
-    hex(out+3,second,12);
-    return true;
-}
+#include "cloud_identity.h"
 static void result(const char *id,const char *s) {
     snprintf(result_id,sizeof result_id,"%s",id);
     snprintf(result_state,sizeof result_state,"%s",s);
@@ -490,17 +475,12 @@ static void diag_upload(const char *id) {
     int64_t now=esp_timer_get_time();
     if(!enabled(0)||is_busy()||now-last<10LL*1000000)return;
     last=now;
-    char secret[65],auth[80];
-    if(!token(secret))return;
-    snprintf(auth,sizeof auth,"Bearer %s",secret);
-    erase(secret,sizeof secret);
     char log[2049];
     size_t ln=log_capture_snapshot(log,sizeof log);
     char *esc=malloc(ln*6+1), *diag=usb_diag_json();
     if(!esc||!diag) {
         free(esc);
         free(diag);
-        erase(auth,sizeof auth);
         return;
     }
     json_escape(esc,ln*6+1,log);
@@ -531,8 +511,7 @@ static void diag_upload(const char *id) {
         if(cli) {
             bool sent=false;
             esp_http_client_set_method(cli,HTTP_METHOD_POST);
-            if(esp_http_client_set_header(cli,"Authorization",auth)==ESP_OK&&
-               esp_http_client_set_header(cli,"Content-Type","application/json")==ESP_OK&&
+            if(signed_json(cli,"diagnostics",body,used)&&
                esp_http_client_open(cli,(int)used)==ESP_OK&&esp_http_client_write(cli,body,(int)used)==(int)used) {
                 int64_t len=esp_http_client_fetch_headers(cli);
                 int status=len>=0?esp_http_client_get_status_code(cli):0;
@@ -543,26 +522,62 @@ static void diag_upload(const char *id) {
         }
     }
     free(body);
-    erase(auth,sizeof auth);
 }
-// Send no printer/host metadata until an administrator approves this credential.
+// Registration has no request signature. Only this call carries the legacy
+// enrollment credential so an upgrade can retain the old ID and history.
+static bool registration_reply(const char *data,size_t len,char id[65],int64_t *epoch){
+    const char prefix[]="{\"deviceId\":\"",suffix[]="\",\"serverTime\":";
+    if(strncmp(data,prefix,sizeof prefix-1))return false;
+    const char *start=data+sizeof prefix-1;
+    size_t count=strspn(start,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-");
+    if(count<1||count>64||strncmp(start+count,suffix,sizeof suffix-1))return false;
+    const char *digits=start+count+sizeof suffix-1;
+    if((size_t)(digits-data)+11!=len||strspn(digits,"0123456789")!=10||digits[10]!='}')return false;
+    *epoch=strtoll(digits,NULL,10);
+    if(*epoch<1735689600LL)return false;
+    memcpy(id,start,count);
+    id[count]=0;
+    return true;
+}
 static bool register_cloud(unsigned start_mode) {
     char secret[65],auth[80];
-    if(!token(secret))return false;
-    snprintf(auth,sizeof auth,"Bearer %s",secret);
-    erase(secret,sizeof secret);
+    char request[192],id[65]={0};
+    int64_t epoch=0;
+    if(!registration_body(request))return false;
+    uint8_t fingerprint[32],prior[32];
+    int request_len=(int)strlen(request);
+    if(!digest(request,request_len,fingerprint))return false;
+    bool known=load("sign_bound",prior,sizeof prior)&&!memcmp(fingerprint,prior,sizeof prior);
+    if(!known){
+        if(!token(secret))return false;
+        snprintf(auth,sizeof auth,"Bearer %s",secret);
+        erase(secret,sizeof secret);
+    }
     esp_http_client_handle_t c=client(HOST "/api/v1/control/register");
     int status=0;
     if(c) {
         esp_http_client_set_method(c,HTTP_METHOD_POST);
-        if(esp_http_client_set_header(c,"Authorization",auth)==ESP_OK&&
+        if((known||esp_http_client_set_header(c,"Authorization",auth)==ESP_OK)&&
            esp_http_client_set_header(c,"Content-Type","application/json")==ESP_OK&&
-           atomic_load(&mode)==start_mode&&esp_http_client_open(c,2)==ESP_OK&&
-           atomic_load(&mode)==start_mode&&esp_http_client_write(c,"{}",2)==2&&
-           esp_http_client_fetch_headers(c)>=0)status=esp_http_client_get_status_code(c);
+           atomic_load(&mode)==start_mode&&esp_http_client_open(c,request_len)==ESP_OK&&
+           atomic_load(&mode)==start_mode&&esp_http_client_write(c,request,request_len)==request_len) {
+            int64_t len=esp_http_client_fetch_headers(c);
+            if(len>=0)status=esp_http_client_get_status_code(c);
+            if(status==200){
+                char data[160];
+                if(len<1||len>=(int64_t)sizeof data||esp_http_client_is_chunked_response(c)||
+                   esp_http_client_read_response(c,data,(int)len)!=len)status=502;
+                else{
+                    data[len]=0;
+                    if(!registration_reply(data,(size_t)len,id,&epoch))status=502;
+                }
+                if(status==502)ESP_LOGW("cloud","invalid registration reply (size=%d)",(int)len);
+            }
+        }
         esp_http_client_cleanup(c);
     }
     erase(auth,sizeof auth);
+    if(status!=200)ESP_LOGW("cloud","registration status=%d",status);
     xSemaphoreTake(settings_lock,portMAX_DELAY);
     bool ok=atomic_load(&mode)==start_mode&&status==200;
     if(atomic_load(&mode)==start_mode) {
@@ -570,9 +585,17 @@ static bool register_cloud(unsigned start_mode) {
             atomic_store(&registration,status==202?REG_PENDING:status==410?REG_REVOKED:REG_NONE);
             cloud_contact(LINK_OK);
         } else cloud_contact(http_link(status));
+        if(ok) {
+            if(!known&&!save("sign_bound",fingerprint,sizeof fingerprint))
+                ESP_LOGW("cloud","could not persist registration marker");
+            strcpy(bound_id,id);
+            server_offset=epoch-esp_timer_get_time()/1000000;
+        }
         if(ok&&start_mode==CLOUD_READY) {
             cloud_config_t next=config;
-            next.mode=CLOUD_AUTO|1;
+            // Initial approval enables diagnostics, signed OTA and signed profiles.
+            // Never widen a previously saved scope on subsequent polls.
+            next.mode=CLOUD_AUTO|7u;
             ok=save("config",&next,sizeof next);
             if(ok) {
                 config.mode=next.mode;
@@ -821,18 +844,14 @@ static void command(char *s) {
 static void cloud_poll(void) {
     atomic_store(&online,false);
     atomic_store(&cups_ready_until,0);
-    char secret[65],auth[80];
     unsigned start_mode=atomic_load(&mode), link=LINK_LOCAL_ERROR;
     if(!(start_mode&1))return;
-    if(!token(secret))goto contact;
-    snprintf(auth,sizeof auth,"Bearer %s",secret);
-    erase(secret,sizeof secret);
+    if(!bound_id[0])goto contact;
     char *diag=usb_diag_json(), *body=heap_caps_malloc(CAP,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
     if(!body)body=malloc(CAP);
     if(!diag||!body) {
         free(diag);
         free(body);
-        erase(auth,sizeof auth);
         goto contact;
     }
     usb_printer_info_t i= {
@@ -891,7 +910,7 @@ static void cloud_poll(void) {
         bool ok=false;
         link=LINK_UNREACHABLE;
         esp_http_client_set_method(cli,HTTP_METHOD_POST);
-        if(esp_http_client_set_header(cli,"Authorization",auth)==ESP_OK&&esp_http_client_set_header(cli,"Content-Type","application/json")==ESP_OK&&esp_http_client_open(cli,n)==ESP_OK&&enabled(0)&&esp_http_client_write(cli,body,n)==n) {
+        if(signed_json(cli,"poll",body,n)&&esp_http_client_open(cli,n)==ESP_OK&&enabled(0)&&esp_http_client_write(cli,body,n)==n) {
             int64_t len=esp_http_client_fetch_headers(cli);
             int status=len>=0?esp_http_client_get_status_code(cli):0;
             if(status!=200)link=http_link(status);
@@ -901,7 +920,7 @@ static void cloud_poll(void) {
             }
         }
         HEAP_DIAG_NOTE("poll after exchange");
-        ESP_LOGW("cloud","poll link=%u status_errno=%d",(unsigned)link,esp_http_client_get_errno(cli));
+        if(!ok)ESP_LOGW("cloud","poll link=%u status_errno=%d",(unsigned)link,esp_http_client_get_errno(cli));
         esp_http_client_cleanup(cli);
         HEAP_DIAG_NOTE("poll after cleanup");
         xSemaphoreTake(settings_lock,portMAX_DELAY);
@@ -934,14 +953,12 @@ static void cloud_poll(void) {
             diag=NULL;
             free(body);
             body=NULL;
-            erase(auth,sizeof auth);
             command(response);
         }
     }
 done:
     free(diag);
     free(body);
-    erase(auth,sizeof auth);
 contact:
     if(link!=LINK_OK) {
         xSemaphoreTake(settings_lock,portMAX_DELAY);
@@ -968,7 +985,7 @@ static void poll_if_enabled(void) {
     polling=run;
     xSemaphoreGive(settings_lock);
     if(run) {
-        if((m!=CLOUD_READY&&(!(m&CLOUD_AUTO)||atomic_load(&online)))||register_cloud(m))cloud_poll();
+        if((m!=CLOUD_READY&&atomic_load(&online)&&bound_id[0])||register_cloud(m))cloud_poll();
         xSemaphoreTake(settings_lock,portMAX_DELAY);
         polling=false;
         xSemaphoreGive(settings_lock);
@@ -1021,6 +1038,7 @@ void cloud_start(bool (*busy)(void),bool (*enter)(void),void (*leave)(void)) {
     settings_lock=xSemaphoreCreateMutex();
     if(!settings_lock)return;
     load_config();
+    if(!factory_identity())ESP_LOGE("cloud","factory identity unavailable");
     for(int k=0;k<2;k++)if(!catalog_buf[k]) {
         catalog_buf[k]=heap_caps_malloc(PRINTER_CATALOG_MAX_SIZE,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
         if(!catalog_buf[k])catalog_buf[k]=malloc(PRINTER_CATALOG_MAX_SIZE);
@@ -1050,7 +1068,7 @@ static void reply(airprint_http_t *h,const char *status,const char *s) {
 }
 static bool cloud_settings(airprint_http_t *h,const char *method,const char *csrf) {
     if(!strcmp(method,"GET")) {
-        char s[352], ref[28]="";
+        char s[416], ref[65]="";
         unsigned m=atomic_load(&mode), r=atomic_load(&registration);
         if(m)registration_id(ref);
         const char *link=!m?"off":cloud_link==LINK_OK?"ok":cloud_link==LINK_UNREACHABLE?"unreachable":
@@ -1193,7 +1211,10 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
     hex(t,next.bearer,sizeof next.bearer);
     bool ok=has_bearer(&next)&&digest(t,64,hash)&&save("config",&next,sizeof next);
     erase(t,sizeof t);
-    if(ok)config=next;
+    if(ok) {
+        config=next;
+        if(rotate){bound_id[0]=0;server_offset=0;}
+    }
     erase(&next,sizeof next);
     if(!ok) {
         reply(h,"500 Internal Server Error","{}");
@@ -1253,7 +1274,7 @@ static esp_err_t cups_header(esp_http_client_event_t *e)
     return ESP_OK;
 }
 
-static void cups_receipt(const char *auth,const char *id,bool sent)
+static void cups_receipt(const char *id,bool sent)
 {
     if(!uuid(id)||!enabled(0))return;
     esp_http_client_handle_t c=client(HOST "/api/v1/control/cups/receipt");
@@ -1261,7 +1282,7 @@ static void cups_receipt(const char *auth,const char *id,bool sent)
     char body[80];
     int n=snprintf(body,sizeof body,"{\"id\":\"%s\",\"sent\":%s}",id,sent?"true":"false");
     esp_http_client_set_method(c,HTTP_METHOD_POST);
-    if(esp_http_client_set_header(c,"Authorization",auth)==ESP_OK&&esp_http_client_set_header(c,"Content-Type","application/json")==ESP_OK&&
+    if(signed_json(c,"cups/receipt",body,n)&&
        esp_http_client_open(c,n)==ESP_OK&&esp_http_client_write(c,body,n)==n)esp_http_client_fetch_headers(c);
     esp_http_client_cleanup(c);
 }
@@ -1287,12 +1308,13 @@ static const char *cups_send(airprint_http_t *h,unsigned generation,int64_t n,bo
 {
     usb_printer_info_t i;
     uint8_t ih[32];
-    char m[96],d[96],cmd[96],printer[65],gen[12],auth[80],secret[65];
-    if(!usb_printer_get_info(&i)||i.ipp_usb||!identity(&i,m,d,cmd,ih)||!token(secret))return "cloud_unavailable";
+    char m[96],d[96],cmd[96],printer[65],gen[12];
+    if(!usb_printer_get_info(&i)||i.ipp_usb||!identity(&i,m,d,cmd,ih)||!bound_id[0])return "cloud_unavailable";
     hex(printer,ih,sizeof ih);
     snprintf(gen,sizeof gen,"%u",generation);
-    snprintf(auth,sizeof auth,"Bearer %s",secret);
-    erase(secret,sizeof secret);
+    request_stamp_t stamp;
+    psa_hash_operation_t upload=PSA_HASH_OPERATION_INIT;
+    uint8_t body_sha[32],signature[64];size_t sha_size=0;
     cups_job_t job={.http=h,.generation=generation,.deadline=esp_timer_get_time()+75000000};
     const esp_http_client_config_t config={.url=HOST "/api/v1/control/cups",.timeout_ms=55000,.buffer_size=1024,.buffer_size_tx=1024,
         .disable_auto_redirect=true,.crt_bundle_attach=esp_crt_bundle_attach,.event_handler=cups_header,.user_data=&job};
@@ -1304,19 +1326,25 @@ static const char *cups_send(airprint_http_t *h,unsigned generation,int64_t n,bo
     stage="connect";
     esp_http_client_set_method(c,HTTP_METHOD_POST);
     esp_http_client_set_timeout_ms(c,8000);
-    if(esp_http_client_set_header(c,"Authorization",auth)!=ESP_OK||
-       esp_http_client_set_header(c,"Content-Type","application/pdf")!=ESP_OK||
+    if(!device_headers(c,&stamp,SIGNED_PDF)||
+       psa_hash_setup(&upload,PSA_ALG_SHA_256)!=PSA_SUCCESS||
+       esp_http_client_set_header(c,"X-Device-Signature","suffix-v1")!=ESP_OK||
        esp_http_client_set_header(c,"X-Printer-Identity",printer)!=ESP_OK||
        esp_http_client_set_header(c,"X-USB-Generation",gen)!=ESP_OK||
-       esp_http_client_set_header(c,"X-Device-Boot",boot_id)!=ESP_OK||esp_http_client_open(c,(int)n)!=ESP_OK)goto cleanup;
+       esp_http_client_set_header(c,"X-Device-Boot",boot_id)!=ESP_OK||esp_http_client_open(c,(int)n+64)!=ESP_OK)goto cleanup;
     stage="upload";
     for(int64_t left=n;left>0;) {
         if(cups_stopped(&job)){stage="upload stopped";goto cleanup;}
         int got=airprint_http_read_some(h,block,left>4096?4096:(size_t)left);
         if(got<=0){stage="short upload";goto cleanup;}
+        if(psa_hash_update(&upload,block,got)!=PSA_SUCCESS)goto cleanup;
         if(esp_http_client_write(c,(const char*)block,got)!=got){stage="cloud write";goto cleanup;}
         left-=got;
     }
+    stage="sign PDF";
+    if(cups_stopped(&job)||psa_hash_finish(&upload,body_sha,sizeof body_sha,&sha_size)!=PSA_SUCCESS||sha_size!=32||
+       !sign_request(&stamp,"cups",body_sha,printer,gen,signature)||
+       esp_http_client_write(c,(const char*)signature,64)!=64)goto cleanup;
     stage="response";
     esp_http_client_set_timeout_ms(c,55000);
     int64_t len=esp_http_client_fetch_headers(c);
@@ -1366,8 +1394,8 @@ cleanup:
     if(spool)sbuf_release(SBUF_PRINT,0);
     if(owns_usb)cups_sink_end(wrote_usb&&!*sent);
     free(block);
-    cups_receipt(auth,job.id,*sent);
-    erase(auth,sizeof auth);
+    psa_hash_abort(&upload);
+    cups_receipt(job.id,*sent);
     return error;
 }
 

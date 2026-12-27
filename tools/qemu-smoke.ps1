@@ -32,7 +32,7 @@ if (-not $Qemu) {
 $build = Join-Path $root 'build-qemu'
 $app = Join-Path $build 'usb_host_probe.bin'
 if (-not $SkipBuild -and ($Rebuild -or -not (Test-Path $app))) {
-    & (Join-Path $PSHOME 'powershell.exe') -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build-n16r8.ps1') -Qemu
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build-n16r8.ps1') -Qemu
     if ($LASTEXITCODE) { throw "QEMU firmware build exited $LASTEXITCODE" }
 }
 if (-not (Test-Path $app)) { throw "missing $app; run tools/build-n16r8.ps1 -Qemu" }
@@ -69,12 +69,15 @@ $image = New-Object byte[] $size
 [Array]::Copy($src, 0, $image, 0, $src.Length)
 [IO.File]::WriteAllBytes($flash, $image)
 
-Get-Process qemu-system-xtensa -ErrorAction SilentlyContinue | Stop-Process -Force
+# Only manage our own QEMU process. An unrelated guest may be running.
+$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+$listener.Start()
+try { $webPort = $listener.LocalEndpoint.Port } finally { $listener.Stop() }
 $drive = "file=$($flash -replace '\\','/'),if=mtd,format=raw"
 $ser = "file:$($serial -replace '\\','/')"
 $qemuArgs = @(
     '-nographic', '-machine', 'esp32s3', '-drive', $drive,
-    '-nic', 'user,model=open_eth,hostfwd=tcp::18631-:631,hostfwd=tcp::18080-:8080,hostfwd=tcp::12323-:2323,hostfwd=tcp::18000-:80',
+    '-nic', "user,model=open_eth,hostfwd=tcp:127.0.0.1:$webPort-:80",
     '-serial', $ser, '-monitor', 'none'
 )
 $qemuDir = [IO.Path]::GetDirectoryName($Qemu)
@@ -97,8 +100,10 @@ try {
     }
     if (-not $ready) { throw "QEMU did not reach 'QEMU_SELFTEST ipp ready' within $TimeoutSec s" }
     if ($CheckWeb) {
-        $response = Invoke-WebRequest 'http://127.0.0.1:18000/api/state' -TimeoutSec 10 -UseBasicParsing
+        $response = Invoke-WebRequest "http://127.0.0.1:$webPort/api/state" -TimeoutSec 10 -UseBasicParsing
         if ($response.StatusCode -ne 200) { throw "QEMU web /api/state HTTP $($response.StatusCode)" }
+        $state = $response.Content | ConvertFrom-Json
+        if (!$state.printer -or !$state.scan) { throw 'QEMU /api/state missing printer or scan' }
     }
     Write-Host 'QEMU boot smoke passed (QEMU_SELFTEST ipp ready)'
 } finally {

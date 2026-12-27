@@ -52,6 +52,7 @@ try {
   await page.locator('main').getByText('打印桥在线').waitFor();
   await page.locator('main a[href="#/printer"]').click();
   await page.getByRole('heading', { name: /Canon MG2500/ }).waitFor();
+  await page.locator('main a[href="#/printers"]').click();
   await page.getByText('黑色', { exact: true }).first().waitFor();
   step('printer page: live state over /events');
   await shot(page, 'printer');
@@ -229,18 +230,18 @@ try {
   const mp = await phone.newPage();
   watch(mp, 'phone');
   await mp.goto(BASE + '/');
-  await mp.getByRole('heading', {name: '工作台'}).waitFor();
+  await mp.locator('main .desk').waitFor();
   await mp.locator('main').getByText('打印桥在线').waitFor();
   await shot(mp, 'phone-home');
   await mp.getByRole('link', { name: /网页扫描/ }).click();
   await mp.getByRole('button', { name: /^开始扫描$/ }).waitFor();
   await shot(mp, 'phone-scanner');
-  await mp.getByRole('link', { name: '返回工作台' }).click();
-  await mp.getByRole('heading', {name: '工作台'}).waitFor();
+  await mp.getByRole('link', { name: '首页' }).click();
+  await mp.locator('main .desk').waitFor();
   await mp.getByRole('link', { name: /文件打印/ }).click();
   await mp.getByRole('heading', { name: /Canon MG2500/ }).waitFor();
   await shot(mp, 'phone-printer');
-  step('phone: workbench first, then a section with a back button');
+  step('phone: workbench first, then a section with bottom navigation');
 
   assert.deepEqual(errors, [], 'no page errors');
   console.log('e2e: all passed');

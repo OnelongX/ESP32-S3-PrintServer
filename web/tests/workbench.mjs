@@ -15,6 +15,7 @@ try {
   if (name==='mobile') await page.addInitScript(()=>{
     window.createImageBitmap=async()=>{throw new DOMException('bitmap decoding unavailable','NotSupportedError');};
   });
+  page.setDefaultTimeout(9000);
   const unexpected=[];
   let diagFail=false;
   let fwPosts=0, autoPosts=0, retryPosts=0;
@@ -26,18 +27,14 @@ try {
   let adminPassword='synthetic-admin-password';
   const networkSettings = { token:settingsToken, mode:'dhcp', name:'', hostname:'', defaultHostname:'demo-bridge', ip:'', mask:'', gateway:'', dns:'' };
   const accessSettings = { token:settingsToken, enabled:false, currentMac: name === 'mobile' ? '' : '02:12:34:56:78:9A', devices:[] };
-  let networkWrites = 0, allowlistWrites = 0, usbIpWrites = 0;
-  let usbIpEnabled = true, loseUsbIpWrite = false;
-  const transientSettings = new Set(['/api/settings/admin', '/api/settings/network', '/api/settings/access', '/api/settings/cloud', '/api/settings/usbip']);
-  let accessUnavailable = false, cloudUnavailable = false;
-
-  let cloudFlags = 0, cloudWrites = 0, cloudEnabled = true;
-  let autoState = '', autoManaged = false;
-  const deviceRef = 'op-'+'ab'.repeat(12);
-  const cloudPath = '/api/settings/cloud';
-  const nonce = '23'.repeat(32), grant = '45'.repeat(64), enrollment = '67'.repeat(32), replacement = '89'.repeat(32);
+  let networkWrites = 0, allowlistWrites = 0, lightWrites = 0;
+  let lightEnabled = true, loseLightWrite = false, rejectLightOnce = false;
+  const lightState = () => ({token:settingsToken,enabled:lightEnabled});
+  const transientSettings = new Set(['/api/settings/admin', '/api/settings/network', '/api/settings/access', '/api/settings/led']);
+  let accessUnavailable = false;
   const queuePath='/api/settings/printer-queues';
-  const queues={token:settingsToken,maxNetwork:4,drivers:['generic-pcl5e','generic-ps'],queues:[
+  const qualityPath = '/api/settings/print';
+  const queues={defaultDpi:600,dpi300:true,dpi600:true,token:settingsToken,maxNetwork:4,drivers:['generic-pcl5e','generic-ps'],queues:[
     {id:1,mode:'usb',name:'Brother MFC-7360',host:'',port:0,driver:'brother-mfc7360',color:false,papers:3,dpi300:true,dpi600:true},
   ]};
   const printPaths=[];
@@ -63,11 +60,10 @@ try {
   await page.context().route('**/*',async route=>{
     const req=route.request(),u=new URL(req.url()),path=u.pathname;
     if (u.origin==='http://workbench.test' && req.method()==='GET') {
-      if (path==='/api/settings/cloud' && cloudUnavailable) return route.fulfill({status:503,json:{error:'unavailable'}});
+
       if (path==='/api/settings/access' && accessUnavailable) return route.fulfill({status:503,json:{error:'unavailable'}});
       if (transientSettings.delete(path)) {
-        return path==='/api/settings/cloud'
-          ? route.fulfill({status:503,json:{error:'unavailable'}}) : route.abort('connectionreset');
+        return route.abort('connectionreset');
       }
     }
       if (u.origin==='http://workbench.test' && path==='/api/printer-fw') {
@@ -90,34 +86,29 @@ try {
       else if(f.get('action')==='change') {assert.ok(adminAuthenticated);adminPassword=f.get('password');adminAuthenticated=false;}
       return route.fulfill({json:{ok:true}});
     }
-    if (u.origin==='http://workbench.test' && path===cloudPath) {
-      if (req.method()==='GET') return route.fulfill({json:{enabled:cloudEnabled,flags:cloudFlags,online:autoState==='approved',...(autoState?{autoRegistration:true,autoManaged,registration:autoState,deviceRef}:{})}});
-      assert.equal(req.headers()['content-type'],'application/x-espprint-settings');
-      const [csrf, command, proof, signature] = req.postData().split('\n');
-      assert.equal(csrf,settingsToken);
-      if (command==='challenge') return route.fulfill({json:{challenge:nonce,expiresIn:600}});
-      cloudWrites++;
-      if (command==='off' || command==='on') {
-        cloudEnabled=command==='on';cloudFlags=0;
-        return route.fulfill({json:{enabled:cloudEnabled}});
-      }
-      if (command==='permissions') { assert.ok(autoManaged); assert.equal(proof,'3'); cloudFlags=3; return route.fulfill({json:{}}); }
-      const rotate=command==='rotate';
-      assert.equal(rotate?proof:command,'3');
-      assert.equal(rotate?signature:proof,`grant:${grant}`);
-      cloudFlags=3;
-      return route.fulfill({json:{enabled:true,flags:cloudFlags,enrollment:rotate?replacement:enrollment}});
-    }
     if (u.origin==='http://workbench.test' && req.method()==='POST') {
-      if (path==='/api/settings/usbip') {
+      if (path===qualityPath) {
+        assert.ok(adminAuthenticated);
+        assert.equal(req.headers()['content-type'],'application/x-espprint-settings');
+        const fields=new URLSearchParams(req.postData());
+        assert.equal(fields.get('token'),settingsToken);
+        assert.ok(['600','300'].includes(fields.get('dpi')));
+        queues.defaultDpi=Number(fields.get('dpi'));
+        return route.fulfill({json:{token:settingsToken,defaultDpi:queues.defaultDpi}});
+      }
+      if (path==='/api/settings/led') {
         assert.equal(req.headers()['content-type'],'application/x-espprint-settings');
         const fields=new URLSearchParams(req.postData());
         assert.equal(fields.get('token'),settingsToken);
         assert.ok(['0','1'].includes(fields.get('enabled')));
-        usbIpWrites++;
-        usbIpEnabled=fields.get('enabled')==='1';
-        if (loseUsbIpWrite) return route.abort('connectionreset');
-        return route.fulfill({json:{enabled:usbIpEnabled,automatic:true,port:3240}});
+        lightWrites++;
+        if (rejectLightOnce) {
+          rejectLightOnce=false;
+          return route.fulfill({status:503,json:{error:'busy'}});
+        }
+        lightEnabled=fields.get('enabled')==='1';
+        if (loseLightWrite) return route.abort('connectionreset');
+        return route.fulfill({json:lightState()});
       }
       if (path==='/api/printer-fw/authorization') {
         assert.equal(route.request().method(),'POST');
@@ -183,6 +174,11 @@ try {
         const pdf=req.postDataBuffer();
         assert.ok(pdf.subarray(0,5).equals(Buffer.from('%PDF-')));
         assert.ok(!pdf.includes(Buffer.from('仅打印.png')));
+        assert.ok(pdf.length <= 2*1024*1024);
+        const strips=[...pdf.toString('latin1').matchAll(/\/Subtype \/Image \/Width (\d+) \/Height (\d+)/g)];
+        assert.ok(strips.length > 0 && strips.every(([,w,h])=>Number(w)===4961 && Number(h)<=512));
+        assert.equal(strips.reduce((n,[,,h])=>n+Number(h),0),7016);
+        assert.ok(pdf.includes(Buffer.from('/FlateDecode')));
         return route.fulfill({json:{sent:true}});
       }
       if (path==='/ipp/print' || path==='/ipp/queues/2') {
@@ -191,6 +187,7 @@ try {
         const request = req.postDataBuffer();
         assert.equal(request.readUInt16BE(2), OP.PRINT_JOB);
         assert.ok(request.includes(Buffer.from('UNIRAST')));
+        if (printPosts <= 2) assert.equal(request.readUInt32BE(request.indexOf('UNIRAST')+32),300);
         assert.ok(request.includes(Buffer.from(`ipp://workbench.test${path}`)));
         return route.fulfill({contentType:'application/ipp',body:Buffer.from(encodeRequest(0, [], [
           ['job-id',{tag:0x21,value:printPosts}], ['job-state',{tag:0x23,value:ippState}],
@@ -220,7 +217,12 @@ try {
       }
     }
     if (u.origin==='http://workbench.test' && req.method()==='GET') {
-      if(path==='/api/settings/usbip') return route.fulfill({json:{enabled:usbIpEnabled,automatic:true,port:3240}});
+      if(path===qualityPath) return route.fulfill({json:{token:settingsToken,defaultDpi:queues.defaultDpi}});
+      if(path==='/api/settings/led') return route.fulfill({json:lightState()});
+      if(path==='/api/settings/health') {
+        const heap = {free:8192, minimum:4096, largest:7000};
+        return route.fulfill({json:{uptime:400, reset:1, otaFailures:0, settingsFailures:0, internal:heap, psram:heap}});
+      }
       if(path==='/api/usb-printer') return route.fulfill({json:{connected:true,model:'Brother MFC-7360',vid:0x04f9,pid:0x0270,driver:'brother-mfc7360',scan:true}});
       if(path===cupsPath) return route.fulfill({json:cupsOffer});
       if(path==='/api/settings/network') return route.fulfill({json:networkSettings});
@@ -243,124 +245,131 @@ try {
   await page.goto('http://workbench.test/');
   await page.waitForFunction(() => document.title === '工作台 · OnePrint');
   assert.match(await page.locator('.sidebar .brand').innerText(), /OnePrint/);
-  assert.match(await page.locator('.desk header').innerText(), /OnePrint/);
+  assert.match(await page.locator('.topbar').textContent(), /OnePrint/);
   const main=page.locator('main'); const push=s=>page.evaluate(data=>window.stream.dispatchEvent(new MessageEvent('state',{data:JSON.stringify(data)})),s);
   await main.getByText('正在读取打印桥状态…').waitFor();
   await push(initial); await main.getByRole('heading',{name:initial.printer.model}).waitFor();
-  await main.getByText('设备空闲').waitFor(); await main.getByText('固件更新').waitFor();
-  await main.getByText('0 个文件').waitFor();
+  await main.getByText('打印机就绪').waitFor();
+  await main.getByText('暂无任务记录').waitFor();
+  const goto = async route => {
+    await page.goto('http://workbench.test/#/'+route);
+    await page.waitForFunction(route=>location.hash==='#/'+route,route);
+  };
+  const settingsTab = label => main.getByRole('link',{name:label,exact:true}).click();
+  const shot = async view => {
+    if(process.env.PREVIEW_DIR) await page.screenshot({animations:'disabled',path:join(process.env.PREVIEW_DIR,view+'-'+name+'.png')});
+  };
+  const lan = main.locator('.lan');
+  await lan.getByRole('link',{name:'192.168.1.52'}).waitFor();
+  assert.equal(await lan.getByRole('link').getAttribute('href'),'http://192.168.1.52/');
+  await push({...initial, network:{...initial.network,ipv4:''}});
+  await lan.getByText('暂未连接').waitFor();
+  assert.equal(await lan.getByRole('link').count(),0);
+  await push({...initial, network:{...initial.network,mode:'static',ipv4:'192.168.100.201'}});
+  await lan.getByRole('link',{name:'192.168.100.201'}).waitFor();
+  await push(initial);
+  await lan.getByRole('link',{name:'192.168.1.52'}).waitFor();
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth && document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth));
-  if(process.env.PREVIEW_DIR){await mkdir(process.env.PREVIEW_DIR,{recursive:true});await page.screenshot({path:join(process.env.PREVIEW_DIR,`workbench-${name}.png`)});}
-  // USB/IP diagnostics are read-only and follow real snapshots, including loss of connectivity.
+  const light = main.getByRole('switch',{name:'RGB 状态灯'});
+  const checkLight = enabled => main.locator('[role="switch"][aria-checked="'+enabled+'"]:enabled').waitFor();
+  const noVirtualUsb = async () => assert.doesNotMatch(await main.innerText(), /USB\/IP|虚拟\s*USB|3240|usbip\.exe|远程|云支持|云服务|设备登记码/i);
+  await checkLight(true);
+  await noVirtualUsb();
+  await main.locator('.quick button[aria-pressed=true]').waitFor();
+  if(process.env.PREVIEW_DIR) await mkdir(process.env.PREVIEW_DIR,{recursive:true});
+  await shot('workbench-empty');
+  const recent = ['项目报价单.pdf', '会议纪要.pdf', '设计草稿.png', '合同附件.pdf'].map((name, i) => ({
+    id:4-i, name, user:'Web browser', pages:[2,3,1,4][i], time:Math.floor(Date.now()/1000)-1800*i, state:'completed',
+  }));
+  await push({...initial,printer:{...initial.printer,jobs:recent}});
+  await main.getByText('项目报价单.pdf').waitFor();
+  assert.equal(await main.getByText('已发送',{exact:true}).count(),4);
+  await shot('workbench');
+  await push(initial);
+  await main.getByText('暂无任务记录').waitFor();
+  await light.click();
+  await checkLight(false);
+  assert.equal(lightWrites,1);
+  const mode = state => ({...initial,usbip:{state,listening:true,port:3240,busid:'1-1'}});
+  const automatic = state => ({...mode(state),usbip:{...mode(state).usbip,enabled:true,automatic:true}});
   await page.goto('http://workbench.test/#/printer');
-  const usbIpCard = main.getByRole('region', {name:'虚拟 USB（USB/IP）'});
-  const mode = (state, listening = true) => ({...initial, usbip:{state,listening,port:3240,busid:'1-1'}});
-  await usbIpCard.waitFor();
-  await push(initial);
-  await usbIpCard.getByText('固件未报告状态', {exact:true}).waitFor();
-  await push(mode('disabled', false));
-  await usbIpCard.getByText('未启用', {exact:true}).waitFor();
-  await usbIpCard.getByText(/未监听/).waitFor();
-  await push({...mode('start_failed', false), usbip:{...mode('start_failed',false).usbip,lastError:'bind'}});
-  await usbIpCard.getByText('启动失败', {exact:true}).waitFor();
-  await usbIpCard.getByText('最近故障：无法绑定 USB/IP 端口',{exact:true}).waitFor();
-  assert.equal(await usbIpCard.getByText('192.168.1.52:3240').count(), 0);
-  await push(mode('wait_usb'));
-  await usbIpCard.getByText('等待 USB 设备', {exact:true}).waitFor();
-  await usbIpCard.getByText(/已监听/).waitFor();
-  // The page has no separate "exclusive mode" banner any more: the USB/IP card
-  // owns that state. Assert the card is the visible USB affordance instead of a
-  // page-level label, and leave the auto-detect section's visibility to the
-  // mobile/desktop layout rather than pinning it here.
-  await main.getByRole('heading',{name:'虚拟 USB（USB/IP）'}).waitFor();
-  await push(mode('ready'));
-  await usbIpCard.getByText('等待电脑挂载', {exact:true}).waitFor();
-  await usbIpCard.getByText('192.168.1.52:3240',{exact:true}).waitFor();
-  await usbIpCard.getByText('白名单未启用，电脑无法挂载。', {exact:false}).waitFor();
-  await usbIpCard.getByText('Windows 连接与断开',{exact:true}).click();
-  assert.equal(await usbIpCard.locator('pre').count(), 0);
-  const permitted = {...mode('ready'),usbip:{...mode('ready').usbip,discovery:true,lastError:'tcp_write_timeout',lastDenied:'allowlist'},access:{enabled:true,count:1}};
-  await push(permitted);
-  await usbIpCard.getByText('最近故障：电脑长时间未接收 USB/IP 数据',{exact:true}).waitFor();
-  await usbIpCard.getByText('最近拒绝：白名单未放行',{exact:true}).waitFor();
-  await usbIpCard.getByText(/可用 OnePrint 发现助手按名称查找/).waitFor();
-  await usbIpCard.getByText('python tools/oneprint_usbip.py',{exact:true}).waitFor();
-  await usbIpCard.getByText('usbip.exe list -r 192.168.1.52',{exact:true}).waitFor();
-  await usbIpCard.getByText('usbip.exe attach -r 192.168.1.52 -b 1-1',{exact:true}).waitFor();
-  assert.ok(await page.evaluate(()=>document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth));
-  await push({...permitted, network:{...initial.network,ipv4:'192.168.1.80'}});
-  await usbIpCard.getByText('192.168.1.80:3240',{exact:true}).waitFor();
-  await usbIpCard.getByText('usbip.exe attach -r 192.168.1.80 -b 1-1',{exact:true}).waitFor();
-  assert.equal(await usbIpCard.getByText(/192.168.1.52/).count(),0);
-  await push({...permitted, network:{...initial.network,ipv4:'0.0.0.0'}});
-  await usbIpCard.locator('pre').first().waitFor({state:'detached'});
-  for (const [state,label] of [['attaching','正在挂载'],['attached','已建立透传会话'],['disconnecting','正在断开并恢复 USB'],['replug','USB 未恢复'],['maintenance','设备维护中'],['network_paused','局域网连接暂不可用']]) {
-    await push(mode(state));
-    await usbIpCard.getByRole('status').getByText(label,{exact:true}).waitFor();
-    assert.equal(await usbIpCard.locator('pre').count(), 0);
-  }
-  const automatic = (state) => ({...mode(state),usbip:{...mode(state).usbip,enabled:true,automatic:true}});
-  // A disabled card is reported as state 'disabled'. Do not send enabled:false
-  // (that makes the firmware omit usbip entirely, shown as "not reported").
-  await push({...mode('disabled', false), usbip:{...mode('disabled', false).usbip, automatic:true}});
-  await usbIpCard.getByText('未启用',{exact:true}).waitFor();
-  assert.equal(await usbIpCard.locator('pre').count(),0);
-  assert.equal(await usbIpCard.getByText('192.168.1.52:3240',{exact:true}).count(),0);
   await push(automatic('ready'));
-  await main.getByRole('heading',{name:'USB 自动识别'}).waitFor();
-  await usbIpCard.getByText('Windows 连接与断开',{exact:true}).click();
-  await usbIpCard.getByText('usbip.exe attach -r 192.168.1.52 -b 1-1',{exact:true}).waitFor();
-  assert.equal(await usbIpCard.getByText(/白名单未启用，电脑无法挂载/).count(),0);
-  for (const [state,label] of [['waiting','等待本地作业完成'],['restoring','正在恢复本地服务']]) {
-    await push(automatic(state));
-    await usbIpCard.getByRole('status').getByText(label,{exact:true}).waitFor();
-    assert.equal(await usbIpCard.locator('pre').count(),0);
-  }
-  await push(permitted);
-  await usbIpCard.getByText('usbip.exe attach -r 192.168.1.52 -b 1-1',{exact:true}).waitFor();
-  await page.evaluate(()=>window.stream.onerror());
-  await usbIpCard.getByText('状态暂不可用',{exact:true}).waitFor();
-  assert.equal(await usbIpCard.getByText(/192.168.1.52|usbip.exe attach|最近故障|最近拒绝|发现助手/).count(),0);
-  await push(initial);
-  await usbIpCard.getByText('固件未报告状态',{exact:true}).waitFor();
+  await main.getByRole('button',{name:'闪灯定位'}).waitFor();
+  await noVirtualUsb();
   await page.goto('http://workbench.test/#/');
+  await checkLight(false);
   await main.getByRole('link',{name:/设备设置/}).click();
   await main.getByRole('heading',{name:'管理员保护'}).waitFor();
-  assert.equal(await main.getByRole('link',{name:'查看虚拟 USB（USB/IP）端口与挂载状态'}).getAttribute('href'),'#/printer');
+  await noVirtualUsb();
   assert.equal(await main.getByRole('heading',{name:'名称与网络'}).count(),0);
   await main.getByLabel('管理员密码',{exact:true}).fill('not-correct');
   await main.getByRole('button',{name:'登录管理员'}).click();
   await main.getByText('管理员密码不正确。').waitFor();
   await main.getByLabel('管理员密码',{exact:true}).fill(adminPassword);
   await main.getByRole('button',{name:'登录管理员'}).click();
-  await main.getByRole('heading',{name:'名称与网络'}).waitFor();
+  await checkLight(false);
+  await settingsTab('账号与访问');
   await main.getByLabel('新管理员密码',{exact:true}).fill('synthetic-replacement-123');
   await main.getByLabel('确认管理员密码',{exact:true}).fill('synthetic-replacement-123');
   await main.getByRole('button',{name:'修改密码',exact:true}).click();
   await main.getByText('密码已修改，请使用新密码登录。').waitFor();
   await main.getByLabel('管理员密码',{exact:true}).fill(adminPassword);
   await main.getByRole('button',{name:'登录管理员'}).click();
-  await main.getByRole('heading',{name:'名称与网络'}).waitFor();
-  const usbSettings=main.locator('section').filter({has:page.getByRole('heading',{name:'虚拟 USB 自动切换',exact:true})});
-  const usbSwitch=usbSettings.getByLabel('启用虚拟 USB');
-  await usbSwitch.waitFor();
-  await page.waitForFunction(()=>[...document.querySelectorAll('button')].some(b=>b.textContent==='保存虚拟 USB 设置'&&!b.disabled));
-  assert.equal(await usbSwitch.isChecked(),true);
-  await usbSwitch.uncheck();
-  await usbSettings.getByRole('button',{name:'保存虚拟 USB 设置',exact:true}).click();
-  await usbSettings.getByText('已保存，立即生效，重启后保留。').waitFor();
-  assert.equal(usbIpWrites,1);
-  loseUsbIpWrite=true;
-  await usbSwitch.check();
-  await usbSettings.getByRole('button',{name:'保存虚拟 USB 设置',exact:true}).click();
-  await usbSettings.getByRole('alert').filter({hasText:'保存结果未知'}).waitFor();
-  assert.equal(usbIpWrites,2);
-  assert.equal(await usbSettings.getByRole('button',{name:'保存虚拟 USB 设置',exact:true}).isEnabled(),false);
-  loseUsbIpWrite=false;
-  await usbSettings.getByRole('button',{name:'重新读取虚拟 USB 设置'}).click();
-  await page.waitForFunction(()=>[...document.querySelectorAll('button')].some(b=>b.textContent==='保存虚拟 USB 设置'&&!b.disabled));
-  assert.equal(await usbSwitch.isChecked(),true);
-  assert.equal(usbIpWrites,2);
+  await settingsTab('打印与灯光');
+  await noVirtualUsb();
+  await checkLight(false);
+  const quality = main.getByRole('region',{name:'默认打印质量'});
+  await quality.getByRole('button',{name:'高清 · 600 dpi',pressed:true}).waitFor();
+  await shot('settings');
+  await quality.getByRole('button',{name:'快速 · 300 dpi'}).click();
+  await quality.getByRole('button',{name:'快速 · 300 dpi',pressed:true}).waitFor();
+  assert.equal(queues.defaultDpi,300);
+  if (process.argv.includes('--print-quality')) {
+    assert.ok(await quality.evaluate(el => el.scrollWidth <= el.clientWidth));
+    await page.reload();
+    await push(initial);
+    await quality.getByRole('button',{name:'快速 · 300 dpi',pressed:true}).waitFor();
+    await page.evaluate(() => localStorage.setItem('printSettings.v2', JSON.stringify({dpi:600})));
+    await page.goto('http://workbench.test/#/printer');
+    await push(initial);
+    const upload = main.locator('input[type=file][accept="application/pdf,image/*"]');
+    const show = async label => {
+      await upload.setInputFiles({name:label,mimeType:'image/png',buffer:png});
+      const dialog = page.getByRole('dialog',{name:'打印：'+label});
+      await dialog.getByRole('button',{name:'快速 · 300 dpi',pressed:true}).waitFor();
+      return dialog;
+    };
+    const first = await show('单次.png');
+    await first.getByRole('button',{name:'标准 · 600 dpi'}).click();
+    await first.getByRole('button',{name:'标准 · 600 dpi',pressed:true}).waitFor();
+    await first.getByRole('button',{name:'关闭',exact:true}).click();
+    const second = await show('默认.png');
+    ippState=9;
+    await second.getByRole('button',{name:'打印',exact:true}).click();
+    await second.waitFor({state:'hidden'});
+    assert.equal(printPosts,1);
+    await page.goto('http://workbench.test/#/settings');
+    await quality.getByRole('button',{name:'高清 · 600 dpi'}).click();
+    await quality.getByRole('button',{name:'高清 · 600 dpi',pressed:true}).waitFor();
+    assert.equal(queues.defaultDpi,600);
+    assert.deepEqual(unexpected,[]);
+    await page.close();
+    console.log(name + ': default DPI switch, persistence, one-job override and URF OK');
+    continue;
+  }
+  loseLightWrite=true;
+  await light.click();
+  await checkLight(true);
+  assert.equal(lightWrites,2, 'a lost acknowledgement must not toggle twice');
+  loseLightWrite=false;
+  rejectLightOnce=true;
+  await light.click();
+  await checkLight(false);
+  assert.equal(lightWrites,4, 'one tap recovers after the first worker rejection');
+  await light.click();
+  await checkLight(true);
+  assert.equal(lightWrites,5);
+  await settingsTab('账号与访问');
   assert.equal(await main.getByLabel('启用白名单').isChecked(),false);
   await main.getByLabel('启用白名单').check();
   await main.getByRole('button',{name:'保存白名单'}).click();
@@ -401,6 +410,9 @@ try {
   await push(initial);
   assert.equal(await macRule.getByLabel('地址类型').inputValue(),'mac');
   assert.equal(await macRule.getByLabel('MAC 地址',{exact:true}).inputValue(),'02:12:34:56:78:9A');
+  await settingsTab('打印与灯光');
+  await quality.getByRole('button',{name:'快速 · 300 dpi',pressed:true}).waitFor();
+  await settingsTab('名称与网络');
   await main.getByLabel(/打印机发现名称/).fill('办公室 7470D');
   await main.getByLabel(/局域网主机名/).fill('office-print');
   await main.getByLabel('IPv4 地址模式').selectOption('static');
@@ -414,91 +426,52 @@ try {
   await main.getByRole('button',{name:'保存名称与网络'}).click();
   await main.getByRole('link',{name:/重新打开工作台/}).waitFor();
   assert.equal(networkWrites,1);
-  const cloud = page.locator('section').filter({has:page.getByRole('heading',{name:'云适配与远程支持'})});
-  await cloud.getByRole('button',{name:'生成授权申请'}).waitFor();
-  await cloud.getByText('状态：已开启，待授权与绑定').waitFor();
-  assert.equal(await cloud.getByLabel('一次性授权码',{exact:true}).count(),0);
-  await cloud.getByRole('checkbox',{name:/安装经过签名/}).check();
-  await cloud.getByRole('button',{name:'生成授权申请'}).click();
-  const requestCode = cloud.getByLabel(/授权申请码/);
-  await requestCode.waitFor();
-  assert.equal(await requestCode.inputValue(),`OPCLD001:3:${nonce}`);
-  const authorize = cloud.getByRole('button',{name:'授权并获取登记码'});
-  assert.equal(await authorize.isEnabled(),false);
-  await cloud.getByLabel('管理员签名').fill(grant);
-  await cloud.getByRole('checkbox',{name:/下发经过签名/}).check();
-  assert.equal(await authorize.isEnabled(),false,'changing scope requires a matching request');
-  await cloud.getByRole('checkbox',{name:/下发经过签名/}).uncheck();
-  await authorize.click();
-  const enrollmentField=cloud.getByLabel(/设备登记码（/);
-  await enrollmentField.waitFor();
-  assert.equal(await enrollmentField.inputValue(),enrollment);
-  await cloud.getByLabel('换发设备登记码',{exact:true}).check();
-  await cloud.getByRole('button',{name:'生成授权申请'}).click();
-  assert.equal(await requestCode.inputValue(),`OPCLD001:11:${nonce}`);
-  await cloud.getByLabel('管理员签名').fill(grant);
-  page.once('dialog', dialog => dialog.accept());
-  await cloud.getByRole('button',{name:'授权并换发登记码'}).click();
-  await cloud.getByText(/登记码已换发/).waitFor();
-  assert.equal(await enrollmentField.inputValue(),replacement);
-  await cloud.getByRole('button',{name:'关闭云支持'}).click();
-  await cloud.getByText('云支持已关闭。',{exact:true}).waitFor();
-  assert.equal(cloudWrites,3);
-  assert.equal(await cloud.getByRole('button',{name:'生成授权申请'}).count(),0);
-  await cloud.getByRole('button',{name:'开启云支持'}).click();
-  await cloud.getByText('状态：已开启，待授权与绑定').waitFor();
-  assert.equal(cloudWrites,4);
-  await cloud.getByLabel('授权方式').selectOption('physical');
-  await cloud.getByLabel('一次性授权码',{exact:true}).waitFor();
+  await noVirtualUsb();
   assert.equal(await main.getByRole('link',{name:/重新打开工作台/}).getAttribute('href'),'http://192.168.1.80/#/settings');
-  autoState='pending';
-  await page.reload();
-  await push(initial);
-  await cloud.getByText('状态：已自动申请登记，等待管理员确认').waitFor();
-  assert.equal(await cloud.locator('code').textContent(),deviceRef);
-  assert.equal(await cloud.getByRole('button',{name:'生成授权申请'}).count(),0);
-  assert.equal(cloudWrites,4,'registration needs no local user interaction');
-  autoState='approved';autoManaged=true;cloudFlags=1;
-  await page.reload();
-  await push(initial);
-  await cloud.getByText('状态：最近一次上报成功').waitFor();
-  await cloud.getByLabel('允许安装经过签名的固件',{exact:true}).check();
-  await cloud.getByRole('button',{name:'保存远程权限'}).click();
-  await cloud.getByText('远程权限已保存。').waitFor();
-  assert.equal(cloudWrites,5);
   assert.equal(transientSettings.size,0,'transient settings failures recovered');
   accessUnavailable=true;
   await page.reload();
-  await main.getByRole('button',{name:'重试读取白名单'}).waitFor();
   await main.getByLabel(/打印机发现名称/).fill('保留未保存名称');
-  await cloud.getByRole('button',{name:'关闭云支持'}).waitFor();
+  await settingsTab('账号与访问');
+  await main.getByRole('button',{name:'重试读取白名单'}).waitFor();
   accessUnavailable=false;
   await main.getByRole('button',{name:'重试读取白名单'}).click();
   await main.getByRole('button',{name:'保存白名单'}).waitFor();
+  await settingsTab('名称与网络');
   assert.equal(await main.getByLabel(/打印机发现名称/).inputValue(),'保留未保存名称');
   assert.equal(networkWrites,1,'retrying a section never writes settings');
   assert.equal(allowlistWrites,2);
-  cloudUnavailable=true;
-  await page.reload();
-  await cloud.getByRole('button',{name:'重试读取云支持设置'}).waitFor();
-  await main.getByLabel(/打印机发现名称/).fill('保留云重试期间的输入');
-  cloudUnavailable=false;
-  await cloud.getByRole('button',{name:'重试读取云支持设置'}).click();
-  await cloud.getByRole('button',{name:'关闭云支持'}).waitFor();
-  assert.equal(await main.getByLabel(/打印机发现名称/).inputValue(),'保留云重试期间的输入');
-  assert.equal(cloudWrites,5,'reading cloud settings never repeats a write');
   await push(initial);
-  assert.ok(await page.evaluate(()=>document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth));
-  await page.goto('http://workbench.test/#/');
+  await goto('');
+  await main.locator('.quick').getByRole('button',{name:'高清 · 600 dpi'}).click();
+  await main.getByRole('button',{name:'高清 · 600 dpi',pressed:true}).waitFor();
+  await main.getByRole('button',{name:'快速 · 300 dpi'}).click();
+  await main.getByRole('button',{name:'快速 · 300 dpi',pressed:true}).waitFor();
+  await push({...initial,printer:{...initial.printer,jobs:[{id:2,name:'项目报价单.pdf',user:'Web browser',pages:1,time:Math.floor(Date.now()/1000),state:'completed'}]}});
+  await main.getByText('已发送',{exact:true}).waitFor();
+  await shot('tasks');
+  await main.getByText('全部记录').click();
+  await main.getByRole('button',{name:'扫描',exact:true}).click();
+  await main.getByText('暂无任务记录').waitFor();
+  await main.getByRole('button',{name:'打印',exact:true}).click();
+  await main.getByText('项目报价单.pdf').waitFor();
+  await shot('history');
+  await push(initial);
+  await goto('');
   for(const [route,label] of [['printer','文件打印'],['scanner','网页扫描'],['files','本地文件'],['process','文档处理']]){
-    await main.getByRole('link',{name:new RegExp(label)}).click();
+    if(route==='process'){
+      if(name==='mobile')await page.locator('.bottom [href="#/more"]').click();
+      await page.locator(name==='mobile'?'main [href="#/process"]':'.sidebar [href="#/process"]').click();
+    } else await main.getByRole('link',{name:new RegExp(label)}).click();
     await page.waitForFunction(title=>document.title.startsWith(title),label); assert.equal(new URL(page.url()).hash,'#/'+route);
     assert.equal(await page.title(), label + ' · OnePrint');
     if (route==='printer') {
+      await main.getByRole('link',{name:'打印机管理'}).click();
       const net = main.locator('section').filter({has:page.getByRole('heading',{name:'打印桥网络'})});
       await net.getByText(`发现名称：${initial.printer.name}`, {exact:true}).waitFor();
       await net.getByText('IPv4：192.168.1.52 · 自动获取（DHCP）', {exact:true}).waitFor();
       await net.getByText('局域网名称：demo-bridge.local', {exact:true}).waitFor();
+      await shot('printers');
       await push({...initial,access:{enabled:true,count:2},network:{mode:'static',ipv4:'192.168.1.80',hostname:'office-print'},printer:{...initial.printer,name:'办公室打印'}});
       await net.getByText('发现名称：办公室打印', {exact:true}).waitFor();
       await net.getByText('IPv4：192.168.1.80 · 静态 IPv4', {exact:true}).waitFor();
@@ -509,6 +482,7 @@ try {
       await main.getByText('缺纸，请装入纸张').waitFor();
       await main.getByText('黑色', {exact:true}).waitFor();
       await main.getByText('未知', {exact:true}).waitFor();
+      await main.getByRole('link',{name:'文件打印'}).click();
       await main.getByRole('button',{name:'从本地文件打印'}).click();
       await page.getByRole('dialog',{name:'选择要打印的文件'}).getByText('暂无文件，请先上传。').waitFor();
       await page.getByRole('button',{name:'关闭',exact:true}).click();
@@ -518,14 +492,17 @@ try {
       await dialog.getByRole('button',{name:'适合页面'}).waitFor();
       await dialog.getByRole('button',{name:'黑白',exact:true}).waitFor();
       await dialog.locator('canvas.sheet').waitFor();
+      await shot('print');
+      await dialog.getByRole('button',{name:'快速 · 300 dpi',pressed:true}).waitFor();
+      await dialog.getByRole('button',{name:'标准 · 600 dpi'}).click();
+      await dialog.getByRole('button',{name:'标准 · 600 dpi',pressed:true}).waitFor();
       await push(mode('attached'));
-      await dialog.getByText(/USB 已由虚拟 USB 独占/).waitFor();
-      assert.equal(await dialog.getByRole('button',{name:'打印',exact:true}).isEnabled(),false);
+      await noVirtualUsb();
       await push(automatic('attached'));
-      await dialog.getByText(/USB 已由虚拟 USB 独占/).waitFor({state:'hidden'});
+      await noVirtualUsb();
       assert.equal(await dialog.getByRole('button',{name:'打印',exact:true}).isEnabled(),true);
       await push({...mode('attached'),target:{...initial.target,mode:'net',host:'192.168.1.88',probe:'ok'}});
-      await dialog.getByText(/USB 已由虚拟 USB 独占/).waitFor({state:'hidden'});
+      await noVirtualUsb();
       assert.equal(await dialog.getByRole('button',{name:'打印',exact:true}).isEnabled(),true);
       await push(initial);
       await dialog.getByRole('button',{name:'关闭',exact:true}).click();
@@ -548,7 +525,7 @@ try {
         const transient=page.getByRole('dialog',{name:'打印：仅打印.png'});
         await transient.locator('canvas.sheet').waitFor();
         await page.getByText(/未保存到本地文件/).first().waitFor();
-        await transient.getByRole('button',{name:'快速 · 300 dpi'}).click();
+        await transient.getByRole('button',{name:'快速 · 300 dpi',pressed:true}).waitFor();
         await transient.getByRole('button',{name:'黑白',exact:true}).click();
         await transient.getByRole('button',{name:'打印',exact:true}).click();
         await page.getByText(expected).waitFor();
@@ -556,6 +533,7 @@ try {
         if (state===7) assert.equal(await page.getByText(/已打印 1 页/).count(),0);
       }
       assert.equal(printPosts,2);
+      await goto('printers');
       const printers = main.locator('section').filter({has:page.getByRole('heading',{name:'工作台打印机'})});
       await printers.getByText('Brother MFC-7360',{exact:true}).waitFor();
       await printers.getByRole('button',{name:'添加网络打印机'}).click();
@@ -570,6 +548,7 @@ try {
       await printers.getByRole('button',{name:'保存打印机'}).click();
       await printers.getByText('二楼前台',{exact:true}).waitFor();
       // An available USB conversion must never intercept an explicit network job.
+      await goto('printer');
       cupsOffer=offer('a'.repeat(32));
       // Network job remains usable when the default USB target is unavailable.
       await push({...initial,printer:{...initial.printer,connected:false,state:'stopped'}});
@@ -608,6 +587,8 @@ try {
       assert.equal(await consent.isChecked(),false);
       assert.equal(await send.isDisabled(),true);
       await consent.check();
+      assert.equal(await onlinePrint.getByRole('button',{name:'高清 · 300 dpi'}).getAttribute('aria-pressed'),'true');
+      await onlinePrint.getByRole('button',{name:'小字 · 600 dpi'}).click();
       await send.click();
       await page.getByText(/已发送至 USB 打印机，请确认出纸/).waitFor();
       await onlinePrint.waitFor({state:'hidden'});
@@ -615,16 +596,17 @@ try {
       assert.deepEqual(printPaths,['/ipp/print','/ipp/print','/ipp/queues/2']);
       cupsOffer={ready:false};
       page.once('dialog', dialog => dialog.accept());
+      await goto('printers');
       await printers.getByRole('button',{name:'移除',exact:true}).click();
       await printers.getByText('二楼前台',{exact:true}).waitFor({state:'hidden'});
       await push(initial);
       assert.ok(await page.evaluate(()=>document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth));
       // Firmware upload is explicit, blocked legacy state is visible, server rejection is readable.
-      const fwSection=main.locator('section').filter({has:page.getByRole('heading',{name:'冷启动打印机固件槽（HP 1018 / 1020）'})});
+      const fwSection=main.locator('section').filter({has:page.getByRole('heading',{name:'冷启动打印机固件槽（已核验的 HP LaserJet 型号）'})});
       await fwSection.getByText(/旧固件未绑定型号/).waitFor();
       assert.equal(await fwSection.getByRole('button',{name:/更换固件/}).isDisabled(),true);
       const fwSelect=fwSection.getByLabel('冷启动固件目标型号');
-      assert.equal(await fwSelect.locator('option').count(),3);
+      assert.equal(await fwSelect.locator('option').count(),9);
       await fwSelect.selectOption(String(0x4117));
       assert.equal(await fwSection.getByRole('button',{name:/更换固件/}).isEnabled(),true);
       await fwSection.locator('input[type=file]').setInputFiles({name:'wrong-model.dl',mimeType:'application/octet-stream',buffer:Buffer.from('synthetic')});
@@ -642,21 +624,10 @@ try {
       assert.ok(await page.evaluate(()=>document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth));
       assert.equal(await fwSection.getByRole('button',{name:'开启在线匹配'}).count(),0); // Old device response.
       fwStatus={...fwStatus,download_enabled:false,device_enrollment_supported:true};
-      await fwSection.getByRole('button',{name:'获取设备登记码'}).click();
-      const code = fwSection.getByLabel(/设备登记码（交给/);
-      await code.waitFor();
-      assert.equal(await code.inputValue(), 'ab'.repeat(32));
-      await fwSection.getByRole('button',{name:'开启在线匹配'}).click();
-      await fwSection.getByRole('button',{name:'关闭在线匹配'}).waitFor();
-      fwStatus={...fwStatus,download_waiting:'USB printer ID unavailable for online matching'};
-      await fwSection.getByText(/无法读取有效的 USB 打印机 ID/).waitFor();
-      fwStatus={...fwStatus,download_state:'failed',download_error:'no approved online firmware',download_retry_after:0};
-      await fwSection.getByText(/官方目录暂无可下载/).waitFor();
-      await fwSection.getByRole('button',{name:'重试在线匹配'}).click();
-      await fwSection.getByText(/正在下载并校验/).waitFor();
-      await fwSection.getByRole('button',{name:'关闭在线匹配'}).click();
-      assert.equal(autoPosts,2);
-      assert.equal(retryPosts,1);
+      await fwSection.getByRole('button',{name:'刷新固件状态'}).click();
+      await noVirtualUsb();
+      assert.equal(await fwSection.getByRole('button',{name:/在线匹配/}).count(),0);
+      assert.equal(autoPosts+retryPosts,0);
       fwStatus={...fwStatus,connected_vid:0x03f0,connected_pid:0x4117,connected_model:'HP LaserJet 1018',usb_needs_fw:true,busy:false,last_upload:'sent_unconfirmed'};
       await fwSection.getByText(/当前 USB：HP LaserJet 1018/).waitFor();
       await fwSection.getByText(/已下发，待确认/).waitFor();
@@ -664,8 +635,7 @@ try {
       fwStatus={...fwStatus,last_upload:'ready',usb_needs_fw:false};
       await fwSection.getByText(/已确认固件就绪/).waitFor();
       await push(mode('ready'));
-      await fwSection.getByText(/工作台无法向打印机下发冷启动固件/).waitFor();
-      assert.equal(await fwSection.getByRole('button',{name:/更换固件/}).count(),0);
+      await noVirtualUsb();
       await push(initial);
       fwStatus={...fwStatus,supported:false,partition_size:0};
       await fwSection.getByText(/此设备缺少 prn_fw 分区/).waitFor();
@@ -696,21 +666,22 @@ try {
       // Network mode must not be blocked by stale USB scan state, and surfaces unreachable probes cleanly.
       await push({...initial,scan:{...initial.scan,reconnect_usb:true,scanner:false},target:{mode:'net',host:'192.168.1.88',port:9100,driver:'generic-pcl5e',probe:'failed',error:'connect timeout'}});
       await main.getByText('网络未通（可重试）').waitFor();
-      assert.equal(await main.getByRole('button',{name:'上传并打印'}).isEnabled(),true);
+      await main.getByRole('link',{name:'文件打印'}).waitFor();
       await main.getByRole('button',{name:'USB 直连（默认）'}).click();
       await main.getByRole('button',{name:'保存并切换为 USB'}).click();
       await main.getByText('当前：USB 直连').waitFor();
       await push(initial);
     } else if (route==='scanner') {
       const start = main.getByRole('button',{name:'开始扫描'});
+      await start.waitFor();
+      await shot('scanner');
       await push(mode('attached'));
-      await main.getByText(/USB 已由虚拟 USB 独占/).waitFor();
-      assert.equal(await start.isEnabled(),false);
+      await noVirtualUsb();
       await push(automatic('attached'));
-      await main.getByText(/USB 已由虚拟 USB 独占/).waitFor({state:'hidden'});
+      await noVirtualUsb();
       assert.equal(await start.isEnabled(),true);
       await push({...mode('attached'),scan_target:{...initial.scan_target,mode:'net',host:'192.168.1.90',probe:'ok'}});
-      await main.getByText(/USB 已由虚拟 USB 独占/).waitFor({state:'hidden'});
+      await noVirtualUsb();
       assert.equal(await start.isEnabled(),true);
       await push(initial);
       // An explicit network destination is not the default USB printer.
@@ -811,29 +782,32 @@ try {
       await main.getByRole('button',{name:'保存为 PDF'}).click();
       await page.getByText(/导出失败：第 4 页的源文件或原始页面已不存在/).waitFor();
     }
-    if(name==='mobile')await main.getByRole('link',{name:'返回工作台'}).click();else await page.getByRole('navigation').getByRole('link',{name:'工作台',exact:true}).click();
-    await main.getByText('设备空闲').waitFor();
+    await page.locator(name==='mobile'?'.bottom [href="#/"]':'.sidebar [href="#/"]').click();
+    await main.getByText('打印机就绪').waitFor();
   }
-  await push({...initial,printer:{...initial.printer,connected:false}});await main.getByText('未匹配',{exact:true}).waitFor();assert.equal(await main.getByText(initial.printer.model).count(),0);
+  await push({...initial,printer:{...initial.printer,connected:false}});await main.getByText(/未匹配到打印驱动/).waitFor();assert.equal(await main.getByText(initial.printer.model).count(),0);
   await push({...initial,printer:{...initial.printer,model:'Generic PCL5e Laser'},scan:{...initial.scan,scanner:false},target:{mode:'net',host:'192.168.1.88',port:9100,driver:'generic-pcl5e',probe:'ok',error:''}});
-  await main.getByText('网络 192.168.1.88:9100',{exact:true}).waitFor();
-  await main.getByText('未检测到',{exact:true}).waitFor();
-  await main.getByText('设备空闲（网络打印模式）').waitFor();
-  await push({...initial,printer:{...initial.printer,model:'Generic PCL5e Laser'},scan:{...initial.scan,scanner:true},target:{mode:'net',host:'192.168.1.88',port:9100,driver:'generic-pcl5e',probe:'ok',error:''}});
-  await main.getByText('已识别',{exact:true}).waitFor();
+  await main.getByText('网络连接',{exact:false}).waitFor();
+  await main.getByText('Generic PCL5e Laser').waitFor();
   await push({...initial,scan:{...initial.scan,reconnect_usb:true,scanner:false}});await main.getByText(/USB 传输未结束/).waitFor();
   await push({...initial,scan:{...initial.scan,state:'failed',phase:'StartJob'}});await main.getByText(/上次扫描失败（初始化扫描作业）/).waitFor();
   await page.evaluate(()=>window.stream.onerror());await main.getByText('打印桥正在重连').waitFor();assert.equal(await main.getByText(initial.printer.model).count(),0);
   pollReply={...initial,printer:{...initial.printer,model:'轮询状态样例'}};
   await main.getByRole('heading',{name:'轮询状态样例'}).waitFor();
   const pollCount=polls;
-  await push(initial);await main.getByText('设备空闲').waitFor();
+  await push(initial);await main.getByText('打印机就绪').waitFor();
   await main.getByRole('heading',{name:initial.printer.model}).waitFor();
   await page.waitForTimeout(2700);
   assert.equal(polls,pollCount,'polling stops once SSE is restored');
+  await goto('maintenance');
+  await main.getByText('固件更新').waitFor();
+  await main.getByRole('heading',{name:'恢复设置'}).waitFor();
+  if(process.env.PREVIEW_DIR) await page.getByRole('button',{name:'关闭提示'}).evaluateAll(buttons=>buttons.forEach(b=>b.click()));
+  await shot('maintenance');
+  await noVirtualUsb();
   const originalUrl=page.url();
   await page.evaluate(()=>window.originMarker='scan-tab-still-alive');
-  const link=name==='desktop'?page.getByRole('navigation').getByRole('link',{name:/USB 诊断/}):main.getByRole('link',{name:/USB 诊断/});
+  const link=main.getByRole('link',{name:/USB 诊断/});
   const [tab]=await Promise.all([page.context().waitForEvent('page'),link.click()]);
   await tab.getByRole('heading',{name:'USB 诊断'}).waitFor();
   assert.equal(await tab.title(), 'USB 诊断 · OnePrint');

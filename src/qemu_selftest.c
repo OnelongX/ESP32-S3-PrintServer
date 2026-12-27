@@ -52,6 +52,8 @@
 #include "shared_buf.h"
 #include "webui.h"
 #include "usb_diag.h"
+#include "usbip_server.h"
+#include "status_led.h"
 #include "cloud_control.h"
 #include "usb_job_gate.h"
 #if defined(PRINTSERVER_QEMU_HP1020) || defined(PRINTSERVER_QEMU_ML1915) || defined(PRINTSERVER_QEMU_HP154) || defined(PRINTSERVER_QEMU_G3810) || defined(PRINTSERVER_QEMU_HP126)
@@ -68,7 +70,13 @@
 // No PSRAM in QEMU: a small buffer in internal RAM (a bigger one starves the
 // network during the 600 dpi print test). Streams wrap it many times; a kept
 // scan does not fit and must fail cleanly.
+#ifdef PRINTSERVER_QEMU_CLOUD_TEST
+// Cloud tests also hold two catalog buffers and a signing worker. Leave
+// space for IPP on PSRAM-less QEMU. The A4 CUPS fixture fits in 16 KiB.
+#define SCAN_BUF_SIZE (16 * 1024)
+#else
 #define SCAN_BUF_SIZE (48 * 1024)
+#endif
 
 static const char *TAG = "selftest";
 #if defined(PRINTSERVER_QEMU_G3810) || defined(PRINTSERVER_QEMU_HP126)
@@ -608,12 +616,21 @@ static esp_err_t qemu_wifi_scan(setup_networks_t *list)
 }
 
 static char s_setup_name[WIFI_SETUP_NAME_MAX + 1];
+#endif
 
+#if defined(PRINTSERVER_QEMU_PROVISIONING) || defined(PRINTSERVER_QEMU_BROTHER_7470D)
 static bool settings_read(wifi_setup_network_t *out)
 {
     wifi_setup_config_t stored;
     bool ok = wifi_setup_load(&stored);
     if (ok) *out = stored.network;
+#ifdef PRINTSERVER_QEMU_BROTHER_7470D
+    // The 7470D smoke profile uses the default hostname without provisioning.
+    if (!ok) {
+        memset(out, 0, sizeof *out);
+        ok = true;
+    }
+#endif
     wifi_setup_clear(&stored, sizeof(stored));
     return ok;
 }
@@ -638,6 +655,9 @@ static const management_hooks_t s_settings_hooks = {
     .enter_restart = ota_enter, .leave_restart = ota_leave, .restart = settings_restart,
 };
 
+#endif
+
+#ifdef PRINTSERVER_QEMU_PROVISIONING
 static void verify_static(esp_netif_t *netif, const wifi_setup_network_t *cfg)
 {
     esp_netif_ip_info_t ip;
@@ -720,7 +740,8 @@ static void verify_mac6(esp_netif_t *netif)
 }
 #endif
 
-static void provision_over_ethernet(esp_netif_t *netif)
+// Keep provisioning scratch off the small main stack during the printer dry run.
+static __attribute__((noinline)) void provision_over_ethernet(esp_netif_t *netif)
 {
     ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(access_control_init());
@@ -745,11 +766,11 @@ static void provision_over_ethernet(esp_netif_t *netif)
                     access_control_allows_usbip(NULL, NULL) ? ESP_OK : ESP_FAIL);
     // Exercise the real netif APIs on QEMU Ethernet; the physical STA
     // association and SoftAP radio are not emulated.
-    const wifi_setup_network_t fixed = {.static_ip=1, .ip="192.168.4.50", .mask="255.255.255.0",
+    static const wifi_setup_network_t fixed = {.static_ip=1, .ip="192.168.4.50", .mask="255.255.255.0",
                                         .gateway="192.168.4.2", .dns="1.1.1.1", .hostname="qemu-static"};
     ESP_ERROR_CHECK(wifi_ipv4_apply(netif, &fixed, "qemu"));
     verify_static(netif, &fixed);
-    const wifi_setup_network_t automatic = {0};
+    static const wifi_setup_network_t automatic = {0};
     ESP_ERROR_CHECK(wifi_ipv4_apply(netif, &automatic, "qemu"));
     esp_netif_ip_info_t ip;
     unsigned tries = 0;
@@ -768,9 +789,9 @@ static void provision_over_ethernet(esp_netif_t *netif)
     ESP_ERROR_CHECK(wifi_setup_take_request(&requested));
     ESP_ERROR_CHECK(!requested ? ESP_OK : ESP_FAIL);
     ESP_LOGI(TAG, "QEMU_SETUP one-shot request consumed");
-    wifi_setup_config_t saved;
+    static wifi_setup_config_t saved;
     ESP_ERROR_CHECK(!wifi_setup_load(&saved) ? ESP_OK : ESP_FAIL);
-    const wifi_setup_credentials_t legacy = {.ssid="QEMU & WiFi", .password="test+pass"};
+    static const wifi_setup_credentials_t legacy = {.ssid="QEMU & WiFi", .password="test+pass"};
     nvs_handle_t nvs;
     ESP_ERROR_CHECK(nvs_open("net_setup", NVS_READWRITE, &nvs));
     ESP_ERROR_CHECK(nvs_set_blob(nvs, "wifi_v1", &legacy, sizeof(legacy)));
@@ -800,13 +821,13 @@ static void provision_over_ethernet(esp_netif_t *netif)
             wifi_setup_config_t stored;
             ESP_ERROR_CHECK(wifi_setup_load(&stored) && !memcmp(&stored, &saved, sizeof(stored)) ? ESP_OK : ESP_FAIL);
             wifi_setup_clear(&stored, sizeof(stored));
-            wifi_portal_result(false, NULL);
+            wifi_portal_result(false, NULL, "QEMU trial failed");
         } else {
             ESP_ERROR_CHECK(wifi_setup_save(&cfg));
             wifi_setup_config_t stored;
             ESP_ERROR_CHECK(wifi_setup_load(&stored) && !memcmp(&cfg, &stored, sizeof(cfg)) ? ESP_OK : ESP_FAIL);
             ESP_LOGI(TAG, "QEMU_SETUP saved and read from NVS");
-            wifi_portal_result(true, stored.network.static_ip ? stored.network.ip : WIFI_SETUP_IP);
+            wifi_portal_result(true, stored.network.static_ip ? stored.network.ip : WIFI_SETUP_IP, NULL);
             vTaskDelay(pdMS_TO_TICKS(5000));
             ESP_ERROR_CHECK(wifi_portal_stop());
             // Read the actual persisted ACL before enabling the job listeners,
@@ -857,9 +878,19 @@ static void recovery_selftest(void)
 {
     nvs_handle_t h;
     uint8_t one = 1, value = 0;
+    uint16_t dpi = 0;
+    // Run the destructive recovery fixture once per emulated flash. Subsequent
+    // boots must retain ordinary settings for persistence and OTA tests.
+    ESP_ERROR_CHECK(nvs_flash_init());
+    if (nvs_open("qemu_test", NVS_READONLY, &h) == ESP_OK) {
+        bool tested = nvs_get_u8(h, "recovery_done", &value) == ESP_OK && value == 1;
+        nvs_close(h);
+        if (tested) return;
+    }
     bool ok = true;
     if (nvs_open("net_setup", NVS_READWRITE, &h) == ESP_OK) {
         nvs_set_u8(h, "wifi_v1", one);
+        ESP_ERROR_CHECK(nvs_set_u16(h, "print_dpi", 300));
         nvs_commit(h);
         nvs_close(h);
     }
@@ -876,6 +907,7 @@ static void recovery_selftest(void)
     recovery_clear_settings();
     if (nvs_open("net_setup", NVS_READONLY, &h) == ESP_OK) {
         ok = ok && nvs_get_u8(h, "wifi_v1", &value) == ESP_ERR_NVS_NOT_FOUND;
+        ok = ok && nvs_get_u16(h, "print_dpi", &dpi) == ESP_ERR_NVS_NOT_FOUND;
         ok = ok && nvs_get_u8(h, "setup_once", &value) == ESP_OK && value == 1;
         nvs_close(h);
     } else {
@@ -904,6 +936,10 @@ static void recovery_selftest(void)
     recovery_clear_crash_count();
     ESP_LOGI(TAG, "recovery selftest: %s", ok ? "passed" : "FAILED");
     ESP_ERROR_CHECK(ok ? ESP_OK : ESP_FAIL);
+    ESP_ERROR_CHECK(nvs_open("qemu_test", NVS_READWRITE, &h));
+    ESP_ERROR_CHECK(nvs_set_u8(h, "recovery_done", 1));
+    ESP_ERROR_CHECK(nvs_commit(h));
+    nvs_close(h);
 }
 
 static int lq_sink(void *ctx, const uint8_t *data, size_t n)
@@ -1067,7 +1103,8 @@ void app_main(void)
 #endif
 #endif
     // The scan request acquires it; the scan worker releases it.
-#ifdef PRINTSERVER_QEMU_PROVISIONING
+#if defined(PRINTSERVER_QEMU_PROVISIONING) || defined(PRINTSERVER_QEMU_BROTHER_7470D)
+    status_led_load_preference();
     management_init(&s_settings_hooks);
 #endif
 #ifndef QEMU_BROTHER_SCAN
@@ -1126,6 +1163,8 @@ void app_main(void)
     if (*s_setup_name) cfg.name = s_setup_name;
     cfg.authorize = access_control_http;
     events_add_source("access", access_control_status_json, NULL);
+    usbip_preferences_init();
+    events_add_source("usbip", usbip_status_json, NULL);
 #endif
 #if defined(PRINTSERVER_QEMU_G3810) || defined(PRINTSERVER_QEMU_HP126)
     selftest_probe(drv);

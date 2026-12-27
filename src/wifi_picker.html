@@ -1,0 +1,217 @@
+<style>
+  .wifi-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:.8rem}
+  .wifi-row label{margin:0}
+  .wifi-row button,#wifi-retry,#wifi-close{width:auto;margin:0;padding:0 .25rem;min-height:44px;background:none;color:#086652;font-size:.9rem;font-weight:600}
+  #wifi-field [hidden],#wifi-modal [hidden]{display:none}
+  #ssid-picker{margin:0;display:flex;align-items:center;justify-content:space-between;gap:12px;border:1px solid #9eb8b1;background:#fbfdfc;color:#172f36;text-align:left;font-weight:500}
+  #ssid-picker:after{content:'';width:8px;height:8px;border:solid #086652;border-width:0 2px 2px 0;transform:rotate(45deg);margin:0 4px 4px;flex:none}
+  #ssid-value,.wifi-option b{white-space:pre-wrap;overflow-wrap:anywhere;min-width:0}
+  #ssid-value.empty{color:#59706d}
+  #hint{display:block;margin:6px 0 10px}
+  #wifi-modal{color:#172f36;background:white;border:0;border-radius:20px;padding:0;width:min(28rem,calc(100% - 32px));max-width:none;max-height:85vh;max-height:85dvh;box-shadow:0 20px 70px #0c2c2540}
+  #wifi-modal:not([open]){display:none}
+  #wifi-modal[open]{position:fixed;inset:0;margin:auto;display:flex;flex-direction:column;z-index:8}
+  #wifi-modal::backdrop{background:#102c2c80}
+  #wifi-modal.fallback{height:fit-content;box-shadow:0 0 0 100vmax #102c2c80}
+  .wifi-head,.wifi-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 20px 0}
+  .wifi-head h2{font-size:1.18rem;margin:0}
+  #wifi-close{font-size:1.6rem;width:44px;margin-right:-10px}
+  #wifi-progress{font-size:.86rem;color:#52686b;background:none;margin:0;padding:0 20px 12px}
+  #wifi-bar{height:4px;background:#deeee9;margin:0 20px 16px;overflow:hidden;border-radius:4px}
+  #wifi-bar i{display:block;width:42%;height:100%;background:#098668;animation:searching 1s ease-in-out infinite alternate}
+  @keyframes searching{to{transform:translateX(140%)}}
+  @media(prefers-reduced-motion:reduce){#wifi-bar i{animation:none}}
+  #wifi-list{overflow:auto;overscroll-behavior:contain;padding:0 10px}
+  .wifi-option{margin:0;display:flex;align-items:center;text-align:left;padding:12px 10px;gap:12px;color:#172f36;border-radius:10px;background:white}
+  .wifi-option b{flex:1;font-weight:600}
+  .wifi-option small{font-weight:400;font-size:.78rem;white-space:nowrap}
+  .wifi-option[aria-pressed=true],.wifi-option:hover{background:#e7f5ef;color:#086652}
+  .signal{display:flex;gap:2px;align-items:end;height:16px}
+  .signal i{width:3px;height:6px;border-radius:1px;background:#c6d8d3}
+  .signal i:nth-child(2){height:10px}.signal i:nth-child(3){height:14px}.signal i.on{background:#08755e}
+  .wifi-foot{padding:10px 20px;border-top:1px solid #dae5e0}
+  #wifi-retry:disabled{opacity:.5}
+  #wifi-manual{margin:0;width:auto;background:#e9f5f1;color:#086652;font-size:.9rem;min-height:44px}
+  @media(max-width:540px){#wifi-modal[open]{margin:auto auto max(12px,env(safe-area-inset-bottom));width:calc(100% - 24px)}}
+</style>
+<div id="wifi-field">
+  <div class="wifi-row">
+    <label id="wifi-label" for="ssid">网络名称</label>
+    <button id="wifi-mode" type="button" hidden>手动输入</button>
+  </div>
+  <input id="ssid" name="ssid" required maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="输入 Wi-Fi 名称">
+  <button id="ssid-picker" type="button" aria-labelledby="wifi-label ssid-value" aria-haspopup="dialog" aria-expanded="false" aria-controls="wifi-modal" hidden>
+    <span id="ssid-value" class="empty">请选择 Wi-Fi 网络</span>
+  </button>
+</div>
+<dialog id="wifi-modal" aria-labelledby="wifi-title" aria-modal="true">
+  <div class="wifi-head"><h2 id="wifi-title">附近的 Wi-Fi</h2><button id="wifi-close" type="button" aria-label="关闭" autofocus>×</button></div>
+  <p id="wifi-progress" role="status" aria-live="polite"></p>
+  <div id="wifi-bar" hidden><i></i></div>
+  <div id="wifi-list"></div>
+  <div class="wifi-foot">
+    <button type="button" id="wifi-retry">重新扫描</button>
+    <button type="button" id="wifi-manual">手动添加网络</button>
+  </div>
+</dialog>
+<script>
+(function () {
+  if (!window.fetch) return;
+  const el = id => document.getElementById(id);
+  const ssid = el('ssid'), picker = el('ssid-picker'), value = el('ssid-value');
+  const form = ssid.form, token = form.querySelector('[name=token]');
+  const statusUrl = token ? '/scan-status' : '/setup/scan-status';
+  const scanUrl = token ? '/rescan' : '/setup/scan';
+  const modal = el('wifi-modal'), mode = el('wifi-mode'), retry = el('wifi-retry');
+  const list = el('wifi-list'), progress = el('wifi-progress'), bar = el('wifi-bar');
+  let generation = 0, timer, cached = [];
+
+  function manual(enabled) {
+    ssid.setCustomValidity('');
+    picker.hidden = enabled;
+    ssid.hidden = !enabled;
+    ssid.required = enabled;
+    el('wifi-label').htmlFor = enabled ? 'ssid' : 'ssid-picker';
+    mode.textContent = enabled ? '从列表选择' : '手动输入';
+    value.textContent = ssid.value || '请选择 Wi-Fi 网络';
+    value.classList.toggle('empty', !ssid.value);
+  }
+  function dismiss() {
+    ++generation;
+    clearTimeout(timer);
+    if (modal.close) modal.close();
+    else modal.removeAttribute('open');
+    picker.setAttribute('aria-expanded','false');
+    picker.focus();
+  }
+  function typeName() {
+    dismiss();
+    manual(true);
+    ssid.focus();
+  }
+  function message(text, busy) {
+    progress.textContent = text;
+    bar.hidden = !busy;
+    retry.disabled = busy;
+  }
+  function draw(rows) {
+    cached = rows;
+    list.textContent = '';
+    message(rows.length ? '找到 ' + rows.length + ' 个 2.4 GHz 网络' : '未找到网络，请重新扫描或手动添加。', false);
+    rows.forEach(n => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'wifi-option';
+      button.setAttribute('aria-pressed', String(n.ssid === ssid.value));
+      const strength = n.rssi >= -60 ? 3 : n.rssi >= -75 ? 2 : 1;
+      const icon = document.createElement('span');
+      icon.className = 'signal';
+      icon.setAttribute('aria-hidden','true');
+      for (let i = 0; i < 3; i++) {
+        const line = document.createElement('i');
+        if (i < strength) line.className = 'on';
+        icon.appendChild(line);
+      }
+      const name = document.createElement('b'), meta = document.createElement('small');
+      name.textContent = n.ssid;
+      meta.textContent = ['','信号弱','信号中','信号强'][strength] + (n.secure ? ' · 加密' : ' · 开放');
+      button.append(icon, name, meta);
+      button.onclick = () => {
+        const password = form.elements.password;
+        if (ssid.value !== n.ssid || !n.secure) password.value = '';
+        ssid.value = n.ssid;
+        manual(false);
+        dismiss();
+        if (n.secure) password.focus();
+      };
+      list.appendChild(button);
+    });
+  }
+  async function request(url, init) {
+    const controller = window.AbortController ? new AbortController() : null;
+    const timeout = setTimeout(() => { if (controller) controller.abort(); }, 6500);
+    try {
+      const response = await fetch(url, {cache:'no-store', signal:controller ? controller.signal : undefined, ...init});
+      if (!response.ok) throw new Error(String(response.status));
+      return await response.json();
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+  async function refresh(force) {
+    const id = ++generation;
+    const deadline = Date.now() + 25000;
+    clearTimeout(timer);
+    list.textContent = '';
+    message(force ? '正在扫描附近的 Wi-Fi…' : '正在读取网络列表…', true);
+    try {
+      let data = force ? null : await request(statusUrl);
+      if (id !== generation) return;
+      if (force || data.state === 'error' || (data.state === 'ready' && !data.networks.length)) {
+        message('正在扫描附近的 Wi-Fi…', true);
+        const options = {method:'POST', headers:{Accept:'application/json'}};
+        if (token) {
+          options.headers['Content-Type'] = 'application/x-www-form-urlencoded';
+          options.body = 'token=' + encodeURIComponent(token.value);
+        }
+        data = await request(scanUrl, options);
+      }
+      function poll() {
+        if (id !== generation) return;
+        if (Date.now() > deadline) return message('扫描超时，请重新扫描或手动添加。', false);
+        if (data.state === 'ready') return draw(data.networks);
+        if (data.state !== 'pending' && data.state !== 'busy') return message('扫描失败，请重试或手动添加。', false);
+        message('正在扫描附近的 Wi-Fi…', true);
+        timer = setTimeout(async () => {
+          try {
+            data = await request(statusUrl);
+            poll();
+          } catch {
+            if (id === generation) message('连接中断，请重新扫描。', false);
+          }
+        }, 600);
+      }
+      poll();
+    } catch (err) {
+      if (id === generation) message(err.message === '429' ? '请稍等几秒再扫描。' : '扫描失败，请重试或手动添加。', false);
+    }
+  }
+  function openPicker() {
+    if (modal.hasAttribute('open')) return;
+    picker.setAttribute('aria-expanded','true');
+    if (modal.showModal) modal.showModal();
+    else {
+      modal.classList.add('fallback');
+      modal.setAttribute('open','');
+      el('wifi-close').focus();
+    }
+    if (cached.length) draw(cached);
+    else refresh(false);
+  }
+  picker.onclick = openPicker;
+  mode.hidden = false;
+  mode.onclick = () => {
+    if (picker.hidden) { manual(false); openPicker(); }
+    else typeName();
+  };
+  el('wifi-close').onclick = dismiss;
+  el('wifi-manual').onclick = typeName;
+  retry.onclick = () => refresh(true);
+  modal.oncancel = e => { e.preventDefault(); dismiss(); };
+  modal.onclick = e => { if (e.target === modal) {
+    const r = modal.getBoundingClientRect();
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) dismiss();
+  }};
+  form.addEventListener('submit', e => {
+    if (!ssid.value) { e.preventDefault(); openPicker(); }
+    else if (new Blob([ssid.value]).size > 32) {
+      e.preventDefault();
+      manual(true);
+      ssid.setCustomValidity('网络名称最多为 32 字节。');
+      ssid.reportValidity();
+    }
+  });
+  ssid.oninput = () => ssid.setCustomValidity('');
+  manual(false);
+})();
+</script>

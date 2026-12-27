@@ -6,7 +6,7 @@
   let error = $state(false);
 
   async function recover() {
-    if (!confirm('清除 Wi-Fi、云端登记、USB/IP 开关和驱动设置，然后重启进入配网热点？此操作不可撤销。')) return;
+    if (!confirm('清除 Wi-Fi、设备登记和驱动等设置，然后重启进入配网热点？此操作不可撤销。')) return;
     busy = true;
     message = '';
     error = false;
@@ -29,7 +29,7 @@
 <section class="card card-pad" aria-labelledby="recovery-heading">
   <h2 id="recovery-heading">恢复设置</h2>
   <p class="muted small">
-    清除 Wi-Fi 凭据、云端登记、USB/IP 开关和驱动档案，然后重启进入配网热点；重新配网后设备会重新注册。
+    清除 Wi-Fi 凭据、设备登记和驱动档案等设置，然后重启进入配网热点。
     不会改动固件分区和 OTA 信任链。
   </p>
   {#if message}

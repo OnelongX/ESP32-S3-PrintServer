@@ -45,6 +45,9 @@
     animation: up 0.18s ease-out;
     font-weight: 500;
   }
+  .toast .grow {
+    overflow-wrap: anywhere;
+  }
   .toast.error {
     background: var(--err);
     color: #fff;
@@ -73,6 +76,19 @@
   }
   /* phones: at the top, clear of the full-screen dialogs' buttons */
   @media (max-width: 760px) {
+    .toast {
+      flex-wrap: wrap;
+      position: relative;
+      padding: 12px 42px 12px 14px;
+    }
+    .toast .grow {
+      flex-basis: 100%;
+    }
+    .toast .icon-btn {
+      position: absolute;
+      right: 6px;
+      top: 7px;
+    }
     .toasts {
       right: 12px;
       left: 12px;

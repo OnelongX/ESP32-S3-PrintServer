@@ -29,8 +29,13 @@ jobs:
           npm test
           npm run build
 
-      - name: Run cloud control and release API tests
-        run: node --test server/oneprint-control/*.test.js server/oneprint-api/test/*.test.js
+      - name: Check public source boundary
+        shell: bash
+        run: |
+          if git ls-files -- server/ OnePrint-Private/ web/tests/control.mjs web/tests/admin-e2e.mjs | grep -q .; then
+            echo "::error::Private server sources must stay outside this repository"
+            exit 1
+          fi
 
       - name: Run portable C host test suite (ASan + UBSan)
         env:
@@ -51,7 +56,7 @@ jobs:
         # exists ("USB/IP 独占模式" banner, the auto-detect section being hidden
         # in USB/IP mode, a "未启用" card label). Until those expectations are
         # reconciled with the current views this step reports its result without
-        # blocking the C suite, cloud tests and the firmware build.
+        # blocking the C suite and the firmware build.
         continue-on-error: true
         run: |
           ./node_modules/.bin/playwright-core install --with-deps chromium
@@ -62,18 +67,6 @@ jobs:
             echo "::error title=Workbench E2E Failed::${TAIL}"
             exit 1
           fi
-
-      - name: Run cloud console browser regression
-        working-directory: web
-        shell: bash
-        # TODO(control-e2e): same drift as the workbench harness: it still
-        # expects the pre-0.4 "pending approval" console (202 register reply,
-        # a '#pending' list with '等待确认'). The 202->200 reply is fixed here;
-        # the pending-list flow needs a UI review, so report without blocking.
-        continue-on-error: true
-        run: |
-          BROWSER_EXE=$(node -e "import('playwright-core').then(p=>console.log(p.chromium.executablePath()))")
-          BROWSER_EXE="$BROWSER_EXE" node tests/control.mjs
 
       - uses: actions/upload-artifact@v4
         with:
@@ -108,6 +101,7 @@ jobs:
           set -o pipefail
           if ! (
             idf.py -B build -DIDF_TARGET=esp32s3 -DCOMPONENTS=src "-DSDKCONFIG=$PWD/build/sdkconfig" build &&
+            python tools/n16r8_harness.py --build build --variant normal &&
             idf.py -B build-qemu -DIDF_TARGET=esp32s3 -DCOMPONENTS=src "-DSDKCONFIG=$PWD/build-qemu/sdkconfig" \
               -DPRINTSERVER_QEMU_SELFTEST=ON "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.qemu" build
           ) 2>&1 | tee /tmp/idf.log; then

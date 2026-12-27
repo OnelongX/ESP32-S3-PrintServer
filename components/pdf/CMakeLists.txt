@@ -1,4 +1,4 @@
-idf_component_register(SRCS "objects.c" "doc.c" "filters.c" "inflate.c" "jpeg.c"
+idf_component_register(SRCS "objects.c" "doc.c" "filters.c" "inflate.c" "jpeg.c" "stb_image_impl.c"
                        "render.c" "rasterize.c" "pwg.c" "image.c" "font.c"
                        INCLUDE_DIRS "include"
                        PRIV_REQUIRES freetype)

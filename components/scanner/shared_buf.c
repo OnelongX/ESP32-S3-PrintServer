@@ -98,8 +98,10 @@ void sbuf_release(sbuf_user_t user, size_t content_len)
         s_writer = SBUF_NONE;
         s_owner = content_len ? user : SBUF_NONE;
         s_len = content_len <= s_size ? content_len : 0;
-        if (!content_len)
-            drop_locked();    // nothing kept: give the memory back
+        // A streamed or failed scan has no content. Only relinquish a
+        // dynamic allocation, never the caller's reusable fixed buffer.
+        if (!content_len && s_owned)
+            drop_locked();
     }
     pthread_mutex_unlock(&s_lock);
 }

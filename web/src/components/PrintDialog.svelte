@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { cupsAvailable, cupsMaxSheets, renderCupsPdf, sendCupsPdf } from '../lib/cups';
+  import { conversionOffer, cupsMaxSheets, renderCupsPdf, sendCupsPdf } from '../lib/cups';
   import { displayError } from '../lib/zh';
   import { onDestroy, onMount } from 'svelte';
   import { fetchPrintQueues, type PrintQueues } from '../lib/target';
@@ -58,7 +58,7 @@
   // svelte-ignore state_referenced_locally
   let fit = $state<Fit>(file.source === 'scan' && file.dpi ? 'actual' : 'fit'); // a scan: a 1:1 copy
   let gray = $state<boolean>(saved.gray ?? false);
-  let dpi = $state<300 | 600>(saved.dpi || 600);
+  let chosenDpi = $state<300 | 600 | null>(null);
   let pageIdx = $state(0);
   let fontReport = $state.raw<FontReport | null>(null);
   let presets = $state<PrintPreset[]>(loadPresets());
@@ -76,11 +76,23 @@
   let queueId = $state(0);
   let loadingQueues = $state(true);
   let queueError = $state('');
+  let ticket = $state<string | undefined>();
+  let mismatch = $state(false);
+  let checkingOffer = $state(true);
+  let cupsDpi = $state<300 | 600>(300);
   let cupsReady = $state(false);
   let cupsConsent = $state(false);
   let cupsSending = $state(false);
-  const cups = $derived(cupsReady && queueId === 0 && device.target?.mode !== 'net' && !queues?.queues.some(q => q.mode === 'usb'));
   const queue = $derived(queues?.queues.find((q) => q.id === queueId));
+  const usbDestination = $derived(queueId === 0 ? device.target?.mode !== 'net' : queue?.mode==='usb');
+  const cups = $derived(cupsReady && usbDestination && (mismatch || (!queueId && !queues?.queues.some(q => q.mode === 'usb'))));
+  const caps = $derived(queue ?? queues);
+  const dpi = $derived.by((): 300 | 600 => {
+    const preferred = chosenDpi ?? queues?.defaultDpi ?? 600;
+    if (caps?.dpi300 === false) return 600;
+    if (caps?.dpi600 === false) return 300;
+    return preferred;
+  });
   onMount(() => {
     const request = new AbortController();
     fetchPrintQueues(request.signal).then((value) => {
@@ -95,10 +107,16 @@
       if (pending || closed || phase !== 'setup') return;
       pending = true;
       try {
-        const ready = await cupsAvailable(AbortSignal.any([request.signal, AbortSignal.timeout(2500)]));
-        if (!closed) cupsReady = ready;
-      } catch { if (!closed) cupsReady = false; }
-      finally { pending = false; }
+        const offer = await conversionOffer(AbortSignal.any([request.signal, AbortSignal.timeout(2500)]));
+        if (closed || phase !== 'setup') return;
+        const changed = offer.ticket !== ticket || (offer.reason === 'mismatch' && !mismatch);
+        if (changed || !offer.ready) cupsConsent = false;
+        ticket = offer.ticket;
+        if (offer.reason === 'mismatch') mismatch = true;
+        cupsReady = offer.ready && (!mismatch || offer.reason === 'mismatch');
+      } catch {
+        if (!closed && phase === 'setup') cupsReady = cupsConsent = false;
+      } finally { pending = false; checkingOffer = false; }
     };
     void checkCups();
     const timer = setInterval(checkCups, 3000);
@@ -115,7 +133,6 @@
     if (!queue.color) gray = true;
     const paperBit = paper === 'a4' ? 1 : paper === 'letter' ? 2 : 16;
     if (!(queue.papers & paperBit)) paper = queue.papers & 1 ? 'a4' : queue.papers & 2 ? 'letter' : 'a3';
-    if (!(dpi === 300 ? queue.dpi300 : queue.dpi600)) dpi = queue.dpi600 ? 600 : 300;
   });
 
   // svelte-ignore state_referenced_locally
@@ -145,11 +162,14 @@
     if (!device.online) return '无法连接打印桥。';
     if (loadingQueues) return '正在读取打印机列表…';
     if (queueError) return queueError;
+    if (!cups && caps?.dpi300 === false && caps.dpi600 === false) return '当前打印机不支持网页打印的 300 或 600 dpi。';
     if (!Number.isInteger(copies) || copies < 1 || copies > 99) return '请输入有效份数。';
     if (p?.active) return '打印桥正在处理其他打印作业。';
-    if (queueId) {
-      if (!queue) return '所选打印机不再可用。';
-      if (queue.mode === 'usb' && device.scan?.reconnect_usb) return '请拔插打印机的 USB 线后重试。';
+    if (usbDestination && checkingOffer) return '正在确认驱动…';
+    if (usbDestination && mismatch && !cups) return '为避免使用错误驱动，暂停提交。请重新确认打印机。';
+    if (queueId && !queue) return '所选打印机不再可用。';
+    if (queueId && !cups) {
+      if (queue?.mode === 'usb' && device.scan?.reconnect_usb) return '请拔插打印机的 USB 线后重试。';
       return '';
     }
     if (cups) {
@@ -165,7 +185,7 @@
 
   $effect(() => {
     try {
-      localStorage.setItem('printSettings.v2', JSON.stringify({ paper, gray, dpi }));
+      localStorage.setItem('printSettings.v2', JSON.stringify({ paper, gray }));
     } catch {
       /* private mode */
     }
@@ -213,7 +233,7 @@
     const destination = queueId;
     cupsSending = cups;
     const selectedQueue = queue;
-    const o: PrintOptions = { paper, fit, orientation, pages: selected, copies, gray, dpi };
+    const o: PrintOptions = { paper, fit, orientation, pages: selected, copies, gray, dpi: cupsSending ? cupsDpi : dpi };
     abort = new AbortController();
     const signal = abort.signal;
     const sheets = selected.length * copies;
@@ -234,7 +254,7 @@
       detail = selectedQueue ? `正在发送给「${selectedQueue.name}」` : '正在发送给打印机';
       if (cupsSending) {
         detail = '后台正在转换，随后等待 USB 打印队列';
-        await sendCupsPdf(doc, signal);
+        await sendCupsPdf(doc, signal, ticket);
         toast(`「${name}」已发送至 USB 打印机，请确认出纸。`, 'ok');
         if (!closed) onclose();
         return;
@@ -257,7 +277,7 @@
         toast(network ? `「${name}」已发送 ${sheets} 页，请在打印机上确认出纸。` : `「${name}」已打印 ${sheets} 页`, 'ok');
       }
       else if (outcome === 'canceled') toast('打印已取消；已出纸的页面不会撤回。');
-      else toast('已发送作业，未确认是否完成。请查看「最近的打印作业」，不要重复提交。');
+      else toast('已发送作业，未确认是否完成。请查看「任务记录」，不要重复提交。');
       if (!closed) onclose();
     } catch (e) {
       if ((e as Error).name === 'AbortError') {
@@ -291,7 +311,7 @@
     fit = p.fit;
     orientation = p.orientation;
     gray = p.gray;
-    dpi = p.dpi;
+    chosenDpi = p.dpi;
   }
 
   function savePreset() {
@@ -364,7 +384,7 @@
             <select class="input" bind:value={queueId}>
               <option value={0}>默认打印机{p?.name ? ` · ${p.name}` : ''}</option>
               {#each queues.queues as q (q.id)}
-                <option value={q.id}>{q.name} ? {q.mode === 'usb' ? 'USB' : `${q.host}:${q.port}`}</option>
+                <option value={q.id}>{q.name} · {q.mode === 'usb' ? 'USB' : `${q.host}:${q.port}`}</option>
               {/each}
             </select>
           </label>
@@ -372,7 +392,7 @@
         {#if cups}
           <label class="field small">
             <span><input type="checkbox" bind:checked={cupsConsent} /> 允许本次作业的页面通过加密连接在服务器临时转换</span>
-            <span class="muted">本地未匹配，已找到在线驱动。仅发送所选页面，不上传原文件或文件名。仅支持 A4。</span>
+            <span class="muted">{mismatch ? '检测到本地驱动错配。' : '本地未匹配，已找到在线驱动。'}仅发送所选页面，不上传原文件或文件名。仅支持 A4。</span>
           </label>
         {/if}
         <div class="field">
@@ -437,14 +457,23 @@
             <button class:on={gray} onclick={() => (gray = true)}>黑白</button>
           </div>
         </div>
-        {#if !cups}
+        {#if cups}
+        <div class="field">
+          <span class="label">在线转换画质</span>
+          <div class="seg">
+            <button class:on={cupsDpi === 300} aria-pressed={cupsDpi === 300} onclick={() => (cupsDpi = 300)}>高清 · 300 dpi</button>
+            <button class:on={cupsDpi === 600} aria-pressed={cupsDpi === 600} onclick={() => (cupsDpi = 600)}>小字 · 600 dpi</button>
+          </div>
+          <span class="small muted">仅控制上传页面的精度，实际输出取决于驱动。限 2 MB，照片建议选 300 dpi。</span>
+        </div>
+        {:else}
         <div class="field">
           <span class="label">打印质量</span>
           <div class="seg">
-            <button class:on={dpi === 600} disabled={!!queue && !queue.dpi600} onclick={() => (dpi = 600)}>标准 · 600 dpi</button>
-            <button class:on={dpi === 300} disabled={!!queue && !queue.dpi300} onclick={() => (dpi = 300)}>快速 · 300 dpi</button>
+            <button class:on={dpi === 600} aria-pressed={dpi === 600} disabled={loadingQueues || caps?.dpi600 === false} onclick={() => (chosenDpi = 600)}>标准 · 600 dpi</button>
+            <button class:on={dpi === 300} aria-pressed={dpi === 300} disabled={loadingQueues || caps?.dpi300 === false} onclick={() => (chosenDpi = 300)}>快速 · 300 dpi</button>
           </div>
-          <span class="small muted">300 dpi 的原始像素数据量约为 600 dpi 的四分之一，通常更快。</span>
+          <span class="small muted">本次选择仅对当前作业生效。可在设备设置中修改默认打印质量。</span>
         </div>
         {/if}
       </fieldset>
@@ -478,7 +507,7 @@
     gap: 10px;
     align-content: start;
     justify-items: center;
-    background: var(--surface-3);
+    background:radial-gradient(var(--border) 1px,transparent 1px) 0 0/15px 15px,var(--surface-2);
     border-radius: var(--radius);
     padding: 22px;
   }

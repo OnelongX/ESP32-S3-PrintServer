@@ -31,7 +31,7 @@ _Static_assert(HUB_STACK <= 12 * 1024, "events hub stack exceeds the internal bl
 #endif
 
 #define MAX_SOURCES 8
-#define SNAPSHOT_SIZE 4096
+#define SNAPSHOT_SIZE 6144  // six jobs with escaped labels plus scanner, targets and network (PSRAM)
 #define TICK_MS 1000
 #define WAKE_MS 250             // how often a poke is noticed
 #define KEEPALIVE_S 15

@@ -6,11 +6,37 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <stdatomic.h>
 
-int printer_driver_paper_for(const printer_driver_t *d, int height_px, int dpi)
+static atomic_int s_preferred_dpi = 600;
+
+int printer_preferred_dpi(void)
+{
+    return atomic_load(&s_preferred_dpi);
+}
+
+void printer_set_preferred_dpi(int dpi)
+{
+    if (dpi == 300 || dpi == 600)
+        atomic_store(&s_preferred_dpi, dpi);
+}
+
+int printer_driver_default_dpi(const printer_driver_t *d)
+{
+    int dpi = printer_preferred_dpi();
+    if (!d || d->nresolutions <= 0)
+        return 0;
+    if (printer_driver_has_dpi(d, dpi))
+        return dpi;
+    int alternate = dpi == 300 ? 600 : 300;
+    return printer_driver_has_dpi(d, alternate) ? alternate : d->resolutions[d->nresolutions - 1];
+}
+
+int printer_driver_paper_for(const printer_driver_t *d, int width_px, int height_px, int dpi)
 {
     // 1/100 mm; e.g. a Letter page (279.4 mm) is closer to Letter than to A4 (297 mm)
-    long h = (long)height_px * 2540 / dpi;
+    int edge = d->landscape_raster && width_px > height_px ? width_px : height_px;
+    long h = (long)edge * 2540 / dpi;
     int best = 0;
     for (int i = 1; i < d->npapers; i++)
         if (labs(d->papers[i].height - h) < labs(d->papers[best].height - h))

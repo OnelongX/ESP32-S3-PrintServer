@@ -46,7 +46,7 @@ export function overview({ online, reconnecting, printer: p, scan: s, target, sc
     else if (p.state === 'processing' && s?.state === 'scanning') activity = '正在并行网络打印与扫描';
     else if (p.state === 'processing') activity = '正在打印，可在「文件打印」查看作业。';
     else if (s?.state === 'scanning') activity = scanProgressText;
-    else if (target.probe === 'failed') activity = '已配置网络打印机，最近一次连通测试未通过，可在「文件打印」检查 IP。';
+    else if (target.probe === 'failed') activity = '已配置网络打印机，最近一次连通测试未通过，可在「打印机管理」检查 IP。';
     else if (s?.state === 'failed') activity = `上次扫描失败${s.phase ? `（${scanPhase(s.phase)}）` : ''}，可在「网页扫描」查看详情。`;
     else activity = '设备空闲（网络打印模式）';
     return { bridge, usb, model, activity, scanner };

@@ -61,7 +61,7 @@ test('printer firmware upload rejects absent, wildcard and unreviewed targets be
   globalThis.fetch = async () => { calls++; return new Response('{}'); };
   try {
     const file = new File(['not firmware'], 'sihp1020.dl');
-    for (const pid of [undefined, 0, -1, 0x4817, 0x4917, 0x14117, NaN, 0x4117 + 0.5]) {
+    for (const pid of [undefined, 0, -1, 0x4818, 0x4918, 0x14117, NaN, 0x4117 + 0.5]) {
       await assert.rejects(() => uploadPrinterFw(file, pid as number), /型号/);
     }
     assert.equal(calls, 0);
@@ -77,7 +77,7 @@ test('printer firmware upload always binds the explicit target, never the filena
     return new Response('{"stored":true}');
   };
   try {
-    for (const pid of [0x4117, 0x2b17]) {
+    for (const pid of [0x4117, 0x2b17, 0x1317, 0x3d17, 0x3e17, 0x4817, 0x4917, 0x3f17]) {
       await uploadPrinterFw(new File(['fixture'], 'untrusted-model-name.dl'), pid);
       assert.equal(new URL(urls.at(-1)!, 'http://test').searchParams.get('pid'), pid.toString(16));
     }

@@ -2,16 +2,17 @@
   import { onMount } from 'svelte';
   import { cupsAvailable } from '../lib/cups';
   import PrinterQueues from '../components/PrinterQueues.svelte';
-  import UsbIpCard from '../components/UsbIpCard.svelte';
   import { displayError, jobName, jobUser, printerMessage, printerReason, supplyName, targetError } from '../lib/zh';
-  import Printer from '@lucide/svelte/icons/printer';
+  import machine from '../printer.svg?inline';
+  import Tasks from '../components/Tasks.svelte';
+  let {manage}: {manage:boolean} = $props();
   import Upload from '@lucide/svelte/icons/upload';
   import FolderOpen from '@lucide/svelte/icons/folder-open';
   import Lightbulb from '@lucide/svelte/icons/lightbulb';
   import CircleStop from '@lucide/svelte/icons/circle-stop';
   import CircleAlert from '@lucide/svelte/icons/circle-alert';
   import PlugZap from '@lucide/svelte/icons/plug-zap';
-  import { device, type Job, type Supply } from '../lib/device.svelte';
+  import { device, type Supply } from '../lib/device.svelte';
   import { cancelJob, identifyPrinter, statusOk, statusText } from '../lib/ipp';
   import { formatSize, isSupported, prepareFile, saveFile } from '../lib/files.svelte';
   import {
@@ -24,9 +25,6 @@
     fetchPrinterFwStatus,
     fetchTargetConfig,
     saveTargetConfig,
-    setPrinterFwAuto,
-    retryPrinterFwDownload,
-    requestPrinterFwEnrollment,
     testTargetConnection,
     uploadPrinterFw,
     validateNetTarget,
@@ -57,7 +55,6 @@
   let fwInput = $state<HTMLInputElement>();
   let fwStatus = $state<PrinterFwStatus | null>(null);
   let fwBusy = $state(false);
-  let enrollmentId = $state('');
   let fwPid = $state(0);
   const fwAttached = $derived(!!fwStatus?.connected_vid);
   const fwDetectedPid = $derived(fwStatus?.connected_vid === 0x03f0
@@ -70,6 +67,7 @@
   let fwRevision = 0;
 
   onMount(() => {
+    if (!manage) return;
     void fetchTargetConfig()
       .then((cfg) => {
         if (cfg.drivers?.length) drivers = cfg.drivers;
@@ -152,25 +150,6 @@
   function inkColor(s: Supply): string {
     const cs = s.color.match(/#[0-9a-f]{6}/gi) || ['#888'];
     return cs.length > 1 ? `linear-gradient(90deg, ${cs.join(', ')})` : cs[0];
-  }
-
-  const STATE: Record<Job['state'], [string, string]> = {
-    pending: ['等待中', 'busy'],
-    held: ['已暂停', 'warn'],
-    processing: ['正在打印', 'busy'],
-    completed: ['已发送 · 未确认出纸', 'ok'],
-    canceled: ['已取消', ''],
-    aborted: ['失败', 'err'],
-  };
-
-  // the device's clock is set over the network; without it, no time
-  function ago(t: number): string {
-    if (t < 1.6e9) return '';
-    const s = Math.max(0, Date.now() / 1000 - t);
-    if (s < 60) return '刚刚';
-    if (s < 3600) return `${Math.round(s / 60)} 分钟前`;
-    if (s < 86400) return `${Math.round(s / 3600)} 小时前`;
-    return `${Math.round(s / 86400)} 天前`;
   }
 
   async function chooseFile() {
@@ -344,40 +323,6 @@
     }
   }
 
-  async function setFwAuto(enabled: boolean) {
-    if (fwBusy || !fwStatus) return;
-    fwRevision++;
-    fwBusy = true;
-    try {
-      fwStatus = await setPrinterFwAuto(enabled);
-      toast(enabled ? '已开启在线匹配（默认不自动刷 ESP32 OTA）' : '已关闭在线匹配；已有本地缓存仍可使用', 'ok');
-    } catch (err) {
-      toast(`在线固件设置失败：${displayError(err, '请稍后重试')}`, 'error');
-    } finally { fwBusy = false; }
-  }
-
-  async function showEnrollment() {
-    if (fwBusy) return;
-    fwBusy = true;
-    try {
-      enrollmentId = await requestPrinterFwEnrollment();
-    } catch (err) {
-      toast(displayError(err, '无法获取设备登记码'), 'error');
-    } finally { fwBusy = false; }
-  }
-
-  async function retryFwDownload() {
-    if (fwBusy || !fwStatus?.download_enabled) return;
-    fwRevision++;
-    fwBusy = true;
-    try {
-      fwStatus = await retryPrinterFwDownload();
-      toast('已请求重新匹配当前 USB 打印机', 'ok');
-    } catch (err) {
-      toast(`在线匹配失败：${displayError(err, '请稍后重试')}`, 'error');
-    } finally { fwBusy = false; }
-  }
-
   async function clearFw() {
     fwRevision++;
     fwBusy = true;
@@ -394,33 +339,36 @@
 
 <div class="grid">
   <section class="card hero">
-    <div class="art"><Printer size={40} strokeWidth={1.5} /></div>
+    <img class="art" src={machine} alt="" />
     <div class="grow">
       <div class="row wrap">
-        <h1 class="ellipsis">{p?.name || '打印机'}</h1>
+        <h2>{p?.name || '打印机'}</h2>
         <span class="pill {status.tone}"><span class="dot"></span>{status.text}</span>
       </div>
       <p class="muted">{#if device.online && p?.connected}{p.model}{t?.mode === 'net' ? ` · 网络 ${t.host}:${t.port}` : ''}{p.message && printerMessage(p.message) !== status.text ? ` · ${printerMessage(p.message)}` : ''}{/if}</p>
       <div class="actions row wrap">
+        {#if !manage}
         <button class="btn primary" onclick={() => input.click()} disabled={!device.online}>
           <Upload size={17} /> 上传并打印
         </button>
         <button class="btn" onclick={chooseFile} disabled={!device.online}><FolderOpen size={17} /> 从本地文件打印</button>
+        <a href="#/printers">打印机管理</a>
+        {:else}
+          <a href="#/printer" class="btn primary">文件打印</a>
+          <a href="#/scanner">扫描仪设置</a>
+        {/if}
         <button class="btn ghost" onclick={identify} disabled={!device.online}><Lightbulb size={17} /> 闪灯定位</button>
-        <a class="btn ghost" href="#usbip-heading">USB/IP 连接设置</a>
       </div>
       <input bind:this={input} type="file" accept="application/pdf,image/*" hidden onchange={upload} />
     </div>
   </section>
 
-  <UsbIpCard />
-
-  {#if usb && device.online && t?.mode !== 'net'}
+  {#if manage && usb && device.online && t?.mode !== 'net'}
     <section class="card card-pad">
       <div class="row wrap">
         <h2 class="grow">USB 自动识别</h2>
         <span class="pill {usb.connected ? usb.driver || cupsReady ? 'ok' : 'warn' : ''}">
-          {usb.connected ? usb.driver ? '已匹配本地驱动' : cupsReady ? '可在线转换' : '已连接 · 未匹配驱动' : '等待连接'}
+          {usb.connected ? usb.driver ? '已匹配本地驱动' : cupsReady ? '可打印' : '已连接 · 未匹配驱动' : '等待连接'}
         </span>
       </div>
       {#if usb.connected}
@@ -428,9 +376,9 @@
         {#if usb.driver}
           <p class="muted small">打印：{driverLabel(usb.driver)} · 扫描：{usb.scan ? '可用' : '未匹配扫描驱动'}</p>
         {:else if cupsReady}
-          <p class="muted small">直接上传并打印，确认后由服务器临时转换。扫描：{usb.scan ? '可用' : '未匹配扫描驱动'}。</p>
+          <p class="muted small">请在文件打印中选择要打印的页面。扫描：{usb.scan ? '可用' : '未匹配扫描驱动'}。</p>
         {:else}
-          <p class="muted small">当前无可用的本地或在线转换驱动。配置好的电脑驱动仍可尝试 RAW 9100。扫描：{usb.scan ? '可用' : '未匹配扫描驱动'}。</p>
+          <p class="muted small">尚未匹配可用的打印驱动。配置好的电脑驱动仍可尝试 RAW 9100。扫描：{usb.scan ? '可用' : '未匹配扫描驱动'}。</p>
         {/if}
       {:else}
         <p class="muted small">接入打印桥的 USB Host 接口并打开打印机电源即可自动识别，无需授权或手选。</p>
@@ -465,6 +413,9 @@
     </section>
   {/if}
 
+  {#if !manage}
+    <Tasks compact />
+  {:else}
   <section class="card card-pad">
     <h2>耗材</h2>
     {#if p?.supplies.length}
@@ -481,28 +432,6 @@
       <p class="muted small">加注过的墨盒可能显示为「未知」。</p>
     {:else}
       <p class="muted">{p?.connected ? '打印机尚未报告耗材余量。' : '未连接打印机。'}</p>
-    {/if}
-  </section>
-
-  <section class="card card-pad">
-    <h2>最近的打印作业</h2>
-    {#if p?.jobs.length}
-      <ul class="jobs">
-        {#each p.jobs as j (j.id)}
-          {@const [label, tone] = STATE[j.state] || ['未知状态', '']}
-          <li class="row">
-            <div class="grow">
-              <div class="ellipsis">{jobName(j.name)}</div>
-              <div class="muted small">
-                {[`${j.pages} 页`, ago(j.time), jobUser(j.user)].filter(Boolean).join(' · ')}
-              </div>
-            </div>
-            <span class="pill {tone}">{label}</span>
-          </li>
-        {/each}
-      </ul>
-    {:else}
-      <p class="muted">打印桥本次启动后暂无打印作业。</p>
     {/if}
   </section>
 
@@ -593,19 +522,19 @@
         <li>选择 RAW、端口 9100，关闭 SNMP 状态查询。若当前固件关闭了 RAW 9100，此方式不可用。</li>
         <li>在「打印机属性 → 高级 → 驱动程序」选择 HP LaserJet 1020 专用驱动，不选通用 PCL / PS 驱动，再打印一张 Windows 测试页。</li>
       </ol>
-      <p class="small"><a href="https://support.hp.com/us-en/drivers/hp-laserjet-1020-printer-series/model/439428" target="_blank" rel="noreferrer">HP 官方驱动下载</a> · 请在 HP 页面选择对应的 Windows 版本。</p>
+      <p class="small"><a href="https://support.hp.com/cn-zh/drivers/hp-laserjet-1020-printer-series/439428" target="_blank" rel="noreferrer">惠普中国官方驱动下载</a> · 请在 HP 页面选择对应的 Windows 版本。</p>
       <p class="muted small">网页能打但电脑出白纸时，先核对 Windows 队列驱动。冷启动固件不等于 Windows 驱动；若已用专用驱动仍出白纸，请核对端口和设备日志。</p>
     </section>
   {/if}
 
-  {#if fwStatus}
+  {#if fwStatus && (fwDetectedPid || !fwAttached || fwStatus.stored)}
     <section class="card card-pad target">
       <div class="row wrap">
-        <h2 class="grow">冷启动打印机固件槽（HP 1018 / 1020）</h2>
+        <h2 class="grow">冷启动打印机固件槽（已核验的 HP LaserJet 型号）</h2>
         <span class="pill {fwStatus.eligible ? 'ok' : ''}">{!fwStatus.supported ? '不可用' : fwStatus.busy ? '设备正忙' : fwStatus.stored ? `已缓存 · ${formatSize(fwStatus.size)}` : '未上传'}</span>
       </div>
       {#if !fwStatus.supported}
-        <p class="small err" role="status">冷启动固件分区不可用：此设备缺少 prn_fw 分区，或分区容量不足。</p>
+        <p class="small err" role="status">冷启动固件分区不可用：{fwStatus.partition_size ? '分区容量不足，需要至少 512 KiB。' : '此设备缺少 prn_fw 分区，或分区容量不足。'}</p>
         <button type="button" class="btn ghost" onclick={refreshFw} disabled={fwBusy}>刷新固件状态</button>
       {:else}
         {#if fwStatus.busy}
@@ -628,37 +557,9 @@
           {/if}
         {/if}
         <p class="muted small">
-          请选择目标型号，再上传自行准备的 .dl 文件。仅接受已核验的 1018 / 1020 文件版本，按型号、大小和 SHA-256 校验；不按文件名猜测型号，哈希不等于厂商认证。
+          请选择目标型号，再上传自行准备的 .dl 文件。仅接受已登记型号的核验版本，按型号、大小和 SHA-256 校验；不按文件名猜测型号，哈希不等于厂商认证。
           {fwStatus.dual_slot ? '替换时先校验备用槽，再切换；只使用一份已提交缓存。' : '旧版单槽设备更换时请保持供电。'}
         </p>
-        {#if fwStatus.download_enabled !== undefined}
-          <div class="row wrap">
-            <button type="button" class="btn ghost" onclick={() => setFwAuto(!(fwStatus?.download_enabled ?? false))} disabled={fwBusy || !fwStatus?.supported}>
-              {fwStatus.download_enabled ? '关闭在线匹配' : '开启在线匹配'}
-            </button>
-            {#if fwStatus.device_enrollment_supported}
-              <button type="button" class="btn ghost" onclick={showEnrollment} disabled={fwBusy}>获取设备登记码</button>
-            {/if}
-            {#if fwStatus.download_enabled && fwStatus.download_state === 'failed'}
-              <button type="button" class="btn ghost" onclick={retryFwDownload} disabled={fwBusy || !!fwStatus.download_retry_after}>
-                {fwStatus.download_retry_after ? `冷却 ${fwStatus.download_retry_after}s` : '重试在线匹配'}
-              </button>
-            {/if}
-          </div>
-          {#if enrollmentId}
-            <label class="field">
-              <span>设备登记码（交给 OnePrint 管理员按型号授权）</span>
-              <input type="text" readonly value={enrollmentId} onclick={(event) => event.currentTarget.select()} />
-            </label>
-          {/if}
-          {#if fwStatus.download_enabled}
-            <p class="small" role="status">
-              在线匹配：{fwStatus.download_state === 'downloading' ? '正在下载并校验' : fwStatus.download_state === 'cached' ? '已缓存，等待 USB 下发' : fwStatus.download_state === 'failed' ? `失败：${printerFwMessage(fwStatus.download_error || '')}` : '已开启，仅为获授权的型号下载'}。
-            </p>
-          {:else}
-            <p class="muted small">在线匹配默认关闭。开启后只请求 OnePrint 官方签名清单；已有本地缓存不受影响。</p>
-          {/if}
-        {/if}
         {#if fwAttached}
           <p class="small">当前 USB：{fwStatus.connected_model || p?.model || '未核验型号'}（{fwStatus.connected_vid?.toString(16).padStart(4, '0')}:{fwStatus.connected_pid?.toString(16).padStart(4, '0')}）</p>
           {#if !fwDetectedPid}<p class="small err">当前 USB 打印机不在可上传名单；如需为另一台设备准备缓存，请先断开当前打印机。</p>{/if}
@@ -696,7 +597,7 @@
       {#if device.access}
         <p class="small">设备访问控制：{device.access.enabled ? `已开启（${device.access.count} 条地址）` : '已关闭'}</p>
       {/if}
-      <p class="muted small">可在 <a href="#/settings">设备设置</a> 修改地址、名称或打印／扫描白名单。</p>
+      <p class="muted small">可在 <a href="#/settings/network">名称与网络</a> 修改地址、名称或打印／扫描白名单。</p>
     </section>
   {/if}
 
@@ -708,12 +609,19 @@
       短按打印桥扫描按键可扫描一页，双击打印测试页，长按可取消作业。
     </p>
   </section>
+  {/if}
 </div>
 
 <style>
+  .grid>section {min-width:0;overflow-wrap:anywhere}
+  .hero .grow {min-width:0;overflow-wrap:anywhere}
+  .hero h2{font-size:20px;margin:0}
+  .hero{background:linear-gradient(115deg,var(--accent-soft),var(--surface))}
+  .hero a{text-decoration:none}
+  .grid :global(.tasks){grid-column:1/-1}
   .grid {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2,minmax(0,1fr));
     gap: 18px;
   }
   .hero,
@@ -758,16 +666,7 @@
     padding: 24px;
     align-items: center;
   }
-  .art {
-    display: grid;
-    place-items: center;
-    width: 92px;
-    height: 92px;
-    border-radius: 24px;
-    background: var(--accent-soft);
-    color: var(--accent);
-    flex: none;
-  }
+  .art {width:155px;flex:none}
   .actions {
     margin-top: 16px;
   }
@@ -815,20 +714,6 @@
   .ink .bar > div {
     border-radius: 5px;
   }
-  .jobs {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: grid;
-  }
-  .jobs li {
-    padding: 9px 0;
-    border-top: 1px solid var(--border);
-  }
-  .jobs li:first-child {
-    border-top: 0;
-    padding-top: 0;
-  }
   @media (max-width: 900px) {
     .hero {
       flex-direction: column;
@@ -837,9 +722,8 @@
       padding: 18px;
     }
     .art {
-      width: 60px;
-      height: 60px;
-      border-radius: 16px;
+      width: 106px;
+      align-self:center;
     }
   }
 </style>

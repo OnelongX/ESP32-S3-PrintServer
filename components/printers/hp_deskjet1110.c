@@ -1,10 +1,10 @@
-// HP DeskJet 1110 series: PCL3GUI2 / Mode 10 RGB colour raster.
+// HP DeskJet 1110 / 1210 family: PCL3GUI2 / Mode 10 RGB colour raster.
 //
 // The wire format follows HPLIP's Pcl3Gui2 and Mode10 encoder (BSD-style
 // HP licence, hplip 3.26.4). The driver is print-only and speaks the
 // device's advertised PCL3GUI command set. It deliberately does not claim
-// generic PCL3 inkjets: matching requires the DeskJet 1110 family name or
-// 03f0:df11 plus a PCL3GUI command token.
+// generic PCL3 inkjets: matching requires an HP DeskJet 1110/1210/2130 family name
+// plus a PCL3GUI command token.
 //
 // The PCL3GUI2 framing and Mode 10 compression logic are derived from
 // HPLIP 3.26.4 (hpcups/Pcl3Gui2.cpp, hpcups/Mode10.cpp, hpcups/PrinterCommands.h):
@@ -424,7 +424,7 @@ static int test_page(const printer_driver_t *d, const printer_io_t *io, int dpi,
 
 const printer_driver_t hp_deskjet1110_driver = {
     .id = "hp-deskjet1110",
-    .make_model = "HP DeskJet 1110 series (PCL3GUI2 colour)",
+    .make_model = "HP DeskJet 1110 / 1210 / 2130 series (PCL3GUI2 colour)",
     .usb_mfg = "HP",
     .usb_mdl = "DeskJet 1110 series",
     .usb_vid = 0x03f0,

@@ -7,17 +7,22 @@
 
 #include "esp_check.h"
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "local_config.h"
 #include "nvs_flash.h"
 #include "wifi_ipv4.h"
 #include "wifi_portal.h"
+
+#include <lwip/sockets.h>
+#include <lwip/inet.h>
 #include "wifi_setup_store.h"
 #include "raw9100.h"
 #include "raw9100_config.h"
@@ -28,11 +33,14 @@
 
 static const char *TAG = "wifi_sta";
 static atomic_bool s_link, s_retry, s_ready, s_configured, s_setup_active;
+static TaskHandle_t s_captive_dns_task;
+static atomic_bool s_captive_dns_stop;
 static int s_retries;  // event loop only
 static esp_netif_t *s_netif;
 static esp_netif_t *s_ap_netif;
 static void (*s_ap_ready_hook)(void);
 static wifi_setup_network_t s_network; // immutable once s_ready is published
+static SemaphoreHandle_t s_scan_lock;
 
 static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
@@ -142,7 +150,10 @@ static void build_ap_config(wifi_config_t *ap)
                             mac[3], mac[4], mac[5]);
     ap->ap.ssid_len = (uint8_t)ssid_len;
     ap->ap.authmode = ap->ap.password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
-    ap->ap.channel = 0;  // follow the station channel in APSTA
+    // A fresh provisioning AP has no station channel to follow yet. Channel
+    // zero made some clients miss the beacon entirely. Once STA connects in
+    // APSTA mode, ESP32 may move the AP to the station channel as required.
+    ap->ap.channel = 6;
     ap->ap.max_connection = 4;  // printing hotspot: several phones at once
     ap->ap.pmf_cfg.capable = true;
 }
@@ -178,6 +189,72 @@ static esp_err_t setup_ap(void)
     return err;
 }
 
+// Phones often probe a hostname before sending the HTTP request. DHCP option
+// 114 alone is insufficient on older iOS, Android and Windows builds. While
+// setup is active, resolve every A query to the portal address.
+static void captive_dns_task(void *arg)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) { vTaskDelete(NULL); return; }
+    struct sockaddr_in bind_addr = {0};
+    bind_addr.sin_family = AF_INET;
+    bind_addr.sin_port = htons(53);
+    bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(fd, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
+        close(fd); vTaskDelete(NULL); return;
+    }
+    struct timeval tv = {.tv_sec = 1, .tv_usec = 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    while (!atomic_load(&s_captive_dns_stop)) {
+        uint8_t query[512];
+        struct sockaddr_in peer = {0};
+        socklen_t peer_len = sizeof(peer);
+        int n = recvfrom(fd, query, sizeof(query), 0, (struct sockaddr *)&peer, &peer_len);
+        if (n < 12 || atomic_load(&s_captive_dns_stop)) continue;
+        size_t pos = 12;
+        while (pos < (size_t)n && query[pos] != 0) {
+            size_t jump = (size_t)query[pos] + 1;
+            if (query[pos] & 0xc0 || jump > 64 || pos + jump > (size_t)n) { pos = 0; break; }
+            pos += jump;
+        }
+        if (!pos || pos + 5 > (size_t)n) continue;
+        pos += 5; // zero label, QTYPE and QCLASS
+        if (pos > sizeof(query) - 16) continue;
+        uint8_t reply[512];
+        memcpy(reply, query, pos);
+        reply[2] = 0x81; reply[3] = 0x80;
+        reply[4] = 0; reply[5] = 1;
+        reply[6] = 0; reply[7] = 1;
+        reply[8] = reply[9] = reply[10] = reply[11] = 0;
+        size_t out = pos;
+        reply[out++] = 0xc0; reply[out++] = 0x0c;
+        reply[out++] = 0; reply[out++] = 1;
+        reply[out++] = 0; reply[out++] = 1;
+        reply[out++] = 0; reply[out++] = 0; reply[out++] = 0; reply[out++] = 30;
+        reply[out++] = 0; reply[out++] = 4;
+        uint32_t portal = inet_addr(WIFI_SETUP_IP);
+        memcpy(reply + out, &portal, sizeof(portal)); out += sizeof(portal);
+        sendto(fd, reply, out, 0, (struct sockaddr *)&peer, peer_len);
+    }
+    close(fd);
+    s_captive_dns_task = NULL;
+    vTaskDelete(NULL);
+}
+
+static void captive_dns_start(void)
+{
+    if (s_captive_dns_task) return;
+    atomic_store(&s_captive_dns_stop, false);
+    xTaskCreate(captive_dns_task, "captive_dns", 3072, NULL, 3, &s_captive_dns_task);
+}
+
+static void captive_dns_stop(void)
+{
+    if (!s_captive_dns_task) return;
+    atomic_store(&s_captive_dns_stop, true);
+    for (int i = 0; i < 20 && s_captive_dns_task; ++i) vTaskDelay(pdMS_TO_TICKS(50));
+}
+
 static bool wait_for_netif_state(esp_netif_t *ap, bool up)
 {
     TickType_t start = xTaskGetTickCount();
@@ -193,15 +270,32 @@ static bool wait_for_netif_state(esp_netif_t *ap, bool up)
 // stays responsive. The same task serializes scans with connection trials.
 esp_err_t wifi_scan_nearby(setup_networks_t *list)
 {
-    // In APSTA the radio may still be completing a channel switch when the
-    // browser first opens /setup. Stop a stale scan and use a longer dwell so
-    // weak 2.4 GHz beacons are not missed on that first page load.
+    if (!list)
+        return ESP_ERR_INVALID_ARG;
+    if (!s_scan_lock)
+        return ESP_ERR_INVALID_STATE;
+    if (xSemaphoreTake(s_scan_lock, pdMS_TO_TICKS(15000)) != pdTRUE)
+        return ESP_ERR_TIMEOUT;
+
+    memset(list, 0, sizeof(*list));
+    ESP_LOGI(TAG, "Wi-Fi scan started, heap %u largest %u",
+             (unsigned)esp_get_free_heap_size(),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    // Limit time away from the AP between channels so the phone can keep
+    // polling. Scanning just the AP's channel misses routers on other channels.
     (void)esp_wifi_scan_stop();
-    wifi_scan_config_t cfg = {.scan_type = WIFI_SCAN_TYPE_ACTIVE,
-                              .show_hidden = true,
-                              .scan_time.active = {.min = 80, .max = 300}};
+    wifi_scan_config_t cfg = {
+        .scan_type = WIFI_SCAN_TYPE_ACTIVE,
+        .show_hidden = true,
+        .scan_time.active = {.min = 30, .max = 80},
+        .home_chan_dwell_time = 100,
+    };
     esp_err_t err = esp_wifi_scan_start(&cfg, true);
-    if (err != ESP_OK) return err;
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Wi-Fi scan start failed: %s", esp_err_to_name(err));
+        xSemaphoreGive(s_scan_lock);
+        return err;
+    }
     uint16_t count = 0;
     err = esp_wifi_scan_get_ap_num(&count);
     for (unsigned i = 0; err == ESP_OK && i < count; i++) {
@@ -214,6 +308,11 @@ esp_err_t wifi_scan_nearby(setup_networks_t *list)
             wifi_portal_add_network(list, (const char *)ap.ssid, ap.rssi, ap.authmode != WIFI_AUTH_OPEN);
     }
     esp_wifi_clear_ap_list(); // also free leftovers after a partial read
+    ESP_LOGI(TAG, "Wi-Fi scan finished: %u networks, result %s, heap %u largest %u",
+             list->count, esp_err_to_name(err),
+             (unsigned)esp_get_free_heap_size(),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    xSemaphoreGive(s_scan_lock);
     return err;
 }
 
@@ -231,6 +330,8 @@ static esp_err_t provision(const wifi_setup_config_t *saved, bool configured, bo
     esp_netif_t *ap = s_ap_netif;
     if (err == ESP_OK && ap)
         err = wait_for_netif_state(ap, true) ? ESP_OK : ESP_ERR_TIMEOUT;
+    if (err == ESP_OK)
+        captive_dns_start();
     // The AP netif is up: let the caller start the printing services (IPP,
     // AirPrint/mDNS) on the hotspot before the portal takes over.
     if (err == ESP_OK && s_ap_ready_hook)
@@ -274,7 +375,7 @@ static esp_err_t provision(const wifi_setup_config_t *saved, bool configured, bo
         wifi_setup_clear(&cfg, sizeof(cfg));
         if (err == ESP_OK) {
             atomic_store(&s_configured, true);
-            wifi_portal_result(true, ip);
+            wifi_portal_result(true, ip, NULL);
             vTaskDelay(pdMS_TO_TICKS(SUCCESS_PAGE_MS));
             break;
         }
@@ -282,9 +383,10 @@ static esp_err_t provision(const wifi_setup_config_t *saved, bool configured, bo
         esp_wifi_disconnect();
         atomic_store(&s_link, false);
         // Keep APSTA for subsequent list refreshes; auto-retry is disabled.
-        wifi_portal_result(false, NULL);
+        wifi_portal_result(false, NULL, esp_err_to_name(err));
     }
     err = wifi_portal_stop();
+    captive_dns_stop();
     atomic_store(&s_setup_active, false);
     // Keep the AP up (APSTA): 192.168.4.1 stays reachable and NAPT gives the
     // hotspot clients internet through the station link.
@@ -311,6 +413,9 @@ esp_err_t wifi_start(void)
         err = nvs_flash_init();
     }
     ESP_RETURN_ON_ERROR(err, TAG, "nvs");
+    s_scan_lock = xSemaphoreCreateMutex();
+    if (!s_scan_lock)
+        return ESP_ERR_NO_MEM;
     err = access_control_init();
     if (err != ESP_OK) ESP_LOGW(TAG, "access list invalid; jobs blocked until repaired in setup: %s", esp_err_to_name(err));
     ESP_RETURN_ON_ERROR(esp_netif_init(), TAG, "netif");
@@ -433,11 +538,17 @@ bool wifi_connected(void)
 
 bool wifi_get_ip(char *buf, size_t n)
 {
-    if (atomic_load(&s_ready))
+    // During the success page grace period the workbench is already live.
+    if (atomic_load(&s_ready) || wifi_portal_saved_ip())
         return station_ip(buf, n);
     if (n)
         buf[0] = 0;
     return false;
+}
+
+esp_netif_t *wifi_station_netif(void)
+{
+    return s_netif;
 }
 
 uint32_t wifi_ipv4_address(void)

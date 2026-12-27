@@ -7,8 +7,8 @@ CONFIG_STATUS_LED_BRIGHTNESS=10
 # 4 MB app slots (WiFi + mDNS + printing), room for OTA later
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
-# ESP32-S3-N16R8: 8 MB octal PSRAM. Allocations up to 16 KB (the per-line
-# conversion buffers) stay in faster internal RAM
+# ESP32-S3-N16R8: 8 MB octal PSRAM. Small allocations up to 8 KiB prefer
+# internal RAM. Flash writers explicitly require internal stacks.
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_80M=y

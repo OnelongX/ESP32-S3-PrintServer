@@ -60,7 +60,7 @@ static bool is_image_filter(const char *name)
 }
 
 static int decode_chain(pdf_doc_t *doc, pdf_obj_t *stream, const uint8_t **data, size_t *len,
-                        bool *owned_out, bool stop_before_image_filter)
+                        bool *owned_out, bool stop_before_image_filter, bool before_flate)
 {
     pdf_obj_t *d = stream->u.stream.dict;
     pdf_obj_t *f = pdf_resolve(doc, pdf_dict_get(doc, d, "Filter"));
@@ -82,6 +82,12 @@ static int decode_chain(pdf_doc_t *doc, pdf_obj_t *stream, const uint8_t **data,
         }
     }
 
+    if (before_flate) {
+        if (!nf || (f->type == PDF_T_ARRAY && f->u.arr.n != nf) ||
+            (!pdf_name_is(filters[nf-1], "FlateDecode") && !pdf_name_is(filters[nf-1], "Fl")))
+            return PDF_ERR_UNSUPPORTED;
+        nf--;
+    }
     const uint8_t *cur = stream->u.stream.raw;
     size_t cur_len = stream->u.stream.raw_len;
     uint8_t *owned = NULL;
@@ -98,7 +104,7 @@ static int decode_chain(pdf_doc_t *doc, pdf_obj_t *stream, const uint8_t **data,
 
         if (!strcmp(name, "FlateDecode") || !strcmp(name, "Fl")) {
             st = pdf_inflate_zlib(cur, cur_len, &nb, &nl, budget);
-            if (st != PDF_OK)
+            if (st == PDF_ERR_FORMAT)
                 st = pdf_inflate_raw(cur, cur_len, &nb, &nl, budget);   // some files omit the zlib header
             if (st == PDF_OK && parms)
                 st = apply_predictor_parms(doc, parms, nb, &nl);
@@ -146,7 +152,7 @@ static int decode_chain(pdf_doc_t *doc, pdf_obj_t *stream, const uint8_t **data,
 
 static int decode_stream(pdf_doc_t *doc, pdf_obj_t *stream, const uint8_t **data, size_t *len)
 {
-    return decode_chain(doc, stream, data, len, NULL, false);
+    return decode_chain(doc, stream, data, len, NULL, false, false);
 }
 
 int pdf_stream_data(pdf_doc_t *doc, pdf_obj_t *stream, const uint8_t **data, size_t *len)
@@ -186,7 +192,12 @@ int pdf_stream_data_ex(pdf_doc_t *doc, pdf_obj_t *stream, const uint8_t **data, 
         *len = stream->u.stream.decoded_len;
         return PDF_OK;
     }
-    return decode_chain(doc, stream, data, len, owned, true);
+    return decode_chain(doc, stream, data, len, owned, true, false);
+}
+
+int pdf_stream_before_flate(pdf_doc_t *doc, pdf_obj_t *stream, const uint8_t **data, size_t *len, bool *owned)
+{
+    return decode_chain(doc, stream, data, len, owned, false, true);
 }
 
 void pdf_stream_buf_free(pdf_doc_t *doc, const uint8_t *data, size_t len)
@@ -602,6 +613,16 @@ void pdf_close(pdf_doc_t *doc)
     pdf_map_free(&doc->xref);
     pdf_map_free(&doc->cache);
     free(doc);
+}
+
+size_t pdf_memory_used(const pdf_doc_t *doc)
+{
+    return doc ? doc->mem_used : 0;
+}
+
+const char *pdf_error_stage(const pdf_doc_t *doc)
+{
+    return doc && doc->last_error_stage ? doc->last_error_stage : "pdf-render";
 }
 
 int pdf_page_count(const pdf_doc_t *doc)

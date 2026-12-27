@@ -19,12 +19,6 @@
 
 static const char *TAG = "print_job";
 
-#if CONFIG_PRINTER_RES_300
-#define TEST_PAGE_DPI 300
-#else
-#define TEST_PAGE_DPI 600
-#endif
-
 static const printer_driver_t *configured_driver(void)
 {
     static const printer_driver_t *d;
@@ -153,8 +147,7 @@ void print_job_set_printer(const usb_printer_info_t *info)
 
 int print_job_default_dpi(void)
 {
-    return printer_driver_has_dpi(print_job_driver(), TEST_PAGE_DPI) ? TEST_PAGE_DPI
-                                                                     : print_job_driver()->resolutions[0];
+    return printer_driver_default_dpi(print_job_driver());
 }
 
 // Canon's driver waits for each IVEC response; Gutenprint does not wait at

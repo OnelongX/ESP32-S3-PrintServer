@@ -37,6 +37,7 @@
   let busy = $state(false);
   let available = $state(false);
   let reachable = $state(true);
+  let retryRead = $state<() => Promise<void>>();
   let revision = 0;
 
   onMount(() => {
@@ -77,6 +78,7 @@
       }
     }
 
+    retryRead = refresh;
     void refresh();
     const timer = setInterval(refresh, 10000);
     return () => {
@@ -274,6 +276,12 @@
       <input class="input" type="password" bind:value={token} autocomplete="off" disabled={busy} />
     </label>
     {#if note}<p role="status">{note}</p>{/if}
+  </section>
+{:else if !reachable}
+  <section class="card card-pad cloud">
+    <h2>云适配与远程支持</h2>
+    <p role="alert">暂时无法读取云支持设置。</p>
+    <div><button type="button" class="btn" onclick={retryRead}>重试读取云支持设置</button></div>
   </section>
 {/if}
 

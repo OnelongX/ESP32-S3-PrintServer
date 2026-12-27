@@ -42,7 +42,9 @@ try {
     [string[]]$extra = @()
     if ($Qemu) { $extra += @('-DPRINTSERVER_QEMU_SELFTEST=ON', '-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.qemu') }
     if ($UsbIp) { $extra += '-DPRINTSERVER_USBIP=ON' } else { $extra += '-DPRINTSERVER_USBIP=OFF' }
+    # A previous dev import must never persist into the next hardware build.
     if ($UsbIpImport) { $extra += '-DPRINTSERVER_USBIP_IMPORT=ON' }
+    else { $extra += '-DPRINTSERVER_USBIP_IMPORT=OFF' }
     if ($UsbIpImportHost) { $extra += "-DUSBIP_IMPORT_HOST=$UsbIpImportHost" }
     if ($OtaHost) { $extra += "-DOTA_HOST=$OtaHost" }
     if ($EmbedHp1020Fw) {

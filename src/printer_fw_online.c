@@ -5,6 +5,7 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
+#include "printer_fw_policy.h"
 #ifdef PRINTER_FW_ONLINE_HOST_TEST
 #include "printer_fw_online_platform.h"
 #else
@@ -16,11 +17,16 @@
 #include "nvs.h"
 #include "psa/crypto.h"
 #endif
+
 #define DOWNLOAD_TIMEOUT_US (45 * INT64_C(1000000))
 #define MIN_CLOCK UINT64_C(1735689600) // 2025-01-01; signed validity and TLS also apply.
 #define AUTO_NS "printer_fw_auto"
 #define AUTH_NS "printer_fw_auth"
 #define AUTH_KEY "token_v1"
+
+// Fixed public fallback for HP cold-boot firmware. It is deliberately an
+// allowlist keyed by USB PID, never a user-supplied URL.
+#define HP_FALLBACK_ROOT "http://oleg.wl500g.info/hplj/"
 
 static void clear_secret(void *p, size_t n)
 {
@@ -149,6 +155,58 @@ done:
     return error;
 }
 
+static const char *hp_fallback_file(uint16_t pid)
+{
+    switch (pid) {
+    case 0x4117: return "sihp1018.dl";
+    case 0x2b17: return "sihp1020.dl";
+    case 0x1317: return "sihp1005.dl";
+    case 0x3d17: return "sihpP1005.dl";
+    case 0x3e17: return "sihpP1006.dl";
+    case 0x4817: return "sihpP1007.dl";
+    case 0x4917: return "sihpP1008.dl";
+    case 0x3f17: return "sihpP1505.dl";
+    default: return NULL;
+    }
+}
+
+static bool hp_fallback_digest(const uint8_t *data, size_t length, uint8_t digest[32])
+{
+#ifdef PRINTER_FW_ONLINE_HOST_TEST
+    // The host transport test does not link a crypto provider in the minimal
+    // Windows toolchain. Firmware builds use PSA below. Hash vectors are
+    // checked separately by tools/audit_printer_catalog.py.
+    (void)data; (void)length; (void)digest;
+    return false;
+#else
+    size_t out = 0;
+    return psa_crypto_init() == PSA_SUCCESS &&
+        psa_hash_compute(PSA_ALG_SHA_256, data, length, digest, 32, &out) == PSA_SUCCESS &&
+        out == 32;
+#endif
+}
+
+static const char *download_hp_fallback(const printer_fw_profile_t *p, uint8_t *data,
+                                        printer_fw_progress_t progress, void *arg,
+                                        int64_t deadline)
+{
+    const char *file = hp_fallback_file(p->pid);
+    if (!file) return "no approved fallback firmware for this model";
+    char url[128];
+    int n = snprintf(url, sizeof url, HP_FALLBACK_ROOT "%s", file);
+    if (n <= 0 || (size_t)n >= sizeof url) return "fallback firmware URL invalid";
+    headers_t headers = {0};
+    size_t got = 0;
+    bool unchanged = false;
+    const char *error = receive(url, NULL, NULL, &headers, data, p->length, p->length,
+                                &got, &unchanged, deadline, progress, arg);
+    if (error) return error;
+    uint8_t digest[32];
+    if (!hp_fallback_digest(data, got, digest) || memcmp(digest, p->sha256, 32))
+        return "fallback firmware SHA-256 rejected";
+    return NULL;
+}
+
 #ifndef PRINTER_FW_ONLINE_HOST_TEST
 static const uint8_t adapter_pub[]={
 #include "adapter_public_key.inc"
@@ -236,21 +294,28 @@ const char *printer_fw_download(const printer_fw_profile_t *p,uint8_t *data,
     int64_t deadline=esp_timer_get_time()+DOWNLOAD_TIMEOUT_US;
     size_t got; bool unchanged;
     error=receive(url,cached?s_cache.etag:NULL,authorization,&headers,(uint8_t *)wire,PFW_WIRE_LIMIT,0,&got,&unchanged,deadline,progress,arg);
-    if(error) goto done;
-    if(!verified(unchanged?s_cache.wire:wire,unchanged?s_cache.len:got,p,env,&manifest,hash)) {
-        error="adapter signature, model or validity rejected"; goto done;
+    if(!error && verified(unchanged?s_cache.wire:wire,unchanged?s_cache.len:got,p,env,&manifest,hash)) {
+        if(!progress(0,0,arg) || !revision_accept(p->pid,manifest.revision,hash))
+            error="adapter canceled, revision rejected or state unavailable";
+        else {
+            if(!unchanged) {
+                s_cache.pid=p->pid; s_cache.len=got;
+                memcpy(s_cache.wire,wire,got);
+                strcpy(s_cache.etag,headers.duplicate?"":headers.etag);
+            }
+            if(manifest.url[0]) {
+                headers=(headers_t){0};
+                error=receive(manifest.url,NULL,authorization,&headers,data,p->length,p->length,&got,&unchanged,deadline,progress,arg);
+            } else error="no approved online firmware for this model";
+        }
+    } else if(!error) error="adapter signature, model or validity rejected";
+    if(error) {
+        // A cloud failure may fall back to the fixed third-party mirror. The
+        // fallback is still blocked by exact length and SHA-256 verification.
+        const char *fallback = download_hp_fallback(p,data,progress,arg,
+                                                    esp_timer_get_time()+DOWNLOAD_TIMEOUT_US);
+        if(!fallback) error=NULL;
     }
-    if(!progress(0,0,arg) || !revision_accept(p->pid,manifest.revision,hash)) {
-        error="adapter canceled, revision rejected or state unavailable"; goto done;
-    }
-    if(!unchanged) {
-        s_cache.pid=p->pid; s_cache.len=got;
-        memcpy(s_cache.wire,wire,got);
-        strcpy(s_cache.etag,headers.duplicate?"":headers.etag);
-    }
-    if(!manifest.url[0]) { error="no approved online firmware for this model"; goto done; }
-    headers=(headers_t){0};
-    error=receive(manifest.url,NULL,authorization,&headers,data,p->length,p->length,&got,&unchanged,deadline,progress,arg);
 done:
     clear_secret(authorization,sizeof authorization);
     free(env);
@@ -261,11 +326,14 @@ done:
 bool printer_fw_auto_load(void)
 {
     nvs_handle_t h;
-    if (nvs_open("printer_fw_auto",NVS_READONLY,&h)!=ESP_OK) return false;
+    // Only an absent preference gets the factory default. Preserve a saved
+    // opt-out and fail closed on storage errors and malformed values.
+    esp_err_t err=nvs_open("printer_fw_auto",NVS_READONLY,&h);
+    if (err!=ESP_OK) return err==ESP_ERR_NVS_NOT_FOUND;
     uint8_t value=0;
-    bool enabled=nvs_get_u8(h,"opt_in_v1",&value)==ESP_OK && value==1;
+    err=nvs_get_u8(h,"opt_in_v1",&value);
     nvs_close(h);
-    return enabled;
+    return err==ESP_ERR_NVS_NOT_FOUND || (err==ESP_OK && value==1);
 }
 bool printer_fw_auto_save(bool enabled)
 {

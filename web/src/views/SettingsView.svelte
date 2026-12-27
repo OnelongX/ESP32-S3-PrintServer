@@ -1,10 +1,25 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import HealthCard from '../components/HealthCard.svelte';
-  import CloudSupport from '../components/CloudSupport.svelte';
-  import UsbIpSettings from '../components/UsbIpSettings.svelte';
+  import Sliders from '@lucide/svelte/icons/sliders-horizontal';
+  import Wifi from '@lucide/svelte/icons/wifi';
+  import Shield from '@lucide/svelte/icons/shield-check';
+  import Cpu from '@lucide/svelte/icons/cpu';
+  import Usb from '@lucide/svelte/icons/usb';
+  import PrintQuality from '../components/PrintQuality.svelte';
+  import StatusLight from '../components/StatusLight.svelte';
+  import { requestSettings, SettingsError } from '../lib/settings';
   import RecoverySettings from '../components/RecoverySettings.svelte';
   import { device } from '../lib/device.svelte';
+
+  let { tab, version, maintenance }: {tab:string; version:string; maintenance:boolean} = $props();
+  const tabs = [
+    {id:'', label:'打印与灯光', icon:Sliders},
+    {id:'network', label:'名称与网络', icon:Wifi},
+    {id:'access', label:'账号与访问', icon:Shield}
+  ];
+  const selected = $derived(tabs.find(t=>t.id===tab)?.id ?? '');
+
 
   type Network = { token: string; mode: 'dhcp' | 'static'; name: string; hostname: string; ip: string; mask: string; gateway: string; dns: string; defaultHostname: string };
   type Permissions = { name: string; print: boolean; scan: boolean };
@@ -16,20 +31,9 @@
   const limit = 12;
   const networkUrl = '/api/settings/network';
   const accessUrl = '/api/settings/access';
-  const messages: Record<string, string> = {
-    admin_required: '请先在设备设置中登录管理员账户。',
-    admin_password_invalid: '管理员密码不正确。',
-    admin_throttled: '请求过于频繁，请等待几秒再试。',
-    admin_password_format: '密码需要 16–63 个可打印 ASCII 字符。',
-    invalid_network: '请检查名称格式、IP、掩码和网关。静态 IP 必须与网关同网段，且不能与网关或配网地址相同。',
-    access_setup_only: 'USB/IP 模式下，只能在设备配网热点中修改白名单。',
-    invalid_access: '请检查是否有重复或无效的 IP / MAC。每台设备需填写名称，并至少选择一种权限；开启时至少添加一台设备。',
-    busy: '打印桥正在工作或更新固件，请空闲后再保存。',
-    save_failed: '设备未能保存设置，请稍后重试。',
-    network_unavailable: '暂时无法读取网络配置，请稍后重试。',
-  };
   type Admin = { enabled: boolean; authenticated: boolean; available: boolean; csrf: string };
   let admin = $state<Admin | null>(null);
+  const unlocked = $derived(!admin?.enabled || admin.authenticated);
   let adminPassword = $state('');
   let adminConfirm = $state('');
   let adminNote = $state('');
@@ -37,6 +41,7 @@
   const adminUrl = '/api/settings/admin';
   let network = $state<Network | null>(null);
   let access = $state<Access | null>(null);
+  let accessUnavailable = $state(false);
   let loading = $state(true);
   let savingNetwork = $state(false);
   let savingAccess = $state(false);
@@ -50,37 +55,76 @@
   const byteSize = (text: string) => new TextEncoder().encode(text).length;
 
   async function api<T>(url: string, fields?: Record<string, string>): Promise<T> {
-    const reply = await fetch(url, fields ? {
+    return requestSettings<T>(url, fields ? {
       method: 'POST', headers: { 'Content-Type': 'application/x-espprint-settings' },
-      body: new URLSearchParams(fields).toString(), cache: 'no-store',
-    } : { cache: 'no-store' });
-    const data = await reply.json().catch(() => null);
-    if (!reply.ok || !data) throw new Error(messages[data?.error] ?? '无法与打印桥通信，请检查设备是否在线。');
-    return data as T;
+      body: new URLSearchParams(fields).toString(),
+    } : {});
+  }
+
+  let loadingAccess = $state(false);
+  let loadingNetwork = $state(false);
+  let failedNetwork = $state(false);
+  let generation = 0;
+  async function loadNetwork(){
+    const ticket = generation;
+    loadingNetwork = true;
+    failedNetwork = false;
+    try {
+      const data = await api<Network>(networkUrl);
+      if (generation === ticket) network = data;
+    } catch {
+      if (generation === ticket) failedNetwork = true;
+    } finally {
+      if (generation === ticket) loadingNetwork = false;
+    }
+  }
+
+  $effect(()=>{
+    if(loading || loadError || !unlocked) return;
+    if ((maintenance || selected === 'network') && !network && !loadingNetwork && !failedNetwork) void loadNetwork();
+    if (!maintenance && selected === 'access' && !access && !accessUnavailable && !loadingAccess) void loadAccess();
+  });
+
+  async function loadAccess() {
+    const ticket = generation;
+    loadingAccess = true;
+    accessUnavailable = false;
+    try {
+      const acl = await api<AccessReply>(accessUrl);
+      if (ticket !== generation) return;
+      access = { ...acl, devices: acl.devices.map(({ ip, mac, ...permissions }): Rule => ({
+        ...permissions, kind: mac ? 'mac' : 'ip', address: mac ?? ip ?? '',
+      })) };
+    } catch {
+      if(ticket === generation) accessUnavailable = true;
+    } finally {
+      if(ticket === generation) loadingAccess = false;
+    }
   }
 
   async function load() {
+    generation++;
+    loadingAccess = loadingNetwork = failedNetwork = false;
     loading = true;
     loadError = '';
     network = null;
     access = null;
+    accessUnavailable = false;
     try {
-      const reply = await fetch(adminUrl, { cache: 'no-store' });
-      // Older firmware has no admin endpoint; never treat other failures as open.
-      admin = reply.status === 404 ? null : reply.ok ? await reply.json() : null;
-      if (reply.status !== 404 && (!admin || !reply.ok)) throw new Error('admin status unavailable');
-      if (admin?.enabled && !admin.authenticated) return;
-      const [net, acl] = await Promise.all([api<Network>(networkUrl), api<AccessReply>(accessUrl)]);
-      network = net;
-      access = { ...acl, devices: acl.devices.map(({ ip, mac, ...permissions }): Rule => ({
-        ...permissions, kind: mac ? 'mac' : 'ip', address: mac ?? ip ?? '',
-      })) };
+      try {
+        admin = await api<Admin>(adminUrl);
+      } catch (err) {
+        if (!(err instanceof SettingsError && err.status === 404)) throw err;
+        admin = null;
+      }
+
     } catch {
       loadError = '无法读取设置。请确认打印桥在线，并已使用支持工作台设置的固件。';
     } finally {
       loading = false;
     }
   }
+
   onMount(() => { void load(); });
 
   async function adminAction(action: 'login' | 'change' | 'logout') {
@@ -206,13 +250,37 @@
 </script>
 
 <div class="settings">
-  <header><h1>设备设置</h1><p class="muted">在工作台修改打印机名称、网络地址和打印／扫描白名单。</p></header>
+  {#if maintenance}
+    <section class="card card-pad">
+      <h2>打印桥固件</h2>
+      <div class="fw row wrap">
+        <Cpu size={32}/>
+        <strong class="grow">OnePrint {version}</strong>
+        {#if version}<a class="btn primary" href="/update">固件更新</a>{:else}<small>暂未获取固件版本</small>{/if}
+      </div>
+      <a class="row" href="/usb-diagnostics.html" target="_blank" rel="noopener noreferrer"><Usb size={19}/> USB 诊断</a>
+    </section>
+  {:else}
+    <nav aria-label="设置分类">
+      {#each tabs as item}
+        <a href={'#/settings'+(item.id ? '/'+item.id : '')} aria-current={selected===item.id ? 'page' : undefined}>
+          <item.icon size={17}/>{item.label}
+        </a>
+      {/each}
+    </nav>
+  {/if}
   {#if loading}
     <p role="status">正在读取设置…</p>
   {:else if loadError}
     <div class="card card-pad"><p role="alert">{loadError}</p><button class="btn" onclick={load}>重试</button></div>
   {:else}
-    {#if admin}
+    {#if unlocked && !maintenance && !selected}
+      <PrintQuality />
+      <section class="card card-pad" aria-label="灯光设置">
+        <StatusLight detail />
+      </section>
+    {/if}
+    {#if admin && (!unlocked || (!maintenance && selected==='access'))}
       <section class="card card-pad" aria-labelledby="admin-heading">
         <h2 id="admin-heading">管理员保护</h2>
         {#if !admin.available}
@@ -241,16 +309,27 @@
         <small class="muted">局域网网页仍使用 HTTP，请勿在公共网络输入密码。签名固件升级和现场恢复保留独立授权。</small>
       </section>
     {/if}
-    {#if !admin?.enabled || admin.authenticated}<HealthCard />{/if}
+    {#if maintenance && unlocked}
+    <HealthCard />
     <section class="card card-pad" aria-labelledby="reboot-heading">
       <h2 id="reboot-heading">重启设备</h2>
       <p class="muted small">设置保存后若未自动生效，可在此重启。重启期间打印、扫描和网页会短暂中断。</p>
       {#if rebootNote}<p role="status">{rebootNote}</p>{/if}
       <button class="btn" type="button" disabled={rebootBusy} onclick={() => void rebootDevice()}>{rebootBusy ? '正在重启…' : '重启设备'}</button>
     </section>
-    {#if network && access}
+    {/if}
+    {#if unlocked && (maintenance || selected==='network')}
+    {#if failedNetwork}
+      <div class="card card-pad"><p role="alert">无法读取网络与恢复设置。</p><button class="btn" onclick={loadNetwork}>重试</button></div>
+    {:else if !network}
+      <p role="status">正在读取设置…</p>
+    {:else if maintenance}
+      <RecoverySettings csrf={network.token} />
+    {:else}
     <section class="card card-pad" aria-labelledby="network-heading">
-      <h2 id="network-heading">名称与网络</h2>
+      <div class="row wrap"><h2 class="grow" id="network-heading">名称与网络</h2>
+        <a class="btn" href="/setup"><Wifi size={16}/>切换 Wi-Fi</a>
+      </div>
       <p class="muted small">当前地址：{device.network?.ipv4 || '—'}　·　名称或网络改动需重启打印桥，不会更改 Wi-Fi 密码。</p>
       <form onsubmit={saveNetwork}>
         <fieldset disabled={savingNetwork || savingAccess || restarting}>
@@ -280,13 +359,21 @@
       <small class="muted">如果新地址无法访问，可长按 BOOT 约 6 秒进入配网热点恢复 DHCP。</small>
     </section>
 
+    {/if}
+    {/if}
+    {#if unlocked && !maintenance && selected==='access'}
+    {#if accessUnavailable}
+      <section class="card card-pad">
+        <p role="alert">无法读取打印／扫描白名单。</p>
+        <button class="btn" type="button" onclick={loadAccess}>重试读取白名单</button>
+      </section>
+    {:else if access}
     <section class="card card-pad" aria-labelledby="access-heading">
       <h2 id="access-heading">打印／扫描白名单</h2>
       <p class="muted small">默认关闭；开启后按客户端的 IP 或 MAC 放行，每条规则可分别授权打印和扫描。MAC 适合 DHCP 客户端，仅限同一二层网络；iPhone 请使用当前 Wi‑Fi 的固定私有地址。</p>
       {#if access.setupOnly}
-        <p role="status">USB/IP 已开启：电脑端正在打印或扫描时，本机任务会排队等待（最长约 90 秒）；断开电脑端连接后自动恢复。白名单在工作台中只读，如需修改请断开电脑端后长按 BOOT 约 6 秒进入配网热点。</p>
+        <p role="status">白名单当前只读。请连接设备配网热点后修改。</p>
       {/if}
-      <p class="muted small">USB/IP 使用明文 TCP 3240；白名单关闭时，同一局域网内的主机都可尝试连接，请只在可信网络使用。</p>
       <form onsubmit={saveAccess}>
         <fieldset disabled={access.setupOnly || savingAccess || savingNetwork || restarting}>
           <label class="check"><input type="checkbox" bind:checked={access.enabled} /> 启用白名单</label>
@@ -319,16 +406,25 @@
       {#if accessNote}<p role={accessError ? 'alert' : 'status'}>{accessNote}</p>{/if}
       <small class="muted">白名单只限制打印和扫描。MAC 可被冒用，不是管理鉴权。{admin?.enabled ? '管理操作需管理员登录。' : '当前未启用管理员保护，仅限可信网络使用。'}</small>
     </section>
-    <UsbIpSettings csrf={network.token} />
-    <RecoverySettings csrf={network.token} />
-    <CloudSupport csrf={network.token} />
+    {:else}
+      <p role="status">正在读取白名单…</p>
+    {/if}
     {/if}
   {/if}
 </div>
 
 <style>
-  .settings { max-width: 900px; margin: auto; display: grid; gap: 18px; }
-  header p { margin-top: 5px; }
+  nav{display:flex;gap:32px;border-bottom:1px solid var(--border)}
+  nav a{display:flex;align-items:center;gap:8px;color:var(--muted);padding:0 4px 15px;min-height:44px;text-decoration:none}
+  nav a[aria-current]{color:var(--accent);font-weight:650;box-shadow:0 3px var(--accent)}
+  .fw{background:var(--accent-soft);border-radius:14px;padding:18px;overflow-wrap:anywhere}
+  a.btn{text-decoration:none}
+  @media(max-width:760px){
+    nav{gap:4px;justify-content:space-between}
+    nav a{font-size:clamp(11px,3.3vw,14px);padding:0 1px 9px;gap:5px}
+  }
+  .settings { margin: auto; display: grid; gap: 18px; }
+
   section { display: grid; gap: 12px; min-width: 0; }
   fieldset { min-width: 0; border: 0; padding: 0; margin: 0; display: grid; gap: 14px; justify-items: start; }
   .fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; width: 100%; }

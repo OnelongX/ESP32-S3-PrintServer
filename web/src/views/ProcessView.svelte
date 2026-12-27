@@ -32,6 +32,11 @@
   } from '../lib/process.svelte';
   import { go, openPrint, openViewer, pickFiles, toast } from '../lib/ui.svelte';
 
+  let {tool}: {tool:string} = $props();
+  const instructions = $derived(tool === 'crop' ? '添加图片或 PDF 后，点击页面下的裁剪或旋转按钮。' :
+    tool === 'merge' ? '按顺序添加多个文件，调整页面顺序后导出 PDF。' :
+    tool === 'card' ? '点击证件复印，将证件正反面排在同一页。' :
+    '合并、旋转或裁剪页面，也可以把证件正反面排在同一页，再保存为 PDF。');
   let paper = $state<ExportPaper>(defaultPaper());
   let dpi = $state(200);
   let exporting = $state(false);
@@ -115,15 +120,15 @@
 
 <div class="head row wrap">
   <div class="grow">
-    <h1>文档处理</h1>
-    <p class="muted small">合并、旋转或裁剪页面，也可以把证件正反面排在同一页，再保存为 PDF。</p>
+
+    <p class="muted small">{instructions}</p>
   </div>
 </div>
 
 <div class="toolbar row wrap">
   <button class="btn" onclick={fromFiles}><FolderOpen size={17} /> 从本地文件添加</button>
   <button class="btn" onclick={() => input.click()}><Upload size={17} /> 上传</button>
-  <button class="btn" onclick={card}><IdCard size={17} /> 证件复印</button>
+  <button class="btn" class:primary={tool==="card"} onclick={card}><IdCard size={17} /> 证件复印</button>
   <input bind:this={input} type="file" accept="application/pdf,image/*" multiple hidden onchange={upload} />
   <span class="grow"></span>
   {#if work.items.length}
@@ -323,9 +328,7 @@
     width: 100%;
   }
   @media (max-width: 760px) {
-    .head h1 {
-      display: none;
-    }
+
     .grid {
       grid-template-columns: repeat(2, 1fr);
       gap: 10px;

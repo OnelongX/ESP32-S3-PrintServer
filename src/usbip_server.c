@@ -1420,10 +1420,14 @@ esp_err_t usbip_set_enabled(bool enabled)
         atomic_store(&s_enabled, enabled);
         if (!enabled) {
             usbip_cancel();
-        } else if (!usbip_listening()) {
+        }
+#ifndef PRINTSERVER_QEMU_SELFTEST
+        // The QEMU management fixture persists preferences without a USB transport.
+        else if (!usbip_listening()) {
             esp_err_t start = usbip_start();
             if (start != ESP_OK) err = start;
         }
+#endif
     }
     pthread_mutex_unlock(&s_preferences_lock);
     return err;

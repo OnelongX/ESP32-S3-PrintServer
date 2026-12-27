@@ -22,6 +22,10 @@
 #include "events.h"
 
 #ifdef ESP_PLATFORM
+#include "esp_http_client.h"
+#endif
+
+#ifdef ESP_PLATFORM
 #include "esp_log.h"
 #define LOGI(...) ESP_LOGI("scan_target", __VA_ARGS__)
 #define LOGW(...) ESP_LOGW("scan_target", __VA_ARGS__)
@@ -726,6 +730,123 @@ static void host_header_val(const char *host, uint16_t port, char *out, size_t n
         snprintf(out, n, "%s:%u", host, (unsigned)port);
 }
 
+#ifdef ESP_PLATFORM
+static int normalize_job_path(const char *root, const char *loc, char *out, size_t cap);
+typedef struct {
+    char body[ESCL_PROBE_MAX_BODY + 1];
+    size_t body_len;
+    char location[260];
+    int (*emit)(void *u, const uint8_t *data, size_t len);
+    void *emit_u;
+    bool bad_emit;
+} https_escl_ctx_t;
+
+static esp_err_t https_escl_event(esp_http_client_event_t *event)
+{
+    https_escl_ctx_t *ctx = event->user_data;
+    if (!ctx)
+        return ESP_OK;
+    if (event->event_id == HTTP_EVENT_ON_HEADER && event->header_key && event->header_value &&
+        !strcasecmp(event->header_key, "Location")) {
+        snprintf(ctx->location, sizeof(ctx->location), "%s", event->header_value);
+    } else if (event->event_id == HTTP_EVENT_ON_DATA && event->data && event->data_len > 0) {
+        if (ctx->emit) {
+            if (ctx->emit(ctx->emit_u, event->data, (size_t)event->data_len) < 0)
+                ctx->bad_emit = true;
+        } else if (ctx->body_len < ESCL_PROBE_MAX_BODY) {
+            size_t n = (size_t)event->data_len;
+            if (n > ESCL_PROBE_MAX_BODY - ctx->body_len)
+                n = ESCL_PROBE_MAX_BODY - ctx->body_len;
+            memcpy(ctx->body + ctx->body_len, event->data, n);
+            ctx->body_len += n;
+            ctx->body[ctx->body_len] = 0;
+        }
+    }
+    return ESP_OK;
+}
+
+static int https_escl_request(const char *host, uint16_t port, const char *path,
+                              const char *method, const char *body, https_escl_ctx_t *ctx,
+                              int timeout_ms, char *err, size_t err_len)
+{
+    char url[384];
+    int n = snprintf(url, sizeof(url), "https://%s:%u%s", host, (unsigned)port, path);
+    if (n <= 0 || (size_t)n >= sizeof(url)) {
+        set_err(err, err_len, "HTTPS URL too long");
+        return -1;
+    }
+    esp_http_client_config_t config = {
+        .url = url,
+        .timeout_ms = timeout_ms > 0 ? timeout_ms : 10000,
+        .buffer_size = 2048,
+        .buffer_size_tx = 1024,
+        .disable_auto_redirect = true,
+        .keep_alive_enable = false,
+        .skip_cert_common_name_check = true,
+        .event_handler = https_escl_event,
+        .user_data = ctx,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (!client) {
+        set_err(err, err_len, "HTTPS client allocation failed");
+        return -1;
+    }
+    esp_http_client_set_method(client, !strcasecmp(method, "POST") ? HTTP_METHOD_POST : HTTP_METHOD_GET);
+    if (body && esp_http_client_set_post_field(client, body, (int)strlen(body)) != ESP_OK) {
+        esp_http_client_cleanup(client);
+        set_err(err, err_len, "HTTPS request body failed");
+        return -1;
+    }
+    if (body)
+        esp_http_client_set_header(client, "Content-Type", "text/xml; charset=utf-8");
+    esp_err_t rc = esp_http_client_perform(client);
+    int status = rc == ESP_OK ? esp_http_client_get_status_code(client) : 0;
+    esp_http_client_cleanup(client);
+    if (rc != ESP_OK || ctx->bad_emit) {
+        set_err(err, err_len, "HTTPS eSCL request failed");
+        return -1;
+    }
+    return status;
+}
+
+static int net_scan_probe_https(const char *host, uint16_t port, const char *root,
+                                char *model, size_t model_len, char *err, size_t err_len)
+{
+    char path[64];
+    join_escl_path(root, "/ScannerCapabilities", path, sizeof(path));
+    https_escl_ctx_t ctx = {0};
+    int status = https_escl_request(host, port, path, "GET", NULL, &ctx, NET_PROBE_DEFAULT_MS, err, err_len);
+    if (status != 200 || !strstr(ctx.body, "ScannerCapabilities")) {
+        if (!err || !err[0]) set_err(err, err_len, status ? "not an eSCL scanner" : "HTTPS eSCL unavailable");
+        return -1;
+    }
+    if (model && model_len)
+        xml_tag_get(ctx.body, "MakeAndModel", model, model_len);
+    set_err(err, err_len, "");
+    return 0;
+}
+
+static int net_scan_acquire_https(const scan_target_config_t *cfg, const char *post_path,
+                                  const char *xml, int xlen, int (*emit)(void *, const uint8_t *, size_t),
+                                  void *emit_u, char *err, size_t err_len)
+{
+    https_escl_ctx_t post = {0};
+    int status = https_escl_request(cfg->host, cfg->port, post_path, "POST", xml, &post, 10000, err, err_len);
+    if (status != 201 && status != 200) return status == 503 ? PIXMA_EBUSY : PIXMA_EPROTO;
+    char job[260];
+    if (normalize_job_path(cfg->root, post.location, job, sizeof(job)) != 0) {
+        set_err(err, err_len, "HTTPS eSCL returned an invalid job location");
+        return PIXMA_EPROTO;
+    }
+    char next[280];
+    snprintf(next, sizeof(next), "%s/NextDocument", job);
+    https_escl_ctx_t doc = {.emit = emit, .emit_u = emit_u};
+    status = https_escl_request(cfg->host, cfg->port, next, "GET", NULL, &doc, 60000, err, err_len);
+    if (status != 200) return status == 503 ? PIXMA_EBUSY : PIXMA_EPROTO;
+    return PIXMA_OK;
+}
+#endif
+
 int net_scan_probe(const char *host, uint16_t port, const char *root, int timeout_ms,
                    char *model, size_t model_len, char *err, size_t err_len)
 {
@@ -740,6 +861,11 @@ int net_scan_probe(const char *host, uint16_t port, const char *root, int timeou
     normalize_root(check.root, sizeof(check.root));
     if (!scan_target_validate(&check, s_hooks.allow_loopback, err, err_len))
         return -1;
+
+#ifdef ESP_PLATFORM
+    if (check.port == 443)
+        return net_scan_probe_https(check.host, check.port, check.root, model, model_len, err, err_len);
+#endif
 
     int wait_ms = timeout_ms > 0 ? timeout_ms : NET_PROBE_DEFAULT_MS;
     int fd = connect_host_timeout(check.host, check.port, wait_ms, NULL, err, err_len);
@@ -916,14 +1042,28 @@ int net_scan_acquire_jpeg(const pixma_params_t *params, bool gray,
         "<pwg:XOffset>%d</pwg:XOffset><pwg:YOffset>%d</pwg:YOffset>\r\n"
         "<pwg:Width>%d</pwg:Width><pwg:Height>%d</pwg:Height>\r\n"
         "</pwg:ScanRegion></pwg:ScanRegions>\r\n"
-        "<pwg:InputSource>Platen</pwg:InputSource>\r\n"
+        "<pwg:InputSource>%s</pwg:InputSource>\r\n"
         "<scan:ColorMode>%s</scan:ColorMode>\r\n"
         "<pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat>\r\n"
         "<scan:XResolution>%d</scan:XResolution><scan:YResolution>%d</scan:YResolution>\r\n"
         "</scan:ScanSettings>\r\n",
-        x300, y300, w300, h300, gray ? "Grayscale8" : "RGB24", params->dpi, params->dpi);
+        x300, y300, w300, h300, params->adf ? "Feeder" : "Platen",
+        gray ? "Grayscale8" : "RGB24", params->dpi, params->dpi);
     if (xlen <= 0 || (size_t)xlen >= sizeof(xml))
         return PIXMA_EINVAL;
+
+#ifdef ESP_PLATFORM
+    if (cfg.port == 443) {
+        char https_post_path[64];
+        join_escl_path(cfg.root, "/ScanJobs", https_post_path, sizeof(https_post_path));
+        jpeg_sink_t js = {.emit = emit, .emit_u = emit_u};
+        int rc = net_scan_acquire_https(&cfg, https_post_path,
+                                        xml, xlen, jpeg_stream_emit, &js, NULL, 0);
+        if (rc != PIXMA_OK || js.bad_magic || js.total < ESCL_MIN_JPEG_BYTES)
+            return rc == PIXMA_OK ? PIXMA_EPROTO : rc;
+        return PIXMA_OK;
+    }
+#endif
 
     char err[96] = "";
     int fd = connect_host_timeout(cfg.host, cfg.port, 4000, cancel, err, sizeof(err));

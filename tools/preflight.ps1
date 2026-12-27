@@ -2,7 +2,7 @@
 #
 # It checks the resource budgets that caused the 0.3.144-0.3.151 failures,
 # runs the host USB/IP tests, builds both firmware variants, builds the tray
-# app, signs the USB/IP OTA package and verifies it. The QEMU self test runs
+# app, signs and verifies both profiles in isolated directories. The QEMU self test runs
 # when a qemu-system-xtensa binary and a usable bash (PlatformIO and make
 # inside that shell) are available; otherwise the Windows boot smoke runs,
 # rebuilt from the current sources.
@@ -26,7 +26,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$ps = Join-Path $PSHOME 'powershell.exe'
+$ps = (Get-Command powershell.exe -CommandType Application -ErrorAction Stop).Source
 $script:failed = 0
 $script:skipped = 0
 $results = [System.Collections.Generic.List[string]]::new()
@@ -82,11 +82,11 @@ function Bin-Version([string]$bin) {
 }
 
 function Find-IdfPython {
-    $candidates = @(
+    $candidates = @(@(
         $env:IDF_PYTHON,
         (Join-Path $root '..\idf-tools\python_env\idf6.1_py3.13_env\Scripts\python.exe'),
         (Get-Command python -ErrorAction SilentlyContinue).Source
-    ) | Where-Object { $_ -and (Test-Path $_) }
+    ) | Where-Object { $_ -and (Test-Path $_) })
     if (-not $candidates) { throw 'IDF python not found; set IDF_PYTHON' }
     return $candidates[0]
 }
@@ -95,9 +95,22 @@ Write-Host "OnePrint preflight at $root" -ForegroundColor Cyan
 Write-Host "git: $(& git -C $root rev-parse --short HEAD 2>$null) $(& git -C $root status --porcelain | Measure-Object -Line | Select-Object -ExpandProperty Lines) dirty files"
 
 # ---------------------------------------------------------------------------
+# Check the index, including forced additions that bypass .gitignore.
+if ((& git -C $root rev-parse --is-inside-work-tree 2>$null) -eq 'true') {
+    Run 'private source boundary' {
+        $tracked = @(& git -C $root ls-files -- server/ OnePrint-Private/ web/tests/control.mjs web/tests/admin-e2e.mjs)
+        if ($LASTEXITCODE -ne 0 -or $tracked.Count) { throw 'Keep server code and console tests in the private workspace' }
+    }
+} else { Skip 'private source boundary' 'no Git index in exported source' }
+
 # Static resource budgets. These mirror the compile-time assertions, but give
 # a readable failure before spending a minute in the compiler.
 # ---------------------------------------------------------------------------
+$hardware = Join-Path $PSScriptRoot 'n16r8_harness.py'
+Run 'N16R8 defaults and worker policies' {
+    & (Find-IdfPython) $hardware
+    if ($LASTEXITCODE) { throw 'N16R8 source checks failed' }
+}
 Run 'static resource budgets' {
     $usb = Read-Utf8 (Join-Path $root 'src/usb_printer.c')
     $scan = Read-Utf8 (Join-Path $root 'components/scanner/scan_service.c')
@@ -115,7 +128,7 @@ Run 'static resource budgets' {
 
     $outSize = [int]([regex]::Match($usb, 'OUT_XFER_SIZE\s+(\d+)').Groups[1].Value)
     $outCount = [int]([regex]::Match($usb, 'OUT_XFER_COUNT\s+(\d+)').Groups[1].Value)
-    if ($outSize * $outCount -gt 8 * 1024) {
+    if (!$outSize -or !$outCount -or $outSize * $outCount -gt 8 * 1024) {
         throw "USB OUT DMA buffers: $outSize x $outCount > 8 KB"
     }
 
@@ -125,7 +138,7 @@ Run 'static resource budgets' {
     }
 
     $hubStack = [int]([regex]::Match($events, 'HUB_STACK\s+\((\d+)\s*\*\s*1024\)').Groups[1].Value) * 1024
-    if ($hubStack -gt 12 * 1024) {
+    if (!$hubStack -or $hubStack -gt 12 * 1024) {
         throw "events HUB_STACK $hubStack > 12 KB (does not fit the internal block)"
     }
 
@@ -139,26 +152,9 @@ Run 'static resource budgets' {
     if ($cloudStack -gt 20 * 1024) {
         throw "cloud CLOUD_WORKER_STACK $cloudStack > 20 KB (an internal stack this large starves the heap)"
     }
-    if ($cloud -notmatch 'xTaskCreateWithCaps\(worker,"cloud",CLOUD_WORKER_STACK,[^)]*MALLOC_CAP_INTERNAL') {
-        throw 'cloud worker stack is not pinned to internal RAM (xTaskCreateWithCaps + MALLOC_CAP_INTERNAL)'
-    }
-
     $connStack = [int]([regex]::Match($air, 'CONN_STACK_SIZE\s+\((\d+)\s*\*\s*1024\)').Groups[1].Value) * 1024
     if ($connStack -lt 16 * 1024) {
         throw "CONN_STACK_SIZE $connStack < 16 KB"
-    }
-    if ($air -notmatch 'esp_pthread_set_cfg' -or $air -notmatch 'MALLOC_CAP_SPIRAM') {
-        throw 'airprint listen thread does not route connection stacks to PSRAM'
-    }
-    $esp = Get-Content (Join-Path $root 'src/airprint_esp.c') -Raw
-    if ($esp -notmatch 'http_touches_flash' -or $esp -notmatch 'MALLOC_CAP_INTERNAL') {
-        throw 'management/cloud flash paths are not dispatched to internal stacks'
-    }
-    # The LAN setup form writes NVS; it must be in the flash-route list, or the
-    # write happens on the PSRAM connection stack and trips the cache assertion.
-    $flashFn = [regex]::Match($esp, 'static bool http_touches_flash\([^)]*\)\s*\{[^}]*\}')
-    if (-not $flashFn.Success -or $flashFn.Value -notmatch '/setup/connect') {
-        throw 'http_touches_flash() does not cover /setup/connect'
     }
     # Scope the order check to network_task: wifi_start() also appears elsewhere.
     $mainSrc = Read-Utf8 (Join-Path $root 'src/main.c')
@@ -199,6 +195,10 @@ Run 'static resource budgets' {
 # Host tests (USB/IP wire + proxy).
 # ---------------------------------------------------------------------------
 if (-not $SkipHost) {
+    Run 'N16R8 negative cases and fragmented-heap scan' {
+        & (Find-IdfPython) (Join-Path $PSScriptRoot 'test_n16r8_harness.py')
+        if ($LASTEXITCODE) { throw 'N16R8 harness regression' }
+    }
     Run 'host USB/IP tests' {
         & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'run-usbip-tests.ps1')
         if ($LASTEXITCODE -ne 0) { throw "run-usbip-tests.ps1 exited $LASTEXITCODE" }
@@ -215,12 +215,16 @@ if (-not $SkipBuild) {
     Run 'firmware build (normal)' {
         & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build-n16r8.ps1')
         if ($LASTEXITCODE -ne 0) { throw "normal build exited $LASTEXITCODE" }
+        & (Find-IdfPython) $hardware --build (Split-Path $normalBin) --variant normal
+        if ($LASTEXITCODE) { throw 'normal hardware profile failed' }
         $v = Bin-Version $normalBin
         Write-Host "  version $v"
     }
     Run 'firmware build (USB/IP)' {
         & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build-n16r8.ps1') -UsbIp
         if ($LASTEXITCODE -ne 0) { throw "USB/IP build exited $LASTEXITCODE" }
+        & (Find-IdfPython) $hardware --build (Split-Path $usbipBin) --variant usbip
+        if ($LASTEXITCODE) { throw 'dedicated USB/IP hardware profile failed' }
         $v = Bin-Version $usbipBin
         Write-Host "  version $v"
     }
@@ -264,13 +268,14 @@ if ($E2e) {
             if ($LASTEXITCODE -ne 0) { throw "web e2e exited $LASTEXITCODE" }
         } finally { Pop-Location }
     }
-    Run 'admin console e2e (headless Chromium)' {
-        Push-Location (Join-Path $root 'web')
-        try {
-            & node tests/admin-e2e.mjs
+    $privateRoot = if ($env:ONEPRINT_PRIVATE_ROOT) { $env:ONEPRINT_PRIVATE_ROOT } else { Join-Path (Split-Path $root -Parent) 'OnePrint-Private' }
+    $adminTest = Join-Path $privateRoot 'web/tests/admin-e2e.mjs'
+    if (Test-Path -LiteralPath $adminTest) {
+        Run 'admin console e2e (headless Chromium)' {
+            & node $adminTest
             if ($LASTEXITCODE -ne 0) { throw "admin console e2e exited $LASTEXITCODE" }
-        } finally { Pop-Location }
-    }
+        }
+    } else { Skip 'admin console e2e' 'private workspace unavailable' }
 } else { Skip 'web e2e' 'opt-in (-E2e)' }
 
 if ($HostFull) {
@@ -282,19 +287,30 @@ if ($HostFull) {
     }
 } else { Skip 'host full tests' 'opt-in (-HostFull)' }
 
-if (-not $SkipSign) {
-    Run 'OTA sign + verify (USB/IP)' {
-        if (-not (Test-Path $usbipBin)) { throw "missing $usbipBin (run the USB/IP build)" }
-        $ver = Bin-Version $usbipBin
-        $out = Join-Path $root "OnePrint-$ver.espota"
-        Remove-Item $out -Force -ErrorAction SilentlyContinue
-        $python = Find-IdfPython
-        & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'ota-release.ps1') `
-            -Image $usbipBin -Out $out -Python $python
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $out)) { throw "OTA sign failed" }
-        Write-Host "  package $out"
+if (-not $SkipSign -and !$script:failed) {
+    # Never delete or replace an existing release (both images share a version).
+    foreach ($variant in 'normal','usbip') {
+        Run "OTA sign + verify ($variant)" {
+            $bin = if ($variant -eq 'normal') { $normalBin } else { $usbipBin }
+            $ver = Bin-Version $bin
+            $python = Find-IdfPython
+            $dir = Join-Path (Split-Path $bin) 'preflight'
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            $out = Join-Path $dir ("OnePrint-$variant-" + [guid]::NewGuid().ToString('N') + '.espota')
+            try {
+                & $python $hardware --build (Split-Path $bin) --variant $variant
+                if ($LASTEXITCODE) { throw 'refusing to sign an invalid hardware profile' }
+                & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'ota-release.ps1') -Image $bin -Out $out -Python $python
+                if ($LASTEXITCODE -or !(Test-Path -LiteralPath $out)) { throw 'OTA sign failed' }
+                & $python $hardware --build (Split-Path $bin) --variant $variant --package $out
+                if ($LASTEXITCODE) { throw 'signed payload or profile mismatch' }
+                Write-Host "  verified $variant $ver, temporary package only"
+            } finally {
+                if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Force }
+            }
+        }
     }
-} else { Skip 'OTA sign + verify' 'skipped by flag' }
+} else { Skip 'OTA sign + verify' 'disabled or earlier failure' }
 
 # ---------------------------------------------------------------------------
 # Optional QEMU self test (needs bash and a matching qemu-system-xtensa).
@@ -339,9 +355,15 @@ if ($SkipQemu) {
         Run 'QEMU boot smoke' {
             # -Rebuild: the boot smoke must exercise the current sources, not a
             # stale build-qemu image left behind by an earlier run.
-            & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'qemu-smoke.ps1') -Rebuild -Qemu $qemu
+            & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'qemu-smoke.ps1') -Rebuild -CheckWeb -Qemu $qemu
             if ($LASTEXITCODE -ne 0) { throw "qemu-smoke.ps1 exited $LASTEXITCODE" }
         }
+    }
+    Run 'QEMU MFC-7470D DPI persistence, landscape IPP, state, scan and recovery' {
+        & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build-n16r8.ps1') -Qemu -Brother7470D
+        if ($LASTEXITCODE) { throw 'QEMU 7470D build failed' }
+        & (Find-IdfPython) (Join-Path $PSScriptRoot 'qemu_bridge_smoke.py') $qemu --build (Join-Path $root 'build-qemu-brother-7470d') --brother-scan
+        if ($LASTEXITCODE) { throw 'QEMU 7470D scanner regression' }
     }
 } else {
     Skip 'QEMU self test' 'qemu-system-xtensa not found (install the Espressif Windows build or run on Linux/macOS)'

@@ -80,7 +80,7 @@ static bool system_busy(void);
 static bool ota_confirmation_pending(void);
 #define PFW_DOWNLOAD_COOLDOWN_US (600 * INT64_C(1000000))
 static bool s_download_attempted;
-static int64_t s_download_next[2], s_probe_next;
+static int64_t s_download_next[8], s_probe_next;
 static uint32_t s_consent_epoch;
 static atomic_bool s_download_enabled, s_online_initialized;
 static bool s_preference_pending, s_download_committing;
@@ -121,22 +121,21 @@ static void retry_after_failure(uint32_t gen)
 }
 bool printer_fw_coldboot_model(uint16_t vid, uint16_t pid)
 {
-    if (vid != 0x03f0)
-        return false;
+    return vid == 0x03f0 && printer_fw_profile(vid, pid) != NULL;
+}
+
+static unsigned hp_download_slot(uint16_t pid)
+{
     switch (pid) {
-    case 0x2b17: // LaserJet 1020
-    case 0x4117: // LaserJet 1018
-    case 0x0517: // LaserJet 1000
-    case 0x1317: // LaserJet 1005
-    case 0x3d17: // LaserJet P1005
-    case 0x3e17: // LaserJet P1006
-    case 0x3f17: // LaserJet P1505
-    case 0x4017: // LaserJet P1505n
-    case 0x4817: // LaserJet P1007
-    case 0x4917: // LaserJet P1008
-        return true;
-    default:
-        return false;
+    case 0x4117: return 0;
+    case 0x2b17: return 1;
+    case 0x1317: return 2;
+    case 0x3d17: return 3;
+    case 0x3e17: return 4;
+    case 0x4817: return 5;
+    case 0x4917: return 6;
+    case 0x3f17: return 7;
+    default: return 0;
     }
 }
 
@@ -186,22 +185,27 @@ bool printer_fw_needs_upload(uint16_t vid, uint16_t pid, const char *device_id)
 // Compare complete descriptor strings. A PID or a model prefix is insufficient.
 static bool hp_descriptor_matches(const usb_printer_info_t *info)
 {
-    if (info->vid!=0x03f0 || (info->pid!=0x2b17 && info->pid!=0x4117)) return false;
+    const printer_fw_profile_t *profile=printer_fw_profile(info->vid,info->pid);
+    if (!profile) return false;
     if (strcasecmp(info->manufacturer,"HP") && strcasecmp(info->manufacturer,"Hewlett-Packard"))
         return false;
     const char *product=info->product;
     if (!strncasecmp(product,"HP ",3)) product+=3;
-    return !strcasecmp(product,info->pid==0x2b17 ? "LaserJet 1020" : "LaserJet 1018");
+    const char *model=profile->model;
+    if (!strncasecmp(model,"HP ",3)) model+=3;
+    return !strcasecmp(product,model);
 }
 
 // An empty ID is eligible only after a transport failure, never a bad reply.
 
 static bool hp_cold_identity(const usb_printer_info_t *info)
 {
-    if (info->vid!=0x03f0 || (info->pid!=0x2b17 && info->pid!=0x4117)) return false;
+    const printer_fw_profile_t *profile=printer_fw_profile(info->vid,info->pid);
+    if (!profile) return false;
     if (!info->device_id[0])
         return info->id_transport_failed && info->raw_stream && hp_descriptor_matches(info);
-    const char *model=info->pid==0x2b17 ? "LaserJet 1020" : "LaserJet 1018";
+    const char *model=profile->model;
+    if (!strncasecmp(model,"HP ",3)) model+=3;
     bool hp=false, match=false;
     for (const char *s=info->device_id; *s;) {
         const char *end=strchr(s,';');
@@ -511,7 +515,10 @@ static void fw_upload_task(void *arg)
     // A known conflicting model must never override the pinned USB product ID.
     const char *product=info.product;
     if (!strncasecmp(product,"HP ",3)) product+=3;
-    if (!strcasecmp(product,hdr.pid==0x2b17 ? "LaserJet 1018" : "LaserJet 1020")) {
+    const printer_fw_profile_t *header_profile=printer_fw_profile(hdr.vid,hdr.pid);
+    const char *header_model=header_profile ? header_profile->model : "";
+    if (!strncasecmp(header_model,"HP ",3)) header_model+=3;
+    if (header_profile && !strcasecmp(product,header_model)) {
         err=ESP_ERR_INVALID_STATE;
         set_upload_state_for(gen,"failed","USB printer identity conflict");
         goto release;
@@ -805,7 +812,7 @@ static void build_status_json(char *buf,size_t n)
     snprintf(last_up,sizeof last_up,"%s",s_last_upload[0]?s_last_upload:"idle");
     snprintf(last_err,sizeof last_err,"%s",s_last_error);
     download_state=s_download_state; download_error=s_download_error; download_received=s_download_received;
-    if (attached) wait=s_download_next[attached->pid==0x4117?0:1]-now;
+    if (attached) wait=s_download_next[hp_download_slot(attached->pid)]-now;
     taskEXIT_CRITICAL(&s_status_mux);
     size_t p=0;
 #define PUT(...) (p+=(size_t)snprintf(buf+(p<n?p:n),p<n?n-p:0,__VA_ARGS__))
@@ -815,6 +822,7 @@ static void build_status_json(char *buf,size_t n)
     PUT(",\"dual_slot\":%s",slot_available(part)?"true":"false");
     PUT(",\"size\":%lu,\"crc32\":\"%08lx\",\"eligible\":%s,\"model\":",stored?(unsigned long)hdr.length:0ul,stored?(unsigned long)hdr.crc32:0ul,stored && !reason?"true":"false");
     STR(profile?profile->model:"");
+    PUT(",\"partition_size\":%u",(unsigned)(part?part->size:0));
     PUT(",\"blocked_reason\":"); STR(reason?reason:"");
     PUT(",\"connected_vid\":%u,\"connected_pid\":%u,\"connected_model\":",
         connected?(unsigned)info.vid:0u,connected?(unsigned)info.pid:0u);
@@ -941,7 +949,7 @@ static void maybe_download(const usb_printer_info_t *info,uint32_t gen)
     if (!p || !cold_online_id(info->device_id) || !slot_available(part) || !online_allowed() || system_busy() ||
         time(NULL)<1735689600 || !claim(PFW_FLASH)) return;
     int64_t now=esp_timer_get_time();
-    unsigned model=p->pid==0x4117?0:1;
+    unsigned model=hp_download_slot(p->pid);
     online_job_t job={.gen=gen,.pid=p->pid};
     portENTER_CRITICAL(&s_status_mux);
     bool allowed=gen==s_attach_generation && !s_download_attempted && !s_write_attempted && now>=s_download_next[model];
@@ -1072,7 +1080,7 @@ static void handle_post(airprint_http_t *h,const char *path)
     uint16_t pid;
     char name[48];
     if (!printer_fw_parse_pid(path,&pid)) {
-        send_json(h,"400 Bad Request","{\"error\":\"select an explicit reviewed printer model (1018 or 1020)\"}"); return;
+        send_json(h,"400 Bad Request","{\"error\":\"select an explicit reviewed HP LaserJet cold-boot model\"}"); return;
     }
     int name_result=printer_fw_query(path,"name",name,sizeof name);
     if (name_result<0) { send_json(h,"400 Bad Request","{\"error\":\"invalid firmware name\"}"); return; }
@@ -1308,7 +1316,7 @@ bool printer_fw_http(airprint_http_t *h,const char *method,const char *path)
             if (!usb_printer_get_info(&info) || !printer_fw_profile(info.vid,info.pid) || !cold_online_id(info.device_id)) {
                 send_json(h,"409 Conflict","{\"error\":\"no reviewed USB printer attached\"}"); return true;
             }
-            unsigned i=info.pid==0x4117?0:1;
+            unsigned i=hp_download_slot(info.pid);
             int64_t now=esp_timer_get_time();
             portENTER_CRITICAL(&s_status_mux);
             bool same=generation==s_attach_generation && atomic_load(&s_download_enabled);

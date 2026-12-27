@@ -84,6 +84,8 @@ static void get_status(void *ctx, airprint_status_t *st)
 
 static int job_open(void *ctx)
 {
+    const char *delay = getenv("AIRPRINT_HOST_OPEN_DELAY_MS");
+    if (delay) usleep(atoi(delay) * 1000);
     if (printer_target_is_net()) {
         if (scan_service_active() || net_printer_job_begin() != 0)
             return -1;
@@ -288,6 +290,10 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
     cfg.get_status = get_status;
     cfg.job_open = job_open;
+    if (getenv("AIRPRINT_HOST_PDF")) {
+        cfg.pdf_spool_bytes = 3 * 1024 * 1024;
+        cfg.pdf_memory_bytes = 5 * 1024 * 1024;
+    }
     if (getenv("AIRPRINT_HOST_FW_TIMEOUT")) cfg.job_wait_open = firmware_timeout_open;
     cfg.job_write = job_write;
     cfg.job_sync = job_sync;

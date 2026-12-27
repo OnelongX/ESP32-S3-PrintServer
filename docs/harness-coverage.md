@@ -59,9 +59,47 @@ pwsh tools/collect-windows-acceptance.ps1 -Print -OutFile .\acceptance.json
 - 测试页提交与任务状态；
 - 最近 bugcheck（用于确认没有触发蓝屏）。
 
+## N16R8
+
+### 离线检查
+
+```powershell
+python tools/test_n16r8_harness.py
+pwsh tools/preflight.ps1
+python tools/n16r8_harness.py --build build --variant normal
+python tools/n16r8_harness.py --build build-usbip --variant usbip
+```
+
+这些命令不连接开发板。预检会分别签名、验签两个临时包，只清理本次创建的临时文件。验证待发布文件时，在普通版命令后加 `--package 路径.espota --full 路径.bin`，两者可以单独使用。必须保留生成这些文件的同一次构建，重新构建后即使版本号相同也可能产生不同字节。全量检查使用解压后的 16 MiB 合并镜像。
+
+- ESP32-S3-N16R8 使用 16 MiB Flash 和 8 MiB 八线 PSRAM。检查实际烧录参数 DIO、80 MHz、16 MB，以及 PSRAM 八线模式、80 MHz、外部栈、TLS 外部内存和 OTA 回滚。容量和供电仍需上板确认。
+- 这块板的默认接线为 RGB GPIO48、BOOT GPIO0、按键 GPIO4/5、OLED SDA/SCL GPIO42/41。外设不能冲突，也不能占用原生 USB D−/D+ GPIO19/20 或 Flash、八线 PSRAM 保留引脚。使用原生 USB Host 和带数据线的 OTG 转接头，确认主机端有 5 V VBUS。串口可用无法证明 Host 口已供电。不要让开发电脑切换到配网热点，改用手机测试。
+- 引导程序从 `0x0` 开始，分区表在 `0x8000`，初始 OTA 数据在 `0xf000`。两个 4 MiB 应用槽分别从 `0x20000` 和 `0x420000` 开始，512 KiB 的 `prn_fw` 从 `0x840000` 开始。逐项检查分区表、镜像摘要、版本、签名载荷和空白间隙。普通版禁止混入 USB/IP 专版、虚拟导入、诊断和模拟器配置。OTA 不能替换分区表。
+- USB 打印 OUT DMA 合计最多 8 KiB。扫描栈至少 20 KiB，有 PSRAM 时放入外存，创建后恢复调用者配置。用 151 曾出现的最大内部连续块 19456 字节模拟碎片场景。这个数字只用于回归。HTTP 连接栈至少 16 KiB，PDF 栈至少 64 KiB，均使用 PSRAM。事件线程内部栈最多 12 KiB，保留至少 768 KiB PSRAM。默认 8192 字节的内部优先分配阈值不能保证栈位置。NVS、OTA 和云端写入路径显式使用内部栈。
+- 7470D 的主机样例覆盖 A4 和 Letter、300 和 600 dpi、灰度和 RGB、同单横向转竖向。检查纸型、旋转矩阵、逐像素四角和作业收尾。Windows 专用 QEMU 测试经 IPP 提交 7015×4960 的横向 URF，核对模拟 USB 输出长度和 CRC，再检查六单历史及网页扫描的正常、错误和超时路径。
+
+### 默认打印质量
+
+- 在工作台「设备设置 → 默认打印质量」切换 600 或 300 dpi。出厂及恢复出厂后为 600 dpi。只对新作业生效，设备保存到 NVS。单次手选和打印预设优先，驱动仅支持一档时按可用能力回退。RAW 9100 和云端转换沿用各自驱动。
+- 管理接口 `/api/settings/print` 使用与其他设置相同的管理员、Host 和 CSRF 检查。GET 返回 `token` 和 `defaultDpi`，POST 使用 `application/x-espprint-settings`，字段为 `token` 与 `dpi`。不允许自动重放写请求。
+- 在 `web` 目录运行 `npm run build` 和 `node tests/workbench.mjs --print-quality` 可验证手机与桌面布局、刷新、单次覆盖和实际发出的 URF 分辨率。浏览器测试使用模拟设备。
+- 7470D 的 QEMU 测试核对 IPP 默认值、网页队列、无效设置拒绝、300 dpi 作业、600 dpi 横向作业及重启后保留 300 dpi。模拟闪存仅在初次启动执行恢复出厂自测，避免每次开机清除设置。手机可自行选择分辨率，真机验收时检查作业诊断中的 `dpi`。
+
+### 单独验收真机
+
+```powershell
+python tools/hardware_smoke.py --host 192.168.3.151 --version 0.5.5 --model "Brother MFC-7470D" --job 1
+```
+
+按实际目标替换地址、预期版本和型号。默认只读设备版本、USB 驱动、状态快照、SSE 和扫描状态。`--job` 可省略，只显示指定作业的诊断元数据。多页作业的宽、高和 dpi 表示最近处理的页面。可加 `--boot-log 串口日志路径` 检查启动内存，缺少日志时记录未验证，避免为了取日志重启设备。
+
+单独获准执行扫描后，确认玻璃板可用并加 `--scan`。该选项仅用于空闲的 USB 7470D，有已保存的图片就停止。先验证 150 dpi A4 保存和按编号取图，再执行卡片流式扫描，检查 JPEG 首尾、尺寸、行数及缓存释放。扫描内容不落盘。测试期间避免其他客户端抢占设备。
+
+真机打印需用手机重发有问题的页面并核对纸面两侧、朝向和下一页。桥接完成只说明数据处理和发送结束。USB/IP 另做真实客户端挂载和释放，其他型号按对应驱动核验实物。刷机、重启和发布需单独授权。在 WORKTREE.md 记录设备、版本、包、证据和未验收项目。
+
 ## preflight 的边界
 
-`tools/preflight.ps1` 默认只跑：静态预算、host USB/IP、两种固件构建、托盘、web 单测、svelte-check、OTA 签名。
+`tools/preflight.ps1` 默认包含上述硬件检查、主机样例、USB/IP、两种固件构建、托盘、Web 单测、类型检查和临时包验签。有可用的 QEMU 时还会执行模拟测试。
 
 完整套件需要：
 

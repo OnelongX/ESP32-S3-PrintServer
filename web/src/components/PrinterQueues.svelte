@@ -122,6 +122,7 @@
 {/if}
 
 <style>
+  .queues {grid-column:1 / -1; min-width:0}
   .queues, .queue-form { display: grid; gap: 12px; }
   .queue { padding-top: 12px; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
   .queue-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }

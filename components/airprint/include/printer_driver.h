@@ -97,6 +97,7 @@ typedef struct printer_driver {
     // fields of the last status reply the USB layer reassembled) into IPP
     // terms: reasons, message, ink levels.
     void (*status)(const char *state, const char *detail, const char *data, airprint_status_t *st);
+    bool landscape_raster;     // driver rotates landscape input onto portrait media
 } printer_driver_t;
 
 // The driver with this id (printers.c), NULL if none.
@@ -121,8 +122,8 @@ const char *printer_usb_scan_model(const printer_driver_t *print_driver, uint16_
 // Every driver, NULL-terminated.
 extern const printer_driver_t *const printer_drivers[];
 
-// The paper of a page: the driver's paper closest in height.
-int printer_driver_paper_for(const printer_driver_t *d, int height_px, int dpi);
+// Only a driver that rotates incoming raster rows may infer paper from the long edge.
+int printer_driver_paper_for(const printer_driver_t *d, int width_px, int height_px, int dpi);
 // The URF capability string (DNS-SD TXT and IPP), e.g.
 // "V1.4,CP1,W8,SRGB24,RS300-600,MT1,PQ3-4-5".
 // duplex is that of printer_driver_duplex().
@@ -131,6 +132,10 @@ void printer_driver_urf(const printer_driver_t *d, int duplex, char *buf, size_t
 // with a D after the model number: HL-2260D, DCP-7080D, MFC-7480D.
 int printer_driver_duplex(const printer_driver_t *d, const char *device_id);
 bool printer_driver_has_dpi(const printer_driver_t *d, int dpi);
+// The bridge preference applies to new jobs. Resolve it against each target.
+int printer_preferred_dpi(void);
+void printer_set_preferred_dpi(int dpi);
+int printer_driver_default_dpi(const printer_driver_t *d);
 
 #ifdef __cplusplus
 }

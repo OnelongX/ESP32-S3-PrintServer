@@ -63,9 +63,15 @@ void recovery_clear_settings(void)
     if (nvs_open(NS_SETUP, NVS_READWRITE, &h) == ESP_OK) {
         nvs_erase_key(h, "wifi_v1");
         nvs_erase_key(h, "usbip_v1");
+        nvs_erase_key(h, "print_dpi");
         nvs_erase_key(h, "setup_once");
         uint8_t one = 1;
         nvs_set_u8(h, "setup_once", one); // next boot starts the setup hotspot
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    if (nvs_open("status_led", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_erase_key(h, "enabled");
         nvs_commit(h);
         nvs_close(h);
     }

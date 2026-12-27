@@ -42,12 +42,23 @@ def identity(root):
 
 def audit(directory, matcher):
     directory, matcher = Path(directory).resolve(), Path(matcher).resolve()
+    if os.name == "nt" and not matcher.is_file() and matcher.suffix.lower() != ".exe":
+        candidate = matcher.with_suffix(matcher.suffix + ".exe") if matcher.suffix else matcher.with_name(matcher.name + ".exe")
+        if candidate.is_file():
+            matcher = candidate
     if not directory.is_dir():
         raise ValueError("catalog directory does not exist")
     sources = sorted(directory.rglob("*.xml"))
     if not sources:
         raise ValueError("catalog contains no XML files")
-    if not matcher.is_file() or not os.access(matcher, os.X_OK):
+    # Windows does not expose the POSIX execute bit for PE files.  Requiring
+    # X_OK there rejects a freshly built bjl_host.exe even though
+    # subprocess.CreateProcess can execute it.  Keep the permission check on
+    # POSIX, where it catches a non-executable matcher fixture.
+    executable = matcher.is_file() and (
+        os.name == "nt" or os.access(matcher, os.X_OK)
+    )
+    if not executable:
         raise ValueError("matcher does not exist or is not executable")
     summary = dict(total=len(sources), matched=0, unmatched=0, missing_identity=0, error=0)
     records = []

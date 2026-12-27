@@ -61,40 +61,46 @@ def http(port, method, path, body=None, ctype='application/xml', host=None, extr
 def check_web_connection_timeouts(web, air):
     # A dormant browser connection must release its worker, while IPP keeps
     # its existing polling window and an active web request may arrive slowly.
-    connections = [HTTPConnection('127.0.0.1', port, timeout=8) for port in (web, air)]
-    partial = socket.create_connection(('127.0.0.1', web), timeout=8)
-    try:
-        for conn in connections:
+    # PSRAM-less cloud fixtures have room for one HTTP stack during a poll.
+    # Exercise each timeout independently instead of reserving three stacks.
+    for port in (web, air):
+        conn = HTTPConnection('127.0.0.1', port, timeout=8)
+        try:
             conn.request('GET', '/api/state')
             response = conn.getresponse()
             assert response.status == 200
             response.read()
             assert conn.sock is not None
+            time.sleep(3.5)
+            if port == web:
+                conn.sock.settimeout(1)
+                assert conn.sock.recv(1) == b'', 'idle web worker retained'
+            else:
+                conn.request('GET', '/api/state')
+                response = conn.getresponse()
+                assert response.status == 200
+                response.read()
+        finally:
+            conn.close()
+    with socket.create_connection(('127.0.0.1', web), timeout=8) as partial:
         partial.sendall(b'GET /api/state HTTP/1.1\r\nHost: localhost\r\n')
         time.sleep(3.5)
-        assert connections[0].sock.recv(1) == b'', 'idle web worker retained'
-        connections[1].request('GET', '/api/state')
-        response = connections[1].getresponse()
-        assert response.status == 200
-        response.read()
         partial.sendall(b'Connection: close\r\n\r\n')
         response = HTTPResponse(partial)
         response.begin()
         assert response.status == 200, 'active request timeout shortened'
         response.read()
-    finally:
-        partial.close()
-        for conn in connections:
-            conn.close()
     print('PASS web idle release, IPP keep-alive and slow active web headers')
 
 
-def ipp_request(op, doc=None, path="/ipp/print", job_id=None, doc_format="image/urf"):
+def ipp_request(op, doc=None, path="/ipp/print", job_id=None, doc_format="image/urf", job_name=None):
     def field(tag, name, data):
         return bytes([tag]) + struct.pack('!H', len(name)) + name + struct.pack('!H', len(data)) + data
     fields = [field(0x47, b'attributes-charset', b'utf-8'),
               field(0x48, b'attributes-natural-language', b'en'),
               field(0x45, b'printer-uri', b'ipp://localhost' + path.encode())]
+    if job_name is not None:
+        fields.append(field(0x42, b'job-name', job_name))
     if job_id is not None:
         fields.append(field(0x21, b'job-id', struct.pack('!I', job_id)))
     if doc is not None:
@@ -107,6 +113,127 @@ def ipp(port, op, doc=None, path='/ipp/print', uri=None, job_id=None, doc_format
     assert status == 200 and len(reply) >= 9, (status, reply[:100])
     assert struct.unpack_from('!I', reply, 4)[0] == 42, reply[:8]
     return struct.unpack_from('!H', reply, 2)[0], reply
+
+
+def check_led(web, expected):
+    host, path = 'qemu.local', '/api/settings/led'
+    def led():
+        code, _, body = http(web, 'GET', path, host=host)
+        assert code == 200, code
+        return json.loads(body)
+    current = led()
+    assert current['enabled'] is expected
+    target = not expected
+    for token, status in [('bad', 400), (current['token'], 200), (current['token'], 200)]:
+        code, _, body = http(web, 'POST', path, urlencode(dict(token=token, enabled=int(target))),
+                             'application/x-espprint-settings', host)
+        assert code == status, code
+        if status == 200:
+            assert json.loads(body)['enabled'] is target
+        assert led()['enabled'] is (expected if status == 400 else target)
+    print('PASS LED default, CSRF, absolute write and readback', expected, '->', target)
+
+
+def check_mobile_ipp(air, job):
+    def attr(tag, name, value):
+        return struct.pack('!BH', tag, len(name)) + name + struct.pack('!H', len(value)) + value
+
+    def ask(op, args, job_id=None):
+        request = ipp_request(op, job_id=job_id)[:-1] + args + b'\x03'
+        code, _, data = http(air, 'POST', '/ipp/print/', request, 'application/ipp')
+        assert code == 200 and data[2:4] == b'\x00\x00', (code, data[:32])
+        return data
+
+    ask(4, attr(0x49, b'document-format', b'Image/URF') + b'\x02' +
+        attr(0x44, b'print-color-mode', b'auto'))
+    query = attr(0x44, b'requested-attributes', b'job-description')
+    data = ask(9, query, job['id'])
+    assert attr(0x21, b'job-id', struct.pack('!I', job['id'])) in data
+    assert attr(0x23, b'job-state', struct.pack('!I', 9)) in data
+    assert b'job-completed-successfully' in data
+    assert b'job-state' in ask(10, query + attr(0x44, b'which-jobs', b'completed'))
+    print('PASS mobile IPP Validate-Job and polling by job-description')
+
+
+def check_print_quality(web, air, expected, new):
+    host, path = 'qemu.local', '/api/settings/print'
+    status, _, body = http(web, 'GET', path, host=host)
+    assert status == 200, status
+    prefs = json.loads(body)
+    assert prefs['defaultDpi'] == expected
+
+    def check(dpi):
+        code, attrs = ipp(air, 11)
+        assert code == 0
+        value = b'printer-resolution-default\x00\x09' + struct.pack('!IIB', dpi, dpi, 3)
+        assert value in attrs, dpi
+        routes = json.loads(http(web, 'GET', '/api/settings/printer-queues', host=host)[2])
+        assert routes['defaultDpi'] == dpi and routes['dpi300'] and routes['dpi600']
+
+    def post(dpi, token=prefs['token']):
+        return http(web, 'POST', path, urlencode(dict(token=token, dpi=dpi)),
+                    'application/x-espprint-settings', host)
+
+    assert post(new, 'bad')[0] == 400
+    for bad in ('0', '301', '6000', '300x'):
+        assert post(bad)[0] == 400
+    check(expected)
+    status, _, result = post(new)
+    assert status == 200 and json.loads(result)['defaultDpi'] == new
+    check(new)
+    if new == 300:
+        assert ipp(air, 2, urf_page(8))[0] == 0
+        job = json.loads(http(web, 'GET', '/api/state')[2])['printer']['jobs'][0]
+        check_mobile_ipp(air, job)
+        diag = job['diagnostic']
+        assert job['state'] == 'completed' and diag['driver_end_ok'] and diag['bytes_out'] > 0
+        assert (diag['dpi'], diag['width'], diag['height'], diag['lines']) == (300, 2480, 3508, 3508)
+    print(f'PASS default dpi {expected} -> {new}, IPP and workbench, invalid values rejected')
+
+
+def check_7470d_landscape(web, air, wait_for):
+    # Same marks as the first page of corners-600-0.prn, sent through IPP/URF.
+    w, h = 7015, 4960
+
+    def run(n, value):
+        full, rest = divmod(n, 128)
+        return bytes([127, value]) * full + (bytes([rest - 1, value]) if rest else b'')
+
+    def blank(n):
+        full, rest = divmod(n, 256)
+        return b'\xff\x80' * full + (bytes([rest - 1, 128]) if rest else b'')
+
+    def row(left):
+        right = left + 10
+        return (b'\x00' + run(107, 255) + run(left, 0) + run(w - 214 - left - right, 255)
+                + run(right, 0) + b'\x80')
+
+    doc = b'UNIRAST\0' + struct.pack('!I', 1) + bytes([8]) + bytes(11)
+    doc += struct.pack('!III', w, h, 600) + bytes(8)
+    doc += blank(105) + row(11) + blank(h - 212) + row(31) + blank(105)
+    code, _ = ipp(air, 2, doc)
+    job = json.loads(http(web, 'GET', '/api/state')[2])['printer']['jobs'][0]
+    assert code == 0 and (job['state'], job['pages']) == ('completed', 1), job
+    diag = job['diagnostic']
+    assert (diag['width'], diag['height'], diag['lines'], diag['dpi']) == (w, h, h, 600), diag
+    assert diag['driver_end_ok'] and diag['bytes_out'] == 85133, diag
+    wait_for('QEMU_JOB bytes=85133 crc32=0ab25db0 ok=1', 5)
+    print('PASS 7470D IPP landscape A4, 7015x4960 at 600 dpi, four-corner host CRC')
+
+
+def check_job_snapshot(web, air):
+    # Six long, escaped job labels must leave room for the other state sources.
+    label = b'\t' * 36 + b'"' * 27
+    for _ in range(6):
+        status, _, reply = http(air, 'POST', '/ipp/print', ipp_request(5, job_name=label), 'application/ipp')
+        assert status == 200 and reply[2:4] == b'\0\0'
+        latest = json.loads(http(web, 'GET', '/api/state')[2])['printer']['jobs'][0]
+        assert latest['name'] == label.decode()
+        assert ipp(air, 8, job_id=latest['id'])[0] == 0
+    raw = http(web, 'GET', '/api/state')[2]
+    state = json.loads(raw)
+    assert len(state['printer']['jobs']) == 6 and state['scan']['scanner'] and 'target' in state
+    print(f'PASS six escaped job labels and scanner/target state in {len(raw)} bytes')
 
 
 def check_web_scan(web, wait_for):
@@ -928,6 +1055,47 @@ def test(raw, air, web, wait_for, check_timeout, expected_prn, model, language):
         print('PASS RAW 9100: idle timeout aborts the incomplete job and the next job succeeds')
 
 
+def test_wifi_picker(web, ap, page):
+    assert b'id="ssid-picker"' in page and b'id="wifi-modal"' in page
+    assert page.count(b'name="ssid"') == 1 and b'location.reload()' not in page
+    assert b'QEMU & WiFi' not in page and b'Cafe <Guest>' not in page
+    token = re.search(rb'name=token value=([a-f0-9]{32})', page).group(1).decode()
+    ctype = 'application/x-www-form-urlencoded'
+
+    def result():
+        until = time.monotonic() + 12
+        while time.monotonic() < until:
+            code, _, body = http(web, 'GET', '/scan-status', host=ap)
+            assert code == 200, code
+            data = json.loads(body)
+            if data['state'] in ('ready', 'error'):
+                return data
+            assert data['state'] in ('pending', 'busy') and data['networks'] == []
+            time.sleep(.15)
+        raise AssertionError('scan timed out')
+
+    def refresh(csrf=token, host=ap):
+        return http(web, 'POST', '/rescan', urlencode({'token': csrf}), ctype, host,
+                    {'Accept': 'application/json'})[0]
+
+    assert result() == {'state': 'ready', 'networks': []}
+    assert refresh('0' * 32) == 403 and refresh(host='not-the-ap.example') == 403
+    assert refresh() == 202
+    first = result()
+    assert first == {'state': 'ready', 'networks': [
+        {'ssid': 'QEMU & WiFi', 'rssi': -42, 'secure': True},
+        {'ssid': 'Cafe <Guest>', 'rssi': -71, 'secure': False},
+        {'ssid': 'Studio "2F"', 'rssi': -80, 'secure': True},
+    ]}, first
+    assert result() == first
+    for expected in [{'state':'ready','networks':[]}, {'state':'error','networks':[]}, first]:
+        time.sleep(5.1)
+        assert refresh() == 202
+        assert result() == expected
+    print('PASS Wi-Fi picker: on-demand scan, cached results, sorting, escaping, retry and CSRF')
+    return token, first['networks'][0]['ssid']
+
+
 def test_setup(portal, web, air, wait_for, access, mac_acl=False):
     print_mode = "静态 IPv4".encode()
     actual_ip = b'192.168.4.50'
@@ -943,38 +1111,14 @@ def test_setup(portal, web, air, wait_for, access, mac_acl=False):
     status, headers, page = http(web, 'GET', '/', host=ap)
     assert status == 200, (status, page[:100])
     assert headers.get('Cache-Control') == 'no-store'
-    def wait_setup(marker, limit=8):
-        until = time.monotonic() + limit
-        while time.monotonic() < until:
-            code, _, current = http(web, 'GET', '/', host=ap)
-            if code == 200 and marker in current:
-                return current
-            time.sleep(0.15)
-        raise AssertionError(f'missing setup page marker {marker!r}')
-
-    page = wait_setup(b'<div class=nets>')
     assert re.search(rb'lang=(?:"zh-CN"|zh-CN)(?:[ >])', page)
-    values = re.findall(rb'type=radio name=ssid required value="([^"]+)">', page)
-    assert values == [b'QEMU &amp; WiFi', b'Cafe &lt;Guest&gt;', b'Studio &quot;2F&quot;'], values
-    assert b'Cafe <Guest>' not in page and print_mode in page and b'href=/network' in page
+    assert print_mode in page and b'href=/network' in page
     assert b'<option value=dhcp selected>' in page and page.endswith(b'</html>')
-    token = re.search(rb'name=token value=([a-f0-9]{32})', page).group(1).decode()
-    ctype = 'application/x-www-form-urlencoded'
     assert b'href=/manage' in page
     assert http(web, 'GET', '/manual', host=ap)[2].count(b'<input id=ssid') == 1
     assert http(web, 'GET', '/manual', host='not-the-ap.example')[0] == 403
-    def refresh(csrf=token, host=ap):
-        return http(web, 'POST', '/rescan', urlencode({'token': csrf}), ctype, host)[0]
-    assert refresh('0' * 32) == 403 and refresh(host='not-the-ap.example') == 403
-    assert refresh() == 303
-    wait_setup('没有找到可用网络'.encode())
-    time.sleep(5.1)  # per-portal RF refresh rate limit
-    assert refresh() == 303
-    wait_setup('搜索没有完成'.encode())
-    time.sleep(5.1)
-    assert refresh() == 303
-    wait_setup(b'QEMU &amp; WiFi')
-    print('PASS Wi-Fi picker: sorted/deduplicated/escaped SSIDs, manual entry, empty/error/refresh and CSRF')
+    token, selected_ssid = test_wifi_picker(web, ap, page)
+    ctype = 'application/x-www-form-urlencoded'
     assert http(web, 'GET', '/manage', host='not-the-ap.example')[0] == 403
     status, headers, manager = http(web, 'GET', '/manage', host=ap)
     assert status == 200 and headers.get('Cache-Control') == 'no-store'
@@ -985,7 +1129,7 @@ def test_setup(portal, web, air, wait_for, access, mac_acl=False):
         body = urlencode({'current': current, 'replacement': new,
                           'confirm': new if confirmation is None else confirmation, 'token': csrf})
         status, _, response = http(web, 'POST', '/manage', body, media, host)
-        assert current.encode() not in response and new.encode() not in response
+        assert (not current or current.encode() not in response) and new.encode() not in response
         return status
 
     assert change('12345678', 'another&pass', host='not-the-ap.example') == 403
@@ -993,7 +1137,7 @@ def test_setup(portal, web, air, wait_for, access, mac_acl=False):
     assert change('12345678', 'another&pass', media='text/plain') == 415
     assert change('12345678', 'another&pass', 'notthesame') == 400
     assert change('wrong-key', 'another&pass') == 403
-    assert change('12345678', 'another&pass') == 200
+    assert change('', 'another&pass') == 200
     assert change('12345678', 'qemu-final') == 403
     assert change('another&pass', 'qemu-final') == 200
     print('PASS hotspot management: current key, confirmation, CSRF, encoding, NVS save/read')
@@ -1047,8 +1191,7 @@ def test_setup(portal, web, air, wait_for, access, mac_acl=False):
     print('PASS device management: defaults off, AP only, CSRF, form bounds, duplicate IPs, 12 addresses and NVS save')
 
     def submit(password, csrf=token, media=ctype):
-        from html import unescape
-        body = urlencode({'ssid': unescape(values[0].decode()), 'password': password, 'token': csrf})
+        body = urlencode({'ssid': selected_ssid, 'password': password, 'token': csrf})
         return http(web, 'POST', '/configure', body, media, ap)
 
     bad_type, _, hint = submit('test+pass', media='text/plain')
@@ -1105,7 +1248,8 @@ def test_setup(portal, web, air, wait_for, access, mac_acl=False):
     state = json.loads(http(lan_web, 'GET', '/api/state', host=actual_ip.decode())[2])
     assert state['access'] == {'enabled': access != 'off', 'count': len(rule)}, state['access']
     assert state['usbip'] == {'state': 'disabled', 'listening': False, 'port': 3240, 'busid': '1-1',
-                              'enabled': True, 'automatic': True, 'discovery': False, 'lastError': 'none', 'lastDenied': 'none'}, state['usbip']
+                              'enabled': True, 'automatic': True, 'discovery': False, 'lastError': 'none', 'lastDenied': 'none',
+                              'proxyBytes': 0, 'proxyUrbs': 0}, state['usbip']
     # Exercise the real management/NVS path with synthetic transport disabled.
     usbip_path = '/api/settings/usbip'
     status, _, raw = http(lan_web, 'GET', usbip_path, host='qemu-bridge.local')
@@ -1127,8 +1271,12 @@ def test_setup(portal, web, air, wait_for, access, mac_acl=False):
         assert [response.readline() for _ in range(3)] == [b'retry: 2000\n', b'\n', b'event: state\n']
         snapshot = response.readline()
         assert snapshot.startswith(b'data: ') and json.loads(snapshot[6:])['usbip'] == state['usbip']
+        response.close()
     finally:
         stream.close()
+    # Let the SSE request worker retire before allocating another connection
+    # stack on PSRAM-less QEMU. The hub owns the detached stream.
+    time.sleep(0.25)
     if access == 'off':
         assert state['printer']['name'] == name
         status, attrs = ipp(air, 0x000b)
@@ -1165,6 +1313,8 @@ def test_admin_setup(portal, web, air, debug, wait_for):
     assert status()['enabled'] and not status()['authenticated']
     assert req('GET', admin, authority='bad.example')[0] == 403
     assert req('GET', net)[0] == 401
+    assert req('GET', '/api/settings/print')[0] == 401
+    assert req('POST', '/api/settings/print', 'dpi=300')[0] == 401
     assert req('GET', '/api/settings/usbip')[0] == 401
     assert req('POST', '/api/settings/usbip', 'enabled=0')[0] == 401
     assert req('GET', '/api/settings/access')[0] == 401
@@ -1418,6 +1568,7 @@ def local_cloud(folder, cups_fixture=None):
     public = key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo).hex()
     admin = secrets.token_hex(32)
     env = dict(os.environ, QEMU_CONTROL_DIR=str(folder), QEMU_CONTROL_PUBLIC=public,
+               HP_FIRMWARE_DIRS=str((folder / 'hp').resolve()),
                QEMU_CONTROL_ADMIN_HASH=hashlib.sha256(admin.encode()).hexdigest())
     if cups_fixture:
         env['QEMU_CUPS_FIXTURE'] = str(cups_fixture.resolve())
@@ -1467,6 +1618,10 @@ createServer((req,res)=>{{
     res.writeHead(503,{{'Content-Type':'application/json','Content-Length':2}});
     return res.end('{{}}');
   }}
+  if(req.method==='POST' && req.url==='/api/v1/control/register' && existsSync(join(dir,'registration-pending'))) {{
+    res.writeHead(202,{{'Content-Type':'application/json','Content-Length':2}});
+    return res.end('{{}}');
+  }}
   if(cups && req.method==='POST' && req.url==='/api/v1/control/cups' && existsSync(join(dir,'cups-corrupt'))) {{
     const write=res.writeHead.bind(res);
     res.writeHead=(code,headers)=>write(code,code===200?{{...headers,'X-Output-SHA256':'0'.repeat(64)}}:headers);
@@ -1485,8 +1640,11 @@ createServer((req,res)=>{{
   (sha ? release : cloud).emit('request',req,res);
 }}).listen({CLOUD_PORT},'127.0.0.1',()=>console.log('ready'));
 """
+    private = Path(os.environ.get('ONEPRINT_PRIVATE_ROOT', ROOT.parent / 'OnePrint-Private')).resolve()
+    if not (private / 'server/oneprint-control/server.js').is_file():
+        raise RuntimeError('--cloud needs ONEPRINT_PRIVATE_ROOT pointing at the separate private checkout')
     with (folder / 'control.log').open('w+b') as log:
-        server = subprocess.Popen([node, '--input-type=module', '-e', script], cwd=ROOT, env=env,
+        server = subprocess.Popen([node, '--input-type=module', '-e', script], cwd=private, env=env,
                                   stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                   creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         try:
@@ -1505,9 +1663,13 @@ createServer((req,res)=>{{
             server.wait(timeout=10)
 
 
-def test_cloud_auto(web, debug, log_text, folder):
+def test_cloud_auto(web, debug, log_text, folder, cups_fixture=None):
     path = '/api/settings/cloud'
-    with local_cloud(folder) as (token, _):
+    # Emulate an older server's pending response before switching to the
+    # current automatic registration implementation.
+    pending_fixture = folder/'registration-pending'
+    pending_fixture.touch()
+    with local_cloud(folder, cups_fixture) as (token, key):
         def api(route, payload=None):
             status, _, body = http(CLOUD_PORT, 'GET' if payload is None else 'POST', '/api/v1/control/admin/' + route,
                                    None if payload is None else json.dumps(payload), 'application/json',
@@ -1542,11 +1704,11 @@ def test_cloud_auto(web, debug, log_text, folder):
             assert http(debug, 'POST', '/reboot')[0]==200
             wait(lambda:log_text()[start:], lambda s:'QEMU_SELFTEST ipp ready' in s)
 
-        pending=wait(view,lambda data:len(data['pending'])==1)
-        assert not pending['devices'] and not pending['tasks']
-        ref=pending['pending'][0]['id']
-        assert re.fullmatch(r'op-[0-9a-f]{24}',ref)
         state=wait(local,lambda s:s['registration']=='pending')
+        pending=view()
+        assert not pending['devices'] and not pending['tasks']
+        ref=state['deviceRef']
+        assert re.fullmatch(r'op-[0-9a-f]{24}',ref)
         assert state['deviceRef']==ref and state['flags']==0 and not state['online']
         assert state['cloudLink']=='ok' and state['lastCloudSuccessAgo']>=0
         assert post('permissions\n7')==403
@@ -1561,13 +1723,18 @@ def test_cloud_auto(web, debug, log_text, folder):
         wait(local,lambda s:s['cloudLink']=='ok')
         reboot()
         state=wait(local,lambda s:s['registration']=='pending')
-        assert state['deviceRef']==ref and len(view()['pending'])==1
-        assert api('action',{'action':'approve_registration','id':ref})[0]==200
+        assert state['deviceRef']==ref and not view()['devices']
+        pending_fixture.unlink()
         approved=wait(local,lambda s:s['online'])
-        assert approved['autoManaged'] and approved['flags']==1 and approved['deviceRef']==ref
+        assert approved['autoManaged'] and approved['flags']==7 and approved['deviceRef']==ref
         assert approved['cloudLink']=='ok' and approved['lastCloudSuccessAgo']>=0
-        data=wait(view,lambda d:d['devices'][0]['online'])
-        assert not data['pending'] and not data['devices'][0]['report']['allowOta'] and not data['devices'][0]['report']['allowProfile']
+        data=wait(view,lambda d:d['devices'] and d['devices'][0]['online'])
+        assert len(data['devices'])==1 and data['devices'][0]['id']==ref
+        assert data['devices'][0]['deviceMac']=='020000000001' and data['devices'][0]['signedDevice']==1
+        assert not data['pending'] and data['devices'][0]['report']['allowOta'] and data['devices'][0]['report']['allowProfile']
+        assert post('permissions\n1')==200
+        data=wait(view,lambda d:not d['devices'][0]['report']['allowOta'])
+        assert not data['devices'][0]['report']['allowOta'] and not data['devices'][0]['report']['allowProfile']
         assert post('permissions\n7')==200
         wait(view,lambda d:d['devices'][0]['report']['allowOta'] and d['devices'][0]['report']['allowProfile'])
         # A signed catalog published from the admin page is downloaded, adopted
@@ -1598,6 +1765,16 @@ def test_cloud_auto(web, debug, log_text, folder):
         assert api('action', {'action': 'dl', 'id': ref, 'sha256': dl_sha})[0] == 200
         wait(view, lambda d: any(t['kind'] == 'dl' and t['state'] == 'downloaded' for t in d['tasks']))
         print('PASS cloud HP .dl download task: verified and reported')
+        if cups_fixture:
+            assert http(web,'POST','/test/cups-canon')[0]==204
+            wait(lambda:local('/api/cups-print'),lambda s:s['ready'])
+            sample=b'%PDF-1.4\n'+bytes(range(256))*40+b'\n%%EOF\n'
+            code,_,answer=http(web,'POST','/api/cups-print',sample,'application/x-oneprint-cups-pdf','qemu-bridge.local')
+            assert code==200 and json.loads(answer)=={'sent':True},(code,answer)
+            out=cups_fixture.read_bytes()
+            assert f'QEMU_RAW bytes={len(out)} crc32={zlib.crc32(out):08x} abort=0' in log_text()
+            wait(lambda:api('cups')[1],lambda d:any(j['device']==ref and j['state']=='usb_sent' for j in d['jobs']))
+            print('PASS signed streaming CUPS transport, synthetic USB CRC and signed receipt')
         reboot()
         assert wait(local,lambda s:s['online'])['flags']==7
         assert post('off')==200
@@ -1610,7 +1787,7 @@ def test_cloud_auto(web, debug, log_text, folder):
         assert revoked['deviceRef']==ref and revoked['flags']==0 and not revoked['online']
         assert revoked['cloudLink']=='ok' and revoked['lastCloudSuccessAgo']>=0
         assert not view()['pending'] and view()['devices'][0]['report'] is None
-        print('PASS auto registration: zero local steps, private pending, approval, separate scopes, persistence and revocation')
+        print('PASS auto registration: zero local steps, legacy pending, automatic enrollment, separate scopes, persistence and revocation')
 
 
 def test_cloud_protocol(web, debug, log_text, folder, image, rollback=False):
@@ -2320,6 +2497,7 @@ def main():
     parser.add_argument('--build', default=ROOT / 'build-qemu', type=Path)
     parser.add_argument('--check-timeout', action='store_true', help='also exercise the 30-second RAW idle timeout')
     profile = parser.add_mutually_exclusive_group()
+    profile.add_argument('--brother-scan', action='store_true', help='run the 7470D landscape print and scan regressions')
     profile.add_argument('--expected-brother-prn', type=Path, help='host brother-blank-300.prn; tests the 7360 profile')
     profile.add_argument('--expected-7470d-prn', type=Path, help='host brother-7470d-blank-300.prn; tests the 7470D profile')
     profile.add_argument('--provisioning', action='store_true', help='exercise the setup portal on emulated Ethernet')
@@ -2347,6 +2525,8 @@ def main():
                         help='test web OTA using this real-board app only as a wrong-profile fixture')
     parser.add_argument('--ota-rollback', action='store_true', help='test an early reboot instead of confirming an OTA')
     args = parser.parse_args()
+    if args.brother_scan and (args.ota or args.check_timeout or not __debug__):
+        parser.error('Brother scan checks require assertions enabled and run without OTA/RAW tests')
     if (args.hp1020_output or args.hp1020_jbgtopbm) and not args.hp1020:
         parser.error('--hp1020-output and --hp1020-jbgtopbm require --hp1020')
     if (args.lbp3000_output or args.lbp3000_decoder) and not args.lbp3000:
@@ -2369,8 +2549,8 @@ def main():
         parser.error('--cloud requires plain --provisioning with the dedicated cloud build')
     if args.cloud_cups_fixture and (not args.cloud or args.cloud_rollback or not args.cloud_cups_fixture.is_file()):
         parser.error('--cloud-cups-fixture requires --cloud, an existing capture and no --cloud-rollback')
-    if args.cloud_auto and (not args.cloud or args.cloud_rollback or args.cloud_cups_fixture):
-        parser.error('--cloud-auto requires --cloud without CUPS or rollback')
+    if args.cloud_auto and (not args.cloud or args.cloud_rollback):
+        parser.error('--cloud-auto requires --cloud without rollback')
     if args.cloud_rollback and not args.cloud:
         parser.error('--cloud-rollback requires --cloud')
     if args.ota and args.provisioning:
@@ -2394,8 +2574,8 @@ def main():
         nic = f'user,model=open_eth{net},hostfwd=tcp:127.0.0.1:{raw}-{guest}:9100,'
         nic += f'hostfwd=tcp:127.0.0.1:{air}-{guest}:631,hostfwd=tcp:127.0.0.1:{web}-{guest}:80'
         if args.provisioning:
-            nic += f',hostfwd=tcp:127.0.0.1:{portal}-192.168.4.1:80'
-        if args.ota_rollback or args.cloud:
+            nic += f',hostfwd=tcp:127.0.0.1:{portal}-192.168.4.1:8080'
+        if args.ota_rollback or args.cloud or args.brother_scan:
             nic += f',hostfwd=tcp:127.0.0.1:{debug}-{guest}:8080'
         with (dest / 'qemu.log').open('w+b') as err:
             qemu = subprocess.Popen([args.qemu, '-nographic', '-machine', 'esp32s3', '-drive',
@@ -2425,9 +2605,22 @@ def main():
                     test_setup(portal, web, air, wait_for, args.access, args.mac_acl)
                 else:
                     wait_for('QEMU_SELFTEST ipp ready', 120)
+                if args.brother_scan:
+                    check_led(web, True)
+                    check_print_quality(web, air, 600, 300)
+                    # The client explicitly sends a 600 dpi URF despite the 300 dpi default.
+                    check_7470d_landscape(web, air, wait_for)
+                    check_job_snapshot(web, air)
+                    check_web_scan(web, wait_for)
+                    # Reboot the simulated board while its flash device remains attached.
+                    assert http(debug, 'POST', '/reboot')[0] == 200
+                    wait_for('QEMU_SELFTEST ipp ready', 120, occurrences=2)
+                    check_led(web, False)
+                    check_print_quality(web, air, 300, 600)
+                    return
                 check_web_connection_timeouts(web, air)
                 if args.cloud_auto:
-                    test_cloud_auto(web, debug, log_text, dest)
+                    test_cloud_auto(web, debug, log_text, dest, args.cloud_cups_fixture)
                 elif args.cloud_cups_fixture:
                     wait_for('QEMU_CLOUD loopback fixture enabled', 2)
                     test_cloud_cups(web, log_text, dest, args.cloud_cups_fixture)

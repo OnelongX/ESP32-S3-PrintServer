@@ -44,6 +44,7 @@
   let dpi = $state<number>(saved.dpi || 150);
   let gray = $state<boolean>(saved.gray ?? false);
   let clean = $state<boolean>(saved.clean ?? false);
+  let adf = $state<boolean>(saved.adf ?? false);
   let starting = $state(false);
   let canceling = $state(false);
   let batch = $state<StoredFile[]>([]);
@@ -84,7 +85,7 @@
 
   $effect(() => {
     try {
-      localStorage.setItem('scanSettings.v2', JSON.stringify({ paper, dpi, gray, clean }));
+      localStorage.setItem('scanSettings.v2', JSON.stringify({ paper, dpi, gray, clean, adf }));
     } catch {
       /* private mode */
     }
@@ -218,7 +219,7 @@
 
   async function runScan(): Promise<StoredFile | null> {
     starting = true;
-    const opts = { gray, clean };
+    const opts = { gray, clean, adf: scanMode === 'net' && adf };
     try {
       if (dpi >= 600) {
         const p = startStream(paper, dpi, opts);
@@ -324,6 +325,16 @@
         </p>
       {/if}
     </div>
+    {#if scanMode === 'net'}
+      <div class="field">
+        <span class="label">进纸方式</span>
+        <div class="seg">
+          <button class:on={!adf} onclick={() => (adf = false)} disabled={scanning}>平板玻璃</button>
+          <button class:on={adf} onclick={() => (adf = true)} disabled={scanning}>ADF 自动进纸</button>
+        </div>
+        <p class="muted small">ADF 由网络扫描仪执行。当前设备会把 eSCL 的 InputSource 设置为 Feeder。</p>
+      </div>
+    {/if}
     <div class="go">
       {#if scanning || waiting}
         <button class="btn big danger" onclick={requestCancel} disabled={canceling}><CircleStop size={18} /> {canceling ? '正在请求取消…' : waiting ? '取消等待' : '取消扫描'}</button>
@@ -362,6 +373,7 @@
   </section>
 
   <section class="card preview-card">
+    <h2>扫描预览</h2>
     <div class="paper" style:aspect-ratio={aspect} style:width={`min(100%, 520px, calc(70vh * ${aspect}))`}>
       {#if scanUi.preview && (scanning || st?.state === 'done' || scanUi.lastFile)}
         <img src={scanUi.preview} alt="扫描预览" />
@@ -469,7 +481,7 @@
         </button>
       </div>
       <p class="muted small">
-        通过标准 Mopria AirScan HTTP eSCL（端口 80/8080 等）连接局域网一体机或网络扫描仪；与 USB 打印或网络打印互不冲突，可并行使用。
+        通过标准 Mopria AirScan eSCL 连接局域网一体机或网络扫描仪。选择 ADF 后会请求 Feeder 输入源。HTTPS eSCL 设备请使用 443 端口。
       </p>
     {:else}
       <p class="muted small">默认读取插入开发板 USB OTG 接口的扫描仪；即使当前打印机设为「网络打印」，USB 扫描仍可同时使用。</p>
@@ -536,7 +548,7 @@
 <style>
   .layout {
     display: grid;
-    grid-template-columns: minmax(280px, 360px) 1fr;
+    grid-template-columns: minmax(0,1fr) minmax(290px,36%);
     gap: 18px;
     align-items: start;
   }
@@ -554,7 +566,13 @@
     border-top: 1px solid var(--border);
     padding-top: 14px;
   }
+  @media(min-width:901px){
+    .preview-card{grid-column:1;grid-row:1}
+    .settings{grid-column:2;grid-row:1}
+  }
+  .preview-card h2{justify-self:start}
   .preview-card {
+    background:radial-gradient(var(--border) 1px,transparent 1px) 0 0/15px 15px,var(--surface-2);
     padding: 20px;
     display: grid;
     gap: 14px;

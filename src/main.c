@@ -28,6 +28,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "airprint_esp.h"
+#include "airprint.h"
 #include "debug.h"
 #include "local_config.h"
 #include "log_capture.h"
@@ -63,7 +64,7 @@ static bool s_dedicated_usbip;  // Set once at boot, before starting any task.
 
 static bool print_jobs_active(void)
 {
-    return s_busy || s_airprint_busy || usbip_active() ||
+    return s_busy || s_airprint_busy || airprint_jobs_pending() || usbip_active() ||
            (usb_printer_job_active() && !usb_scanner_active()) || net_printer_job_active();
 }
 
@@ -407,9 +408,8 @@ static void on_ap_ready(void)
 static void network_task(void *arg)
 {
     bool debug = (bool)(intptr_t)arg;
-    // Default pthread stacks (listener, events, scan, firmware tasks) internal:
-    // they may touch flash. The airprint listener overrides this to PSRAM for
-    // its 16 KB connection threads, which are pure network/data workers.
+    // Use internal stacks by default for flash operations. The AirPrint
+    // listener and scanner explicitly place their data workers in PSRAM.
     esp_pthread_cfg_t pcfg = esp_pthread_get_default_config();
     pcfg.stack_alloc_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
     esp_pthread_set_cfg(&pcfg);

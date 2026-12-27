@@ -9,17 +9,7 @@ menu "Printer server"
             components/printers/printers.c. A recognised printer (USB id or
             IEEE 1284 model name) uses its own driver.
 
-    choice PRINTER_RESOLUTION
-        prompt "Test page resolution"
-        default PRINTER_RES_600
-        help
-            Canon plain-paper print mode used for the test page.
-        config PRINTER_RES_300
-            bool "300x300 dpi (fast, CMYK 1 bit)"
-        config PRINTER_RES_600
-            bool "600x600 dpi (standard, C/M 3-level)"
-    endchoice
-
+    # Print quality is a runtime setting shared by IPP, the web UI and test pages.
     config STATUS_LED_GPIO
         int "WS2812 status LED GPIO"
         default 48

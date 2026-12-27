@@ -6,6 +6,10 @@
 #include "admin_auth.h"
 #include "recovery.h"
 #include "usbip_server.h"
+#include "status_led.h"
+#include "nvs.h"
+#include "printer_driver.h"
+#include <pthread.h>
 
 #include <arpa/inet.h>
 #include <stdatomic.h>
@@ -24,6 +28,10 @@
 
 #define NETWORK_PATH "/api/settings/network"
 #define USBIP_PATH "/api/settings/usbip"
+#define PRINT_PATH "/api/settings/print"
+#define PRINT_NS "net_setup"
+#define PRINT_KEY "print_dpi"
+#define LED_PATH "/api/settings/led"
 #define ACCESS_PATH "/api/settings/access"
 #define HEALTH_PATH "/api/settings/health"
 #define REBOOT_PATH "/api/reboot"
@@ -35,6 +43,7 @@ static char s_csrf[WIFI_SETUP_TOKEN_BYTES + 1];
 static char s_login_csrf[WIFI_SETUP_TOKEN_BYTES + 1];
 static atomic_bool s_restarting;
 static atomic_uint s_settings_failures;
+static pthread_mutex_t s_print_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void management_note_worker_failure(void)
 {
@@ -52,6 +61,14 @@ void management_init(const management_hooks_t *hooks)
     }
     admin_random(s_login_csrf, WIFI_SETUP_TOKEN_BYTES / 2);
     admin_init();
+    uint16_t dpi = 600;
+    nvs_handle_t store;
+    if (nvs_open(PRINT_NS, NVS_READONLY, &store) == ESP_OK) {
+        if (nvs_get_u16(store, PRINT_KEY, &dpi) != ESP_OK || (dpi != 300 && dpi != 600))
+            dpi = 600;
+        nvs_close(store);
+    }
+    printer_set_preferred_dpi(dpi);
     s_hooks = hooks;
 }
 
@@ -280,14 +297,81 @@ static void save_usbip(airprint_http_t *h, const char *body, size_t len)
     // usbip_set_enabled applies the preference immediately.
 }
 
+static void get_print_quality(airprint_http_t *h)
+{
+    char body[96];
+    snprintf(body, sizeof body, "{\"token\":\"%s\",\"defaultDpi\":%d}", s_csrf, printer_preferred_dpi());
+    json(h, "200 OK", body);
+}
+
+static void save_print_quality(airprint_http_t *h, const char *body, size_t len)
+{
+    char value[4];
+    const wifi_setup_field_t fields[] = {{"dpi", value, sizeof value}};
+    if (!wifi_setup_parse_fields(body, len, 160, s_csrf, fields, 1) ||
+        (strcmp(value, "300") && strcmp(value, "600"))) {
+        json(h, "400 Bad Request", "{\"error\":\"invalid_request\"}");
+        return;
+    }
+    int dpi = value[0] == '3' ? 300 : 600;
+    esp_err_t err = ESP_OK;
+    pthread_mutex_lock(&s_print_lock);
+    if (dpi != printer_preferred_dpi()) {
+        nvs_handle_t store;
+        err = nvs_open(PRINT_NS, NVS_READWRITE, &store);
+        if (err == ESP_OK) {
+            err = nvs_set_u16(store, PRINT_KEY, dpi);
+            if (err == ESP_OK) err = nvs_commit(store);
+            nvs_close(store);
+        }
+        if (err == ESP_OK) printer_set_preferred_dpi(dpi);
+    }
+    pthread_mutex_unlock(&s_print_lock);
+    if (err != ESP_OK) {
+        json(h, "500 Internal Server Error", "{\"error\":\"save_failed\"}");
+        return;
+    }
+    get_print_quality(h);
+}
+
+static void get_led(airprint_http_t *h)
+{
+    char body[96];
+    snprintf(body, sizeof(body), "{\"token\":\"%s\",\"enabled\":%s}",
+             s_csrf, status_led_enabled() ? "true" : "false");
+    json(h, "200 OK", body);
+}
+
+static void save_led(airprint_http_t *h, const char *body, size_t len)
+{
+    char enabled[2];
+    const wifi_setup_field_t fields[] = {{"enabled", enabled, sizeof(enabled)}};
+    if (!wifi_setup_parse_fields(body, len, 160, s_csrf, fields, 1) ||
+        (strcmp(enabled, "0") && strcmp(enabled, "1"))) {
+        json(h, "400 Bad Request", "{\"error\":\"invalid_request\"}");
+        return;
+    }
+    static pthread_mutex_t led_lock = PTHREAD_MUTEX_INITIALIZER;
+    bool target = enabled[0] == '1';
+    pthread_mutex_lock(&led_lock);
+    esp_err_t err = status_led_enabled() == target ? ESP_OK : status_led_set_enabled(target);
+    pthread_mutex_unlock(&led_lock);
+    if (err != ESP_OK) {
+        json(h, "500 Internal Server Error", "{\"error\":\"save_failed\"}");
+        return;
+    }
+    events_poke();
+    get_led(h);
+}
+
 static bool admin_route(const char *method, const char *path)
 {
     bool read = !strcmp(method, "GET") || !strcmp(method, "HEAD");
     size_t n = strcspn(path, "?#");
-    if (!strcmp(path, HEALTH_PATH) || !strcmp(path, NETWORK_PATH) || !strcmp(path, USBIP_PATH) || !strcmp(path, ACCESS_PATH) ||
+    if (!strcmp(path, PRINT_PATH) || !strcmp(path, HEALTH_PATH) || !strcmp(path, NETWORK_PATH) || !strcmp(path, USBIP_PATH) || !strcmp(path, LED_PATH) || !strcmp(path, ACCESS_PATH) ||
         !strcmp(path, "/api/settings/cloud") || !strcmp(path, "/api/usb-diagnostics")) return true;
     if (read) return false;
-    return !strcmp(path, "/api/settings/printer-queues") ||
+    return !strcmp(path, LED_PATH) || !strcmp(path, "/api/settings/printer-queues") ||
            !strcmp(path, "/api/printer-target") || !strcmp(path, "/api/printer-target/test") ||
            !strcmp(path, "/api/scan-target") || !strcmp(path, "/api/scan-target/test") ||
            (n >= 15 && !memcmp(path, "/api/printer-fw", 15) && (n == 15 || path[15] == '/'));
@@ -446,7 +530,9 @@ bool management_http(airprint_http_t *h, const char *method, const char *path)
     }
     bool network = !strcmp(path, NETWORK_PATH);
     bool queues = !strcmp(path, "/api/settings/printer-queues");
-    if (!s_hooks || (!cups && !cloud && !usbip && !network && !queues && strcmp(path, ACCESS_PATH))) return false;
+    bool quality = !strcmp(path, PRINT_PATH);
+    bool led = !strcmp(path, LED_PATH);
+    if (!s_hooks || (!cups && !cloud && !usbip && !led && !quality && !network && !queues && strcmp(path, ACCESS_PATH))) return false;
     // Keep Host/CSRF and USB/IP setup restrictions even with administrator login.
     if (!local_authority(h)) {
         airprint_http_close_after_response(h);
@@ -457,11 +543,13 @@ bool management_http(airprint_http_t *h, const char *method, const char *path)
     if (cloud) return cloud_http(h, method, path, s_csrf);
     if (!strcmp(method, "GET")) {
         if (usbip) get_usbip(h);
+        else if (quality) get_print_quality(h);
+        else if (led) get_led(h);
         else if (network) get_network(h);
         else if (queues) printer_queues_list(h, admin_state() == ADMIN_OPEN || admin_session_valid(airprint_http_admin_session(h)) ? s_csrf : "");
         else get_access(h);
     } else if (!strcmp(method, "POST")) {
-        if (!network && !queues && !usbip && strcmp(path, ACCESS_PATH) && s_hooks->access_setup_only) {
+        if (!network && !queues && !usbip && !led && !quality && strcmp(path, ACCESS_PATH) && s_hooks->access_setup_only) {
             // In USB/IP mode, the LAN management page offers no administrator
             // authentication. ACL changes are the USB/IP gate itself and remain
             // available with the Host/CSRF checks; other settings require the
@@ -472,7 +560,7 @@ bool management_http(airprint_http_t *h, const char *method, const char *path)
         }
         int64_t len = airprint_http_body_length(h);
         if (strcmp(airprint_http_content_type(h), SETTINGS_TYPE) || len <= 0 ||
-            len > (usbip ? 160 : network ? WIFI_SETUP_FORM_MAX : queues ? PRINTER_QUEUE_FORM_MAX : ACCESS_FORM_MAX)) {
+            len > (usbip || led || quality ? 160 : network ? WIFI_SETUP_FORM_MAX : queues ? PRINTER_QUEUE_FORM_MAX : ACCESS_FORM_MAX)) {
             airprint_http_close_after_response(h);
             json(h, "400 Bad Request", "{\"error\":\"invalid_request\"}");
             return true;
@@ -487,6 +575,8 @@ bool management_http(airprint_http_t *h, const char *method, const char *path)
             airprint_http_close_after_response(h);
             json(h, "400 Bad Request", "{\"error\":\"invalid_request\"}");
         } else if (usbip) save_usbip(h, body, (size_t)len);
+        else if (quality) save_print_quality(h, body, (size_t)len);
+        else if (led) save_led(h, body, (size_t)len);
         else if (network) save_network(h, body, (size_t)len);
         else if (queues) {
             const char *error = printer_queues_update(h, body, (size_t)len, s_csrf);

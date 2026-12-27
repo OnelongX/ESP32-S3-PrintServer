@@ -49,7 +49,18 @@ def expected_row(width, y, page, margin):
     return row
 
 
-def check(path, paper, dims, margin, pages, blank=False):
+def check_corners(bits, page, width, height, margin, src_w, src_h):
+    stride = (width + 7) // 8
+    expected = bytearray(b'\xff' * (stride * height))
+    right = src_w - 2 * margin - 7
+    for y, left in ((5, 11), (src_h - 2 * margin - 6, 31)):
+        for start, end in ((7, 7 + left), (right - left - 10, right)):
+            for x in range(start, end):
+                expected[y * stride + x // 8] ^= 128 >> (x % 8)
+    assert bits == expected, (page, width, height, 'corner marker missing or shifted')
+
+
+def check(path, paper, dims, margin, pages, blank=False, corners=None):
     data = path.read_bytes()
     assert data.startswith(UEL + b'@PJL JOB NAME="ESP32 Print Bridge"\r\n'
                            b'@PJL ENTER LANGUAGE = POSTSCRIPT\r\n%!PS-Adobe-3.0\n'), path
@@ -59,7 +70,11 @@ def check(path, paper, dims, margin, pages, blank=False):
     assert len(matches) == pages, (path, len(matches), pages)
     for index, match in enumerate(matches, 1):
         page, pw, ph, width, height = map(int, match.groups()[:5])
-        assert page == index and (pw, ph) == paper and (width, height) == dims, path
+        landscape = corners is not None and index == 1
+        assert page == index and (pw, ph) == paper, path
+        assert (width, height) == (dims[::-1] if landscape else dims), path
+        matrix = f'0 {height} {width} 0 0 0' if landscape else f'{width} 0 0 -{height} 0 {height}'
+        assert f'/ImageMatrix [{matrix}]'.encode() in match[0], path
         stride = (width + 7) // 8
         encoded = match[6]
         assert b'currentfile /ASCII85Decode filter' in match[0], path
@@ -67,6 +82,9 @@ def check(path, paper, dims, margin, pages, blank=False):
         rle = a85decode(encoded, adobe=True)
         assert len(encoded) < len(rle) * 1.30, path
         bits = decompress(rle, stride * height)
+        if corners:
+            check_corners(bits, page, width, height, margin, *(corners[::-1] if landscape else corners))
+            continue
         colored = 0 if blank else 100
         assert bits[stride * colored:] == b'\xff' * (stride * (height - colored)), path
         rows = [expected_row(width, y, page, margin) for y in range(4)]
@@ -77,6 +95,15 @@ def check(path, paper, dims, margin, pages, blank=False):
 
 if __name__ == '__main__':
     out = Path(sys.argv[1])
+    for dpi in (300, 600):
+        for letter in (0, 1):
+            paper = (612, 792) if letter else (595, 842)
+            short, long = (21590, 27940) if letter else (21000, 29700)
+            margin = dpi // 6
+            dims = tuple((v * dpi + 1270) // 2540 - 2 * margin for v in (short, long))
+            # Rounded AirPrint sizes need not equal the device's nominal size.
+            src = (17 * dpi // 2, 11 * dpi) if letter else (2480 * (dpi // 300), 7015 if dpi == 600 else 3508)
+            check(out / f'corners-{dpi}-{letter}.prn', paper, dims, margin, 2, corners=src)
     check(out / 'brother-7470d-blank-300.prn', (595, 842), (2380, 3408), 50, 1, blank=True)
     check(out / 'brother-7470d-a4-300.prn', (595, 842), (2380, 3408), 50, 2)
     check(out / 'brother-7470d-letter-600.prn', (612, 792), (4900, 6400), 100, 1)

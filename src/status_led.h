@@ -6,8 +6,11 @@
 
 #include "led_state.h"
 
+void status_led_load_preference(void);
 esp_err_t status_led_init(void);
 void status_led_set(led_state_t state);
+bool status_led_enabled(void);
+esp_err_t status_led_set_enabled(bool enabled);
 // Flashes white while idle (IPP Identify-Printer).
 void status_led_identify(void);
 // Recent local, RAW or OTA failure (visible once idle).

@@ -29,6 +29,24 @@ static uint8_t *read_all(const char *path, size_t *len)
     return p;
 }
 
+typedef struct {
+    const uint8_t *data;
+    size_t left;
+    int calls;
+    bool stop;
+} comparison_t;
+
+static int compare_chunk(void *user, const uint8_t *chunk, size_t len)
+{
+    comparison_t *c = user;
+    c->calls++;
+    if (len > c->left || memcmp(c->data, chunk, len))
+        return PDF_ERR_FORMAT;
+    c->data += len;
+    c->left -= len;
+    return c->stop ? PDF_ERR_STOPPED : PDF_OK;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 3) {
@@ -57,12 +75,28 @@ int main(int argc, char **argv)
         uint8_t *out = NULL;
         size_t out_len = 0;
         int st = pdf_inflate_zlib(comp + cpos, clen, &out, &out_len, (size_t)want + 1024);
-        if (st != PDF_OK || out_len != want || memcmp(out, raw + rpos, want)) {
+        if (st != PDF_OK || out_len != want || (want && memcmp(out, raw + rpos, want))) {
             fprintf(stderr, "record %d: mismatch (status %d, got %lu want %lu)\n", records, st,
                     (unsigned long)out_len, (unsigned long)want);
             failures++;
         }
         free(out);
+        comparison_t check = {.data = raw + rpos, .left = want};
+        st = pdf_inflate_zlib_stream(comp + cpos, clen, want, compare_chunk, &check);
+        if (st != PDF_OK || check.left) {
+            fprintf(stderr, "record %d: streaming mismatch (%d)\n", records, st);
+            failures++;
+        }
+        if (want >= 32768) {
+            check = (comparison_t){.data = raw + rpos, .left = want, .stop = true};
+            st = pdf_inflate_zlib_stream(comp + cpos, clen, want, compare_chunk, &check);
+            if (st != PDF_ERR_STOPPED || check.calls != 1)
+                failures++;
+            check = (comparison_t){.data = raw + rpos, .left = want};
+            st = pdf_inflate_zlib_stream(comp + cpos, clen, want - 1, compare_chunk, &check);
+            if (st != PDF_ERR_FORMAT)
+                failures++;
+        }
         cpos += clen;
         rpos += want;
         records++;

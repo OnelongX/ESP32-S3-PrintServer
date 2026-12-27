@@ -34,6 +34,10 @@ typedef struct {
 // data must stay valid and unchanged until pdf_close().
 int pdf_open(pdf_doc_t **out, const uint8_t *data, size_t len, const pdf_limits_t *limits);
 void pdf_close(pdf_doc_t *doc);
+// Current accounted parser memory. The caller-owned PDF input and renderer
+// allocations are excluded. This is used for device diagnostics.
+size_t pdf_memory_used(const pdf_doc_t *doc);
+const char *pdf_error_stage(const pdf_doc_t *doc);
 
 int pdf_page_count(const pdf_doc_t *doc);
 
@@ -59,7 +63,8 @@ typedef struct {
     int (*line)(void *user, int y, const uint8_t *pixels);
     int (*page_end)(void *user, const pdf_page_raster_t *pg);
     // Optional: called every few thousand content stream tokens and once per
-    // raster band; return non-zero to stop (PDF_ERR_STOPPED). Lets a caller
+    // raster band, and during large image decoding. Return non-zero to stop
+    // (PDF_ERR_STOPPED). Lets a caller
     // yield to other tasks and honour a cancel while a page is interpreted.
     int (*tick)(void *user);
 } pdf_sink_t;

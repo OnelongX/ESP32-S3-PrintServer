@@ -1,8 +1,5 @@
-// A minimal PDF writer: pages made of JPEG images (what the Process tab
-// exports). Images are embedded as they are (DCTDecode), no re-encoding.
-
-export interface PdfImage {
-  jpeg: Uint8Array;
+// The process tab supplies JPEG. Cloud printing can also supply lossless strips.
+export type PdfImage = ({ jpeg: Uint8Array } | { deflate: Uint8Array; gray: boolean }) & {
   px: number; // pixel size
   py: number;
   x: number; // placement in points, origin top left
@@ -18,7 +15,7 @@ export interface PdfPage {
 }
 
 const enc = new TextEncoder();
-const n2 = (v: number) => (Math.round(v * 100) / 100).toString();
+const n2 = (v: number) => (Math.round(v * 100000) / 100000).toString();
 
 export function buildPdf(pages: PdfPage[], title = 'Document'): Blob {
   const parts: BlobPart[] = [];
@@ -38,10 +35,16 @@ export function buildPdf(pages: PdfPage[], title = 'Document'): Blob {
   // ids: 1 catalog, 2 pages, 3 info, then per page: page, content, images
   let next = 4;
   const pageIds: number[] = [];
+  const imageIds = new Map<PdfImage, number>();
   const plan = pages.map((pg) => {
     const id = next++;
     const content = next++;
-    const imgs = pg.images.map(() => next++);
+    const imgs = pg.images.map(im => {
+      const shared = imageIds.get(im);
+      if (shared) return shared;
+      imageIds.set(im, next);
+      return next++;
+    });
     pageIds.push(id);
     return { pg, id, content, imgs };
   });
@@ -67,12 +70,16 @@ export function buildPdf(pages: PdfPage[], title = 'Document'): Blob {
     put('\nendstream\nendobj\n');
     pg.images.forEach((im, i) => {
       const iid = imgs[i];
+      if (offsets[iid]) return;
+      const bytes = 'jpeg' in im ? im.jpeg : im.deflate;
+      const space = 'gray' in im && im.gray ? 'DeviceGray' : 'DeviceRGB';
+      const filter = 'jpeg' in im ? 'DCTDecode' : 'FlateDecode';
       offsets[iid] = pos;
       put(
         `${iid} 0 obj\n<< /Type /XObject /Subtype /Image /Width ${im.px} /Height ${im.py} ` +
-          `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${im.jpeg.length} >>\nstream\n`,
+          `/ColorSpace /${space} /BitsPerComponent 8 /Filter /${filter} /Length ${bytes.length} >>\nstream\n`,
       );
-      put(im.jpeg);
+      put(bytes);
       put('\nendstream\nendobj\n');
     });
   }

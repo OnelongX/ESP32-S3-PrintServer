@@ -659,6 +659,12 @@ static const printer_driver_t *match_foo2(uint16_t vid, const char *mfg, const c
 static bool match_qpdl(uint16_t vid, const char *mfg, const char *name, const char *device_id,
                        const printer_driver_t **out)
 {
+    // SPLC/SPL-C is a separate colour language. Do not let a later model
+    // alias select one of the monochrome or legacy QPDL profiles. A device
+    // that also exposes IPP-over-USB is handled by the driverless transport
+    // in usb_printer.c.
+    if (device_id && (has_substr_ci(device_id, "SPLC") || has_substr_ci(device_id, "SPL-C")))
+        return false;
     static const char *const v1[] = {"ML-1510", "ML-1520", "ML-1610", "ML-1710", "ML-1740", "ML-1750", "ML-2150",
         "ML-2250", "ML-2251", "ML-2550", "ML-2571", "ML-3471", "ML-3560", NULL};
     static const char *const v3[] = {"ML-166", "ML-1910", "ML-2160", "ML-2161", "ML-2162", "ML-2164", "ML-2166",
@@ -967,6 +973,17 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
             const char *h_name = h_mdl[0] ? h_mdl : usb_product ? usb_product : "";
             if (has_substr_ci(h_name, "Neverstop"))
                 return NULL;
+            // Laser 107 and MFP 136 have an explicit QPDL/SPL identity in
+            // the reviewed profile. Select the dedicated JBIG1 framing for
+            // those exact names. Other members retain the broader M2020
+            // route until their model-specific stream is reviewed.
+            char h_cmd[128];
+            if (!device_id_field(device_id, "CMD", "COMMAND SET", h_cmd, sizeof(h_cmd)))
+                return NULL;
+            bool explicit_qpdl = has_substr_ci(h_cmd, "QPDL") || has_substr_ci(h_cmd, "SPL");
+            if (explicit_qpdl &&
+                (has_model_ci(h_name, "Laser 107") || has_model_ci(h_name, "Laser MFP 136")))
+                return &hp_qpdl3_jbig1_driver;
             return &samsung_m2020_driver;
         }
     }
@@ -1214,13 +1231,22 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
                 return &hp_laser_mfp_1136_driver;
         }
     }
-    // HP DeskJet 1110 series: HPLIP PyramidRefresh15, PCL3GUI2 colour at
-    // 600 dpi, USB 03f0:df11. The six names share this PID in HPLIP models.dat.
+    // HP DeskJet 1110 / 1210 family: PCL3GUI2 colour at 600 dpi. The 1210
+    // USB PID varies by regional/revision build, so its HP model identity and
+    // PCL3GUI command set are both required before reusing this encoder.
     static const char *const hp1110_models[] = {
         "DeskJet 1110", "DeskJet 1111", "DeskJet 1112",
         "DeskJet Ink Advantage 1110", "DeskJet Ink Advantage 1115", "DeskJet Ink Advantage 1118",
+        "DeskJet 1210", "DeskJet 1211", "DeskJet 1212",
+        "DeskJet Ink Advantage 1210", "DeskJet Ink Advantage 1211", "DeskJet Ink Advantage 1212",
+        // DeskJet 2130/2135 use the same PCL3GUI host-raster family. Keep
+        // the model allow-list explicit because generic PCL3GUI identities
+        // can describe other HP inkjets with different geometry.
+        "DeskJet 2130", "DeskJet 2131", "DeskJet 2132", "DeskJet 2134", "DeskJet 2135",
+        "DeskJet Ink Advantage 2130", "DeskJet Ink Advantage 2131", "DeskJet Ink Advantage 2132",
+        "DeskJet Ink Advantage 2135", "DeskJet Ink Advantage 2136", "DeskJet Ink Advantage 2138",
     };
-    if ((vid == 0x03f0 && pid == 0xdf11 && (!mfg[0] || hp_mfg)) || (!vid && !pid && hp_mfg)) {
+    if ((vid == 0x03f0 && (!mfg[0] || hp_mfg)) || (!vid && !pid && hp_mfg)) {
         const char *name = mdl[0] ? mdl : vid == 0x03f0 && usb_product ? usb_product : "";
         name = without_prefix(without_prefix(name, "HP "), "Hewlett-Packard ");
         if (!name[0] || same_model_list(name, hp1110_models, sizeof(hp1110_models) / sizeof(*hp1110_models))) {
@@ -1297,6 +1323,14 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
     if (!device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof(cmd)))
         return NULL;
     const printer_driver_t *d = cmd[0] ? match_by_cmd(vid, pid, mfg, cmd) : NULL;
+    // Brother inkjets also advertise HBP (e.g. DCP-J100: HBP,BRPJL).
+    // Reject only the laser fallback. Keep independent IPP and RAW paths.
+    if (d == &generic_brlaser_driver) {
+        const char *name = without_prefix(mdl[0] ? mdl : usb_product ? usb_product : "", "Brother ");
+        if ((vid == 0x04f9 && pid == 0x02fc) ||
+            !strncasecmp(name, "DCP-J", 5) || !strncasecmp(name, "MFC-J", 5))
+            return NULL;
+    }
     if (d)
         return d;
     // Older Gutenprint Brother entries: only after command-set matching fails.

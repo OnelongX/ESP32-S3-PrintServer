@@ -74,7 +74,7 @@ Existing discovery names and hostnames survive upgrades; use the device's saved 
 
 ### 3. Print or scan
 
-For a USB printer, power it on and plug it into the bridge?s USB Host port. The bridge automatically selects a built-in driver when the model and protocol match. The workbench?s **USB ????** card updates on plug/unplug and shows the detected model, print driver and independent scan support. No cloud account, authorization, serial cable or driver selection is needed for built-in USB support. A recognized device without a compatible encoder is shown as connected but unmatched, not ready.
+For a USB printer, power it on and plug it into the bridge's USB Host port. The bridge automatically selects a built-in driver when the model and protocol match. The **USB 自动识别** card in **打印机管理** updates on plug/unplug and shows the detected model, print driver and independent scan support. No cloud account, authorization, serial cable or driver selection is needed for built-in USB support. A recognized device without a compatible encoder is shown as connected but unmatched, not ready.
 
 | Client | Start here |
 | :--- | :--- |
@@ -83,11 +83,11 @@ For a USB printer, power it on and plug it into the bridge?s USB Host port. The 
 | **Windows with vendor driver** | Add a Standard TCP/IP port using the bridge IP, **RAW / 9100**, SNMP status disabled; select the printer's actual driver |
 | **Scanner** | Open **Web Scan** (`/#/scanner`); start with flatbed, A4, 150 dpi. Supported Canon scanners also offer AirScan/eSCL; Brother USB scanners do not |
 
-**Optional CUPS fallback:** When the USB printer has no built-in match, an enrolled bridge automatically offers online conversion in the workbench if a reviewed CUPS driver matches. You approve sending the selected pages for that job. An operator can promote a paper-verified match to an existing local encoder via a signed rule. See the [CUPS deployment and validation notes](server/oneprint-control/README.md#optional-cups-job-conversion-and-promotion-to-local-configuration). AirPrint, RAW 9100 and scanning do not use this fallback.
+**Optional CUPS fallback:** When the USB printer has no built-in match, an enrolled bridge automatically offers online conversion in the workbench if a reviewed CUPS driver matches. You approve sending the selected pages for that job. An operator can promote a paper-verified match to an existing local encoder via a signed rule. The server implementation and operator documentation live in a separate private workspace. AirPrint, RAW 9100 and scanning do not use this fallback.
 
 **A successful app print through port 9100 does not prove that the built-in AirPrint driver supports the printer.** RAW clients may supply their own model-specific encoding. HTTP/IPP acceptance also does not by itself mean paper was printed.
 
-**HP LaserJet 1020 prints from the workbench but Windows RAW 9100 produces blank pages.** The workbench Printer page shows the recommended Windows driver and port settings when USB `03f0:2b17` is attached. Check **Printer properties → Advanced → Driver** for the model-specific HP LaserJet 1020 driver instead of generic PCL or PostScript. Print a Windows test page on the existing RAW port; if it is still blank with the correct driver, check the port and bridge logs. Reloading the printer's cold-boot `.dl` firmware does not change the data Windows sends.
+**HP LaserJet 1020 prints from the workbench but Windows RAW 9100 produces blank pages.** The **打印机管理** page shows the recommended Windows driver and port settings when USB `03f0:2b17` is attached. Check **Printer properties → Advanced → Driver** for the model-specific HP LaserJet 1020 driver instead of generic PCL or PostScript. Print a Windows test page on the existing RAW port; if it is still blank with the correct driver, check the port and bridge logs. Reloading the printer's cold-boot `.dl` firmware does not change the data Windows sends.
 
 ## Supported printers
 
@@ -135,11 +135,13 @@ In normal mode, USB RAW, IPP and web/eSCL scans share a bounded FIFO (three wait
 
 ## Experimental virtual USB (USB/IP)
 
-Normal hardware firmware starts USB/IP on TCP 3240 by default. Use Device settings in the workbench to disable automatic sharing. The choice persists across reboots. The dedicated USB/IP build disables cloud CUPS fallback. USB/IP traffic is unencrypted. Use a trusted LAN, configure the access allowlist, and keep this port off the Internet. See [the USB/IP guide](docs/usbip.zh-CN.md) for client commands and validation limits.
+Normal hardware firmware starts USB/IP on TCP 3240 by default. The workbench does not show virtual USB controls. The choice persists across reboots. The dedicated USB/IP build disables cloud CUPS fallback. USB/IP traffic is unencrypted. Use a trusted LAN, configure the access allowlist, and keep this port off the Internet. See [the USB/IP guide](docs/usbip.zh-CN.md) for client commands and validation limits.
 
 ## Workbench and network destinations
 
-- **Default printer** (`/#/printer`): switch USB / LAN TCP 9100 without rebooting. AirPrint uses this default. Select an encoder that matches the target's real language, such as `generic-pcl5e` or `generic-ps`; an open port is not sufficient.
+The dashboard provides 600/300 dpi and RGB controls. Use **文件打印** for job setup, **任务记录** for history, **打印机管理** for destinations, and **维护与更新** for firmware and diagnostics. The mobile navigation groups administrative pages under **更多**. New automatic registrations enable diagnostics and signed OTA/profile updates after registration succeeds. Existing permissions are preserved. Remote controls are not in the workbench.
+
+- **Default printer** (`/#/printers`): switch USB / LAN TCP 9100 without rebooting. AirPrint uses this default. Select an encoder that matches the target's real language, such as `generic-pcl5e` or `generic-ps`; an open port is not sufficient.
 - **Workbench printers**: retain one supported USB destination and up to **four RAW network destinations**, then select per file print. The workbench accepts one IPP job at a time. Extra queues are not separately advertised through DNS-SD and do not forward IPP-only targets. The bridge's incoming port 9100 still goes directly to USB.
 - **Scanner** (`/#/scanner`): independently select USB / network **HTTP eSCL**. HTTPS and ADF are not supported. Network scanning does not add a USB scanner driver.
 - **Device settings** (`/#/settings`): discovery name, hostname, DHCP/static IPv4 and print/scan allowlist. Network changes reboot the bridge; in normal mode, allowlist changes affect new requests without rebooting. In USB/IP mode the LAN allowlist is read-only; use the setup hotspot to change it.
@@ -147,14 +149,14 @@ Normal hardware firmware starts USB/IP on TCP 3240 by default. Use Device settin
 
 ## HP cold-boot firmware
 
-OnePrint can cache a user-provided `.dl` and send it to the exact USB printer after power loss. **This is printer RAM firmware, not ESP32 OTA firmware.** OnePrint does not download it from the Internet or bundle it in firmware.
+OnePrint can cache a user-provided `.dl` and send it to the exact USB printer after power loss. **This is printer RAM firmware, not ESP32 OTA firmware.** The normal package does not bundle printer firmware. Eligible printers can use online matching or local upload.
 
-1. In **Printer → Cold-start firmware slot**, the attached model is selected automatically. With USB disconnected, select the exact model yourself.
+1. In **打印机管理 → 冷启动打印机固件槽**, the attached model is selected automatically. With USB disconnected, select the exact model yourself.
 2. Upload a file you have permission to use. Only reviewed **HP LaserJet 1018 (`03f0:4117`) and 1020 (`03f0:2b17`)** files are admitted, by USB identity, length and SHA-256. P1007/P1008 and other unreviewed cold-start firmware remain blocked. The hash is not an HP signature.
-3. Subsequent cold starts use the cache without Internet access. Optional online matching is off by default. Get the enrollment code from the workbench and have an administrator grant the exact HP 1018/1020 USB model; the device only downloads signed, reviewed files and never replaces the local cache without validation. USB print jobs wait for firmware evidence. **Sent, unconfirmed** means printing has not been released; even confirmed firmware does not prove paper output.
+3. Subsequent cold starts use the cache without Internet access. Online matching defaults to on unless explicitly disabled. It still requires model entitlement and signed, verified content. USB print jobs wait for firmware evidence. **Sent, unconfirmed** means printing has not been released; even confirmed firmware does not prove paper output.
 4. Replacements are verified in a second bank before activation, within the existing `prn_fw` partition. Only one file is active at a time. Devices without a suitable partition show why uploading is unavailable.
 
-See [use and migration](docs/hp-coldboot-safety.md) and the [current validation record](docs/hp-coldboot-optimization-validation.md). Physical cold-start and complete print acceptance are still pending. The [online matching API](server/oneprint-api/README.md) is separate from the signed ESP32 OTA API; the device update page only offers an explicit, newer signed package. This service needs OnePrint to own the USB printer; it does not run in exclusive USB/IP mode.
+See [use and migration](docs/hp-coldboot-safety.md) and the [current validation record](docs/hp-coldboot-optimization-validation.md). Physical cold-start and complete print acceptance are still pending. The online matching API is separate from the signed ESP32 OTA API, and the device update page only offers an explicit, newer signed package. This service needs OnePrint to own the USB printer; it does not run in exclusive USB/IP mode.
 
 ## Hardware & controls
 
@@ -245,7 +247,7 @@ The [HP cold-boot optimization validation](docs/hp-coldboot-optimization-validat
 ## Security and privacy
 
 - **Trusted LAN only.** Do not port-forward IPP, 9100, HTTP, scanning, diagnostics or OTA. HTTP/RAW traffic is not encrypted.
-- Optional LAN administrator protection is initially off for compatibility. Once enabled it guards network, allowlist, cloud support, target/queue mutations, printer firmware writes and USB diagnostics. First setup or recovery requires explicit physical setup mode with a previously changed hotspot password; use `/admin` to verify that password and choose an independent 16–63 printable ASCII password (prefer a randomly generated password). Automatic Wi-Fi failure recovery cannot reset the administrator credential. Normal workbench login and password changes require no button press. Print, scan, public queue selection and signed/physical OTA retain their independent authorization rules. LAN HTTP is not encrypted: use only on a trusted network. Never expose it directly to the Internet. IP/MAC allowlisting is not identity authentication. USB/IP virtual-printer mode does not start cloud support; cloud conversion requires the local printer.
+- Optional LAN administrator protection is initially off for compatibility. Once enabled it guards network, allowlist, cloud support, target/queue mutations, printer firmware writes and USB diagnostics. First setup or recovery requires explicit physical setup mode with a previously changed hotspot password; use `/admin` to verify that password and choose an independent 16–63 printable ASCII password (prefer a randomly generated password). Automatic Wi-Fi failure recovery cannot reset the administrator credential. Normal workbench login and password changes require no button press. Print, scan, public queue selection and signed/physical OTA retain their independent authorization rules. LAN HTTP is not encrypted: use only on a trusted network. Never expose it directly to the Internet. IP/MAC allowlisting is not identity authentication. Dedicated USB/IP mode retains remote maintenance. Online conversion requires the local printer in normal mode.
 - OTA signatures authenticate a package's publisher, not the uploading client. Change the default setup-hotspot password while the hotspot is active.
 - Wi-Fi settings are stored in NVS; Flash encryption is not enabled by default. Do not share full-flash backups, `.env` or generated `src/local_config.h`.
 - Setup mode does not expose normal printing, scanning or OTA services. Browser libraries are local to that browser; avoid sharing document/scan content in bug reports.

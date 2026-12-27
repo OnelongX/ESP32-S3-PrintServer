@@ -49,7 +49,7 @@ export const DEFAULT_TARGET_DRIVERS: TargetDriver[] = [
   { id: 'hp-zjstream-pro', model: 'HP LaserJet Pro P1102 / P1606 / ZjStream', color: false },
   { id: 'hp-zjstream-m1136', model: 'HP LaserJet Pro M1132 / M1136 MFP (ZjStream)', color: false },
   { id: 'hp-xqx', model: 'HP LaserJet P1005 / XQX', color: false },
-  { id: 'hp-deskjet1110', model: 'HP DeskJet 1110 series (PCL3GUI2 colour)', color: true },
+  { id: 'hp-deskjet1110', model: 'HP DeskJet 1110 / 1210 / 2130 series (PCL3GUI2 colour)', color: true },
   { id: 'hp-laser-mfp-1136-1188', model: 'HP Laser MFP 1136-1139 / 1188 (QPDL v3)', color: false },
   { id: 'canon-capt', model: 'Canon LBP2900 / CAPT', color: false },
   { id: 'canon-capt-lbp3000', model: 'Canon LBP3000 / CAPT', color: false },
@@ -130,6 +130,7 @@ const DRIVER_LABELS: Record<string, string> = {
   'hp-zjstream-pro': 'HP LaserJet Pro P1102 / P1106 / P1108 / P1566 / M1132（ZjStream Pro · 需先关闭 Smart Install）',
   'hp-zjstream-m1136': 'HP LaserJet Pro M1132 / M1136 一体机（ZjStream · 显式 PJL 语言切换）',
   'hp-xqx': 'HP LaserJet P1005 / P1006 / P1505 / M1212nf（XQX · P100x 需固件槽）',
+  'hp-deskjet1110': 'HP DeskJet 1110 / 1210 / 2130 系列（PCL3GUI2 · 彩色）',
   'canon-capt': '佳能 LBP2900 / 2900+（CAPT v2 双向协议）',
   'canon-capt-lbp3000': '佳能 LBP3000（CAPT 双向协议）',
   'canon-capt-v3': '佳能 LBP3010 / 3018 / 3100（CAPT v3 双向协议）',
@@ -292,6 +293,7 @@ export interface PrinterFwStatus {
   dual_slot?: boolean;
   last_upload: 'idle' | 'queued' | 'uploading' | 'checking' | 'sent_unconfirmed' | 'compat_ready' | 'ready' | 'ok' | 'failed';
   last_error: string;
+  partition_size?: number;
   download_enabled?: boolean;
   device_enrollment_supported?: boolean;
   download_state?: 'idle' | 'downloading' | 'cached' | 'failed';
@@ -354,6 +356,12 @@ export async function retryPrinterFwDownload(): Promise<PrinterFwStatus> {
 export const PRINTER_FW_MODELS = [
   { pid: 0x4117, model: 'HP LaserJet 1018' },
   { pid: 0x2b17, model: 'HP LaserJet 1020' },
+  { pid: 0x1317, model: 'HP LaserJet 1005' },
+  { pid: 0x3d17, model: 'HP LaserJet P1005' },
+  { pid: 0x3e17, model: 'HP LaserJet P1006' },
+  { pid: 0x4817, model: 'HP LaserJet P1007' },
+  { pid: 0x4917, model: 'HP LaserJet P1008' },
+  { pid: 0x3f17, model: 'HP LaserJet P1505' },
 ] as const;
 
 // Legacy device builds may still report historical `ok`; never treat it as readiness.
@@ -397,7 +405,7 @@ export function printerFwMessage(reason: string): string {
   if (reason.includes('length does not match')) return '固件大小与所选型号不符，原缓存未更改';
   if (reason.includes('SHA-256 not reviewed')) return '缓存内容不在所选型号的已核验版本中，已禁止自动下发';
   if (reason.includes('incomplete or unreviewed')) return '文件接收不完整，或不是所选型号的已核验固件版本；原缓存未更改';
-  if (reason.includes('explicit reviewed printer model')) return '请明确选择已核验的打印机型号（1018 或 1020）';
+  if (reason.includes('explicit reviewed printer model')) return '请明确选择已核验的 HP 冷启动打印机型号';
   if (reason.includes('out of memory')) return '设备内存不足，原缓存未更改，请待设备空闲后重试';
   if (reason.includes('legacy firmware may exceed')) return '无法准备备用槽。若旧缓存跨越两个槽，请先确认不再需要旧缓存，再手动清除';
   if (reason.includes('flash write or verification failed')) return 'Flash 写入或回读校验失败，请刷新并检查已提交的缓存';
@@ -405,10 +413,11 @@ export function printerFwMessage(reason: string): string {
   if (reason.includes('online download not enabled')) return '在线固件下载未开启';
   if (reason.includes('cooldown')) return '刚才尝试失败，正在冷却；请稍后重试';
   if (reason.includes('device must be online')) return '请先让设备连入 Wi-Fi，并等待设备启动完成';
-  if (reason.includes('device not enrolled')) return '请先获取设备登记码，并由管理员为这台设备授权';
+  if (reason.includes('device not enrolled')) return '该设备尚未获授权，请联系管理员或手动上传打印机固件';
   if (reason.includes('device not authorized')) return '设备未获该型号授权，或服务器尚未提供该型号的固件；也可手动上传';
   if (reason.includes('no approved online firmware')) return '官方目录暂无可下载的固件，可继续手动上传';
   if (reason.includes('adapter signature')) return '官方清单校验失败，请检查设备时间或联系维护人员';
+  if (reason.includes('fallback firmware SHA-256')) return '备用固件校验失败，已阻止下发，请勿强行使用其他版本';
   if (reason.includes('printer busy')) return '设备正忙，请稍后重试';
   if (reason.includes('invalid firmware name')) return '固件文件名无效或过长，请缩短文件名后重试';
   if (reason.includes('partition unavailable')) return '设备没有可用的打印机固件分区';
@@ -417,7 +426,7 @@ export function printerFwMessage(reason: string): string {
 }
 
 export async function uploadPrinterFw(file: File, pid: number): Promise<PrinterFwStatus> {
-  if (!PRINTER_FW_MODELS.some((model) => model.pid === pid)) throw new Error('请选择已核验的打印机型号（1018 或 1020）');
+  if (!PRINTER_FW_MODELS.some((model) => model.pid === pid)) throw new Error('请选择已核验的 HP 冷启动打印机型号');
   const params = new URLSearchParams({ name: file.name || 'sihp-coldboot.dl' });
   params.set('pid', pid.toString(16).padStart(4, '0'));
   const r = await fetchAuth(`/api/printer-fw?${params.toString()}`, {
@@ -485,6 +494,9 @@ export interface PrintQueue {
 }
 
 export interface PrintQueues {
+  defaultDpi?: 300 | 600;
+  dpi300?: boolean;
+  dpi600?: boolean;
   token: string;
   maxNetwork: number;
   queues: PrintQueue[];

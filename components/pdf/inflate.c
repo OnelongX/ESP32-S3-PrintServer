@@ -1,12 +1,13 @@
 // DEFLATE (RFC 1951) and zlib (RFC 1950) decoding for the PDF FlateDecode
-// filter. Portable C; the output buffer doubles as the sliding window, so a
-// whole stream is decoded in one pass with no extra state.
+// filter. Buffered output doubles as the sliding window. For image streams,
+// a fixed 32 KiB window feeds a consumer without retaining the decoded image.
 #include "pdf_internal.h"
 
 #define INF_MAXBITS 15
 #define INF_MAXLCODES 286
 #define INF_MAXDCODES 30
 #define INF_FIXLCODES 288
+#define INF_WINDOW 32768u
 
 typedef struct {
     int16_t count[INF_MAXBITS + 1];
@@ -21,6 +22,9 @@ typedef struct {
     uint8_t *out;
     size_t out_len, out_cap;
     size_t limit;
+    pdf_inflate_sink_t sink;
+    void *sink_ctx;
+    int status;
 } inf_state_t;
 
 static const int16_t inf_lens[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
@@ -111,21 +115,69 @@ static int inf_decode(inf_state_t *s, const inf_huff_t *h)
 
 static int inf_put(inf_state_t *s, uint8_t b)
 {
+    if (s->out_len >= s->limit) {
+        s->status = s->sink ? PDF_ERR_FORMAT : PDF_ERR_MEMORY;
+        return -1;
+    }
+    if (s->sink) {
+        s->out[s->out_len++ & (INF_WINDOW - 1)] = b;
+        if (!(s->out_len & (INF_WINDOW - 1))) {
+            s->status = s->sink(s->sink_ctx, s->out, INF_WINDOW);
+            return s->status == PDF_OK ? 0 : -1;
+        }
+        return 0;
+    }
     if (s->out_len == s->out_cap) {
-        if (s->out_len >= s->limit)
-            return -1;
         size_t cap = s->out_cap ? s->out_cap * 2 : 1024;
         if (cap > s->limit)
             cap = s->limit;
         if (cap <= s->out_len)
             cap = s->out_len + 1;
         uint8_t *n = realloc(s->out, cap);
-        if (!n)
+        if (!n) {
+            s->status = PDF_ERR_MEMORY;
             return -1;
+        }
         s->out = n;
         s->out_cap = cap;
     }
     s->out[s->out_len++] = b;
+    return 0;
+}
+
+// Stream long matches in spans. Neither end may cross a window boundary
+// without updating the cursor and handing a completed window to the sink.
+static int inf_match(inf_state_t *s, size_t dist, size_t len)
+{
+    if (len > s->limit - s->out_len) {
+        s->status = PDF_ERR_FORMAT;
+        return -1;
+    }
+    while (len) {
+        size_t to = s->out_len & (INF_WINDOW - 1);
+        size_t from = (s->out_len - dist) & (INF_WINDOW - 1);
+        size_t n = len;
+        if (n > INF_WINDOW - to)
+            n = INF_WINDOW - to;
+        if (n > INF_WINDOW - from)
+            n = INF_WINDOW - from;
+        if (dist == 1)
+            memset(s->out + to, s->out[from], n);
+        else if (dist >= n)
+            memmove(s->out + to, s->out + from, n);
+        else {
+            // A short distance repeats a pattern by reading newly written bytes.
+            for (size_t i = 0; i < n; i++)
+                s->out[to+i] = s->out[from+i];
+        }
+        s->out_len += n;
+        len -= n;
+        if (to + n == INF_WINDOW) {
+            s->status = s->sink(s->sink_ctx, s->out, INF_WINDOW);
+            if (s->status != PDF_OK)
+                return -1;
+        }
+    }
     return 0;
 }
 
@@ -156,9 +208,17 @@ static int inf_codes(inf_state_t *s, const inf_huff_t *lencode, const inf_huff_t
             size_t dist = (size_t)(inf_dists[symbol] + extra);
             if (dist > s->out_len)
                 return -1;
+            if (s->sink && len >= 16) {
+                if (inf_match(s, dist, (size_t)len))
+                    return -1;
+                continue;
+            }
             size_t from = s->out_len - dist;
             for (int i = 0; i < len; i++) {
-                if (inf_put(s, s->out[from + (size_t)i]))
+                size_t pos = from + (size_t)i;
+                if (s->sink)
+                    pos &= INF_WINDOW - 1;
+                if (inf_put(s, s->out[pos]))
                     return -1;
             }
         } else {
@@ -275,47 +335,84 @@ static int inf_dynamic(inf_state_t *s)
     return inf_codes(s, &lencode, &distcode);
 }
 
-int pdf_inflate_raw(const uint8_t *in, size_t in_len, uint8_t **out, size_t *out_len, size_t limit)
+static int inf_run(inf_state_t *s)
 {
-    inf_state_t s = {.in = in, .in_len = in_len, .limit = limit};
     int err = 0, last = 0;
 
     while (!last && !err) {
-        last = inf_bit(&s);
-        int type = inf_bits(&s, 2);
+        last = inf_bit(s);
+        int type = inf_bits(s, 2);
         if (last < 0 || type < 0) {
             err = -1;
             break;
         }
         if (type == 0)
-            err = inf_stored(&s);
+            err = inf_stored(s);
         else if (type == 1)
-            err = inf_fixed(&s);
+            err = inf_fixed(s);
         else if (type == 2)
-            err = inf_dynamic(&s);
+            err = inf_dynamic(s);
         else
             err = -1;
     }
 
-    if (err) {
+    if (err)
+        return s->status ? s->status : PDF_ERR_FORMAT;
+    return PDF_OK;
+}
+
+int pdf_inflate_raw(const uint8_t *in, size_t in_len, uint8_t **out, size_t *out_len, size_t limit)
+{
+    inf_state_t s = {.in = in, .in_len = in_len, .limit = limit};
+    int status = inf_run(&s);
+    if (status != PDF_OK) {
         free(s.out);
         *out = NULL;
         *out_len = 0;
-        return PDF_ERR_FORMAT;
+        return status;
     }
     *out = s.out;
     *out_len = s.out_len;
     return PDF_OK;
 }
 
+static bool zlib_header(const uint8_t *in, size_t len)
+{
+    return len >= 2 && in[0] % 16 == 8 && in[0] >> 4 <= 7 &&
+           ((unsigned)in[0] * 256 + in[1]) % 31 == 0 && !(in[1] & 0x20);
+}
+
 int pdf_inflate_zlib(const uint8_t *in, size_t in_len, uint8_t **out, size_t *out_len, size_t limit)
 {
     *out = NULL;
     *out_len = 0;
-    if (in_len < 2)
-        return PDF_ERR_FORMAT;
-    unsigned cmf = in[0], flg = in[1];
-    if ((cmf & 0x0f) != 8 || ((cmf << 8) | flg) % 31 != 0 || (flg & 0x20))
+    if (!zlib_header(in, in_len))
         return PDF_ERR_FORMAT;    // not deflate, bad check, or a preset dictionary
     return pdf_inflate_raw(in + 2, in_len - 2, out, out_len, limit);
+}
+
+int pdf_inflate_zlib_stream(const uint8_t *in, size_t in_len, size_t limit, pdf_inflate_sink_t sink, void *ctx)
+{
+    if (!in || !sink || !in_len)
+        return PDF_ERR_FORMAT;
+    // As in decode_chain, accept a bare DEFLATE stream when the wrapper
+    // is absent. Decide before emitting any rows so we never replay a sink.
+    if (zlib_header(in, in_len)) {
+        if (in_len < 6)
+            return PDF_ERR_FORMAT;
+        in += 2;
+        in_len -= 6;
+    }
+    inf_state_t s = {.in = in, .in_len = in_len, .limit = limit, .sink = sink, .sink_ctx = ctx};
+    s.out = malloc(INF_WINDOW);
+    if (!s.out)
+        return PDF_ERR_MEMORY;
+    int status = inf_run(&s);
+    if (status == PDF_OK && s.out_len != limit)
+        status = PDF_ERR_FORMAT;
+    size_t tail = s.out_len & (INF_WINDOW - 1);
+    if (status == PDF_OK && tail)
+        status = sink(ctx, s.out, tail);
+    free(s.out);
+    return status;
 }

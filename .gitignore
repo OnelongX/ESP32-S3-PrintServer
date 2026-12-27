@@ -103,3 +103,9 @@ host/*.o
 /release-[0-9]*/
 /cloud-printers*.csv
 /web/*-preview.png
+
+# Server applications and console tests belong in the separate private workspace.
+/server/
+/web/tests/control.mjs
+/web/tests/admin-e2e.mjs
+/OnePrint-Private/

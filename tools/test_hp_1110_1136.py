@@ -1,4 +1,4 @@
-"""Offline checks for the HP DeskJet 1110 and Laser MFP 1136 profiles.
+"""Offline checks for the HP DeskJet 1110/1210 and Laser MFP 1136 profiles.
 
 The DeskJet check is structural: it confirms the PCL3GUI2 framing, the
 6602 decoded 600 dpi rows and non-empty Mode 10 commands. It is not a
@@ -88,6 +88,46 @@ class HpProfilesTests(unittest.TestCase):
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.strip(), "hp-deskjet1110")
+
+    @unittest.skipUnless(exe(HOST / "bjl_host").is_file(), "build host/bjl_host first")
+    def test_hp1210_matches_pcl3gui_identity(self):
+        r = subprocess.run([str(exe(HOST / "bjl_host")), "match", "03f0", "0000",
+                            "MFG:HP;MDL:DeskJet 1210;CMD:PCL3GUI,PJL,Automatic,DW-PCL,DESKJET,DYN;"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "hp-deskjet1110")
+
+        wrong = subprocess.run([str(exe(HOST / "bjl_host")), "match", "03f0", "0000",
+                                "MFG:HP;MDL:DeskJet 1210;CMD:ESC/P;"],
+                               capture_output=True, text=True)
+        self.assertEqual(wrong.returncode, 0, wrong.stderr)
+        self.assertNotEqual(wrong.stdout.strip(), "hp-deskjet1110")
+
+    @unittest.skipUnless(exe(HOST / "bjl_host").is_file(), "build host/bjl_host first")
+    def test_hp2130_and_2135_match_only_pcl3gui(self):
+        matcher = str(exe(HOST / "bjl_host"))
+        for model in ("DeskJet 2130", "DeskJet 2135", "DeskJet Ink Advantage 2136", "DeskJet Ink Advantage 2138"):
+            good = subprocess.run([matcher, "match", "03f0", "0000",
+                                   f"MFG:HP;MDL:{model};CMD:PCL3GUI,PJL;"],
+                                  capture_output=True, text=True)
+            self.assertEqual(good.returncode, 0, good.stderr)
+            self.assertEqual(good.stdout.strip(), "hp-deskjet1110")
+            bad = subprocess.run([matcher, "match", "03f0", "0000",
+                                  f"MFG:HP;MDL:{model};CMD:XPS;"],
+                                 capture_output=True, text=True)
+            self.assertEqual(bad.returncode, 0, bad.stderr)
+            self.assertNotEqual(bad.stdout.strip(), "hp-deskjet1110")
+
+    @unittest.skipUnless(exe(HOST / "bjl_host").is_file(), "build host/bjl_host first")
+    def test_hp107_and_136_qpdl_profiles(self):
+        matcher = str(exe(HOST / "bjl_host"))
+        cases = (("8c4a", "HP Laser 107w"), ("f32a", "HP Laser MFP 136w"))
+        for pid, model in cases:
+            r = subprocess.run([matcher, "match", "03f0", pid,
+                                f"MFG:HP;MDL:{model};CMD:SPL,QPDL;"],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.strip(), "hp-qpdl3-jbig1")
 
 
 if __name__ == "__main__":

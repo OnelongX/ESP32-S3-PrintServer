@@ -226,7 +226,11 @@ void printer_queues_list(airprint_http_t *h, const char *token)
     }
     const printer_driver_t *usb = s_usb_driver ? s_usb_driver() : NULL;
     bool usb_ready = workbench_driver(usb);
-    size_t p = snprintf(buf, cap, "{\"token\":\"%s\",\"maxNetwork\":%u,\"queues\":[", token, PRINTER_QUEUE_MAX_NETWORK);
+    const printer_driver_t *primary = printer_target_is_net() ? printer_target_driver() : usb;
+    size_t p = snprintf(buf, cap, "{\"token\":\"%s\",\"maxNetwork\":%u,\"defaultDpi\":%d,"
+                        "\"dpi300\":%s,\"dpi600\":%s,\"queues\":[", token, PRINTER_QUEUE_MAX_NETWORK,
+                        printer_preferred_dpi(), !primary || printer_driver_has_dpi(primary, 300) ? "true" : "false",
+                        !primary || printer_driver_has_dpi(primary, 600) ? "true" : "false");
     bool comma = false;
     for (int i = -1; i < PRINTER_QUEUE_MAX_NETWORK; ++i) {
         const queue_entry_t *e = i < 0 ? NULL : &table.entry[i];

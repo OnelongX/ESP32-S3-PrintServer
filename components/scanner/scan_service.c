@@ -23,6 +23,8 @@
 #ifdef ESP_PLATFORM
 #include "esp_attr.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
+#include "esp_pthread.h"
 #include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -64,7 +66,7 @@ static const struct {
 typedef struct {
     int dpi, x, y, w, h;
     int paper;                  // index in PAPERS, -1 for any other area (eSCL)
-    bool gray, clean;
+    bool gray, clean, adf;
 } scan_area_t;
 
 static const char *paper_name(int i)
@@ -83,7 +85,7 @@ static IN_CORE_DUMP struct {
     atomic_bool wait_cancel;    // separate from the driver's in-progress cancel flag
     scan_mode_t mode;
     int dpi, paper, x, y, width, height;
-    bool gray, clean;
+    bool gray, clean, adf;
     volatile int lines;
     volatile bool cancel;
     const char *phase;
@@ -247,6 +249,45 @@ static void scan_phase(void *ctx, const char *name)
     pthread_mutex_unlock(&s_lock);
 }
 
+static void *scan_thread(void *arg);
+
+// The HTTP listener's creation policy is thread-local and is not inherited
+// by request handlers. Select PSRAM explicitly for the scan worker, including
+// button scans, then restore the caller's policy before it creates other tasks.
+// The worker handles USB/network I/O and JPEG data, never flash writes.
+static int create_scan_worker(void)
+{
+    pthread_attr_t attr;
+    int rc = pthread_attr_init(&attr);
+    if (rc) return rc;
+    rc = pthread_attr_setstacksize(&attr, THREAD_STACK);
+    if (!rc) rc = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+#if defined(ESP_PLATFORM) && defined(CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY)
+    esp_pthread_cfg_t saved;
+    bool configured = false;
+    if (!rc && heap_caps_get_total_size(MALLOC_CAP_SPIRAM)) {
+        esp_err_t err = esp_pthread_get_cfg(&saved);
+        if (err == ESP_ERR_NOT_FOUND) saved = esp_pthread_get_default_config();
+        else if (err != ESP_OK) rc = ENOMEM;
+        if (!rc) {
+            esp_pthread_cfg_t cfg = esp_pthread_get_default_config();
+            cfg.stack_alloc_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+            cfg.thread_name = "scan";
+            configured = esp_pthread_set_cfg(&cfg) == ESP_OK;
+            if (!configured) rc = ENOMEM;
+        }
+    }
+#endif
+    pthread_t th;
+    if (!rc) rc = pthread_create(&th, &attr, scan_thread, NULL);
+#if defined(ESP_PLATFORM) && defined(CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY)
+    if (configured && esp_pthread_set_cfg(&saved) != ESP_OK)
+        LOGW("cannot restore caller pthread config");
+#endif
+    pthread_attr_destroy(&attr);
+    return rc;
+}
+
 static void *scan_thread(void *arg)
 {
     if (s_cfg->state)
@@ -257,7 +298,7 @@ static void *scan_thread(void *arg)
     bool jpeg_src = s_cfg->is_jpeg_source && s_cfg->is_jpeg_source(s_cfg->ctx) && s_cfg->acquire_jpeg;
     jpeg_enc_t *e = NULL;
     if (jpeg_src) {
-        pixma_params_t p = {.dpi = S.dpi, .x = S.x, .y = S.y, .w = S.width, .h = S.height, .calibrate = !S.calibrated};
+        pixma_params_t p = {.dpi = S.dpi, .x = S.x, .y = S.y, .w = S.width, .h = S.height, .calibrate = !S.calibrated, .adf = S.adf};
         err = s_cfg->acquire_jpeg(s_cfg->ctx, &p, S.gray, sink, NULL, scan_phase, NULL, &S.cancel);
         if (err == PIXMA_OK && !S.overflow)
             S.lines = S.height;
@@ -265,7 +306,7 @@ static void *scan_thread(void *arg)
         e = jpeg_enc_create_ex(S.width, S.height, QUALITY, S.dpi, S.gray, sink, NULL);
         if (e) {
             line_ctx_t lc = {.enc = e, .clean = S.clean ? malloc((size_t)S.width * 3) : NULL, .w = S.width};
-            pixma_params_t p = {.dpi = S.dpi, .x = S.x, .y = S.y, .w = S.width, .h = S.height, .calibrate = !S.calibrated};
+            pixma_params_t p = {.dpi = S.dpi, .x = S.x, .y = S.y, .w = S.width, .h = S.height, .calibrate = !S.calibrated, .adf = S.adf};
             pixma_io_t io = s_cfg->io;
             io.phase = scan_phase;
             err = s_cfg->acquire_rgb ? s_cfg->acquire_rgb(&io, &p, on_line, &lc, &S.cancel)
@@ -388,6 +429,17 @@ static int start_scan(scan_mode_t mode, const scan_area_t *a, const char *source
         events_poke();
         return code;
     }
+    // The bridge can request an ADF from a remote eSCL target. Local USB
+    // backends currently expose platen-only protocols, so never advertise or
+    // silently reinterpret an ADF request as a flatbed scan.
+    if (a->adf && (!s_cfg->is_jpeg_source || !s_cfg->is_jpeg_source(s_cfg->ctx))) {
+        s_cfg->close(s_cfg->ctx);
+        sbuf_release(SBUF_SCAN, 0);
+        *why = "ADF is available only for a network eSCL target";
+        pthread_mutex_unlock(&s_lock);
+        events_poke();
+        return 409;
+    }
     S.last_id[0] = 0;           // taking the buffer dropped the kept scan
     S.state = ST_SCANNING;
     S.mode = mode;
@@ -402,6 +454,7 @@ static int start_scan(scan_mode_t mode, const scan_area_t *a, const char *source
     S.height = a->h;
     S.gray = a->gray;
     S.clean = a->clean;
+    S.adf = a->adf;
     S.lines = 0;
     S.cancel = false;
     S.error[0] = 0;
@@ -420,23 +473,24 @@ static int start_scan(scan_mode_t mode, const scan_area_t *a, const char *source
     S.enc_us = 0;
     S.running = S.producing = true;
 
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, THREAD_STACK);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_t th;
-    int r = pthread_create(&th, &attr, scan_thread, NULL);
-    pthread_attr_destroy(&attr);
+    int r = create_scan_worker();
     if (r != 0) {
+#ifdef ESP_PLATFORM
+        LOGW("scan worker creation failed rc=%d stack=%u largest internal=%u psram=%u", r,
+             (unsigned)THREAD_STACK, (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+#endif
         s_cfg->close(s_cfg->ctx);
         sbuf_release(SBUF_SCAN, 0);
         S.running = S.producing = S.consumer = false;
         S.released = true;
         S.state = ST_FAILED;
+        S.t_end = now_us();
         if (s_cfg->failed) s_cfg->failed("acquire", PIXMA_ENOMEM, 0);
         snprintf(S.error, sizeof(S.error), "cannot start the scan thread");
         *why = "Cannot start the scan";
         pthread_mutex_unlock(&s_lock);
+        events_poke();
         return 500;
     }
     if (escl_id) escl_started(escl_id);
@@ -502,6 +556,14 @@ static scan_area_t paper_area(int paper, int dpi, bool gray, bool clean)
                          .paper = paper, .gray = gray, .clean = clean};
 }
 
+static bool parse_adf(const char *query)
+{
+    char v[24];
+    query_get(query, "source", v, sizeof(v));
+    return !strcasecmp(v, "adf") || !strcasecmp(v, "feeder") ||
+           !strcasecmp(v, "automaticdocumentfeeder");
+}
+
 // Sends the running stream scan to the client (the connection is the ring's
 // consumer). Returns the scan's final state.
 static scan_state_t send_stream(airprint_http_t *h, const char *type)
@@ -559,6 +621,7 @@ static void handle_stream(airprint_http_t *h, const char *query)
     }
     const char *why;
     scan_area_t a = paper_area(paper, dpi, parse_flag(query, "gray"), parse_flag(query, "clean"));
+    a.adf = parse_adf(query);
     int code = start_scan(MODE_STREAM, &a, "stream", &why, h, NULL, NULL);
     if (code) {
         send_text(h, code, why);
@@ -571,6 +634,7 @@ static int start_kept(int paper, int dpi, bool gray, bool clean, const char *sou
                       airprint_http_t *http, char *out_id)
 {
     scan_area_t a = paper_area(paper, dpi, gray, clean);
+    a.adf = false;
     return start_scan(MODE_LAST, &a, source, why, http, out_id, NULL);
 }
 
@@ -935,10 +999,14 @@ static int parse_settings(const char *xml, scan_area_t *a)
 {
     a->gray = false;
     a->clean = false;
+    a->adf = false;
     char v[48];
     xml_get(xml, "InputSource", v, sizeof(v));
-    if (v[0] && strcmp(v, "Platen") != 0)
-        return 409;     // no document feeder
+    if (v[0] && strcmp(v, "Platen") != 0 && strcmp(v, "Feeder") != 0 &&
+        strcmp(v, "AutomaticDocumentFeeder") != 0)
+        return 409;
+    if (!strcmp(v, "Feeder") || !strcmp(v, "AutomaticDocumentFeeder"))
+        a->adf = true;
     xml_get(xml, "ColorMode", v, sizeof(v));
     if (!strcmp(v, "Grayscale8"))
         a->gray = true;

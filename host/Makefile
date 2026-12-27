@@ -2,6 +2,7 @@
 CFLAGS ?= -O2 -g -Wall -Wextra -Wno-unused-parameter -fsanitize=address,undefined
 # same float evaluation as the firmware build, so the test page CRC matches
 CFLAGS += -ffp-contract=off
+PYTHON ?= python3
 BJL = ../components/canon_bjl/canon_bjl.c ../components/canon_bjl/testpage.c ../components/canon_bjl/bjl_render.c
 AIRPRINT = ../components/airprint/airprint.c ../components/airprint/ipp.c ../components/airprint/raster.c \
            ../components/airprint/events.c ../components/airprint/printer_driver.c ../components/airprint/printer_target.c
@@ -9,7 +10,7 @@ PRINTERS = ../components/printers/printers.c ../components/printers/canon_pixma.
 JPEG_ENC = ../components/scanner/jpeg_enc.c
 PDF = ../components/pdf/objects.c ../components/pdf/doc.c ../components/pdf/filters.c ../components/pdf/inflate.c
 # The whole renderer: the reader plus JPEG, display list, rasteriser, PWG, images and text.
-PDF_RENDER = $(PDF) ../components/pdf/jpeg.c ../components/pdf/render.c ../components/pdf/rasterize.c \
+PDF_RENDER = $(PDF) ../components/pdf/jpeg.c ../components/pdf/stb_image_impl.c ../components/pdf/render.c ../components/pdf/rasterize.c \
              ../components/pdf/pwg.c ../components/pdf/image.c ../components/pdf/font.c
 # A native FreeType build (include/ + libfreetype.a) for the text path; empty = no glyphs drawn.
 PDF_FREETYPE_DIR ?=
@@ -42,7 +43,7 @@ ml1915_qpdl_host: ml1915_qpdl_host.c ../components/printers/generic_spl2.c ../co
 # reference encoder (*-ref / *-jbig1) is reachable through automatic matching.
 drivers_host: drivers_host.c $(PRINTERS) $(JPEG_ENC) $(BJL) ../components/airprint/printer_driver.c
 	$(CC) $(CFLAGS) $(INC) $^ -lm -o $@
-# Offline PCL3GUI2 colour fixture for the HP DeskJet 1110 encoder.
+# Offline PCL3GUI2 colour fixture for the HP DeskJet 1110 / 1210 encoder.
 hp1110_host: hp1110_host.c ../components/printers/hp_deskjet1110.c ../components/airprint/printer_driver.c
 	$(CC) $(CFLAGS) $(INC) hp1110_host.c ../components/printers/hp_deskjet1110.c ../components/airprint/printer_driver.c -lm -o $@
 catalog_host: catalog_host.c ../components/printers/catalog.c ../components/printers/catalog.h
@@ -73,7 +74,7 @@ airprint_host: airprint_host.c $(BJL) $(AIRPRINT) $(PDF_RENDER) $(PRINTERS) $(SC
 
 # the web UI (web/), built and packed when its sources changed
 ../components/webui/web_assets.c: FORCE
-	@python3 ../tools/gen_web.py
+	@$(PYTHON) ../tools/gen_web.py
 FORCE:
 .PHONY: all clean FORCE
 
@@ -103,10 +104,13 @@ pdf_render_host: pdf_render_host.c $(PDF_RENDER) ../components/airprint/raster.c
                  ../components/pdf/include/pdf.h ../components/pdf/render.h
 	$(CC) $(pdf_render_cflags) pdf_render_host.c $(PDF_RENDER) ../components/airprint/raster.c $(JPEG_ENC) $(pdf_render_libs) -lm -o $@
 
+pdf_jpeg_host: pdf_jpeg_host.c $(PDF_RENDER) $(JPEG_ENC) ../components/pdf/jpeg.h
+	$(CC) $(pdf_render_cflags) $(filter %.c,$^) -lm -o $@
+
 # DEFLATE round trip against vectors produced by Python's zlib.
-pdf_inflate_host: pdf_inflate_host.c $(PDF) ../components/pdf/include/pdf.h ../components/pdf/pdf_internal.h
+pdf_inflate_host: pdf_inflate_host.c ../components/pdf/inflate.c ../components/pdf/include/pdf.h ../components/pdf/pdf_internal.h
 	$(CC) $(CFLAGS) -I../components/pdf/include -I../components/pdf $(filter %.c,$^) -o $@
-	@python3 ../tools/gen_pdf_inflate_vectors.py
+	@$(PYTHON) ../tools/gen_pdf_inflate_vectors.py
 	./$@ inflate_comp.bin inflate_raw.bin
 
 scan_host: scan_host.c $(SCAN_CORE) ../components/scanner/include/*.h ../src/usb_scan_wait.h
@@ -169,4 +173,4 @@ status_led_host: status_led_host.c ../src/led_state.h
 	$(CC) $(CFLAGS) -I../src status_led_host.c -o $@
 
 clean:
-	rm -rf pdf_host pdf_render_host pdf_inflate_host inflate_comp.bin inflate_raw.bin pdf_content.bin ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_format_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host capt_host capt_sim capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host ml1915_qpdl_host drivers_host out *.prn *.png *.raw
+	rm -rf pdf_host pdf_render_host pdf_jpeg_host pdf_inflate_host inflate_comp.bin inflate_raw.bin pdf_content.bin ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_format_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host capt_host capt_sim capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host ml1915_qpdl_host drivers_host out *.prn *.png *.raw

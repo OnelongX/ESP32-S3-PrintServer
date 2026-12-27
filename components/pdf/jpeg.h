@@ -1,12 +1,12 @@
 // Baseline JPEG (ITU T.81) decoder for PDF /DCTDecode images. Portable C.
-// Progressive JPEG is not supported; such a stream is reported as
-// PDF_ERR_UNSUPPORTED.
+// Progressive JPEG uses the scan reader in stb_image_impl.c.
 #pragma once
 
 #include <stddef.h>
 #include <stdint.h>
 
 #include "pdf.h"
+#include "pdf_alloc.h"
 
 typedef struct {
     int width, height;     // decoded size (a multiple of 1/scale of the coded size)
@@ -20,3 +20,8 @@ typedef struct {
 // PDF_ERR_UNSUPPORTED or PDF_ERR_MEMORY.
 int pdf_jpeg_decode(const uint8_t *data, size_t len, int need_w, int need_h, size_t max_bytes,
                     pdf_image_t *out);
+
+int pdf_jpeg_decode_ex(const uint8_t *data, size_t len, int need_w, int need_h, size_t max_bytes,
+                       bool color, int (*tick)(void *), void *user, pdf_image_t *out);
+int pdf_progressive_jpeg_decode(const uint8_t *data, size_t len, size_t max_bytes,
+                                int (*tick)(void *), void *user, pdf_image_t *out);

@@ -16,7 +16,7 @@
 // resolution (the flattening step count is capped), so this is sized for a
 // real document rather than for a minimal page.
 #ifndef PDF_DISPLAY_MEM
-#define PDF_DISPLAY_MEM ((size_t)2560 * 1024)
+#define PDF_DISPLAY_MEM ((size_t)1536 * 1024)
 #endif
 
 typedef struct {
@@ -90,6 +90,8 @@ typedef struct {
     int (*tick)(void *user); // optional progress / cancel hook, see pdf_sink_t
     void *tick_user;
     unsigned tick_count;
+    bool color;
+    const char *error_stage;
 } pdf_render_t;
 
 // --- path helpers ---------------------------------------------------------
@@ -111,7 +113,7 @@ bool pdf_mat_invert(const float m[6], float out[6]);
 // Interprets the page's content stream into a display list.
 int pdf_render_build(pdf_doc_t *doc, int page, int dpi, pdf_render_t *r);
 // The same, with the optional progress / cancel hook of pdf_sink_t.tick.
-int pdf_render_build_ex(pdf_doc_t *doc, int page, int dpi, pdf_render_t *r, int (*tick)(void *), void *tick_user);
+int pdf_render_build_ex(pdf_doc_t *doc, int page, int dpi, bool color, pdf_render_t *r, int (*tick)(void *), void *tick_user);
 // Calls that hook every PDF_TICK_TOKENS tokens; true when it asked to stop.
 bool pdf_render_ticked(pdf_render_t *r);
 void pdf_render_free(pdf_render_t *r);

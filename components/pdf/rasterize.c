@@ -219,6 +219,71 @@ static void fill_op(rast_t *rs, const pdf_op_t *op, int band_y0, int band_y1)
     free(edges);
 }
 
+// A single gray sample is already the final luminance. For straight or
+// quarter-turn transforms, the source coordinates are independent. Reuse
+// the fill coverage scratch (cleared by fill_op) as a column index table.
+static void gray_image_band(rast_t *rs, const pdf_op_t *op, int band_y0,
+                            int x0, int x1, int y0, int y1)
+{
+    const pdf_image_t *img = &op->img;
+    const bool swap = op->m[0] == 0;
+    const int cols = swap ? img->height : img->width;
+    const int rows = swap ? img->width : img->height;
+    const size_t dx = swap ? img->width : 1;
+    const size_t dy = swap ? 1 : img->width;
+    const float a = op->m[swap ? 1 : 0], tx = op->m[swap ? 5 : 4];
+    const float b = op->m[swap ? 2 : 3], ty = op->m[swap ? 4 : 5];
+    uint16_t *map = rs->cov;
+    // Valid pixel centres form a single interval, even when mirrored.
+    int left = x1, right = x0;
+    for (int x = x0; x < x1; x++) {
+        float u = a * ((float)x + 0.5f) + tx;
+        if (u >= 0 && u < (float)cols) {
+            if (left == x1)
+                left = x;
+            right = x + 1;
+            map[x] = (uint16_t)u;
+        }
+    }
+    if (left >= right)
+        return;
+
+    int opaque_row = -1;
+    for (int y = y0; y < y1; y++) {
+        float v = b * ((float)y + 0.5f) + ty;
+        if (!(v >= 0 && v < (float)rows)) {
+            opaque_row = -1;
+            continue;
+        }
+        int line = (int)v;
+        uint8_t *dst = rs->band + (size_t)(y - band_y0) * rs->width;
+        if (line == opaque_row) {
+            memcpy(dst + left, dst - rs->width + left, (size_t)(right - left));
+            continue;
+        }
+        const uint8_t *src = img->data + line * dy;
+        opaque_row = line;
+        if (!op->alpha) {
+            for (int x = left; x < right; x++)
+                dst[x] = src[map[x] * dx];
+        } else {
+            const uint8_t *alpha = op->alpha + line * dy;
+            for (int x = left; x < right; x++) {
+                size_t i = map[x] * dx;
+                int coverage = alpha[i];
+                if (coverage == 255) {
+                    dst[x] = src[i];
+                } else {
+                    // Translucent pixels must use this row's own background.
+                    opaque_row = -1;
+                    if (coverage)
+                        dst[x] = (uint8_t)(dst[x] + ((int)src[i] - dst[x]) * coverage / 255);
+                }
+            }
+        }
+    }
+}
+
 static void image_op(rast_t *rs, const pdf_op_t *op, int band_y0, int band_y1)
 {
     const pdf_image_t *img = &op->img;
@@ -262,6 +327,13 @@ static void image_op(rast_t *rs, const pdf_op_t *op, int band_y0, int band_y1)
         k = (int)ceilf(sqrtf(det));
         if (k > 4)
             k = 4;
+    }
+    if (k == 1 && rs->bpp == 1 && img->comps == 1 && !op->stencil &&
+        img->width <= UINT16_MAX && img->height <= UINT16_MAX &&
+        ((op->m[1] == 0 && op->m[2] == 0 && op->m[0] != 0 && op->m[3] != 0) ||
+         (op->m[0] == 0 && op->m[3] == 0 && op->m[1] != 0 && op->m[2] != 0))) {
+        gray_image_band(rs, op, band_y0, x0, x1, y0, y1);
+        return;
     }
     const float inv_k = 1.0f / (float)k;
     const int total = k * k;
@@ -335,11 +407,6 @@ int pdf_render_run(pdf_render_t *r, int bytes_pp, const pdf_sink_t *sink, void *
         .dpi = r->dpi,
         .bytes_pp = bytes_pp,
     };
-    if (sink->page_begin) {
-        int rc = sink->page_begin(user, &pg);
-        if (rc)
-            return PDF_ERR_STOPPED;
-    }
 
     rast_t rs;
     memset(&rs, 0, sizeof(rs));
@@ -360,10 +427,13 @@ int pdf_render_run(pdf_render_t *r, int bytes_pp, const pdf_sink_t *sink, void *
         free(rs.band);
         free(rs.cov);
         free(rs.cross);
+        r->error_stage = "pdf-band-memory";
         return PDF_ERR_MEMORY;
     }
 
     int status = PDF_OK;
+    if (sink->page_begin && sink->page_begin(user, &pg))
+        status = PDF_ERR_STOPPED;
     for (int y0 = 0; y0 < r->height && status == PDF_OK; y0 += band_h) {
         if (r->tick && r->tick(r->tick_user)) {
             status = PDF_ERR_STOPPED;
@@ -415,11 +485,18 @@ int pdf_render_run(pdf_render_t *r, int bytes_pp, const pdf_sink_t *sink, void *
 
 int pdf_render_page(pdf_doc_t *doc, int page, int dpi, bool color, const pdf_sink_t *sink, void *user)
 {
-    pdf_render_t r;
-    int st = pdf_render_build_ex(doc, page, dpi, &r, sink ? sink->tick : NULL, user);
-    if (st != PDF_OK)
+    if (!doc)
+        return PDF_ERR_RANGE;
+    doc->last_error_stage = NULL;
+    pdf_render_t r = {0};
+    int st = pdf_render_build_ex(doc, page, dpi, color, &r, sink ? sink->tick : NULL, user);
+    if (st != PDF_OK) {
+        doc->last_error_stage = r.error_stage;
         return st;
+    }
     st = pdf_render_run(&r, color ? 3 : 1, sink, user);
+    if (st != PDF_OK)
+        doc->last_error_stage = r.error_stage;
     pdf_render_free(&r);
     return st;
 }

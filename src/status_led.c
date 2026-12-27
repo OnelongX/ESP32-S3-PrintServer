@@ -11,6 +11,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "nvs.h"
 #include "sdkconfig.h"
 
 static const char *TAG = "led";
@@ -22,16 +23,22 @@ static rmt_encoder_handle_t s_enc;
 static _Atomic led_state_t s_state = LED_OFF;
 static atomic_bool s_identify;
 static atomic_uint s_last_error_s;
+static atomic_bool s_enabled = true;
 static TaskHandle_t s_task;
 
-static void led_write(uint8_t r, uint8_t g, uint8_t b)
+#define LED_NVS_NAMESPACE "status_led"
+#define LED_NVS_KEY "enabled"
+
+static bool led_write(uint8_t r, uint8_t g, uint8_t b)
 {
     // brightness cap applies to every colour
     const uint32_t pct = CONFIG_STATUS_LED_BRIGHTNESS;
     uint8_t grb[3] = {(uint8_t)(g * pct / 100), (uint8_t)(r * pct / 100), (uint8_t)(b * pct / 100)};
     rmt_transmit_config_t tx = {.loop_count = 0};
-    if (rmt_transmit(s_chan, s_enc, grb, sizeof(grb), &tx) == ESP_OK)
-        rmt_tx_wait_all_done(s_chan, pdMS_TO_TICKS(50));
+    if (rmt_transmit(s_chan, s_enc, grb, sizeof(grb), &tx) != ESP_OK)
+        return false;
+    // RMT owns the stack buffer until the transaction completes.
+    return rmt_tx_wait_all_done(s_chan, -1) == ESP_OK;
 }
 
 static void led_task(void *arg)
@@ -40,6 +47,18 @@ static void led_task(void *arg)
     unsigned identify_phases = 0;
     led_state_t last = LED_OFF;
     for (;;) {
+        if (!atomic_load(&s_enabled)) {
+            identify_phases = 0;
+            atomic_store(&s_identify, false);
+            if ((last != LED_OFF || phase) && !led_write(0, 0, 0)) {
+                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+                continue;
+            }
+            last = LED_OFF;
+            phase = false;
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
+            continue;
+        }
         led_state_t st = s_state;
         bool requested = atomic_exchange(&s_identify, false);
         if (st != LED_READY && st != LED_WAITING)
@@ -62,8 +81,20 @@ static void led_task(void *arg)
     }
 }
 
+void status_led_load_preference(void)
+{
+    nvs_handle_t nvs;
+    uint8_t enabled = 1;
+    if (nvs_open(LED_NVS_NAMESPACE, NVS_READONLY, &nvs) == ESP_OK) {
+        if (nvs_get_u8(nvs, LED_NVS_KEY, &enabled) != ESP_OK || enabled > 1) enabled = 1;
+        nvs_close(nvs);
+    }
+    atomic_store(&s_enabled, enabled != 0);
+}
+
 esp_err_t status_led_init(void)
 {
+    status_led_load_preference();
     rmt_tx_channel_config_t chan_cfg = {
         .gpio_num = CONFIG_STATUS_LED_GPIO,
         .clk_src = RMT_CLK_SRC_DEFAULT,
@@ -88,6 +119,7 @@ esp_err_t status_led_init(void)
 
 void status_led_identify(void)
 {
+    if (!atomic_load(&s_enabled)) return;
     s_identify = true;
     if (s_task)
         xTaskNotifyGive(s_task);
@@ -100,6 +132,29 @@ void status_led_set(led_state_t state)
     s_state = state;
     if (s_task)
         xTaskNotifyGive(s_task);
+}
+
+bool status_led_enabled(void)
+{
+    return atomic_load(&s_enabled);
+}
+
+esp_err_t status_led_set_enabled(bool enabled)
+{
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(LED_NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err != ESP_OK)
+        return err;
+    err = nvs_set_u8(nvs, LED_NVS_KEY, enabled ? 1 : 0);
+    if (err == ESP_OK)
+        err = nvs_commit(nvs);
+    nvs_close(nvs);
+    if (err != ESP_OK)
+        return err;
+    atomic_store(&s_enabled, enabled);
+    if (s_task)
+        xTaskNotifyGive(s_task);
+    return ESP_OK;
 }
 
 void status_led_report_error(void)

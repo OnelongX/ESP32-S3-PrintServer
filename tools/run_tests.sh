@@ -16,6 +16,7 @@ mkdir -p $OUT
 OUT=$(cd $OUT && pwd)
 
 echo "== host unit tests"
+python3 tools/test_n16r8_harness.py
 make -C host -s
 host/log_ring_host
 host/catalog_host
@@ -25,7 +26,12 @@ for driver in canon-g3010-ivec hp-laserjet-m125-m126; do
     host/bjl_host driver-probe "$driver" "$OUT/$driver.prn"
 done
 if command -v node >/dev/null && [ "$(node -p 'Number(process.versions.node.split(".")[0])')" -ge 24 ]; then
-    ONEPRINT_PROBE_DIR="$OUT" node --test server/oneprint-control/*.test.js
+    private="${ONEPRINT_PRIVATE_ROOT:-../OnePrint-Private}"
+    if [[ -d "$private/server/oneprint-control" ]]; then
+        ONEPRINT_PROBE_DIR="$OUT" node --test "$private"/server/oneprint-control/*.test.js
+    else
+        echo "SKIP private control tests (set ONEPRINT_PRIVATE_ROOT locally)"
+    fi
 fi
 host/bjl_host hp126-sample a4 "$OUT/hp126-a4.prn"
 python3 tools/hp126_pclms_verify.py a4 "$OUT/hp126-a4.prn"
@@ -51,6 +57,7 @@ host/scan_host selftest 2>/dev/null | tail -1
 host/ipp_out_host
 host/airprint_host selftest
 python3 tools/test_print_diagnostics.py
+python3 tools/test_ipp_async_pdf.py
 host/oled_host selftest
 host/raw9100_host
 host/usbip_wire_host

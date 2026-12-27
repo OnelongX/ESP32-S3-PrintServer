@@ -89,6 +89,10 @@ typedef struct {
     int id;
     uint32_t queue;
     bool opening, closing, waiting_usb;
+    bool reply_pending, reply_failed;
+    size_t buffered;             // accepted PDF bytes held until job_finish
+    int page_count;
+    int render_dpi;              // PDF only, captured at Create-Job / Print-Job
     int state;
     char name[64];
     char user[32];
@@ -96,6 +100,7 @@ typedef struct {
     char format[64];
     const char *reason;         // job-state-reasons keyword
     time_t created, processing, completed;
+    int32_t created_at, processing_at, completed_at;  // IPP uptime, immune to SNTP changes
     int impressions;
     int sides;                  // 0 one-sided, 1 two-sided-long-edge, 2 two-sided-short-edge
     int sheets;                  // media sheets: two pages share one in a two-sided job
@@ -103,12 +108,12 @@ typedef struct {
     // Metadata only: retained with the recent job for read-only diagnosis.
     const char *diagnostic;
     int64_t body_remaining;
-    uint32_t bytes_out;
+    atomic_uint bytes_out;
     int socket_errno;
     int raster_result;
     bool driver_end_ok;
     bool input_failed, write_failed;
-    volatile int line, height;  // progress of the page being printed (read without the lock)
+    atomic_int line, height, width, dpi;  // progress of the page being printed (read without the lock)
     atomic_bool cancel;
 } job_t;
 
@@ -120,7 +125,17 @@ static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
 static job_t s_jobs[MAX_JOBS];      // ring of recent jobs
 static int s_next_id = 1;
 static job_t *s_active;             // pending or processing job
+static job_t *s_waiting;            // one extra PDF, sharing the document budget
+static pthread_cond_t s_ready = PTHREAD_COND_INITIALIZER;
+static atomic_bool s_print_pending;
 static time_t s_start;
+static int64_t s_start_us;
+static int32_t printer_uptime(void);
+
+bool airprint_jobs_pending(void)
+{
+    return atomic_load(&s_print_pending);
+}
 static int s_connections;
 static atomic_bool s_web_listening, s_ipp_listening;
 
@@ -198,7 +213,7 @@ static const char *event_name(uint32_t bit)
 // s_lock held
 static void subs_expire(void)
 {
-    time_t now = time(NULL);
+    time_t now = printer_uptime();
     for (int i = 0; i < MAX_SUBS; i++)
         if (s_subs[i].used && s_subs[i].expires && now >= s_subs[i].expires)
             s_subs[i].used = false;
@@ -297,6 +312,7 @@ struct airprint_http {
     char content_type[48];
     bool length_valid, transfer_encoding;
     bool keep_alive;
+    bool web_listener;
     bool http10;                // HTTP/1.0 client: no chunked responses
     bool chunked_out;           // streaming response uses chunked encoding
     // body
@@ -448,6 +464,11 @@ static int64_t now_us(void)
     return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
 }
 
+static int32_t printer_uptime(void)
+{
+    return (int32_t)((now_us() - s_start_us) / 1000000) + 1;
+}
+
 typedef struct {
     conn_t *c;
     job_t *job;
@@ -467,8 +488,11 @@ static int doc_body_read(doc_reader_t *d, uint8_t *buf, size_t n)
         d->input_failed = true;
     }
     d->wait_us += now_us() - t0;
-    if (k > 0)
+    if (k > 0) {
+        pthread_mutex_lock(&s_lock);
         d->job->bytes += k;
+        pthread_mutex_unlock(&s_lock);
+    }
     return k;
 }
 
@@ -541,7 +565,7 @@ static void drain_body(conn_t *c)
         c->keep_alive = false;
 }
 
-static void send_http_ex(conn_t *c, const char *status, const char *type, const char *extra_headers,
+static bool send_http_ex(conn_t *c, const char *status, const char *type, const char *extra_headers,
                          const void *body, size_t len)
 {
     char hdr[512];
@@ -550,15 +574,15 @@ static void send_http_ex(conn_t *c, const char *status, const char *type, const 
                      type, (unsigned)len, extra_headers ? extra_headers : "", c->keep_alive ? "keep-alive" : "close");
     if (n >= (int)sizeof(hdr)) {
         c->keep_alive = false;
-        return;
+        return false;
     }
-    if (send_all(c->fd, hdr, n) == 0 && len && strcmp(c->method, "HEAD") != 0)
-        send_all(c->fd, body, len);
+    return send_all(c->fd, hdr, n) == 0 &&
+           (!len || !strcmp(c->method, "HEAD") || send_all(c->fd, body, len) == 0);
 }
 
-static void send_http(conn_t *c, const char *status, const char *type, const void *body, size_t len)
+static bool send_http(conn_t *c, const char *status, const char *type, const void *body, size_t len)
 {
-    send_http_ex(c, status, type, NULL, body, len);
+    return send_http_ex(c, status, type, NULL, body, len);
 }
 
 void airprint_http_send(airprint_http_t *c, const char *status, const char *type, const void *body, size_t len)
@@ -745,7 +769,9 @@ static void filter_init(filter_t *f, const ipp_request_t *req)
     f->all = f->idx < 0;
     for (int i = f->idx; i >= 0 && i < req->nattrs && (i == f->idx || req->attrs[i].name_len == 0); i++) {
         const ipp_attr_t *a = &req->attrs[i];
-        if (ipp_attr_is(a, "all") || ipp_attr_is(a, "printer-description") || ipp_attr_is(a, "job-template"))
+        bool job_query = req->op == IPP_OP_GET_JOB_ATTRIBUTES || req->op == IPP_OP_GET_JOBS;
+        if (ipp_attr_is(a, "all") || ipp_attr_is(a, "printer-description") || ipp_attr_is(a, "job-template") ||
+            (job_query && ipp_attr_is(a, "job-description")))
             f->all = true;
     }
 }
@@ -870,7 +896,7 @@ static bool path_number(const char **p, uint32_t limit, uint32_t *out)
 static bool parse_queue_path(const char *path, uint32_t *queue, uint32_t *job)
 {
     *queue = *job = 0;
-    if (!strcmp(path, "/")) return true;
+    if (!strcmp(path, "/") || !strcmp(path, "/ipp/print/")) return true;
     if (!strncmp(path, QUEUE_PREFIX, sizeof(QUEUE_PREFIX) - 1)) {
         path += sizeof(QUEUE_PREFIX) - 1;
         if (!path_number(&path, UINT32_MAX, queue)) return false;
@@ -934,7 +960,12 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f,
     if (W("copies-supported"))
         ipp_out_range(o, "copies-supported", 1, 1);
     if (W("document-format-default"))
-        ipp_out_str(o, IPP_TAG_MIMETYPE, "document-format-default", "application/octet-stream");
+        // Android's Default Print Service and Mopria use this value when the
+        // application does not supply a format explicitly. Prefer the format
+        // that this firmware can actually render, while retaining octet-stream
+        // as a supported fallback for raw IPP clients.
+        ipp_out_str(o, IPP_TAG_MIMETYPE, "document-format-default",
+                    pdf_enabled(cfg) ? "application/pdf" : "image/pwg-raster");
     if (W("document-format-supported"))
         ipp_out_strs(o, IPP_TAG_MIMETYPE, "document-format-supported",
                      pdf_enabled(cfg)
@@ -1104,9 +1135,10 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f,
         ipp_out_str(o, IPP_TAG_TEXT, "printer-organization", "");
     if (W("printer-organizational-unit"))
         ipp_out_str(o, IPP_TAG_TEXT, "printer-organizational-unit", "");
-    if (W("printer-resolution-default"))
-        ipp_out_res(o, "printer-resolution-default", drv->resolutions[drv->nresolutions - 1],
-                    drv->resolutions[drv->nresolutions - 1]);
+    if (W("printer-resolution-default")) {
+        int dpi = printer_driver_default_dpi(drv);
+        ipp_out_res(o, "printer-resolution-default", dpi, dpi);
+    }
     if (W("printer-resolution-supported"))
         resolutions(o, drv, "printer-resolution-supported");
     if (W("printer-state"))
@@ -1174,7 +1206,7 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f,
         ipp_out_str(o, IPP_TAG_URI, "printer-supply-info-uri", uri);
     }
     if (W("printer-up-time"))
-        ipp_out_int(o, IPP_TAG_INTEGER, "printer-up-time", (int32_t)(now - s_start) + 1);
+        ipp_out_int(o, IPP_TAG_INTEGER, "printer-up-time", printer_uptime());
     if (W("printer-uri-supported")) {
         uri_for(c, uri, sizeof(uri), "ipp", path);
         ipp_out_str(o, IPP_TAG_URI, "printer-uri-supported", uri);
@@ -1192,7 +1224,8 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f,
         ipp_out_strs(o, IPP_TAG_KEYWORD, "pwg-raster-document-type-supported",
                      drv->color ? (const char *[]){"sgray_8", "srgb_8", NULL} : (const char *[]){"sgray_8", NULL});
     if (W("queued-job-count"))
-        ipp_out_int(o, IPP_TAG_INTEGER, "queued-job-count", s_active && s_active->queue == queue ? 1 : 0);
+        ipp_out_int(o, IPP_TAG_INTEGER, "queued-job-count",
+                    (s_active && s_active->queue == queue) + (s_waiting && s_waiting->queue == queue));
     if (W("sides-default"))
         ipp_out_str(o, IPP_TAG_KEYWORD, "sides-default", "one-sided");
     if (W("sides-supported"))
@@ -1242,7 +1275,8 @@ static const char *job_reason(const job_t *j)
     if (j->reason)
         return j->reason;
     switch (j->state) {
-    case JOB_PENDING: return j->waiting_usb ? "resources-are-not-ready" : "job-incoming";
+    case JOB_PENDING: return j->waiting_usb ? "resources-are-not-ready" :
+                             j->buffered ? "job-queued" : "job-incoming";
     case JOB_PROCESSING: return "job-printing";
     case JOB_CANCELED: return "job-canceled-by-user";
     case JOB_ABORTED: return "aborted-by-system";
@@ -1272,6 +1306,21 @@ static void add_job_attrs(ipp_out_t *o, const conn_t *c, const job_t *j, const f
     if (W("job-state-reasons"))
         ipp_out_str(o, IPP_TAG_KEYWORD, "job-state-reasons", job_reason(j));
     if (f) {    // the short form (Print-Job/Create-Job responses) stops here
+        if (W("job-state-message")) {
+            char progress[96];
+            int line = j->line, height = j->height;
+            const char *msg = j->diagnostic ? j->diagnostic : job_reason(j);
+            if (j->state == JOB_PROCESSING && height > 0 && j->impressions < j->page_count) {
+                snprintf(progress, sizeof(progress), "Processing page %d of %d (%d%%)",
+                         j->impressions + 1, j->page_count, (int)(100LL * line / height));
+                msg = progress;
+            } else if (j->state == JOB_COMPLETED && j->impressions) {
+                msg = "Sent to printer; paper output not confirmed";
+            }
+            ipp_out_str(o, IPP_TAG_TEXT, "job-state-message", msg);
+        }
+        if (W("job-impressions") && j->page_count)
+            ipp_out_int(o, IPP_TAG_INTEGER, "job-impressions", j->page_count);
         if (W("job-name"))
             ipp_out_str(o, IPP_TAG_NAME, "job-name", j->name[0] ? j->name : "Untitled");
         if (W("job-originating-user-name"))
@@ -1283,31 +1332,31 @@ static void add_job_attrs(ipp_out_t *o, const conn_t *c, const job_t *j, const f
         if (W("document-format") && j->format[0])
             ipp_out_str(o, IPP_TAG_MIMETYPE, "document-format", j->format);
         if (W("job-printer-up-time"))
-            ipp_out_int(o, IPP_TAG_INTEGER, "job-printer-up-time", (int32_t)(time(NULL) - s_start) + 1);
+            ipp_out_int(o, IPP_TAG_INTEGER, "job-printer-up-time", printer_uptime());
         if (W("time-at-creation"))
-            ipp_out_int(o, IPP_TAG_INTEGER, "time-at-creation", (int32_t)(j->created - s_start) + 1);
+            ipp_out_int(o, IPP_TAG_INTEGER, "time-at-creation", j->created_at);
         if (W("time-at-processing")) {
-            if (j->processing)
-                ipp_out_int(o, IPP_TAG_INTEGER, "time-at-processing", (int32_t)(j->processing - s_start) + 1);
+            if (j->processing_at)
+                ipp_out_int(o, IPP_TAG_INTEGER, "time-at-processing", j->processing_at);
             else
                 ipp_out_raw(o, IPP_TAG_NOVALUE, "time-at-processing", NULL, 0);
         }
         if (W("time-at-completed")) {
-            if (j->completed)
-                ipp_out_int(o, IPP_TAG_INTEGER, "time-at-completed", (int32_t)(j->completed - s_start) + 1);
+            if (j->completed_at)
+                ipp_out_int(o, IPP_TAG_INTEGER, "time-at-completed", j->completed_at);
             else
                 ipp_out_raw(o, IPP_TAG_NOVALUE, "time-at-completed", NULL, 0);
         }
         if (W("date-time-at-creation"))
             ipp_out_date(o, "date-time-at-creation", j->created);
         if (W("date-time-at-processing")) {
-            if (j->processing)
+            if (j->processing_at)
                 ipp_out_date(o, "date-time-at-processing", j->processing);
             else
                 ipp_out_raw(o, IPP_TAG_NOVALUE, "date-time-at-processing", NULL, 0);
         }
         if (W("date-time-at-completed")) {
-            if (j->completed)
+            if (j->completed_at)
                 ipp_out_date(o, "date-time-at-completed", j->completed);
             else
                 ipp_out_raw(o, IPP_TAG_NOVALUE, "date-time-at-completed", NULL, 0);
@@ -1328,6 +1377,18 @@ static job_t *job_find(int id)
     return NULL;
 }
 
+// A long print can outlive MAX_JOBS short or canceled submissions.
+static job_t *job_before(int id)
+{
+    job_t *best = NULL;
+    for (int i = 0; i < MAX_JOBS; ++i) {
+        job_t *j = &s_jobs[i];
+        if (j->id > 0 && j->id < id && (!best || j->id > best->id))
+            best = j;
+    }
+    return best;
+}
+
 static bool job_done(const job_t *j)
 {
     return j->state >= JOB_CANCELED;
@@ -1338,8 +1399,19 @@ static void job_finish(job_t *j, int state)
     j->state = state;
     j->waiting_usb = false;
     j->completed = time(NULL);
-    if (s_active == j)
-        s_active = NULL;
+    j->completed_at = printer_uptime();
+    if (state == JOB_CANCELED) {
+        j->diagnostic = "canceled";
+        j->reason = NULL;
+    }
+    if (s_active == j) {
+        s_active = s_waiting;
+        s_waiting = NULL;
+    } else if (s_waiting == j) {
+        s_waiting = NULL;
+    }
+    s_print_pending = s_active && (s_active->opening || s_active->state == JOB_PROCESSING);
+    pthread_cond_broadcast(&s_ready);
     const char *reason = job_reason(j);
     notify_emit(EV_JOB_STATE_CHANGED, j->queue, j->id, state, reason, "job state changed");
     if (state == JOB_COMPLETED)
@@ -1351,11 +1423,15 @@ static void job_finish(job_t *j, int state)
 // Aborts a Create-Job job whose document never arrived.
 static void expire_pending(void)
 {
-    if (s_active && s_active->state == JOB_PENDING && !s_active->opening &&
-        time(NULL) - s_active->created > MULTIPLE_OP_TIMEOUT_S) {
-        LOGW("job %d: no document within %d s, aborted", s_active->id, MULTIPLE_OP_TIMEOUT_S);
-        s_active->reason = "aborted-by-system";
-        job_finish(s_active, JOB_ABORTED);
+    job_t *jobs[] = {s_active, s_waiting};
+    for (int i = 0; i < 2; ++i) {
+        job_t *j = jobs[i];
+        if (j && j->state == JOB_PENDING && !j->opening &&
+            printer_uptime() - j->created_at > MULTIPLE_OP_TIMEOUT_S) {
+            LOGW("job %d: no document within %d s, aborted", j->id, MULTIPLE_OP_TIMEOUT_S);
+            j->reason = "aborted-by-system";
+            job_finish(j, JOB_ABORTED);
+        }
     }
 }
 
@@ -1367,12 +1443,19 @@ static job_t *queue_job_find(int id, uint32_t queue)
 
 static job_t *job_create(const ipp_request_t *req, uint32_t queue, const char *host)
 {
-    job_t *j = &s_jobs[(s_next_id - 1) % MAX_JOBS];
+    // Repeatedly canceling queued jobs must never evict a running job.
+    job_t *j = NULL;
+    for (int i = 0; i < MAX_JOBS; ++i) {
+        job_t *slot = &s_jobs[i];
+        if (slot != s_active && slot != s_waiting && (!j || slot->id < j->id))
+            j = slot;
+    }
     memset(j, 0, sizeof(*j));
     j->id = s_next_id++;
     j->queue = queue;
     j->state = JOB_PENDING;
     j->created = time(NULL);
+    j->created_at = printer_uptime();
     ipp_attr_str(ipp_find(req, IPP_TAG_OPERATION, "job-name"), j->name, sizeof(j->name));
     ipp_attr_str(ipp_find(req, IPP_TAG_OPERATION, "requesting-user-name"), j->user, sizeof(j->user));
     char sides[32];
@@ -1382,7 +1465,13 @@ static job_t *job_create(const ipp_request_t *req, uint32_t queue, const char *h
             j->sides = i;
     snprintf(j->host, sizeof(j->host), "%s", host ? host : "");
     atomic_init(&j->cancel, false);
-    s_active = j;
+    atomic_init(&j->bytes_out, 0);
+    atomic_init(&j->line, 0);
+    atomic_init(&j->height, 0);
+    atomic_init(&j->width, 0);
+    atomic_init(&j->dpi, 0);
+    if (s_active) s_waiting = j;
+    else s_active = j;
     notify_emit(EV_JOB_CREATED, queue, j->id, j->state, "job-incoming", "job created");
     return j;
 }
@@ -1411,7 +1500,10 @@ static int pipe_write(void *ctx, const uint8_t *data, size_t len)
     int r = p->cfg->job_write(p->cfg->ctx, data, len) < 0 ? -1 : 0;
     p->out_us += now_us() - t0;
     if (r) p->write_failed = true;
-    else p->bytes_out += (uint32_t)len;
+    else {
+        p->bytes_out += (uint32_t)len;
+        atomic_store_explicit(&p->job->bytes_out, p->bytes_out, memory_order_relaxed);
+    }
     return r;
 }
 
@@ -1449,7 +1541,7 @@ static int pipe_page_begin(void *user, const raster_page_t *pg)
         return 2;
     }
     if (!p->drv_job) {
-        int paper = printer_driver_paper_for(d, pg->height, pg->dpi);
+        int paper = printer_driver_paper_for(d, pg->width, pg->height, pg->dpi);
         p->io = (printer_io_t){
             .write = pipe_write,
             .sync = pipe_sync,
@@ -1457,7 +1549,7 @@ static int pipe_page_begin(void *user, const raster_page_t *pg)
             .read = p->cfg->job_read ? pipe_read : NULL,
             .ctx = p,
             // Only a model that really has a duplexer may be asked for two sides.
-            .sides = printer_driver_duplex(d, p->cfg->printer_id) ? p->job->sides : 0,
+            .sides = p->job->sides,
         };
         p->dpi = pg->dpi;
         LOGI("job %d: %s %d dpi, %s", p->job->id, d->papers[paper].name, pg->dpi, pg->bytes_pp == 3 ? "color" : "gray");
@@ -1473,6 +1565,8 @@ static int pipe_page_begin(void *user, const raster_page_t *pg)
     }
     p->job->line = 0;
     p->job->height = pg->height;
+    p->job->width = pg->width;
+    p->job->dpi = pg->dpi;
     if (d->page_begin(p->drv_job, pg->width, pg->height, pg->bytes_pp)) {
         p->err = IPP_DEVICE_ERROR;
         return 4;
@@ -1532,6 +1626,7 @@ static bool print_wait_stopped(void *arg)
     print_wait_t *wait = arg;
     if (atomic_load(&wait->job->cancel)) return true;
     conn_t *c = wait->conn;
+    if (!c) return false;  // buffered PDF, independent of the upload socket
     if (c->body_broken) return true;
     size_t buffered = c->len - c->pos;
     if (c->body_eof || (!c->chunked && c->remaining <= (int64_t)buffered)) return false;
@@ -1612,34 +1707,56 @@ typedef struct {
     size_t max_memory;
     int status;             // pdf_status_t
     int pages;              // pages rendered
+    const char *stage;      // last PDF stage, retained for the job diagnostic
 } pdf_job_t;
 
-static void *pdf_render_thread(void *arg)
+static void render_pdf(pdf_job_t *pj)
 {
-    pdf_job_t *pj = arg;
+    pj->stage = "pdf-open";
     const printer_driver_t *d = pj->p->drv;
     if (!d || d->nresolutions <= 0) {
         pj->status = PDF_ERR_UNSUPPORTED;
-        return NULL;
+        return;
     }
     pdf_doc_t *doc = NULL;
     pdf_limits_t lim = {.max_memory = pj->max_memory, .max_pages = 0};
     int st = pdf_open(&doc, pj->data, pj->len, &lim);
+    if (st != PDF_OK) {
+#ifdef ESP_PLATFORM
+        LOGW("PDF open failed: status %d (%s), input %u, budget %u, internal free %u largest %u, PSRAM free %u largest %u",
+             st, pdf_strerror(st), (unsigned)pj->len, (unsigned)pj->max_memory,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+#else
+        LOGW("PDF open failed: status %d (%s), input %u, budget %u",
+             st, pdf_strerror(st), (unsigned)pj->len, (unsigned)pj->max_memory);
+#endif
+    }
     if (st == PDF_OK) {
-        // PDF jobs originate from mobile AirPrint clients and are commonly
-        // camera/image documents. Use the driver's fast/default resolution
-        // for this conversion path. The MFC-7470D advertises 300,600 dpi,
-        // where 300 dpi cuts the pixel workload to one quarter while keeping
-        // text output suitable for normal documents. RAW/9100 jobs keep their
-        // own data and are unaffected by this choice.
-        int dpi = d->resolutions[0];
+        pj->stage = "pdf-render";
+        LOGI("PDF opened: %d page(s), parser memory %u/%u",
+             pdf_page_count(doc), (unsigned)pdf_memory_used(doc), (unsigned)pj->max_memory);
+        // A setting change must not affect a queued job or a later page.
+        int dpi = pj->p->job->render_dpi;
+        if (!printer_driver_has_dpi(d, dpi))
+            dpi = printer_driver_default_dpi(d);
         int pages = pdf_page_count(doc);
+        pthread_mutex_lock(&s_lock);
+        pj->p->job->page_count = pages;
+        pj->p->job->diagnostic = "pdf-render";
+        pthread_mutex_unlock(&s_lock);
         for (int i = 0; i < pages; i++) {
             st = pdf_render_page(doc, i, dpi, d->color, &pdf_sink, pj->p);
             if (st != PDF_OK)
                 break;
             pj->pages++;
         }
+        if (st != PDF_OK)
+            pj->stage = pdf_error_stage(doc);
+        LOGI("PDF parser before close: %u/%u bytes",
+             (unsigned)pdf_memory_used(doc), (unsigned)pj->max_memory);
         pdf_close(doc);
     }
     if (st != PDF_OK) {
@@ -1655,52 +1772,67 @@ static void *pdf_render_thread(void *arg)
 #endif
     }
     pj->status = st;
+    return;
+}
+
+// The upload connection, request and queue metadata may be gone when this runs.
+// Only the stable driver, platform callbacks/context and document are retained.
+typedef struct {
+    airprint_config_t cfg;
+    job_t *job;
+    uint8_t *data;
+    size_t len;
+    int64_t start_us, wait_us;
+} pdf_work_t;
+
+static int run_document(doc_reader_t rd, const airprint_config_t *cfg, uint8_t *spool,
+                        size_t spool_len, int64_t t_start, const char **message);
+
+static void *pdf_worker(void *arg)
+{
+    pdf_work_t *w = arg;
+    job_t *j = w->job;
+    pthread_mutex_lock(&s_lock);
+    // Keep the slot pinned until the handler has written the pending response.
+    while (j->reply_pending || (!j->reply_failed && !j->cancel && s_active != j))
+        pthread_cond_wait(&s_ready, &s_lock);
+    if (j->reply_failed || j->cancel) {
+        free(w->data);
+        j->diagnostic = "ipp-response-error";
+        job_finish(j, j->cancel ? JOB_CANCELED : JOB_ABORTED);
+        pthread_mutex_unlock(&s_lock);
+    } else {
+        j->diagnostic = "waiting-printer";
+        pthread_mutex_unlock(&s_lock);
+        const char *message = NULL;
+        doc_reader_t rd = {.job = j, .wait_us = w->wait_us};
+        run_document(rd, &w->cfg, w->data, w->len, w->start_us, &message);
+    }
+    free(w);
     return NULL;
 }
 
-// Renders the spooled document on a thread with a stack of its own. Returns the
-// number of pages rendered; *pdf_status is the reader's status.
-static int render_pdf(pipe_t *p, const uint8_t *data, size_t len, size_t max_memory, int *pdf_status)
+static bool start_pdf_worker(pdf_work_t *w)
 {
-    pdf_job_t pj = {.p = p, .data = data, .len = len, .max_memory = max_memory, .status = PDF_OK};
 #ifdef ESP_PLATFORM
-    // The IPP connection thread is normally created with a PSRAM stack, but
-    // esp_pthread's configuration is not inherited unless inherit_cfg is set.
-    // Configure this child explicitly so the 64 KB PDF stack never consumes
-    // the small, fragmented internal RAM pool.
     esp_pthread_cfg_t pcfg = esp_pthread_get_default_config();
     pcfg.stack_size = PDF_STACK_SIZE;
     pcfg.stack_alloc_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
     pcfg.pin_to_core = 1;
     pcfg.inherit_cfg = false;
-    esp_err_t cfg_err = esp_pthread_set_cfg(&pcfg);
-    if (cfg_err != ESP_OK) {
-        LOGW("cannot configure PDF render stack (%s)", esp_err_to_name(cfg_err));
-    }
+    if (esp_pthread_set_cfg(&pcfg) != ESP_OK)
+        return false;
 #endif
     pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, PDF_STACK_SIZE);
+    if (pthread_attr_init(&attr) != 0)
+        return false;
     pthread_t th;
-    int rc = pthread_create(&th, &attr, pdf_render_thread, &pj);
+    int rc = pthread_attr_setstacksize(&attr, PDF_STACK_SIZE);
+    if (!rc) rc = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (!rc) rc = pthread_create(&th, &attr, pdf_worker, w);
     pthread_attr_destroy(&attr);
-    if (rc != 0) {
-#ifdef ESP_PLATFORM
-        LOGW("cannot start the PDF render thread (%d): internal free %u largest %u, PSRAM free %u largest %u",
-             rc,
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
-#else
-        LOGW("cannot start the PDF render thread (%d)", rc);
-#endif
-        *pdf_status = PDF_ERR_MEMORY;
-        return 0;
-    }
-    pthread_join(th, NULL);
-    *pdf_status = pj.status;
-    return pj.pages;
+    if (rc) LOGW("cannot start PDF worker (%d)", rc);
+    return rc == 0;
 }
 
 // Reads the whole document into memory. Returns 0, or an IPP status; *too_large
@@ -1738,33 +1870,40 @@ static int spool_document(doc_reader_t *rd, size_t limit, uint8_t **out, size_t 
             free(buf);
             return IPP_JOB_CANCELED;
         }
-        int k = doc_read(rd, buf + len, cap - len);
+        // Reading the final chunk header distinguishes an exact fit from
+        // overflow. A zero-length read cannot do that.
+        uint8_t extra;
+        size_t space = cap - len;
+        if (space > 16384)
+            space = 16384;
+        int k = space ? doc_read(rd, buf + len, space) : doc_read(rd, &extra, 1);
         if (k < 0) {
             free(buf);
             return IPP_BAD_REQUEST;
         }
         if (k == 0)
             break;
+        if (!space) {
+            free(buf);
+            *too_large = true;
+            return IPP_REQUEST_ENTITY_TOO_LARGE;
+        }
         len += (size_t)k;
-        if (len == cap && !c->body_eof) {
-            if (cap >= limit) {
-                free(buf);
-                *too_large = true;
-                return IPP_REQUEST_ENTITY_TOO_LARGE;
-            }
-            size_t next = cap * 2;
-            if (next > limit)
-                next = limit;
-            uint8_t *nb = AP_MALLOC_BULK(next);
+        if (len == cap && cap < limit && !c->body_eof) {
+            size_t next = cap > limit / 2 ? limit : cap * 2;
+            uint8_t *nb = AP_REALLOC_BULK(buf, next);
             if (!nb) {
                 free(buf);
                 return IPP_INTERNAL_ERROR;
             }
-            memcpy(nb, buf, len);
-            free(buf);
             buf = nb;
             cap = next;
         }
+    }
+    if (len && len < cap) {
+        uint8_t *trimmed = AP_REALLOC_BULK(buf, len);
+        if (trimmed)
+            buf = trimmed;
     }
     *out = buf;
     *out_len = len;
@@ -1772,13 +1911,16 @@ static int spool_document(doc_reader_t *rd, size_t limit, uint8_t **out, size_t 
 }
 
 // Prints the document in the request body. Returns an IPP status.
-static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, const char **message)
+static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, const char **message,
+                          job_t **handoff)
 {
+    int64_t t_start = now_us();
     doc_reader_t rd = {.c = c, .job = j};
     uint8_t *spool = NULL;
     size_t spool_len = 0;
     bool is_pdf = false;
-    int pdf_status = PDF_OK;
+    if (j->sides && !printer_driver_duplex(cfg->driver, cfg->printer_id))
+        j->sides = 0;
 
     if (pdf_enabled(cfg)) {
         if (!strcmp(j->format, "application/pdf")) {
@@ -1794,20 +1936,43 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
         if (cfg->free_memory)
             cfg->free_memory(cfg->ctx);
         bool too_large = false;
-        int sst = spool_document(&rd, cfg->pdf_spool_bytes, &spool, &spool_len, &too_large);
+        pthread_mutex_lock(&s_lock);
+        size_t used = s_active != j ? s_active->buffered : 0;
+        pthread_mutex_unlock(&s_lock);
+        size_t limit = cfg->pdf_spool_bytes;
+        size_t available = used < limit ? limit - used : 0;
+        int sst = available ? spool_document(&rd, available, &spool, &spool_len, &too_large) : IPP_BUSY;
+        bool full = !available || (too_large && used && (c->chunked ||
+                    (uint64_t)c->remaining + rd.head_len <= limit));
+        if (sst == 0 && spool_len == 0) {
+            free(spool);
+            doc_reader_free(&rd);
+            pthread_mutex_lock(&s_lock);
+            j->diagnostic = "empty-document";
+            j->reason = "document-format-error";
+            job_finish(j, JOB_ABORTED);
+            pthread_mutex_unlock(&s_lock);
+            return IPP_DOCUMENT_FORMAT_ERROR;
+        }
         if (sst != 0) {
             bool input_failed = rd.input_failed;
             bool was_canceled = atomic_load(&j->cancel);
             doc_reader_free(&rd);
             pthread_mutex_lock(&s_lock);
-            j->diagnostic = was_canceled ? "canceled" : too_large ? "document-too-large" :
+            j->diagnostic = was_canceled ? "canceled" : full ? "queue-full" : too_large ? "document-too-large" :
                             input_failed ? "read-error" : "out-of-memory";
             j->input_failed = input_failed;
+            j->socket_errno = rd.socket_errno;
+            j->body_remaining = c->chunked ? -1 : c->remaining;
             j->reason = "aborted-by-system";
             job_finish(j, was_canceled ? JOB_CANCELED : JOB_ABORTED);
             pthread_mutex_unlock(&s_lock);
             if (was_canceled)
                 return IPP_OK;
+            if (full) {
+                *message = "PDF spool busy, retry when the active job finishes";
+                return IPP_BUSY;
+            }
             if (too_large) {
                 // cupsd answers a body over its limit with HTTP 413 and closes
                 // the connection; the rest of the body is never read.
@@ -1820,7 +1985,51 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
             return sst;
         }
         LOGI("job %d: %zu bytes of PDF buffered", j->id, spool_len);
+        doc_reader_free(&rd);
+        pdf_work_t *w = AP_MALLOC_BULK(sizeof(*w));
+        if (w) {
+            *w = (pdf_work_t){
+                .job = j, .data = spool, .len = spool_len,
+                .wait_us = rd.wait_us, .start_us = t_start,
+                .cfg = {
+                    .driver = cfg->driver, .ctx = cfg->ctx,
+                    .job_open = cfg->job_open, .queue_open = cfg->queue_open,
+                    .job_wait_open = cfg->job_wait_open, .job_write = cfg->job_write,
+                    .job_read = cfg->job_read, .job_sync = cfg->job_sync,
+                    .job_close = cfg->job_close, .job_state = cfg->job_state,
+                    .pdf_memory_bytes = cfg->pdf_memory_bytes,
+                },
+            };
+        }
+        pthread_mutex_lock(&s_lock);
+        j->reply_pending = true;
+        if (!w || !start_pdf_worker(w)) {
+            free(w);
+            free(spool);
+            j->reply_pending = false;
+            j->diagnostic = "pdf-thread-memory";
+            job_finish(j, JOB_ABORTED);
+            pthread_mutex_unlock(&s_lock);
+            *message = "Cannot start PDF worker";
+            return IPP_INTERNAL_ERROR;
+        }
+        j->buffered = spool_len;
+        j->diagnostic = "queued";
+        *handoff = j;
+        pthread_mutex_unlock(&s_lock);
+        return IPP_OK;
     }
+    return run_document(rd, cfg, NULL, 0, t_start, message);
+}
+
+static int run_document(doc_reader_t rd, const airprint_config_t *cfg, uint8_t *spool,
+                        size_t spool_len, int64_t t_start, const char **message)
+{
+    job_t *j = rd.job;
+    conn_t *c = rd.c;
+    bool is_pdf = spool != NULL;
+    int pdf_status = PDF_OK;
+    const char *pdf_stage = "pdf-open";
 
     if (cfg->job_wait_open) {
         pthread_mutex_lock(&s_lock);
@@ -1834,12 +2043,13 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
     if (opened != 0) {
         pthread_mutex_lock(&s_lock);
         bool canceled = j->cancel;
-        if (!canceled && !c->body_broken) j->reason = "printer-stopped";
-        bool fw_timeout = !canceled && !c->body_broken && opened == AIRPRINT_OPEN_FW_TIMEOUT;
-        j->diagnostic = canceled ? "canceled" : c->body_broken ? "read-error" :
+        bool broken = c && c->body_broken;
+        if (!canceled && !broken) j->reason = "printer-stopped";
+        bool fw_timeout = !canceled && !broken && opened == AIRPRINT_OPEN_FW_TIMEOUT;
+        j->diagnostic = canceled ? "canceled" : broken ? "read-error" :
                         fw_timeout ? "firmware-init-timeout" : "backend-open-error";
         if (fw_timeout) *message = "Printer firmware initialization timed out";
-        if (c->body_broken) {
+        if (broken) {
             j->input_failed = true;
             j->body_remaining = c->chunked ? -1 : c->remaining;
             j->socket_errno = wait.socket_error;
@@ -1848,7 +2058,7 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
         pthread_mutex_unlock(&s_lock);
         free(spool);
         doc_reader_free(&rd);
-        return canceled ? IPP_OK : c->body_broken ? IPP_BAD_REQUEST : IPP_BUSY;
+        return canceled ? IPP_OK : broken ? IPP_BAD_REQUEST : IPP_BUSY;
     }
     pthread_mutex_lock(&s_lock);
     if (j->cancel) {
@@ -1863,7 +2073,9 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
     }
     j->opening = j->waiting_usb = false;
     j->state = JOB_PROCESSING;
+    j->diagnostic = is_pdf ? "pdf-open" : "printing";
     j->processing = time(NULL);
+    j->processing_at = printer_uptime();
     notify_emit(EV_JOB_STATE_CHANGED, j->queue, j->id, JOB_PROCESSING, "job-printing", "job printing");
     pthread_mutex_unlock(&s_lock);
     if (cfg->job_state)
@@ -1890,10 +2102,15 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
     p->job = j;
     p->cfg = cfg;
     p->drv = cfg->driver;
-    int64_t t_start = now_us();
     int r;
     if (is_pdf) {
-        r = render_pdf(p, spool, spool_len, cfg->pdf_memory_bytes, &pdf_status);
+        pdf_job_t pj = {.p = p, .data = spool, .len = spool_len, .max_memory = cfg->pdf_memory_bytes};
+        render_pdf(&pj);
+        r = pj.pages;
+        pdf_status = pj.status;
+        pdf_stage = pj.stage;
+        free(spool);
+        spool = NULL;
     } else {
         raster_cb_t cb = {pipe_page_begin, pipe_line, pipe_page_end};
         r = raster_decode(doc_read, &rd, &cb, p);
@@ -1933,17 +2150,15 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
     j->closing = true;
     canceled = j->cancel;
     // Preserve metadata only, synchronized with status readers.
-    j->body_remaining = c->chunked ? -1 : c->remaining;
+    j->body_remaining = !c ? 0 : c->chunked ? -1 : c->remaining;
     j->socket_errno = rd.socket_errno;
     j->raster_result = r;
-    j->bytes_out = p->bytes_out;
     j->driver_end_ok = link_ok;
     j->input_failed = rd.input_failed;
     j->write_failed = p->write_failed;
     j->diagnostic = canceled ? "canceled" : p->write_failed ? "printer-write-error" :
                     !link_ok ? "backend-finalize-error" :
-                    is_pdf ? (pdf_status == PDF_ERR_MEMORY ? "out-of-memory" :
-                              pdf_status != PDF_OK ? "pdf-error" : r == 0 ? "empty-document" :
+                    is_pdf ? (pdf_status != PDF_OK ? pdf_stage : r == 0 ? "empty-document" :
                               p->err ? "driver-error" : "complete") :
                     r == RASTER_ERR_IO ? "read-error" :
                     r < 0 ? "decode-error" : r == 0 ? "empty-document" :
@@ -1962,7 +2177,10 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
         job_finish(j, JOB_COMPLETED);
     } else {
         if (is_pdf) {
-            if (p->err) {
+            if (!link_ok || p->write_failed) {
+                j->reason = "printer-stopped";
+                status = IPP_DEVICE_ERROR;
+            } else if (p->err) {
                 j->reason = "document-unprintable-error";
                 status = p->err;
             } else if (pdf_status == PDF_ERR_MEMORY) {
@@ -2000,11 +2218,11 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
     LOGI("job %d: %s, %d page(s), %lld bytes received%s%s", j->id,
          j->state == JOB_COMPLETED ? "completed" : j->state == JOB_CANCELED ? "canceled" : "aborted", j->impressions,
          (long long)j->bytes, r < 0 ? ": " : "", r < 0 ? raster_strerror(r) : "");
-    pthread_mutex_unlock(&s_lock);
     if (j->state == JOB_ABORTED)
         LOGW("job %d diagnostic: %s, line %d/%d, received %lld, output %u, remaining %lld, socket errno %d, driver end %s",
              j->id, j->diagnostic, j->line, j->height, (long long)j->bytes, (unsigned)j->bytes_out,
              (long long)j->body_remaining, j->socket_errno, j->driver_end_ok ? "ok" : "failed");
+    pthread_mutex_unlock(&s_lock);
     free(p);
     free(spool);
     doc_reader_free(&rd);
@@ -2017,6 +2235,20 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
 static bool pdf_enabled(const airprint_config_t *cfg)
 {
     return cfg && cfg->pdf_spool_bytes > 0;
+}
+
+// MIME media type names are case-insensitive. Canonicalize only supported
+// base types so validation and the subsequent PDF dispatch agree.
+static void document_format(const ipp_request_t *req, char fmt[64])
+{
+    ipp_attr_str(ipp_find(req, IPP_TAG_OPERATION, "document-format"), fmt, 64);
+    static const char *const types[] = {"application/pdf", "application/octet-stream", "image/urf", "image/pwg-raster"};
+    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); ++i) {
+        if (!strcasecmp(fmt, types[i])) {
+            strcpy(fmt, types[i]);
+            break;
+        }
+    }
 }
 
 static bool format_supported(const airprint_config_t *cfg, const char *fmt)
@@ -2062,13 +2294,13 @@ static bool paper_sized(const printer_driver_t *d, int w, int h)
 }
 
 // 4+4 octets and a unit of 3 (dots per inch), square, one the driver advertises
-static bool resolution_supported(const printer_driver_t *d, const ipp_attr_t *v)
+static int requested_dpi(const printer_driver_t *d, const ipp_attr_t *v)
 {
-    if (v->tag != IPP_TAG_RESOLUTION || v->value_len != 9 || v->value[8] != 3)
-        return false;
+    if (!v || v->tag != IPP_TAG_RESOLUTION || v->value_len != 9 || v->value[8] != 3)
+        return 0;
     int x = (int)((uint32_t)v->value[0] << 24 | v->value[1] << 16 | v->value[2] << 8 | v->value[3]);
     int y = (int)((uint32_t)v->value[4] << 24 | v->value[5] << 16 | v->value[6] << 8 | v->value[7]);
-    return x == y && printer_driver_has_dpi(d, x);
+    return x == y && printer_driver_has_dpi(d, x) ? x : 0;
 }
 
 // One value of a job template attribute, against what add_printer_attrs advertises.
@@ -2086,13 +2318,14 @@ static bool template_value_supported(const printer_driver_t *d, const char *devi
         return q == 3 || q == 4 || q == 5;
     }
     if (!strcmp(name, "print-color-mode"))
-        return ipp_attr_is(v, "monochrome") ||
-               (d->color && (ipp_attr_is(v, "auto") || ipp_attr_is(v, "color")));
+        // With only one output mode "auto" resolves to monochrome.
+        return ipp_attr_is(v, "monochrome") || ipp_attr_is(v, "auto") ||
+               (d->color && ipp_attr_is(v, "color"));
     if (!strcmp(name, "output-bin")) return ipp_attr_is(v, "face-up");
     if (!strcmp(name, "media")) return paper_named(d, v);
     if (!strcmp(name, "media-type")) return ipp_attr_is(v, "stationery");
     if (!strcmp(name, "media-source")) return ipp_attr_is(v, "auto");
-    if (!strcmp(name, "printer-resolution")) return resolution_supported(d, v);
+    if (!strcmp(name, "printer-resolution")) return requested_dpi(d, v) != 0;
     if (!strcmp(name, "multiple-document-handling"))
         return ipp_attr_is(v, "separate-documents-uncollated-copies");
     if (!strcmp(name, "print-content-optimize")) return ipp_attr_is(v, "auto");
@@ -2202,6 +2435,7 @@ static int check_job_template(const ipp_request_t *req, const airprint_config_t 
             }
         }
         if (!ok) {
+            LOGW("IPP job attribute unsupported: %.64s", name);
             echo_unsupported(unsup, req, i, end, name);
             status = IPP_ATTRIBUTES_NOT_SUPPORTED;
         }
@@ -2215,7 +2449,7 @@ static int check_job_request(const ipp_request_t *req, ipp_out_t *unsup, const a
                              const char **message)
 {
     char fmt[64];
-    ipp_attr_str(ipp_find(req, IPP_TAG_OPERATION, "document-format"), fmt, sizeof(fmt));
+    document_format(req, fmt);
     if (!format_supported(cfg, fmt)) {
         ipp_out_str(unsup, IPP_TAG_MIMETYPE, "document-format", fmt);
         return IPP_DOCUMENT_FORMAT_NOT_SUPPORTED;
@@ -2273,7 +2507,7 @@ static void sub_attrs(ipp_out_t *o, const conn_t *c, const sub_t *s)
     ipp_out_int(o, IPP_TAG_INTEGER, "notify-subscription-id", s->id);
     ipp_out_int(o, IPP_TAG_INTEGER, "notify-lease-duration", s->lease);
     if (s->expires)
-        ipp_out_int(o, IPP_TAG_INTEGER, "notify-lease-expiration-time", (int32_t)(s->expires - s_start) + 1);
+        ipp_out_int(o, IPP_TAG_INTEGER, "notify-lease-expiration-time", (int32_t)s->expires);
     ipp_out_str(o, IPP_TAG_URI, "notify-recipient-uri", s->recipient);
     ipp_out_str(o, IPP_TAG_KEYWORD, "notify-pull-method", "ippget");
     bool first = true;
@@ -2442,7 +2676,7 @@ static int handle_subscription_op(const ipp_request_t *req, conn_t *c, const air
             }
             s->events = mask;
             s->lease = lease;
-            s->expires = lease > 0 ? time(NULL) + lease : 0;
+            s->expires = lease > 0 ? (time_t)printer_uptime() + lease : 0;
             s->next_seq = 1;
             ipp_out_group(body, IPP_TAG_SUBSCRIPTION);
             sub_attrs(body, c, s);
@@ -2483,7 +2717,7 @@ static int handle_subscription_op(const ipp_request_t *req, conn_t *c, const air
                     return IPP_BAD_REQUEST;
                 }
                 s->lease = ipp_attr_int(&req->attrs[li], 0);
-                s->expires = s->lease > 0 ? time(NULL) + s->lease : 0;
+                s->expires = s->lease > 0 ? (time_t)printer_uptime() + s->lease : 0;
             }
             ipp_out_group(body, IPP_TAG_SUBSCRIPTION);
             sub_attrs(body, c, s);
@@ -2582,7 +2816,7 @@ static int handle_subscription_op(const ipp_request_t *req, conn_t *c, const air
         }
     }
     pthread_mutex_unlock(&s_lock);
-    ipp_out_int(op_extra, IPP_TAG_INTEGER, "printer-up-time", (int32_t)(time(NULL) - s_start) + 1);
+    ipp_out_int(op_extra, IPP_TAG_INTEGER, "printer-up-time", printer_uptime());
     if (interval > 0)
         ipp_out_int(op_extra, IPP_TAG_INTEGER, "notify-get-interval", interval);
     return interval > 0 ? IPP_OK : IPP_OK_EVENTS_COMPLETE;
@@ -2647,10 +2881,13 @@ static void handle_ipp(conn_t *c)
     }
 
     char fmt[64];
-    ipp_attr_str(ipp_find(req, IPP_TAG_OPERATION, "document-format"), fmt, sizeof(fmt));
+    document_format(req, fmt);
+    LOGI("IPP request op=0x%04x path=%s format=%s content-type=%s",
+         req->op, c->path, fmt[0] ? fmt : "(default)", c->content_type[0] ? c->content_type : "(none)");
     ipp_out_t body;     // operation results (job / printer groups)
     ipp_out_init(&body);
     const char *message = NULL;
+    job_t *handoff = NULL;
 
     if (status == 0) {
         airprint_status_t st;
@@ -2714,18 +2951,26 @@ static void handle_ipp(conn_t *c)
             }
             pthread_mutex_lock(&s_lock);
             expire_pending();
-            if (s_active || (st.busy && !cfg->job_wait_open)) {
+            // Only a fully spooled document can have a successor. Streaming
+            // raster jobs still own their connection and run synchronously.
+            bool can_queue = s_active && s_active->buffered && !s_waiting &&
+                             pdf_enabled(cfg) && !strcmp(fmt, "application/pdf");
+            if (!can_queue && (s_active || (st.busy && !cfg->job_wait_open))) {
                 pthread_mutex_unlock(&s_lock);
                 status = IPP_BUSY;
                 message = "Printer is busy";
                 break;
             }
             j = job_create(req, queue, host);
+            j->render_dpi = requested_dpi(cfg->driver, ipp_find(req, IPP_TAG_JOB, "printer-resolution"));
+            if (!j->render_dpi)
+                j->render_dpi = printer_driver_default_dpi(cfg->driver);
             j->opening = req->op == IPP_OP_PRINT_JOB;
+            if (j->opening) s_print_pending = true;
             snprintf(j->format, sizeof(j->format), "%s", fmt[0] ? fmt : "application/octet-stream");
             pthread_mutex_unlock(&s_lock);
             if (req->op == IPP_OP_PRINT_JOB)
-                status = print_document(c, j, cfg, &message);
+                status = print_document(c, j, cfg, &message, &handoff);
             pthread_mutex_lock(&s_lock);
             ipp_out_group(&body, IPP_TAG_JOB);
             add_job_attrs(&body, c, j, NULL);
@@ -2744,15 +2989,19 @@ static void handle_ipp(conn_t *c)
             } else if (j->state != JOB_PENDING || j->opening) {
                 status = IPP_NOT_POSSIBLE;
                 message = "Job does not accept documents";
-            } else if (!format_supported(cfg, fmt)) {
+            } else if ((s_waiting == j && fmt[0] && strcmp(fmt, "application/pdf")) ||
+                       !format_supported(cfg, fmt)) {
                 status = IPP_DOCUMENT_FORMAT_NOT_SUPPORTED;
             } else if (fmt[0]) {
                 snprintf(j->format, sizeof(j->format), "%s", fmt);
             }
-            if (status == IPP_OK) j->opening = true;
+            if (status == IPP_OK) {
+                j->opening = true;
+                s_print_pending = true;
+            }
             pthread_mutex_unlock(&s_lock);
             if (status == IPP_OK)
-                status = print_document(c, j, cfg, &message);
+                status = print_document(c, j, cfg, &message, &handoff);
             if (j) {
                 pthread_mutex_lock(&s_lock);
                 ipp_out_group(&body, IPP_TAG_JOB);
@@ -2774,16 +3023,25 @@ static void handle_ipp(conn_t *c)
         case IPP_OP_CANCEL_JOB:
         case IPP_OP_CANCEL_MY_JOBS:
             pthread_mutex_lock(&s_lock);
-            j = req->op == IPP_OP_CANCEL_JOB ? queue_job_find(job_id, queue) :
-                (s_active && s_active->queue == queue ? s_active : NULL);
-            if (req->op == IPP_OP_CANCEL_JOB && !j) {
-                status = IPP_NOT_FOUND;
-            } else if (j && (job_done(j) || j->closing)) {
-                status = req->op == IPP_OP_CANCEL_JOB ? IPP_NOT_POSSIBLE : IPP_OK;
-            } else if (j) {
+            char cancel_user[32];
+            ipp_attr_str(ipp_find(req, IPP_TAG_OPERATION, "requesting-user-name"), cancel_user, sizeof(cancel_user));
+            job_t *targets[] = {
+                req->op == IPP_OP_CANCEL_JOB ? queue_job_find(job_id, queue) : s_active,
+                req->op == IPP_OP_CANCEL_MY_JOBS ? s_waiting : NULL,
+            };
+            if (req->op == IPP_OP_CANCEL_JOB && !targets[0]) status = IPP_NOT_FOUND;
+            for (int i = 0; i < 2; ++i) {
+                j = targets[i];
+                if (!j || j->queue != queue) continue;
+                if (req->op == IPP_OP_CANCEL_MY_JOBS && strcmp(j->user, cancel_user)) continue;
+                if (job_done(j) || j->closing) {
+                    if (req->op == IPP_OP_CANCEL_JOB) status = IPP_NOT_POSSIBLE;
+                    continue;
+                }
                 j->cancel = true;
                 if (j->state == JOB_PENDING) {
                     if (!j->opening) job_finish(j, JOB_CANCELED);
+                    else pthread_cond_broadcast(&s_ready);
                 } else if (cfg->job_cancel) {
                     cfg->job_cancel(cfg->ctx);
                 }
@@ -2835,9 +3093,8 @@ static void handle_ipp(conn_t *c)
             bool minimal = f.idx < 0;   // RFC 8011: default is job-id + job-uri only
             int sent = 0;
             pthread_mutex_lock(&s_lock);
-            for (int id = s_next_id - 1; id > 0 && id >= s_next_id - MAX_JOBS; id--) {
-                job_t *jj = queue_job_find(id, queue);
-                if (!jj)
+            for (job_t *jj = job_before(s_next_id); jj; jj = job_before(jj->id)) {
+                if (jj->queue != queue)
                     continue;
                 if (ids >= 0 ? !attr_id_listed(req, ids, jj->id) : (!all && job_done(jj) != completed))
                     continue;
@@ -2914,10 +3171,19 @@ respond:
 
     // document data the operation did not consume (e.g. a rejected Print-Job)
     drain_body(c);
+    bool replied = false;
     if (out.oom || body.oom)
         send_http(c, "500 Internal Server Error", "text/plain", "", 0);
     else
-        send_http(c, "200 OK", "application/ipp", out.buf, out.len);
+        replied = send_http(c, "200 OK", "application/ipp", out.buf, out.len);
+    if (handoff) {
+        pthread_mutex_lock(&s_lock);
+        handoff->reply_failed = !replied;
+        handoff->reply_pending = false;
+        LOGI("job %d: IPP pending response %s", handoff->id, replied ? "written" : "failed");
+        pthread_cond_broadcast(&s_ready);
+        pthread_mutex_unlock(&s_lock);
+    }
     if (req->op != IPP_OP_GET_PRINTER_ATTRIBUTES && req->op != IPP_OP_GET_JOB_ATTRIBUTES)
         LOGI("IPP op 0x%04x -> status 0x%04x", req->op, status);
     ipp_out_free(&out);
@@ -3003,7 +3269,7 @@ int airprint_status_json(void *ctx, char *buf, size_t n)
     airprint_status_t st;
     get_status_cached(&st);
     size_t p = 0;
-#define PUT(...) (p += (size_t)snprintf(buf + p, p < n ? n - p : 0, __VA_ARGS__))
+#define PUT(...) do { if (p < n) p += (size_t)snprintf(buf + p, n - p, __VA_ARGS__); } while (0)
 #define STR(s) (p = events_json_str(buf, p, n, (s)))
     PUT("{\"name\":");
     STR(s_cfg->name);
@@ -3030,10 +3296,10 @@ int airprint_status_json(void *ctx, char *buf, size_t n)
     }
     PUT("],\"active\":%d,\"jobs\":[", s_active ? s_active->id : 0);
     int listed = 0;
-    for (int id = s_next_id - 1; id > 0 && id >= s_next_id - MAX_JOBS && listed < 6 && p < n - 300; id--) {
-        const job_t *j = job_find(id);
-        if (!j)
-            continue;
+    for (const job_t *j = job_before(s_next_id); j && listed < 6 && p < n; j = job_before(j->id)) {
+        size_t before = p;
+        if (listed == 5 && s_active && j->id > s_active->id)
+            j = s_active;
         PUT("%s{\"id\":%d,\"queue\":%lu,\"name\":", listed++ ? "," : "", j->id, (unsigned long)j->queue);
         STR(j->name[0] ? j->name : "Untitled");
         PUT(",\"user\":");
@@ -3042,11 +3308,16 @@ int airprint_status_json(void *ctx, char *buf, size_t n)
         PUT(",\"state\":\"%s\",\"reason\":\"%s\",\"pages\":%d,\"bytes\":%lld,\"time\":%lld,",
             job_state_name(j->state), job_reason(j), j->impressions, (long long)j->bytes,
             (long long)(j->completed ? j->completed : j->created));
-        PUT("\"diagnostic\":{\"result\":\"%s\",\"raster_result\":%d,\"lines\":%d,\"height\":%d,\"body_remaining\":%lld,\"socket_errno\":%d,\"bytes_out\":%u,\"driver_end_ok\":%s,\"input_failed\":%s,\"write_failed\":%s}}",
-            j->diagnostic ? j->diagnostic : "unavailable", j->raster_result, j->line, j->height,
+        PUT("\"diagnostic\":{\"result\":\"%s\",\"raster_result\":%d,\"lines\":%d,\"height\":%d,\"width\":%d,\"dpi\":%d,\"body_remaining\":%lld,\"socket_errno\":%d,\"bytes_out\":%u,\"driver_end_ok\":%s,\"input_failed\":%s,\"write_failed\":%s}}",
+            j->diagnostic ? j->diagnostic : "unavailable", j->raster_result, j->line, j->height, j->width, j->dpi,
             (long long)j->body_remaining, j->socket_errno, (unsigned)j->bytes_out,
             j->driver_end_ok ? "true" : "false", j->input_failed ? "true" : "false",
             j->write_failed ? "true" : "false");
+        if (n - before < 3 || p > n - 3) {
+            // Drop the partial record, preserving valid JSON and newer jobs.
+            p = before;
+            break;
+        }
     }
     pthread_mutex_unlock(&s_lock);
     PUT("]}");
@@ -3306,8 +3577,16 @@ static void *conn_thread(void *arg)
             c->keep_alive = false;
             send_http(c, "501 Not Implemented", "text/plain", "", 0);
         }
-        if (!c->keep_alive)
+        if (!c->keep_alive || c->detached)
             break;
+        // Release idle workbench sockets promptly. Only the wait between
+        // requests is short; partial headers, uploads and IPP retain 15 s.
+        if (c->web_listener && c->pos == c->len) {
+            struct timeval idle = {.tv_sec = 2};
+            setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &idle, sizeof(idle));
+            if (conn_fill(c)) break;
+            setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        }
     }
     if (!c->detached)
         close(c->fd);
@@ -3357,6 +3636,12 @@ static void *listen_thread(void *arg)
 
     esp_pthread_cfg_t pcfg = esp_pthread_get_default_config();
     pcfg.stack_alloc_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+#ifdef PRINTSERVER_QEMU_SELFTEST
+    // QEMU does not emulate the N16R8 octal PSRAM. Let the test HTTP
+    // listener accept requests with its available internal memory.
+    if (!heap_caps_get_total_size(MALLOC_CAP_SPIRAM))
+        pcfg.stack_alloc_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+#endif
     // Keep the raster decode, dithering and protocol encoding of a job off the
     // core that runs Wi-Fi and lwIP (core 0), so a slow page cannot starve the
     // TCP receive path. Connection threads are the only ones that print.
@@ -3398,6 +3683,7 @@ static void *listen_thread(void *arg)
             continue;
         }
         c->fd = fd;
+        c->web_listener = port == s_cfg->web_port;
         c->peer = peer;
         c->peer_len = peer_len;
         pthread_attr_t attr;
@@ -3427,6 +3713,7 @@ int airprint_start(const airprint_config_t *cfg)
 {
     s_cfg = cfg;
     s_start = time(NULL);
+    s_start_us = now_us();
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, LISTEN_STACK_SIZE);

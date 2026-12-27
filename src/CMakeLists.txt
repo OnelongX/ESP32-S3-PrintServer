@@ -7,6 +7,13 @@ idf_component_register(SRCS "main.c" "log_capture.c" "cloud_control.c" "status_l
 # One HTTP document: OTA must keep working when the ESP32 cannot accept
 # a browser's parallel asset requests (or the Svelte bundle cannot load).
 idf_build_get_property(build_dir BUILD_DIR)
+set(picker "${CMAKE_CURRENT_LIST_DIR}/wifi_picker.html")
+target_add_binary_data(${COMPONENT_LIB} "${picker}" TEXT)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${picker}")
+execute_process(COMMAND "${CMAKE_COMMAND}" -D "DATA_FILE=${picker}"
+    -D "SOURCE_FILE=${build_dir}/wifi_picker.html.S" -D FILE_TYPE=TEXT
+    -P "$ENV{IDF_PATH}/tools/cmake/scripts/data_file_embed_asm.cmake"
+    COMMAND_ERROR_IS_FATAL ANY)
 idf_build_get_property(python PYTHON)
 set(ota_dir "${build_dir}/ota_ui")
 set(ota_generator "${CMAKE_CURRENT_LIST_DIR}/../tools/gen_ota_page.py")

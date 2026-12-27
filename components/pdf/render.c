@@ -114,8 +114,10 @@ pdf_op_t *pdf_render_push(pdf_render_t *r, uint8_t type)
     if (r->nops == r->cap) {
         int cap = r->cap ? r->cap * 2 : 32;
         pdf_op_t *n = realloc(r->ops, (size_t)cap * sizeof(*n));
-        if (!n)
+        if (!n) {
+            r->error_stage = "pdf-display-list-memory";
             return NULL;
+        }
         r->ops = n;
         r->cap = cap;
     }
@@ -820,8 +822,8 @@ static int do_xobject(pdf_render_t *r, const operand_t *name, int depth)
         int need_h = (int)(bbox[3] - bbox[1]) + 1;
         int st = pdf_image_prepare(r, obj, dev, need_w, need_h, op);
         if (st != PDF_OK) {
-            r->nops--;                  // an unreadable image leaves the page as it was
-            return st == PDF_ERR_MEMORY ? st : PDF_OK;
+            r->nops--;                  // never turn an unreadable image into a white page
+            return st;
         }
         return PDF_OK;
     }
@@ -857,6 +859,8 @@ static int do_xobject(pdf_render_t *r, const operand_t *name, int depth)
         int st = pdf_stream_data(r->doc, obj, &content, &clen);
         if (st == PDF_OK)
             st = interpret(r, content, clen, depth + 1);
+        else if (st == PDF_ERR_MEMORY)
+            r->error_stage = "pdf-form-memory";
         pdf_stream_release(r->doc, obj);
         r->gs = saved;
         return st;
@@ -980,7 +984,8 @@ static int do_inline_image(pdf_render_t *r, cs_t *cs, int depth)
 
     int st;
     if (jpeg) {
-        st = pdf_jpeg_decode(cs->buf + data_start, data_len, need_w, need_h, 8u << 20, &op->img);
+        st = pdf_jpeg_decode_ex(cs->buf + data_start, data_len, need_w, need_h, 3u << 20,
+                                r->color, r->tick, r->tick_user, &op->img);
         if (st == PDF_OK) {
             pdf_mat_invert(dev, op->m);
             if (op->img.width > 0 && op->img.height > 0) {
@@ -997,7 +1002,7 @@ static int do_inline_image(pdf_render_t *r, cs_t *cs, int depth)
         size_t need = row * (size_t)height;
         if (data_len < need) {
             r->nops--;
-            return PDF_OK;
+            return PDF_ERR_FORMAT;
         }
         uint8_t *px = malloc((size_t)width * (size_t)height * (size_t)(comps >= 3 ? 3 : 1));
         if (!px) {
@@ -1027,7 +1032,7 @@ static int do_inline_image(pdf_render_t *r, cs_t *cs, int depth)
     }
     if (st != PDF_OK) {
         r->nops--;
-        return st == PDF_ERR_MEMORY ? st : PDF_OK;
+        return st;
     }
     return PDF_OK;
 }
@@ -1326,6 +1331,8 @@ static int interpret(pdf_render_t *r, const uint8_t *buf, size_t len, int depth)
                 status = do_xobject(r, &ops[nops - 1], depth);
         } else if (IS("BI")) {
             status = do_inline_image(r, &cs, depth);
+            if (status == PDF_ERR_MEMORY)
+                r->error_stage = "pdf-inline-memory";
         } else if (IS("sh") || IS("gs") || IS("ri") || IS("i") || IS("MP") || IS("DP") ||
                    IS("BMC") || IS("BDC") || IS("EMC") || IS("BX") || IS("EX") ||
                    IS("d0") || IS("d1")) {
@@ -1349,10 +1356,10 @@ static int interpret(pdf_render_t *r, const uint8_t *buf, size_t len, int depth)
 
 int pdf_render_build(pdf_doc_t *doc, int page, int dpi, pdf_render_t *r)
 {
-    return pdf_render_build_ex(doc, page, dpi, r, NULL, NULL);
+    return pdf_render_build_ex(doc, page, dpi, true, r, NULL, NULL);
 }
 
-int pdf_render_build_ex(pdf_doc_t *doc, int page, int dpi, pdf_render_t *r, int (*tick)(void *), void *tick_user)
+int pdf_render_build_ex(pdf_doc_t *doc, int page, int dpi, bool color, pdf_render_t *r, int (*tick)(void *), void *tick_user)
 {
     if (!doc || page < 0 || page >= doc->npages)
         return PDF_ERR_RANGE;
@@ -1360,8 +1367,10 @@ int pdf_render_build_ex(pdf_doc_t *doc, int page, int dpi, pdf_render_t *r, int 
         return PDF_ERR_RANGE;
 
     memset(r, 0, sizeof(*r));
+    r->color = color;
     r->tick = tick;
     r->tick_user = tick_user;
+    r->error_stage = "pdf-render";
     r->doc = doc;
     r->page = page + 1;
     r->dpi = dpi;
@@ -1433,13 +1442,18 @@ int pdf_render_build_ex(pdf_doc_t *doc, int page, int dpi, pdf_render_t *r, int 
     const uint8_t *content = NULL;
     size_t len = 0;
     int st = pdf_page_content(doc, page, &content, &len);
-    if (st != PDF_OK)
+    if (st != PDF_OK) {
+        if (st == PDF_ERR_MEMORY)
+            r->error_stage = "pdf-content-memory";
         return st;
+    }
     if (content && len)
         st = interpret(r, content, len, 0);
     pdf_release_page_content(doc);
     if (st != PDF_OK) {
+        const char *stage = r->error_stage;
         pdf_render_free(r);
+        r->error_stage = stage;
         return st;
     }
     return PDF_OK;

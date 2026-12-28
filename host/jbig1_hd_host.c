@@ -290,7 +290,6 @@ static void qm_dec_bytein(qm_dec_t *d)
     if (d->p < d->end) {
         if (*d->p == 0xff) {
             if (d->p + 1 < d->end && d->p[1] > 0x00) {
-                d->c += 0xff00u;
                 d->ct = 8;
                 return;
             }
@@ -302,8 +301,6 @@ static void qm_dec_bytein(qm_dec_t *d)
             }
         }
         d->c += (uint32_t)(*d->p++) << 8;
-    } else {
-        d->c += 0xff00u;
     }
     d->ct = 8;
 }
@@ -318,9 +315,9 @@ static void qm_dec_init_stripe(qm_dec_t *d, const uint8_t *p, const uint8_t *end
     qm_dec_bytein(d);
     d->c <<= 8;
     qm_dec_bytein(d);
-    d->c <<= 7;
-    d->ct -= 7;
-    d->a = 0x8000u;
+    d->c <<= 8;
+    d->ct = 0;
+    d->a = 0x10000u;
 }
 
 static int qm_dec_bit(qm_dec_t *d, int cx)

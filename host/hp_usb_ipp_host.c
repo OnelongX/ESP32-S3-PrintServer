@@ -1,5 +1,6 @@
 // Exercise the real HTTP spool and PWG encoder together over a synthetic USB pair.
 #include "printer_driver.h"
+#include "../src/remote_print.h"
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
@@ -92,8 +93,45 @@ static void test(const char *r, size_t n, int dpi, bool ok)
 
 #define FIXED "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n"
 #define RUN(r,dpi,ok) test(r,sizeof(r)-1,dpi,ok)
+static bool stop_requested(void *ctx) { return *(bool *)ctx; }
+
+static void test_remote(void)
+{
+    const printer_driver_t *d = &hp_deskjet_2700_driver;
+    assert(!strcmp(rp_route(d,0x03f0,0x1853,true),"mono"));
+    assert(!rp_route(d,0x03f0,0x1853,false));
+    assert(!rp_route(d,0x03f0,0x1854,true));
+    assert(!rp_route(NULL,0x03f0,0x1853,true));
+    assert(!strcmp(rp_route(NULL,0x03f0,0x1853,false),"cups"));
+    bool stop = false;
+    printer_io_t io = {.write=write_cb,.ctx=&stop};
+    uint8_t *bits = calloc(RP_MAX_PAGES,RP_PAGE), row[RP_WIDTH];
+    assert(bits);
+    for(size_t page=0;page<RP_MAX_PAGES;page++)memset(bits+page*RP_PAGE+310*900,0xff,310*40);
+    sent = ms = 0;
+    assert(!usb_ipp_open(0x03f0,0x1853,0,0,false));
+    assert(!rp_render(d,&io,bits,RP_MAX_PAGES*RP_PAGE,row,stop_requested));
+    assert(!sent); // only commit a fully rendered job
+    reply=FIXED "\2\0\0\0\0\0\0\1\3";
+    left=sizeof(FIXED)-1+9;
+    assert(!usb_ipp_sync() && sent && !left);
+    const uint8_t *page=find_bytes("RaS2PwgRaster");
+    assert(page && be32(page+4+276)==300 && be32(page+4+388)==8);
+    unsigned pages=0;
+    for(size_t i=0;i+9<sent;i++)if(!memcmp(packet+i,"PwgRaster",9))pages++;
+    assert(pages==RP_MAX_PAGES);
+    usb_ipp_close();
+    stop=true;
+    sent=0;
+    assert(!usb_ipp_open(0x03f0,0x1853,0,0,false));
+    assert(rp_render(d,&io,bits,RP_PAGE,row,stop_requested)<0 && !sent);
+    usb_ipp_close();
+    free(bits);
+}
+
 int main(void)
 {
+    test_remote();
     RUN(FIXED "\2\0\0\0\0\0\0\1\3",300,true);
     RUN("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
         "4\r\n\2\0\0\0\r\n5\r\n\0\0\0\1\3\r\n0\r\n\r\n",150,true);

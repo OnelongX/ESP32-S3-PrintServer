@@ -21,7 +21,7 @@ try {
   let fwPosts=0, autoPosts=0, retryPosts=0;
   let fwStatus={auto_enabled:false,auto_attempts:0,download_state:'idle',download_received:0,download_total:0,download_error:'',supported:true,stored:true,vid:0x03f0,pid:0,name:'legacy.dl',size:129143,crc32:'12345678',usb_needs_fw:false,last_upload:'idle',last_error:'',busy:false,eligible:false,model:'',blocked_reason:'legacy wildcard firmware blocked; re-upload with an explicit model'};
   let pollReply=null, polls=0, ippState=7, printPosts=0, cancelStatus=503, cancelPosts=0;
-  let remotePrint=false;
+  let remotePrint=false, cloudOnline=false, cloudFlags=5;
   const settingsToken = '1'.repeat(32);
   let adminAuthenticated=false;
   const adminCsrf='2'.repeat(32);
@@ -82,10 +82,14 @@ try {
       assert.ok(adminAuthenticated);
       if(req.method()==='POST'){
         assert.equal(req.headers()['content-type'],'application/x-espprint-settings');
-        assert.equal(req.postData(),settingsToken+'\n'+(remotePrint?'print-off':'print-on'));
-        remotePrint=!remotePrint;
+        const command=req.postData().split('\n')[1];
+        assert.equal(req.postData(),settingsToken+'\n'+command);
+        if(command==='ota-on')cloudFlags|=2;
+        else if(command==='ota-off')cloudFlags&=~2;
+        else {assert.equal(command,remotePrint?'print-off':'print-on');remotePrint=!remotePrint;}
       }
-      return route.fulfill({json:{enabled:true,online:true,remotePrint}});
+      return route.fulfill({json:{enabled:true,autoManaged:true,online:cloudOnline,remotePrint,
+        flags:cloudFlags,cloudLink:cloudOnline?'ok':'waiting_time',remoteState:remotePrint?'mono':'off'}});
     }
     if (u.origin==='http://workbench.test' && path==='/api/settings/admin') {
       if(req.method()==='GET') return route.fulfill({json:{enabled:true,authenticated:adminAuthenticated,available:true,csrf:adminCsrf}});
@@ -850,6 +854,16 @@ try {
   await shot('maintenance');
   page.once('dialog',d=>d.accept());
   await main.getByRole('button',{name:'开启远程打印'}).click();
+  await main.getByText(/正在校时/).waitFor();
+  assert.equal(await main.getByRole('button',{name:'查看打印二维码'}).count(),0);
+  cloudOnline=true;
+  await main.getByRole('button',{name:'查看打印二维码'}).waitFor();
+  page.once('dialog',d=>d.accept());
+  await main.getByRole('button',{name:'允许云端升级'}).click();
+  await main.getByRole('button',{name:'关闭升级授权'}).click();
+  await main.getByRole('button',{name:'允许云端升级'}).waitFor();
+  assert.equal(cloudFlags,5);
+  assert.equal(remotePrint,true);
   await main.getByRole('button',{name:'关闭远程打印'}).click();
   await main.getByRole('button',{name:'开启远程打印'}).waitFor();
   assert.equal(remotePrint,false);

@@ -2,6 +2,7 @@
 #include "airprint.h"
 #include "printer_driver.h"
 #include "usb_printer.h"
+void cloud_retry_start(void);
 void cloud_start(bool (*busy)(void), bool (*enter)(void), void (*leave)(void));
 // USB/IP builds keep the cloud link (catalog, diagnostics, OTA) but must not
 // accept cloud CUPS conversion or run printer probes on the exported device.

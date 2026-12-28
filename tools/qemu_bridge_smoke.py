@@ -1516,6 +1516,7 @@ def test_cloud_consent(web, log_text, exercise=None, debug=None):
         return reply['enrollment']
 
     enrollment = authorize_web(1 if exercise else 7)
+    assert post('ota-on')[0] == 403  # Manual grants retain their signed scope.
     if exercise:
         exercise(enrollment, authorize_web, get)
     else:
@@ -1524,7 +1525,8 @@ def test_cloud_consent(web, log_text, exercise=None, debug=None):
     assert post('off')[0] == 200
     disabled = {'enabled': False, 'flags': 0, 'online': False, 'autoRegistration': True,
                 'autoManaged': False, 'registration': 'off', 'deviceRef': '',
-                'cloudLink': 'off', 'lastCloudSuccessAgo': -1}
+                'cloudLink': 'off', 'lastCloudSuccessAgo': -1,
+                'remotePrint': False, 'remoteState': 'off'}
     assert get() == disabled
     assert request()[0] == 403
     assert submit(3, proof(nonce, 3))[0] == 403
@@ -1732,6 +1734,10 @@ def test_cloud_auto(web, debug, log_text, folder, cups_fixture=None):
         assert len(data['devices'])==1 and data['devices'][0]['id']==ref
         assert data['devices'][0]['deviceMac']=='020000000001' and data['devices'][0]['signedDevice']==1
         assert not data['pending'] and data['devices'][0]['report']['allowOta'] and data['devices'][0]['report']['allowProfile']
+        assert post('ota-off')==200
+        assert local()['flags']==5
+        assert post('ota-on')==200
+        assert local()['flags']==7
         assert post('permissions\n1')==200
         data=wait(view,lambda d:not d['devices'][0]['report']['allowOta'])
         assert not data['devices'][0]['report']['allowOta'] and not data['devices'][0]['report']['allowProfile']

@@ -3,7 +3,7 @@
 typedef struct {
     unsigned generation;
     int64_t deadline;
-    bool wrote;
+    bool wrote, ipp;
 } remote_transfer_t;
 
 static bool remote_stop(void *ctx) {
@@ -16,6 +16,8 @@ static bool remote_stop(void *ctx) {
 static int remote_write(void *ctx,const uint8_t *b,size_t n) {
     remote_transfer_t *t=ctx;
     if (remote_stop(t)) return -1;
+    // Spooling is reversible. Only sync after every page has rendered.
+    if (t->ipp) return usb_ipp_write(b,n);
     if (n) t->wrote=true;
     return cups_sink_write(b,n)==ESP_OK?0:-1;
 }
@@ -53,8 +55,11 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
     snprintf(gen,sizeof gen,"%u",t.generation);
     if(strcmp(gen,generation)||remote_stop(&t)||is_busy())return;
     usb_printer_info_t info;
-    if(!usb_printer_get_info(&info)||info.ipp_usb)return;
+    if(!usb_printer_get_info(&info))return;
     const printer_driver_t *drv=print_job_match_usb(&info);
+    const char *route=rp_route(drv,info.vid,info.pid,info.ipp_usb);
+    if(!route||strcmp(type,route))return;
+    t.ipp=info.ipp_usb;
     bool local=!strcmp(type,"mono");
     if(local?(!rp_supported(drv)||!rp_valid_size(n)):
         (strcmp(type,"cups")||drv||n<100||n>CUPS_RESULT_MAX))return;
@@ -70,7 +75,9 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
 #endif
     if((local&&!row)||!remote_request(id,"fetch",payload,n,&t)||
        !digest(payload,n,actual)||memcmp(expected,actual,32)||remote_stop(&t))goto cleanup;
-    if(cups_sink_begin(remote_stop,&t)!=ESP_OK)goto cleanup;
+    if(t.ipp) {
+        if(usb_ipp_open(info.vid,info.pid,0,0,!info.ipp_usb_vendor)!=0)goto cleanup;
+    } else if(cups_sink_begin(remote_stop,&t)!=ESP_OK)goto cleanup;
     owns=true;
     if(remote_stop(&t)||print_job_usb_driver()!=drv)goto cleanup;
     if(!remote_request(id,"start",ack,2,&t)||memcmp(ack,"OK",2)||remote_stop(&t))goto cleanup;
@@ -85,10 +92,18 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
             if(remote_write(&t,payload+at,count)<0){ok=false;break;}
         }
     }
-    ok=ok&&t.wrote&&!remote_stop(&t)&&cups_sink_flush()==ESP_OK&&!remote_stop(&t);
+    if(t.ipp) {
+        if(ok&&!remote_stop(&t)) {
+            t.wrote=true; // Transport failure may follow acceptance. Never replay automatically.
+            ok=usb_ipp_sync()==0&&!remote_stop(&t);
+        } else ok=false;
+    } else ok=ok&&t.wrote&&!remote_stop(&t)&&cups_sink_flush()==ESP_OK&&!remote_stop(&t);
     status=ok?"sent":t.wrote?"uncertain":"failed";
 cleanup:
-    if(owns)cups_sink_end(t.wrote&&!ok);
+    if(owns) {
+        if(t.ipp)usb_ipp_close();
+        else cups_sink_end(t.wrote&&!ok);
+    }
     if(payload){erase(payload,cap);sbuf_release(SBUF_PRINT,0);}
     if(row){erase(row,RP_WIDTH);free(row);}
     // Lost acknowledgements become uncertain on the server, never a replay.

@@ -465,6 +465,7 @@ static void recovery_health_task(void *arg)
     (void)arg;
     vTaskDelay(pdMS_TO_TICKS(60 * 1000));
     recovery_healthy();
+    cloud_retry_start();
     vTaskDelete(NULL);
 }
 

@@ -6,6 +6,9 @@ Reviewed local reference:
 
 ## DeskJet 2700 / 2722 update for OnePrint 0.5.11
 
+The project owner [confirmed hardware acceptance](physical-validation-status.md)
+for the HP DeskJet 2722 on 2026-12-28. This applies only to the 2722.
+
 The ESP32 firmware now uses the existing `hp-deskjet-2700` encoder with the
 R6830 vendor USB layout and a separate flatbed eSCL transport. For the observed
 `03f0:1853` layout, send IPP/PWG to `ff/cc/00`, read the IPP response there,
@@ -15,7 +18,7 @@ temporary filesystem.
 
 Run `tools/test_usb_selector.py`, `host/bjl_host selftest`, `host/hp_usb_ipp_host`
 and `host/hp_usb_escl_host` to replay the descriptors, model matching, print
-requests and scan responses. For physical acceptance, check the actual device
+requests and scan responses. For future regression tests, check the actual device
 ID and claimed pairs, then print an A4 colour page from AirPrint and the web
 UI, inspect all four margins, scan a known target with WebScan enabled, cancel
 a scan and print again. An IPP success response confirms job acceptance only.
@@ -39,9 +42,8 @@ superset of it.
   - `hp-deskjet-2700` (implemented in `generic_ipp_pwg.c`)
   - `hp-laserjet-tank-260x` (implemented in `hp_pclms.c`)
   - `brother-dcp-l2548dw` (implemented in `generic_pclxl.c`)
-- Those three are not in the project-owner-confirmed physical-validation
-  list recorded in `docs/physical-validation-status.md`; their presence in
-  the Padavan tree is not physical validation.
+- At the time of this comparison, all three lacked hardware acceptance.
+  See the 2722 update above and the [current validation list](physical-validation-status.md).
 
 Main has newer Canon CAPT diagnostics/timing changes and additional generic
 and HP/Brother entries beyond Padavan. No Canon source code from Padavan

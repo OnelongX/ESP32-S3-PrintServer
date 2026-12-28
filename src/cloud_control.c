@@ -6,6 +6,7 @@
 #include "usb_diag.h"
 #include "print_job.h"
 #include "remote_print.h"
+#include "usb_ipp_transport.h"
 #include "airprint_esp.h"
 #include "scan_service.h"
 #include "shared_buf.h"
@@ -23,6 +24,7 @@
 #include "esp_random.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "esp_sntp.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "nvs.h"
@@ -544,10 +546,14 @@ static bool register_cloud(unsigned start_mode) {
     char secret[65],auth[80];
     char request[192],id[65]={0};
     int64_t epoch=0;
-    if(!registration_body(request))return false;
     uint8_t fingerprint[32],prior[32];
+    if(!registration_body(request)||!digest(request,strlen(request),fingerprint)) {
+        xSemaphoreTake(settings_lock,portMAX_DELAY);
+        if(atomic_load(&mode)==start_mode)cloud_contact(LINK_LOCAL_ERROR);
+        xSemaphoreGive(settings_lock);
+        return false;
+    }
     int request_len=(int)strlen(request);
-    if(!digest(request,request_len,fingerprint))return false;
     bool known=load("sign_bound",prior,sizeof prior)&&!memcmp(fingerprint,prior,sizeof prior);
     if(!known){
         if(!token(secret))return false;
@@ -852,7 +858,7 @@ static void command(char *s) {
     }
 }
 static void cloud_poll(void) {
-    atomic_store(&online,false);
+    // Keep the last acknowledged state visible until this poll has a result.
     atomic_store(&cups_ready_until,0);
     unsigned start_mode=atomic_load(&mode), link=LINK_LOCAL_ERROR;
     if(!(start_mode&1))return;
@@ -908,9 +914,9 @@ static void cloud_poll(void) {
     char r[100]="null";
     if(result_id[0])snprintf(r,sizeof r,"{\"id\":\"%s\",\"state\":\"%s\"}",result_id,result_state);
     int n=snprintf(body,CAP,"{\"cupsFallback\":%s,\"version\":\"%s\",\"uptime\":%u,\"heap\":%u,\"rssi\":%d,\"otaValid\":%s,\"allowOta\":%s,\"allowProfile\":%s,\"printer\":{\"vid\":%u,\"pid\":%u,\"mfg\":\"%s\",\"mdl\":\"%s\",\"cmd\":\"%s\",\"driver\":\"%s\",\"identity\":\"%s\"}%s,\"print\":\"%s\",\"scan\":\"%s\",\"diagnostics\":%s,\"result\":%s,\"scanner\":%s,\"boot\":\"%s\",\"usbGeneration\":%u,\"catalog\":%u,\"probe\":%s}",atomic_load(&usbip_mode)?"false":"true",esp_app_get_description()->version,(unsigned)(esp_timer_get_time()/1000000),(unsigned)esp_get_free_heap_size(),wifi_rssi(),valid?"true":"false",enabled(2)?"true":"false",enabled(4)?"true":"false",i.vid,i.pid,em,ed,ec,drv?drv->id:"",hx,fw,state(a.job.state),state(scan.state),diag,r,print_job_usb_scan_model()?"true":"false",boot_id,(unsigned)usb_generation,(unsigned)catalog_version,probe);
-    if(n>0&&n<CAP&&atomic_load(&remote_enabled)&&!atomic_load(&usbip_mode)&&!printer_target_is_net()&&
-       i.vid&&!i.ipp_usb&&(rp_supported(drv)||!drv)) {
-        int extra=snprintf(body+n-1,CAP-n+1,",\"remotePrint\":\"%s\"}",drv?"mono":"cups");
+    const char *route=rp_route(drv,i.vid,i.pid,i.ipp_usb);
+    if(n>0&&n<CAP&&route&&atomic_load(&remote_enabled)&&!atomic_load(&usbip_mode)&&!printer_target_is_net()) {
+        int extra=snprintf(body+n-1,CAP-n+1,",\"remotePrint\":\"%s\"}",route);
         n=extra>0?n-1+extra:CAP;
     }
     free(diag);
@@ -986,7 +992,11 @@ contact:
 static void poll_if_enabled(void) {
     if(xSemaphoreTake(settings_lock,0)!=pdTRUE)return;
     unsigned m=atomic_load(&mode);
-    bool run=m&&!is_busy()&&!atomic_load(&cups_busy);
+    // First enrollment only exchanges the device identity and public key.
+    // It must work even if a local listener never came up. Never dispatch
+    // work while the service/maintenance gate is busy.
+    bool run=m&&!atomic_load(&cups_busy)&&!web_ota_busy()&&!management_restarting()&&
+             (m==CLOUD_READY||!is_busy());
     if(run&&m==CLOUD_READY&&!has_bearer(&config)) {
         cloud_config_t next=config;
         esp_fill_random(next.bearer,sizeof next.bearer);
@@ -999,8 +1009,10 @@ static void poll_if_enabled(void) {
     xSemaphoreGive(settings_lock);
     if(run) {
         if((m!=CLOUD_READY&&atomic_load(&online)&&bound_id[0])||register_cloud(m)) {
-            atomic_store(&sync_print_consent,false);
-            cloud_poll();
+            if(!is_busy()&&!web_ota_busy()&&!management_restarting()) {
+                atomic_store(&sync_print_consent,false);
+                cloud_poll();
+            }
         }
         xSemaphoreTake(settings_lock,portMAX_DELAY);
         polling=false;
@@ -1012,6 +1024,11 @@ static void poll_if_enabled(void) {
 static void worker(void *arg) {
     (void)arg;
     unsigned wait_s=30;
+#if !defined(PRINTSERVER_QEMU_SELFTEST)
+    static const char *const clocks[]={"ntp.aliyun.com","ntp.tencent.com","pool.ntp.org"};
+    unsigned next_clock=0;
+    int64_t clock_retry=esp_timer_get_time()+15000000;
+#endif
     HEAP_DIAG_STACK("cloud worker",&wait_s);
     for(;;) {
 #ifdef PRINTSERVER_QEMU_CLOUD_TEST
@@ -1021,16 +1038,27 @@ static void worker(void *arg) {
 #else
         if(!atomic_load(&mode)||!wifi_connected()){atomic_store(&online,false);wait_s=30;}
 #ifndef PRINTSERVER_QEMU_SELFTEST
-        else if(time(NULL)>1735689600) {
+        else if(time(NULL)<=1735689600) {
+            // Use the single configured SNTP slot in rotation until first sync.
+            // Never bypass the clock or HTTPS checks to get online.
+            if(esp_timer_get_time()>=clock_retry) {
+                esp_sntp_setservername(0,clocks[next_clock]);
+                next_clock=(next_clock+1)%(sizeof clocks/sizeof clocks[0]);
+                esp_sntp_restart();
+                clock_retry=esp_timer_get_time()+20000000;
+            }
+            wait_s=4;
+        } else {
             poll_if_enabled();
             // mbedTLS + flash writes run inside this poll. Warn while a quarter of
             // the stack is still free, so growth shows up before it bites.
             UBaseType_t hw=uxTaskGetStackHighWaterMark(NULL);
             if(hw<CLOUD_WORKER_STACK/4)ESP_LOGW("cloud","stack low: %u B left of %d",(unsigned)hw,CLOUD_WORKER_STACK);
             unsigned link=cloud_link;
-            if(link==LINK_OK)wait_s=30;
+            if(link==LINK_WAITING)wait_s=4;
+            else if(link==LINK_OK)wait_s=30;
             else if(link==LINK_UNREACHABLE||link==LINK_REJECTED)
-                wait_s=wait_s<60?60:wait_s<300?wait_s*2:300;
+                wait_s=wait_s<30?30:wait_s<150?wait_s*2:300;
             else wait_s=30;
         }
 #else
@@ -1044,8 +1072,12 @@ static void worker(void *arg) {
         int64_t until=start_wait+(int64_t)delay_ms*1000;
         while(esp_timer_get_time()<until) {
             // Sync opt-in promptly while respecting the server's 3s poll floor.
-            if(atomic_load(&sync_print_consent)&&atomic_load(&online)&&
-               esp_timer_get_time()-start_wait>=4000000&&!is_busy()&&!atomic_load(&cups_busy))break;
+            if(atomic_load(&sync_print_consent)&&atomic_load(&mode)&&wifi_connected()&&time(NULL)>1735689600&&
+               esp_timer_get_time()-start_wait>=4000000&&!is_busy()&&!atomic_load(&cups_busy)) {
+                // Consume a single wake-up, retaining normal backoff if registration fails.
+                if(!atomic_load(&online))atomic_store(&sync_print_consent,false);
+                break;
+            }
             support_step();
             vTaskDelay(pdMS_TO_TICKS(500));
         }
@@ -1088,27 +1120,52 @@ void cloud_start(bool (*busy)(void),bool (*enter)(void),void (*leave)(void)) {
         }
     }
     esp_log_level_set("HTTP_CLIENT",ESP_LOG_WARN);
+    xSemaphoreTake(settings_lock,portMAX_DELAY);
     atomic_store(&started,true);
-    if(config.mode&&xTaskCreateWithCaps(worker,"cloud",CLOUD_WORKER_STACK,NULL,2,&worker_handle,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)!=pdPASS)ESP_LOGW("cloud","worker task creation failed");
+    if(config.mode&&xTaskCreateWithCaps(worker,"cloud",CLOUD_WORKER_STACK,NULL,2,&worker_handle,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)!=pdPASS)
+        ESP_LOGW("cloud","worker task creation failed, retry after startup");
+    xSemaphoreGive(settings_lock);
+}
+// Called after the network initialization stack has been released. No
+// allocation on the normal path. A failed allocation can also be retried
+// explicitly from the authenticated settings handler.
+void cloud_retry_start(void) {
+    if(!atomic_load(&started)||!settings_lock||xSemaphoreTake(settings_lock,0)!=pdTRUE)return;
+    if(atomic_load(&mode)&&!worker_handle&&
+       xTaskCreateWithCaps(worker,"cloud",CLOUD_WORKER_STACK,NULL,2,&worker_handle,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)!=pdPASS)
+        ESP_LOGW("cloud","worker allocation retry failed");
+    xSemaphoreGive(settings_lock);
 }
 static void reply(airprint_http_t *h,const char *status,const char *s) {
     airprint_http_send_ex(h,status,"application/json","Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n",s,strlen(s));
 }
+static const char *remote_state(void) {
+    if(!atomic_load(&remote_enabled))return "off";
+    if(atomic_load(&usbip_mode)||printer_target_is_net())return "target";
+    usb_printer_info_t i;
+    if(!usb_printer_get_info(&i)||!i.vid)return "no_printer";
+    const char *route=rp_route(print_job_match_usb(&i),i.vid,i.pid,i.ipp_usb);
+    if(!route)return "unsupported";
+    if(atomic_load(&sync_print_consent))return "syncing";
+    return route;
+}
 static bool cloud_settings(airprint_http_t *h,const char *method,const char *csrf) {
     if(!strcmp(method,"GET")) {
-        char s[416], ref[65]="";
+        char s[512], ref[65]="";
         unsigned m=atomic_load(&mode), r=atomic_load(&registration);
         if(m)registration_id(ref);
         const char *link=!m?"off":cloud_link==LINK_OK?"ok":cloud_link==LINK_UNREACHABLE?"unreachable":
             cloud_link==LINK_REJECTED?"rejected":cloud_link==LINK_LOCAL_ERROR?"local_error":"waiting";
 #if !defined(PRINTSERVER_QEMU_SELFTEST)
-        if(m&&!wifi_connected())link="wifi_offline";
+        if(m&&!worker_handle)link="worker_error";
+        else if(m&&!wifi_connected())link="wifi_offline";
         else if(m&&time(NULL)<=1735689600)link="waiting_time";
+        else if(m&&!atomic_load(&online)&&is_busy()&&cloud_link<=LINK_OK)link="waiting_idle";
 #endif
         const long long age=m&&cloud_last_success_us?(esp_timer_get_time()-cloud_last_success_us)/1000000:-1;
-        snprintf(s,sizeof s,"{\"enabled\":%s,\"flags\":%u,\"online\":%s,\"autoRegistration\":true,\"autoManaged\":%s,\"registration\":\"%s\",\"deviceRef\":\"%s\",\"cloudLink\":\"%s\",\"lastCloudSuccessAgo\":%lld,\"remotePrint\":%s}",
+        snprintf(s,sizeof s,"{\"enabled\":%s,\"flags\":%u,\"online\":%s,\"autoRegistration\":true,\"autoManaged\":%s,\"registration\":\"%s\",\"deviceRef\":\"%s\",\"cloudLink\":\"%s\",\"lastCloudSuccessAgo\":%lld,\"remotePrint\":%s,\"remoteState\":\"%s\"}",
                  m?"true":"false",m&7,(m&1)&&atomic_load(&online)?"true":"false",m&CLOUD_AUTO?"true":"false",
-                 !m?"off":r==REG_REVOKED?"revoked":r==REG_PENDING?"pending":(m&1)?"approved":"waiting",ref,link,age,atomic_load(&remote_enabled)?"true":"false");
+                 !m?"off":r==REG_REVOKED?"revoked":r==REG_PENDING?"pending":(m&1)?"approved":"waiting",ref,link,age,atomic_load(&remote_enabled)?"true":"false",remote_state());
         reply(h,"200 OK",s);
         return true;
     }
@@ -1140,6 +1197,16 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
         return true;
     }
     if(b!=small){free(b);reply(h,"400 Bad Request","{}");return true;}
+    if(!strcmp(v,"reconnect")) {
+        if(!atomic_load(&mode)||(LAN_TOKEN[0]&&!airprint_token_matches(LAN_TOKEN,airprint_http_auth_token(h)))) {
+            reply(h,"403 Forbidden","{}");return true;
+        }
+        if(!worker_handle&&xTaskCreateWithCaps(worker,"cloud",CLOUD_WORKER_STACK,NULL,2,&worker_handle,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)!=pdPASS) {
+            reply(h,"503 Service Unavailable","{}");return true;
+        }
+        atomic_store(&sync_print_consent,true);
+        reply(h,"200 OK","{}");return true;
+    }
     if(!strcmp(v,"print-on")||!strcmp(v,"print-off")) {
         uint8_t allow=!strcmp(v,"print-on");
         if(LAN_TOKEN[0]&&!airprint_token_matches(LAN_TOKEN,airprint_http_auth_token(h))) {
@@ -1191,6 +1258,23 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
     }
     if(!atomic_load(&mode)) {
         reply(h,"403 Forbidden","{}");
+        return true;
+    }
+    if(!strcmp(v,"ota-on")||!strcmp(v,"ota-off")) {
+        unsigned m=atomic_load(&mode);
+        if(!(m&CLOUD_AUTO)||(LAN_TOKEN[0]&&!airprint_token_matches(LAN_TOKEN,airprint_http_auth_token(h)))) {
+            reply(h,"403 Forbidden","{}");return true;
+        }
+        cloud_config_t next=config;
+        next.mode=!strcmp(v,"ota-on")?m|2u:m&~2u;
+        bool ok=next.mode==m||save("config",&next,sizeof next);
+        if(ok&&next.mode!=m) {
+            config.mode=next.mode;
+            atomic_store(&mode,next.mode);
+            atomic_store(&sync_print_consent,true);
+        }
+        erase(&next,sizeof next);
+        reply(h,ok?"200 OK":"500 Internal Server Error","{}");
         return true;
     }
     if(!strncmp(v,"permissions\n",12)) {

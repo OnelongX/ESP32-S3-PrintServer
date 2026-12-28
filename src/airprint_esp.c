@@ -43,6 +43,7 @@
 #include "shared_buf.h"
 #include "status_led.h"
 #include "usb_ipp_transport.h"
+#include "hp_usb_escl.h"
 #include "usb_printer.h"
 #include "usbip_server.h"
 #include "usbip_wire.h"
@@ -878,10 +879,16 @@ static bool scan_escl_available(void *ctx)
     return !scan_target_is_net() && !usb_scanner_is_brother();
 }
 
+static bool scan_hp_escl(void *ctx)
+{
+    (void)ctx;
+    return !scan_target_is_net() && usb_scanner_is_hp_escl();
+}
+
 static bool scan_is_jpeg_source(void *ctx)
 {
     (void)ctx;
-    return atomic_load(&s_scan_is_net);
+    return atomic_load(&s_scan_is_net) || usb_scanner_is_hp_escl();
 }
 
 static int scan_acquire_jpeg(void *ctx, const pixma_params_t *params, bool gray,
@@ -890,6 +897,12 @@ static int scan_acquire_jpeg(void *ctx, const pixma_params_t *params, bool gray,
                              volatile bool *cancel)
 {
     (void)ctx;
+    if (!atomic_load(&s_scan_is_net)) {
+        if (!usb_scanner_is_hp_escl()) return PIXMA_EIO;
+        const pixma_io_t hp = {.read = scan_read, .write = scan_write, .sleep_ms = s_scan_cfg.io.sleep_ms,
+                               .now_ms = scan_now_ms, .phase = phase, .ctx = phase_u, .unsynced = scan_unsynced};
+        return hp_usb_escl_scan(&hp, params, gray, emit, emit_u, cancel);
+    }
     return net_scan_acquire_jpeg(params, gray, emit, emit_u, phase, phase_u, cancel);
 }
 
@@ -1266,6 +1279,7 @@ esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_j
         .close = scan_close,
         .acquire_rgb = scan_acquire_rgb,
         .is_jpeg_source = scan_is_jpeg_source,
+        .hp_usb_escl = scan_hp_escl,
         .acquire_jpeg = scan_acquire_jpeg,
         .escl_available = scan_escl_available,
         .io = {.write = scan_write, .read = scan_read, .sleep_ms = scan_sleep},
@@ -1295,6 +1309,8 @@ esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_j
             s_scan_cfg.wait_open = NULL;
             s_scan_cfg.close = dev_scan_close;
             s_scan_cfg.acquire_rgb = NULL;
+            s_scan_cfg.hp_usb_escl = NULL;
+            s_scan_cfg.is_jpeg_source = NULL;
             s_scan_cfg.usb_diag = NULL;
             s_scan_cfg.escl_available = NULL;
             s_scan_cfg.io = fake_scanner_io(&s_fake_scanner);

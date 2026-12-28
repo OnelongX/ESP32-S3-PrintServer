@@ -21,7 +21,9 @@ typedef struct {
 typedef usb_standard_desc_t usb_config_desc_t, usb_intf_desc_t, usb_ep_desc_t;
 static const usb_standard_desc_t *usb_parse_next_descriptor(
  const usb_standard_desc_t *d,int count,int *i) { return ++*i<count ? d+1 : NULL; }
-static struct { int intf,protocol,alt,ep_out,ep_in,p_intr,p_intr_mps; } s_p;
+enum { BROTHER_SCAN_INTERFACE=1 };
+static struct { int intf,protocol,alt,ep_out,ep_in,p_intr,p_intr_mps;
+ int scan_intf,scan_ep_in,scan_ep_out,scan_ep_intr,scan_mps,scan_intr_mps; } s_p;
 """
 CASES = r"""
 #define IF(n,c,p) {4,0,c,1,p,n}
@@ -49,13 +51,27 @@ VENDOR_CASES = r"""
 int main(void) {
  uint8_t i=9,a=9,o=9,n=9;
  usb_config_desc_t v[]={{0,6}, IFV(0,255,0,0),EPV(1),EPV(130),IFV(1,7,1,0),EPV(2)};
- assert(find_vendor_ipp_interface(v,&i,&a,&o,&n) && i==0 && a==0 && o==1 && n==130);
+ assert(find_vendor_ipp_interface(v,false,&i,&a,&o,&n) && i==0 && a==0 && o==1 && n==130);
  usb_config_desc_t one[]={{0,3}, IFV(0,255,0,0),EPV(1)};
- assert(!find_vendor_ipp_interface(one,&i,&a,&o,&n));
+ assert(!find_vendor_ipp_interface(one,false,&i,&a,&o,&n));
  usb_config_desc_t alt[]={{0,4}, IFV(0,255,0,1),EPV(1),EPV(129)};
- assert(!find_vendor_ipp_interface(alt,&i,&a,&o,&n));
+ assert(!find_vendor_ipp_interface(alt,false,&i,&a,&o,&n));
  usb_config_desc_t std[]={{0,4}, IFV(0,7,4,0),EPV(1),EPV(129)};
- assert(!find_vendor_ipp_interface(std,&i,&a,&o,&n));
+ assert(!find_vendor_ipp_interface(std,false,&i,&a,&o,&n));
+ // Reordered DeskJet descriptors. A scanner pair must never take the IPP job.
+ #define HPIF(num,sub,proto) {4,0,255,sub,proto,num,0}
+ #define HPEP(addr) {.bDescriptorType=5,.bmAttributes=2,.bEndpointAddress=addr,.wMaxPacketSize=64}
+ usb_config_desc_t hp[]={{0,10},HPIF(2,4,1),HPEP(4),HPEP(0x85),
+                         HPIF(0,0xcc,0),HPEP(1),HPEP(0x82),HPIF(3,4,1),HPEP(10),HPEP(0x8b)};
+ assert(find_vendor_ipp_interface(hp,true,&i,&a,&o,&n) && i==0 && o==1 && n==0x82);
+ s_p.intf=i;
+ assert(find_scanner_interface(hp,false,true) && s_p.scan_intf==2 && s_p.scan_ep_in==0x85);
+ hp[1].bInterfaceProtocol=2;
+ assert(find_scanner_interface(hp,false,true) && s_p.scan_intf==3);
+ hp[0].wTotalLength=7;
+ assert(!find_scanner_interface(hp,false,true));
+ hp[4].bInterfaceSubClass=4;
+ assert(!find_vendor_ipp_interface(hp,true,&i,&a,&o,&n));
 }
 """
 
@@ -103,6 +119,8 @@ int main(void) {
         source = (ROOT / "src/usb_printer.c").read_text(encoding="utf8")
         selector = source[source.index("static bool find_vendor_ipp_interface("):
                           source.index("static void log_interfaces(")]
+        selector += source[source.index("static bool find_scanner_interface("):
+                           source.index("static esp_err_t read_printer_id(")]
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "vendor.exe"
             subprocess.run(["gcc", "-std=c11", "-x", "c", "-", "-o", str(exe)],

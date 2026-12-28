@@ -36,6 +36,7 @@ export interface PrinterState {
 
 export interface ScanState {
   scanner: boolean;
+  hpEscl?: boolean;
   phase?: string;
   usb_ep?: number;
   reconnect_usb?: boolean;

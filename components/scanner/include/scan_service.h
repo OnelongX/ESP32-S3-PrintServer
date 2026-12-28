@@ -44,6 +44,7 @@ typedef struct {
                        void *user, volatile bool *cancel);
     // Optional pre-encoded JPEG stream source (e.g. network eSCL scanner).
     bool (*is_jpeg_source)(void *ctx);
+    bool (*hp_usb_escl)(void *ctx); // DeskJet platen, native JPEG at 75/300/600 dpi
     int (*acquire_jpeg)(void *ctx, const pixma_params_t *params, bool gray,
                         int (*emit)(void *u, const uint8_t *data, size_t len), void *emit_u,
                         void (*phase)(void *u, const char *name), void *phase_u,

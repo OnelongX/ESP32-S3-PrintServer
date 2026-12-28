@@ -712,6 +712,13 @@ try {
       const start = main.getByRole('button',{name:'开始扫描'});
       await start.waitFor();
       await shot('scanner');
+      await push({...initial, scan:{...initial.scan, hpEscl:true,button:{dpi:300,paper:'a4'}}});
+      await main.getByText(/HP 平板扫描/).waitFor();
+      assert.equal(await main.getByRole('button',{name:'150 dpi'}).count(),0);
+      assert.equal(await main.getByRole('button',{name:'300 dpi'}).isEnabled(),true);
+      assert.equal(await main.getByText('原稿增强').count(),0);
+      await push(initial);
+      await main.getByRole('button',{name:'150 dpi'}).waitFor();
       await push(mode('attached'));
       await noVirtualUsb();
       await push(automatic('attached'));

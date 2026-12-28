@@ -26,9 +26,8 @@ extern "C" {
 
 // Opens the transport on the attached USB device and holds the USB job gate.
 // bus/address are ignored (ESP32 has one OTG host port and main tracks the
-// attached device); vid:pid 0 matches any device. Main's USB layer only claims
-// the class 7/1/4 IPP-over-USB interface, so `standard` is documented for API
-// parity: the device must have enumerated with usb_printer_info_t.ipp_usb.
+// attached device); vid:pid 0 matches any device. Set standard for a 7/1/4
+// interface, clear it for a matched vendor-specific IPP interface.
 // Returns 0 on success, -1 on error. The next open resets the cancel flag.
 int usb_ipp_open(unsigned vid, unsigned pid, int bus, int address, bool standard);
 // Standard USB printer-class GET_PORT_STATUS over EP0, for idle IPP-over-USB
@@ -48,6 +47,7 @@ int usb_ipp_write(const uint8_t *data, size_t len);
 int usb_ipp_read(uint8_t *buf, size_t cap, uint32_t timeout_ms);
 // Sends the spooled request over USB and reads the HTTP response. Returns 0 for
 // HTTP 200/201, -1 on transport failure, cancellation or another HTTP status.
+// The DeskJet 2700 also requires a complete, successful IPP Print-Job reply.
 int usb_ipp_sync(void);
 // Frees transport buffers and releases the USB job gate.
 void usb_ipp_close(void);

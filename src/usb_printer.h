@@ -145,6 +145,7 @@ int usb_scanner_read(uint8_t *buf, size_t len, uint32_t timeout_ms);
 // Optional Canon interrupt IN; the transfer stays queued if no event arrives.
 bool usb_scanner_has_interrupt(void);
 int usb_scanner_read_interrupt(uint8_t *buf, size_t len, uint32_t timeout_ms);
+bool usb_scanner_is_hp_escl(void);
 // Only the supported Brother interface can issue scanner session controls.
 bool usb_scanner_is_brother(void);
 int usb_scanner_brother_session(uint8_t request, uint8_t reply[5]);

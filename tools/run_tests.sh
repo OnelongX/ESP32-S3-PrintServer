@@ -79,6 +79,8 @@ python3 tools/test_lbp3000_raw_probe.py
 python3 tools/test_lbp3000_raster_verify.py
 host/net_printer_host
 host/wifi_setup_host
+host/hp_usb_escl_host
+host/hp_usb_ipp_host
 host/status_led_host
 host/brother_host "$OUT"
 python3 tools/check_brother_print.py "$OUT"

@@ -106,7 +106,7 @@ typedef struct {
     uint8_t scan_intf, scan_ep_out, scan_ep_in, scan_ep_intr;
     uint16_t scan_intr_mps;
     uint16_t scan_mps;                  // bulk IN max packet size: reads are multiples of it
-    bool scan_claimed, scan_brother;
+    bool scan_claimed, scan_brother, scan_hp_escl;
     atomic_bool scan_active;
     atomic_bool scan_stuck;             // unresolved session: quarantine until detach
     scan_wait_t scan_wait;              // worker owns until job_active is released
@@ -130,7 +130,6 @@ typedef struct {
     size_t resp_len;
     char msg[MSG_BUF_SIZE];             // XML reply being reassembled (client task)
     size_t msg_len;
-    atomic_bool ipp_resp_logged;        // logs first IPP-over-USB HTTP status line per job
     char last_status[320];              // last logged status summary
     usb_printer_status_t status;        // parsed GetStatusResponse (under lock)
     uint8_t port_status;                // last successful GET_PORT_STATUS
@@ -201,8 +200,10 @@ static bool is_capt_printer(const usb_printer_info_t *info)
 
 static void in_submit(void)
 {
+    // IPP responses belong to usb_printer_read(). Polling here can consume
+    // the HTTP status line before the synchronous reader starts.
     if (s_share_owned || s_p.gone || s_p.scan_active || s_p.scan_stuck || atomic_load(&s_p.bin_rx_active) ||
-        is_capt_printer(&s_p.info) || (s_p.info.vid != CANON_VID && s_p.protocol != 4) ||
+        is_capt_printer(&s_p.info) || s_p.info.vid != CANON_VID || s_p.protocol == 4 ||
         !s_p.ep_in || atomic_load(&s_p.in_stopped) || atomic_load(&s_p.closing))
         return;
     if (atomic_exchange(&s_p.in_inflight, true))
@@ -381,24 +382,7 @@ static void in_cb(usb_transfer_t *xfer)
     }
     if (xfer->status == USB_TRANSFER_STATUS_COMPLETED && xfer->actual_num_bytes > 0) {
         size_t n = xfer->actual_num_bytes;
-        if (s_p.protocol == 4) {
-            if (!atomic_load(&s_p.ipp_resp_logged)) {
-                char status_line[96];
-                size_t k = 0;
-                const char *buf = (const char *)xfer->data_buffer;
-                while (k < n && k + 1 < sizeof(status_line) && buf[k] != '\r' && buf[k] != '\n') {
-                    status_line[k] = (buf[k] >= 0x20 && buf[k] < 0x7f) ? buf[k] : ' ';
-                    k++;
-                }
-                status_line[k] = 0;
-                if (strncmp(status_line, "HTTP/1.", 7) == 0) {
-                    ESP_LOGI(TAG, "IPP-over-USB response: %s", status_line);
-                    atomic_store(&s_p.ipp_resp_logged, true);
-                }
-            }
-            in_submit();
-            return;
-        }
+        if (s_p.protocol == 4) return;
         if (s_p.msg_len + n >= MSG_BUF_SIZE) {
             ESP_LOGW(TAG, "back-channel message too long, dropped");
             s_p.msg_len = 0;
@@ -555,7 +539,7 @@ static void release_device(void)
     free_scan_transfers();
     if (s_p.scan_claimed)
         usb_host_interface_release(s_p.client, s_p.dev, s_p.scan_intf);
-    s_p.scan_claimed = s_p.scan_brother = false;
+    s_p.scan_claimed = s_p.scan_brother = s_p.scan_hp_escl = false;
     if (s_p.scan_intr)
         usb_host_transfer_free(s_p.scan_intr);  // detach reaps the interrupt before releasing the device
     s_p.scan_intr = NULL;
@@ -707,7 +691,7 @@ static bool find_ipp_usb_interface(const usb_config_desc_t *cfg, uint8_t *out_in
 // vendor interface instead of class 7/1/4. Only alt setting 0 with a bulk IN
 // and a bulk OUT endpoint qualifies; the caller claims it only for a driver
 // that requires IPP-over-USB, so an unmatched device keeps its interfaces.
-static bool find_vendor_ipp_interface(const usb_config_desc_t *cfg, uint8_t *out_intf, uint8_t *out_alt,
+static bool find_vendor_ipp_interface(const usb_config_desc_t *cfg, bool deskjet, uint8_t *out_intf, uint8_t *out_alt,
                                       uint8_t *out_ep_out, uint8_t *out_ep_in)
 {
     int offset = 0;
@@ -727,7 +711,8 @@ static bool find_vendor_ipp_interface(const usb_config_desc_t *cfg, uint8_t *out
             if (!d)
                 break;
             const usb_intf_desc_t *intf = (const usb_intf_desc_t *)d;
-            in_vendor = intf->bInterfaceClass == USB_CLASS_VENDOR && intf->bAlternateSetting == 0;
+            in_vendor = intf->bInterfaceClass == USB_CLASS_VENDOR && intf->bAlternateSetting == 0 &&
+                        (!deskjet || (intf->bInterfaceSubClass == 0xcc && intf->bInterfaceProtocol == 0));
             cur_intf = intf->bInterfaceNumber;
             cur_alt = intf->bAlternateSetting;
             cur_out = cur_in = 0;
@@ -764,7 +749,7 @@ static void log_interfaces(const usb_config_desc_t *cfg)
 
 // The scanner function: a vendor-specific interface with a bulk IN and a
 // bulk OUT endpoint (SANE's pixma backend uses interface 0 of the MG2500).
-static bool find_scanner_interface(const usb_config_desc_t *cfg, bool brother)
+static bool find_scanner_interface(const usb_config_desc_t *cfg, bool brother, bool hp_escl)
 {
     int offset = 0;
     const usb_standard_desc_t *d = (const usb_standard_desc_t *)cfg;
@@ -788,6 +773,7 @@ static bool find_scanner_interface(const usb_config_desc_t *cfg, bool brother)
             const usb_intf_desc_t *i = (const usb_intf_desc_t *)d;
             cand = i->bInterfaceClass == USB_CLASS_VENDOR && i->bAlternateSetting == 0 &&
                    i->bInterfaceNumber != s_p.intf &&
+                   (!hp_escl || (i->bInterfaceSubClass == 4 && i->bInterfaceProtocol == 1)) &&
                    (!brother || i->bInterfaceNumber == BROTHER_SCAN_INTERFACE);
             intf = i->bInterfaceNumber;
             in = out = intr = 0;
@@ -887,11 +873,12 @@ static void open_device(uint8_t addr)
     uint8_t ipp_intf = 0, ipp_alt = 0, ipp_out = 0, ipp_in = 0;
     bool has_ipp = find_ipp_usb_interface(cfg, &ipp_intf, &ipp_alt, &ipp_out, &ipp_in);
     uint8_t vin_intf = 0, vin_alt = 0, vin_out = 0, vin_in = 0;
-    bool has_vendor = find_vendor_ipp_interface(cfg, &vin_intf, &vin_alt, &vin_out, &vin_in);
+    bool deskjet = info.vid == 0x03f0 && info.pid == 0x1853;
+    bool has_vendor = !has_ipp && find_vendor_ipp_interface(cfg, deskjet, &vin_intf, &vin_alt, &vin_out, &vin_in);
     // A vendor IPP interface is only ever claimed for a driver that requires
     // IPP-over-USB: an unmatched device keeps its interfaces untouched.
     bool vendor_ok = false;
-    if (has_vendor && !has_ipp) {
+    if (!has_std && has_vendor) {
         const printer_driver_t *m = printer_driver_match_usb(info.vid, info.pid, info.device_id, info.product);
         vendor_ok = m && m->usb_ipp;
     }
@@ -943,6 +930,8 @@ static void open_device(uint8_t addr)
         const printer_driver_t *matched = printer_driver_match_usb(info.vid, info.pid, info.device_id, info.product);
         // IPP-over-USB first on the standard 7/1/4 interface, then on a vendor
         // interface, but the latter only for a driver that requires IPP-over-USB.
+        if (!has_ipp && !deskjet && matched && !strcmp(matched->id, "hp-deskjet-2700"))
+            has_vendor = find_vendor_ipp_interface(cfg, true, &vin_intf, &vin_alt, &vin_out, &vin_in);
         bool use_vendor_ipp = !has_ipp && matched && matched->usb_ipp && has_vendor;
         if ((!matched || matched->usb_ipp) && (has_ipp || use_vendor_ipp)) {
             if (matched)
@@ -1006,8 +995,13 @@ static void open_device(uint8_t addr)
     s_p.port_status_unsupported = false;
     s_p.soft_reset_unsupported = false;
     s_p.scan_brother = brother_scan_model(info.vid, info.pid);
-    if (s_p.protocol != 4 && (info.vid == CANON_VID || s_p.scan_brother) &&
-        find_scanner_interface(cfg, s_p.scan_brother)) {
+    // DeskJet 2700 / 2722 has separate HTTP functions. Never run PIXMA on
+    // an IPP endpoint or use the generic vendor scanner heuristic here.
+    s_p.scan_hp_escl = deskjet && info.ipp_usb &&
+                       printer_driver_match_usb(info.vid, info.pid, info.device_id, info.product) ==
+                           printer_driver_find("hp-deskjet-2700");
+    if ((s_p.scan_hp_escl || (s_p.protocol != 4 && (info.vid == CANON_VID || s_p.scan_brother))) &&
+        find_scanner_interface(cfg, s_p.scan_brother, s_p.scan_hp_escl)) {
         err = usb_host_interface_claim(s_p.client, s_p.dev, s_p.scan_intf, 0);
         s_p.scan_claimed = err == ESP_OK;
         usb_diag_event(s_p.scan_claimed ? UD_SCAN_IF : UD_SCAN_CLAIM_FAIL, s_p.scan_intf,
@@ -1055,7 +1049,6 @@ static void open_device(uint8_t addr)
         if (s_p.conn_cb) s_p.conn_cb(false, NULL);
     }
     s_p.msg_len = 0;
-    atomic_store(&s_p.ipp_resp_logged, false);
     s_p.last_status[0] = 0;
     memset(&s_p.status, 0, sizeof(s_p.status));
     atomic_store(&s_p.in_stopped, false);
@@ -1567,7 +1560,6 @@ static esp_err_t begin_print(bool raw, bool firmware, uint32_t stall_ms, uint32_
     s_p.bin_rx_len = 0;
     xSemaphoreGive(s_p.lock);
     atomic_store(&s_p.bin_rx_active, false);
-    atomic_store(&s_p.ipp_resp_logged, false);
     return ESP_OK;
 }
 
@@ -2209,6 +2201,11 @@ int usb_scanner_read_interrupt(uint8_t *buf, size_t len, uint32_t timeout_ms)
     }
     memcpy(buf, x->data_buffer, (size_t)x->actual_num_bytes);
     return x->actual_num_bytes;
+}
+
+bool usb_scanner_is_hp_escl(void)
+{
+    return s_p.scan_hp_escl && (s_p.scan_active || usb_scanner_present());
 }
 
 bool usb_scanner_is_brother(void)

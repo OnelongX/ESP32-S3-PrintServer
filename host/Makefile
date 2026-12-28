@@ -22,7 +22,7 @@ INC = -I../components/canon_bjl/include -I../components/airprint/include -I../co
       -I../components/scanner/include -I../components/scanner -I../components/webui/include \
       -I../components/oled/include
 
-all: shared_buf_host ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_format_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host capt_host capt_sim bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host ml1915_qpdl_host hp1110_host drivers_host
+all: shared_buf_host ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_format_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host capt_host capt_sim bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host hp_usb_escl_host hp_usb_ipp_host status_led_host ml1915_qpdl_host hp1110_host drivers_host
 
 bjl_host: bjl_host.c $(BJL) $(PRINTERS) $(JPEG_ENC) ../components/airprint/printer_driver.c ../components/canon_bjl/include/*.h \
           ../components/airprint/include/printer_driver.h
@@ -154,6 +154,12 @@ brother_7470d_host: brother_7470d_host.c $(PRINTERS) $(JPEG_ENC) $(BJL) ../compo
 brother_scan_host: brother_scan_host.c ../components/scanner/brother_scan.c ../components/scanner/fake_brother_scanner.c
 	$(CC) $(CFLAGS) $(INC) $^ -o $@
 
+hp_usb_escl_host: hp_usb_escl_host.c ../components/scanner/hp_usb_escl.c ../components/scanner/include/hp_usb_escl.h
+	$(CC) $(CFLAGS) $(INC) $(filter %.c,$^) -o $@
+
+hp_usb_ipp_host: hp_usb_ipp_host.c ../components/printers/generic_ipp_pwg.c ../components/airprint/printer_driver.c ../src/usb_ipp.c
+	$(CC) $(CFLAGS) $(INC) $(filter-out ../src/usb_ipp.c,$^) -o $@
+
 wifi_setup_host: wifi_setup_host.c ../src/wifi_setup_form.c ../src/wifi_setup_form.h
 	$(CC) $(CFLAGS) -I../src wifi_setup_host.c ../src/wifi_setup_form.c -o $@
 
@@ -176,4 +182,4 @@ status_led_host: status_led_host.c ../src/led_state.h
 	$(CC) $(CFLAGS) -I../src status_led_host.c -o $@
 
 clean:
-	rm -rf pdf_host pdf_render_host pdf_jpeg_host pdf_inflate_host inflate_comp.bin inflate_raw.bin pdf_content.bin ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_format_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host capt_host capt_sim capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host status_led_host ml1915_qpdl_host drivers_host out *.prn *.png *.raw
+	rm -rf pdf_host pdf_render_host pdf_jpeg_host pdf_inflate_host inflate_comp.bin inflate_raw.bin pdf_content.bin ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_format_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host capt_host capt_sim capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host hp_usb_escl_host hp_usb_ipp_host status_led_host ml1915_qpdl_host drivers_host out *.prn *.png *.raw

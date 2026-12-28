@@ -94,6 +94,8 @@
   const st = $derived(device.scan);
   const stTgt = $derived(device.scan_target);
   const scanMode = $derived<'usb' | 'net'>(stTgt?.mode ?? 'usb');
+  const hpEscl = $derived(scanMode === 'usb' && !!st?.hpEscl);
+  const scanDpi = $derived(hpEscl && dpi === 150 ? 300 : dpi);
   const printMode = $derived<'usb' | 'net'>(device.target?.mode ?? 'usb');
   const waiting = $derived(st?.state === 'waiting');
   const scanning = $derived(st?.state === 'scanning' || scanUi.streaming);
@@ -115,6 +117,8 @@
       }
       return `正在扫描 ${Math.round(progress * 100)}% · ${formatSize(scanUi.received || st.bytes)}${who}`;
     }
+    if (st.state === 'failed' && st.phase === 'hp_webscan')
+      return 'HP 扫描仪暂不可用。请确认没有其他扫描任务，并在打印机管理页启用 WebScan（网页扫描）。';
     if (st.state === 'failed') return `扫描失败：${scanError(st.error)}`;
     if (st.state === 'canceled') return '已取消';
     if (st.state === 'done') return `扫描完成：${st.width} × ${st.height} 像素 · ${st.dpi} dpi · ${Math.round(st.elapsed)} 秒`;
@@ -219,14 +223,14 @@
 
   async function runScan(): Promise<StoredFile | null> {
     starting = true;
-    const opts = { gray, clean, adf: scanMode === 'net' && adf };
+    const opts = { gray, clean: !hpEscl && clean, adf: scanMode === 'net' && adf };
     try {
-      if (dpi >= 600) {
-        const p = startStream(paper, dpi, opts);
+      if (scanDpi >= 600) {
+        const p = startStream(paper, scanDpi, opts);
         starting = false;
         return await p;
       } else {
-        const id = await startKept(paper, dpi, opts);
+        const id = await startKept(paper, scanDpi, opts);
         starting = false;
         return id ? await whenSaved(id) : null;
       }
@@ -293,12 +297,12 @@
     <div class="field">
       <span class="label">分辨率</span>
       <div class="seg">
-        {#each [150, 300, 600] as d}
-          <button class:on={dpi === d} onclick={() => (dpi = d)} disabled={scanning}>{d} dpi</button>
+        {#each (hpEscl ? [300, 600] : [150, 300, 600]) as d}
+          <button class:on={scanDpi === d} onclick={() => (dpi = d)} disabled={scanning}>{d} dpi</button>
         {/each}
       </div>
       <p class="muted small">
-        {#if dpi === 150}快速扫描，适合在屏幕上阅读。{:else if dpi === 300}适合文档和复印。{:else}适合照片，耗时较长。只有当前浏览器接收，请保持此页面打开。{/if}
+        {#if scanDpi === 150}快速扫描，适合在屏幕上阅读。{:else if scanDpi === 300}适合文档和复印。{:else}适合照片，耗时较长。只有当前浏览器接收，请保持此页面打开。{/if}
       </p>
     </div>
     <div class="field">
@@ -311,6 +315,9 @@
         <p class="muted small">单通道灰度 JPEG，体积更小、传输更快。</p>
       {/if}
     </div>
+    {#if hpEscl}
+      <p class="muted small">HP 平板扫描 · 直接接收 JPEG。请在打印机管理页启用 WebScan（网页扫描）。</p>
+    {:else}
     <div class="field">
       <span class="label">原稿增强</span>
       <div class="seg">
@@ -325,6 +332,7 @@
         </p>
       {/if}
     </div>
+    {/if}
     {#if scanMode === 'net'}
       <div class="field">
         <span class="label">进纸方式</span>

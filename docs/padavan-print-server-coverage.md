@@ -4,7 +4,23 @@ Reviewed local reference:
 `C:\Users\GYKJ\Desktop\星闪\Padavan-Print-Server` at commit `b088439`
 (overlay `overlay/trunk/user/printbridge/printers`).
 
-## Actual driver differences
+## DeskJet 2700 / 2722 update for OnePrint 0.5.11
+
+The ESP32 firmware now uses the existing `hp-deskjet-2700` encoder with the
+R6830 vendor USB layout and a separate flatbed eSCL transport. For the observed
+`03f0:1853` layout, send IPP/PWG to `ff/cc/00`, read the IPP response there,
+and scan on a distinct `ff/04/01` interface. The two jobs share the USB queue.
+The ESP32 retains the 4 MiB PSRAM spool limit. It does not use the router's
+temporary filesystem.
+
+Run `tools/test_usb_selector.py`, `host/bjl_host selftest`, `host/hp_usb_ipp_host`
+and `host/hp_usb_escl_host` to replay the descriptors, model matching, print
+requests and scan responses. For physical acceptance, check the actual device
+ID and claimed pairs, then print an A4 colour page from AirPrint and the web
+UI, inspect all four margins, scan a known target with WebScan enabled, cancel
+a scan and print again. An IPP success response confirms job acceptance only.
+
+## Original driver comparison
 
 The Padavan tree is a port/overlay of the OnePrint driver code, not a
 superset of it.

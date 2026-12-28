@@ -19,12 +19,14 @@
 #include <string.h>
 #include <strings.h>
 
+#ifndef USB_IPP_HOST_TEST
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "usb_printer.h"
+#endif
 
 static const char *TAG = "usb_ipp";
 
@@ -47,7 +49,7 @@ static struct {
     char *reply;                 // USB_IPP_MAX_REPLY, allocated on first sync
     size_t reply_off, reply_len;
     char hdr[USB_IPP_HDR_MAX];   // request header copy
-    bool open;
+    bool open, deskjet;
 } s;
 static atomic_bool s_cancel;
 
@@ -266,6 +268,8 @@ static size_t reply_size(const char *head, size_t header)
             return header + 16u * 1024u * 1024u;
         cl = cl * 10u + d;
     }
+    while (*v == ' ' || *v == '\t') ++v;
+    if (v[0] != '\r' || v[1] != '\n') return 0;
     return header + cl;
 }
 
@@ -303,7 +307,7 @@ static bool chunked_complete(const char *b, size_t n)
     while (pos < n) {
         size_t csz = 0, hlen = 0;
         if (!parse_chunk_head(b + pos, n - pos, &csz, &hlen))
-            return memchr(b + pos, '\n', n - pos) != NULL;
+            return false;
         pos += hlen;
         if (csz == 0) {
             while (pos < n) {
@@ -346,8 +350,7 @@ int usb_ipp_open(unsigned vid, unsigned pid, int bus, int address, bool standard
 {
     (void)bus;
     (void)address;
-    usb_ipp_close();
-    atomic_store(&s_cancel, false);
+    // A second caller must queue behind the current job, never close it.
     usb_printer_info_t info;
     if (!usb_printer_connected() || !usb_printer_get_info(&info)) return -1;
     if ((vid && info.vid != vid) || (pid && info.pid != pid) || !info.ipp_usb) {
@@ -372,8 +375,10 @@ int usb_ipp_open(unsigned vid, unsigned pid, int bus, int address, bool standard
         usb_printer_job_end(false);
         return -1;
     }
+    atomic_store(&s_cancel, false);
     spool_free();
     s.reply_off = s.reply_len = 0;
+    s.deskjet = info.vid == 0x03f0 && info.pid == 0x1853;
     s.open = true;
     return 0;
 }
@@ -516,7 +521,9 @@ int usb_ipp_sync(void)
             continue;
         }
         if (got < 0) break;
-        if (now_ms() - last >= USB_IPP_RESPONSE_IDLE_MS) break;
+        // The DeskJet can take several seconds to start a response after
+        // consuming a colour page. Keep the overall deadline and cancellation.
+        if ((used || !s.deskjet) && now_ms() - last >= USB_IPP_RESPONSE_IDLE_MS) break;
     }
     if (used < 12 || memcmp(head, "HTTP/", 5) != 0) {
         ESP_LOGW(TAG, "no HTTP response (%u bytes) after %lld ms", (unsigned)used,
@@ -535,7 +542,27 @@ int usb_ipp_sync(void)
     if (body) {
         s.reply_off = (size_t)(body + 4 - head);
         bool chunks = !header_value(head, "Content-Length:") && header_value(head, "Transfer-Encoding:");
+        if (s.deskjet) {
+            const char *te = header_value(head, "Transfer-Encoding:");
+            if (te) {
+                te += strspn(te, " \t");
+                if (!chunks || strncasecmp(te, "chunked\r\n", 9) ||
+                    !chunked_complete(head + s.reply_off, used - s.reply_off)) return -1;
+            } else if (!whole) return -1;
+        }
         s.reply_len = chunks ? s.reply_off + unchunk(head + s.reply_off, used - s.reply_off) : used;
+    }
+    if (s.deskjet) {
+        // HTTP success alone is not IPP Print-Job acceptance. The PWG
+        // encoder uses request-id 1, and status class 0 is successful.
+        if (!body || s.reply_len < s.reply_off + 9 || (whole && whole != rx_total) ||
+            used != rx_total) return -1;
+        const uint8_t *ipp = (const uint8_t *)head + s.reply_off;
+        if ((ipp[0] != 1 && ipp[0] != 2) || ipp[2] ||
+            ipp[4] || ipp[5] || ipp[6] || ipp[7] != 1 || head[s.reply_len-1] != 3) {
+            ESP_LOGW(TAG, "invalid or rejected DeskJet reply, IPP status %02x%02x", ipp[2], ipp[3]);
+            return -1;
+        }
     }
     return status == 200 || status == 201 ? 0 : -1;
 }

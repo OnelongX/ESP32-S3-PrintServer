@@ -69,7 +69,7 @@ const printer_driver_t *print_job_usb_driver(void)
 
 static const char *scan_model_for(const usb_printer_info_t *info, const printer_driver_t *driver)
 {
-    return !info->ipp_usb && usb_scanner_present()
+    return (!info->ipp_usb || usb_scanner_is_hp_escl()) && usb_scanner_present()
         ? printer_usb_scan_model(driver, info->vid, info->pid, info->device_id, info->product) : NULL;
 }
 

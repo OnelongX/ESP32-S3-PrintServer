@@ -400,6 +400,18 @@ static bool is_pcl3gui_tok(const char *t, size_t len)
     return tok_eq(t, len, "PCL3GUI") || tok_eq(t, len, "PCL3GUI2");
 }
 
+static bool deskjet_2700_model(const char *name)
+{
+    name = without_prefix(without_prefix(name, "HP "), "Hewlett-Packard ");
+    return same_model(name, "DeskJet 2722") || same_model(name, "DeskJet 2722 All-in-One Printer") ||
+           same_model(name, "DeskJet 2700") || same_model(name, "DeskJet 2700 All-in-One Printer");
+}
+
+static bool is_dj_pwg_tok(const char *t, size_t len)
+{
+    return tok_eq(t, len, "PWGRaster") || tok_eq(t, len, "PWG-Raster") || tok_eq(t, len, "IPP");
+}
+
 static bool is_hp_pclms_tok(const char *t, size_t len)
 {
     return is_pclm_tok(t, len) || tok_eq(t, len, "HBPL1");
@@ -988,8 +1000,15 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
             return &hp_cp1025_color_driver;
         if (pid == 0x3a17 || pid == 0x2e17 || pid == 0x4717) // CLJ 1600, 2600n, CP1215
             return &hp_clj2600_driver;
-        if (pid == 0x1853)
+        if (pid == 0x1853) {
+            char vendor[32], model[80];
+            if (!device_id_field(device_id, "MFG", "MANUFACTURER", vendor, sizeof vendor) ||
+                !device_id_field(device_id, "MDL", "MODEL", model, sizeof model) ||
+                (*model && !deskjet_2700_model(model)) ||
+                (*vendor && strcasecmp(vendor, "HP") && strcasecmp(vendor, "Hewlett-Packard") &&
+                 strcasecmp(vendor, "Hewlett Packard"))) return NULL;
             return &hp_deskjet_2700_driver;
+        }
         if (pid == 0x0774)
             return &hp_laserjet_tank_260x_driver;
         if (pid == 0x8f2a)
@@ -1261,6 +1280,18 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
                 return &hp_laser_mfp_1136_driver;
         }
     }
+    // Retail 2722 normally reports DeskJet 2700 series. Outside the known
+    // PID, require both the exact HP identity and IPP/PWG language evidence.
+    if ((vid == 0x03f0 || (!vid && !pid && *mfg)) &&
+        (!*mfg || !strcasecmp(mfg, "HP") || !strcasecmp(mfg, "Hewlett-Packard") ||
+         !strcasecmp(mfg, "Hewlett Packard"))) {
+        const char *name = mdl[0] ? mdl : usb_product ? usb_product : "";
+        if (deskjet_2700_model(name)) {
+            char cmd[128];
+            return device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof cmd) &&
+                   cmd_has_token(cmd, is_dj_pwg_tok) ? &hp_deskjet_2700_driver : NULL;
+        }
+    }
     // HP DeskJet 1110 / 1210 family: PCL3GUI2 colour at 600 dpi. The 1210
     // USB PID varies by regional/revision build, so its HP model identity and
     // PCL3GUI command set are both required before reusing this encoder.
@@ -1323,7 +1354,7 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
         uint16_t expected_vid = d->usb_vid;
         if (!expected_vid && d->usb_mfg && !strcasecmp(d->usb_mfg, canon->usb_mfg))
             expected_vid = canon->usb_vid;
-        if (d != &epson_l1110_driver && d != &aiyin_t300_driver && d != &brother_hbp2260_driver && d != &brother_hl2240_driver && d != m7380 && d != lq &&
+        if (d != &hp_deskjet_2700_driver && d != &epson_l1110_driver && d != &aiyin_t300_driver && d != &brother_hbp2260_driver && d != &brother_hl2240_driver && d != m7380 && d != lq &&
             d != brother && d != brother_ps && d != canon && d != &canon_g1010_driver &&
             d != hp_color && d != hp_mono && d != &samsung_ml1915_driver && d != &samsung_ml191x_252x_driver &&
             d != &dell_b1163_driver && d != &xerox_phaser_3140_driver &&

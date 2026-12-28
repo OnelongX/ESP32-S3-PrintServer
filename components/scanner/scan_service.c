@@ -371,6 +371,18 @@ static void *scan_thread(void *arg)
 static bool escl_pending(const char *id);
 static void escl_started(const char *id);
 
+static bool hp_usb_escl(void)
+{
+    return s_cfg && s_cfg->hp_usb_escl && s_cfg->hp_usb_escl(s_cfg->ctx);
+}
+
+// These DeskJets do not offer 150 dpi. Select the next native resolution
+// before calculating pixel dimensions, including for the physical button.
+static int native_dpi(int dpi)
+{
+    return dpi == 150 && hp_usb_escl() ? 300 : dpi;
+}
+
 static bool scan_wait_stopped(void *ctx)
 {
     return atomic_load(&S.wait_cancel) || (ctx && airprint_http_peer_closed(ctx));
@@ -432,7 +444,7 @@ static int start_scan(scan_mode_t mode, const scan_area_t *a, const char *source
     // The bridge can request an ADF from a remote eSCL target. Local USB
     // backends currently expose platen-only protocols, so never advertise or
     // silently reinterpret an ADF request as a flatbed scan.
-    if (a->adf && (!s_cfg->is_jpeg_source || !s_cfg->is_jpeg_source(s_cfg->ctx))) {
+    if (a->adf && (hp_usb_escl() || !s_cfg->is_jpeg_source || !s_cfg->is_jpeg_source(s_cfg->ctx))) {
         s_cfg->close(s_cfg->ctx);
         sbuf_release(SBUF_SCAN, 0);
         *why = "ADF is available only for a network eSCL target";
@@ -453,7 +465,7 @@ static int start_scan(scan_mode_t mode, const scan_area_t *a, const char *source
     S.width = a->w;
     S.height = a->h;
     S.gray = a->gray;
-    S.clean = a->clean;
+    S.clean = a->clean && !hp_usb_escl();
     S.adf = a->adf;
     S.lines = 0;
     S.cancel = false;
@@ -552,6 +564,7 @@ static bool parse_flag(const char *query, const char *key)
 
 static scan_area_t paper_area(int paper, int dpi, bool gray, bool clean)
 {
+    dpi = native_dpi(dpi);
     return (scan_area_t){.dpi = dpi, .w = PAPERS[paper].w * dpi / 600, .h = PAPERS[paper].h * dpi / 600,
                          .paper = paper, .gray = gray, .clean = clean};
 }
@@ -728,13 +741,14 @@ int scan_service_status_json(void *ctx, char *js, size_t size)
         (unsigned long long)S.wpos, S.t_start ? (end - S.t_start) / 1e6 : 0.0,
         S.t_end && !S.producing && now - S.t_end < RECENT_S * 1000000LL ? "true" : "false");
     STR(S.error);
+    if (hp_usb_escl()) PUT(",\"hpEscl\":true");
     PUT(",\"last\":%u,\"last_id\":\"%s\",\"last_paper\":\"%s\",\"phase\":",
         (unsigned)(S.last_id[0] ? last : 0), S.last_id, paper_name(S.last_paper));
     STR(S.phase ? S.phase : "");
     PUT(",\"usb_ep\":%u,\"reconnect_usb\":%s,\"last_dpi\":%d,\"gray\":%s,\"clean\":%s,"
         "\"button\":{\"dpi\":%d,\"paper\":\"%s\"}}",
         ep, reconnect ? "true" : "false", S.last_dpi, S.gray ? "true" : "false", S.clean ? "true" : "false",
-        BUTTON_DPI, paper_name(0));
+        native_dpi(BUTTON_DPI), paper_name(0));
 #undef PUT
 #undef STR
     pthread_mutex_unlock(&s_lock);
@@ -772,7 +786,7 @@ int scan_service_start_button(const char **why)
         *why = "scanning is not set up (no WiFi?)";
         return 503;
     }
-    int dpi = BUTTON_DPI, paper = 0;    // A4
+    int dpi = native_dpi(BUTTON_DPI), paper = 0;    // A4
     *why = "";
     int code = start_kept(paper, dpi, false, false, "button", why, NULL, NULL);
     if (!code)
@@ -787,7 +801,7 @@ int scan_service_start_button(const char **why)
 #define ESCL_NS "xmlns:scan=\"http://schemas.hp.com/imaging/escl/2011/05/03\" " \
                 "xmlns:pwg=\"http://www.pwg.org/schemas/2010/12/sm\""
 // scan area in eSCL units (1/300 inch)
-#define ESCL_MAX_W (PIXMA_MAX_WIDTH_75 * 4)
+#define ESCL_MAX_W (hp_usb_escl() ? 2550 : PIXMA_MAX_WIDTH_75 * 4)
 #define ESCL_MAX_H (PIXMA_MAX_HEIGHT_75 * 4)
 #define ESCL_MIN_SIZE 16
 
@@ -939,10 +953,12 @@ static void escl_capabilities(airprint_http_t *h)
         "<scan:SupportedResolutions><scan:DiscreteResolutions>\r\n",
         make_model, serial, uuid, base, base, ESCL_MIN_SIZE, ESCL_MAX_W, ESCL_MIN_SIZE, ESCL_MAX_H, ESCL_MAX_W,
         ESCL_MAX_H);
-    for (int dpi = 75; dpi <= PIXMA_MAX_DPI; dpi *= 2)
+    for (int dpi = 75; dpi <= PIXMA_MAX_DPI; dpi *= 2) {
+        if (native_dpi(dpi) != dpi) continue;
         n += snprintf(x + n, 4096 - n,
                       "<scan:DiscreteResolution><scan:XResolution>%d</scan:XResolution>"
                       "<scan:YResolution>%d</scan:YResolution></scan:DiscreteResolution>\r\n", dpi, dpi);
+    }
     n += snprintf(x + n, 4096 - n,
         "</scan:DiscreteResolutions></scan:SupportedResolutions>\r\n"
         "<scan:DocumentFormats><pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat>"
@@ -1021,7 +1037,7 @@ static int parse_settings(const char *xml, scan_area_t *a)
     a->dpi = PIXMA_MAX_DPI;     // the lowest native resolution that is at least the requested one
     for (int d = 75; d <= PIXMA_MAX_DPI; d *= 2) {
         if (d >= res) {
-            a->dpi = d;
+            a->dpi = native_dpi(d);
             break;
         }
     }
@@ -1037,7 +1053,7 @@ static int parse_settings(const char *xml, scan_area_t *a)
     if (h > ESCL_MAX_H - y)
         h = ESCL_MAX_H - y;
     // 1/300 inch -> pixels; the scanner's limits are in whole pixels at the dpi
-    int max_w = PIXMA_MAX_WIDTH_75 * a->dpi / 75, max_h = PIXMA_MAX_HEIGHT_75 * a->dpi / 75;
+    int max_w = ESCL_MAX_W * a->dpi / 300, max_h = ESCL_MAX_H * a->dpi / 300;
     a->x = x * a->dpi / 300;
     a->y = y * a->dpi / 300;
     a->w = (w * a->dpi + 150) / 300;

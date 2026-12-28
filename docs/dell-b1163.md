@@ -8,14 +8,10 @@ SpliX documents the same family (its ML-1915 PPD selects QPDL v3, compression
 `0x11`, 128-line bands, 600 dpi), and the `samsung-ml1915` /
 `samsung-ml191x-252x` profiles in this tree already implement that wire path.
 
-`dell-b1163` (`components/printers/generic_spl2.c`) reuses exactly that path:
-
-- identity `MFG:Dell; MDL:B1163 Mono MFP; CMD:SPL,FWV,EXT` and USB `413c:523e`,\n  600 dpi, A4/Letter, monochrome, no scanner;
-- the same QPDL v3 page header, PJL block and 128-row `0x11` bands as the
-  Samsung profiles (no new encoder);
-- selected by the IEEE 1284 model only. The Dell USB product id is **not**
-  established, so no VID:PID rule is claimed; a B1163w reporting a different
-  MDL (for example `B1163w`) needs the actual device string.
+The `dell-b1163` profile in `components/printers/generic_spl2.c` shares
+the 0x11 compressor with Samsung. It has its own PJL, raster dimensions,
+page header and blank-band policy. It advertises monochrome A4 and Letter
+at 600 dpi with 4.23 mm margins. The observed B1163 USB ID is `413c:523e`.
 
 ## Data-driven catalog entry
 
@@ -46,8 +42,8 @@ The control server database holds one device that reported a B1163:
   2026-12-12 12:05 UTC;
 - `printer`: `vid 0x413c`, `pid 0x523e`, `mfg "Dell"`,
   `mdl "B1163 Mono MFP"`, `cmd "SPL,FWV,EXT"`;
-- `driver "dell-b1163"` and `print "completed"`, so the printer accepted the
-  driver's output on that build. The cloud CUPS fallback was enabled but its
+- `driver "dell-b1163"` and `print "completed"`, which records completion at
+  the bridge. This status alone cannot establish physical output. The cloud CUPS fallback was enabled but its
   candidate/job tables only list the Brother, so this was a local device print.
 
 The identity above replaces the earlier guesses (`MDL:B1163`, no VID:PID).
@@ -64,50 +60,47 @@ The SpliX model table lists the B1163's engine explicitly:
 - SpliX's Dell list itself only carries the 1100/1110 PPDs: the B1163 is not a
   Dell PPD name, it is the Samsung ML-2160/SCX-3400 engine rebadged.
 
-This confirms the v3 choice for the B1163. The remaining divergence is the
-page geometry: this tree reuses the ML-1915 wire geometry (`4959x7017` at
-600 dpi, the ML-1915's quirk), while a standard A4 PPD is `4960x7016`. A real
-B1163 may therefore print with a one-pixel edge difference, or reject the
-page; that still needs the physical printer.
-## Offline evidence (no printer present)
+## B1163-dellPJL compatibility
 
+A user reported that the 0.4.9 B1163-dellPJL factory build printed successfully
+and the newer shared ML-1915 profile produced no paper from Android. The
+reference below is specific to that factory image, SHA-256
+`2514039e2f8b51a45e34550a131b0c43b449a32208ded10e31328a21fc91a73d`.
+The following settings come from its Dell driver branch.
+
+| Setting | A4 | Letter |
+| --- | --- | --- |
+| QPDL page size in 300 dpi units | 2480 × 3507 | 2550 × 3300 |
+| Raster extent at 600 dpi | 4864 × 7014 | 5000 × 6600 |
+| 128-line bands per full page | 55 | 52 |
+
+The 357-byte PJL preamble uses CRLF and sets simplex printing. Byte 11 of
+the 17-byte page header is zero. The encoder starts at the input origin,
+clips to the raster extent and sends white bands too. Samsung and Xerox
+retain their existing origin offsets and sparse bands.
+
+## Offline checks
+
+From the repository root run the following commands.
+
+```sh
+make -C host ml1915_qpdl_host bjl_host airprint_host
+python3 tools/test_dell_b1163.py -v
 ```
-host/ml1915_qpdl_host out/b1163-a4.bin b1163
-tools/ml1915_qpdl_verify.py        # inspect(..., model=True)
-tools/test_dell_b1163.py           # 2 tests
-```
 
-- A4, two pages: 2,136 bytes, CRC32 `bd77fe6e`, SHA-256 prefix `935bb20f`.
-  This is byte-identical to the Samsung ML-1915 A4 fixture by design: both
-  profiles emit the same QPDL v3 stream.
-- The independent parser decodes every band and confirms per page: version 3,
-  1 plane, 600 dpi, 2 bands, exactly 44,800 black pixels, and the two
-  expected rectangles `(88,141,408,281)` and `(888,141,1208,281)`.
-- `host/bjl_host match 0 0 "MFG:Dell;MDL:B1163;"` returns `dell-b1163`, so
-  the firmware selects the profile from the printer's IEEE 1284 ID.
-- `bjl_host selftest` includes the new driver's identity checks and passes.
+The tests check USB and IEEE 1284 selection, compare the PJL digest with
+the reference and decode the page and band headers, checksums and pixels.
+The two-page fixture contains 44,800 black pixels per page. The rectangles
+are (200,246,520,386) and (1000,246,1320,386). A loopback IPP test submits
+the same two pages as grayscale PWG raster using chunked Print-Job and
+RGB PWG raster using Create-Job / Send-Document. Both jobs must finish
+and produce the expected Dell stream.
 
-## What this does not prove
+## Physical acceptance
 
-- No physical Dell B1163/B1163w has been attached. Whether the printer accepts
-  this exact QPDL v3 dialect, the real paper geometry, the actual USB
-  VID:PID and the B1163w model string are unverified.
-- The QEMU bridge smoke test injects synthetic USB IDs for other profiles; no
-  B1163 injection is wired in yet, so the QEMU stream check covers the shared
-  encoder, not the Dell identity.
-- Letter output uses the same code path but has not been pinned as a separate
-  fixture here.
-
-A physical test only needs the printer on the USB-A port; the firmware selects
-`dell-b1163` from `MDL:B1163` with no settings change. If it prints garbage or
-nothing, capture the printer's IEEE 1284 ID and compare the QPDL header against
-the SpliX ML-2160/SCX-3400 reference before changing the encoder.
-
-## Family extension (2026-12-16)
-
-The same profile now also matches the B1160 / B1165 model prefixes and the
-shared QPDL v3 Samsung and Xerox models. The driver display name is
-`Dell B1160 / B1163 / B1165 (SPL, QPDL v3)`. Only the selection changed; the
-QPDL v3 encoder output for the existing B1163 fixture is byte-identical.
-Physical B1160/B1165 output and margins are still unverified. See
-[`qpdl-v3-family.md`](qpdl-v3-family.md).
+Check that the bridge reports `dell-b1163`. Print one test page locally and
+the same gallery image from Android. Check the margins and confirm both
+physical output and completion in Android. If the job fails, compare its
+IPP diagnostic result, bytes_out and write_failed with the local test.
+No document contents are needed. The shared Dell profile also matches B1160
+and B1165 aliases. Physical output on these models needs separate verification.

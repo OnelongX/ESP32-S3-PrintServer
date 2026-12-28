@@ -1,7 +1,7 @@
 # QPDL v3 family association (Samsung / Xerox / Dell)
 
-2026-12-16. The classic Samsung SPL QPDL v3 monochrome family shares one wire
-path, so the firmware matcher now selects the existing QPDL v3 encoders for
+2026-12-16. The classic Samsung SPL QPDL v3 monochrome family shares one band
+compressor, so the firmware matcher now selects the existing QPDL v3 encoders for
 the whole family instead of only `ML-191x` / `ML-252x`.
 
 ## Models
@@ -71,11 +71,10 @@ own profile and physical check.
 
 ## Encoder and geometry
 
-The classic Samsung / Xerox / Dell driver IDs reuse `components/printers/generic_spl2.c`:
-QPDL v3 page header, 600 dpi, 128-row `0x11` bands, ML-1915 margins and
-blank-band skipping. The HP 1136 profile uses the same encoder with the
-special-width geometry above. The existing Dell B1163 and Samsung family
-fixtures remain unchanged.
+The classic Samsung and Xerox profiles use 600 dpi, 128-row 0x11 bands,
+ML-1915 margins and blank-band skipping. The HP 1136 profile uses the same
+encoder with the special-width geometry above. The [Dell profile](dell-b1163.md)
+uses its own PJL, raster dimensions and full band sequence.
 
 ## Verification
 
@@ -83,9 +82,9 @@ fixtures remain unchanged.
   (sanitizer runtimes are not installed in that toolchain). The matcher cases
   cover the 19 Samsung names, both Xerox rebadges, the three Dell model
   prefixes, protocol-conflict cases and QPDL v2 negatives.
-- `host/ml1915_qpdl_host` builds and its B1163/family fixture SHA-256 is
+- `host/ml1915_qpdl_host` originally produced a shared B1163/family fixture with SHA-256
   `935bb20fd25040b83a9d38a59ea444dd5ff2e941bbc22c34ac861a6579ef39aa`,
-  identical to the existing `host/out/b1163-a4.bin`.
+  which now applies only to the Samsung/Xerox fixture.
 - Physical printing, per-model margins and 1200-dpi-only models have not been
   verified. No device was flashed. Firmware `0.4.49` containing this association
   was published to the stable channel on 2026-12-16; see

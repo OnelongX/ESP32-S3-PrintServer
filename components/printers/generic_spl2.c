@@ -26,6 +26,11 @@ static const uint16_t ml1915_h300[] = {3509, 3300};
 static const uint16_t ml1915_w600[] = {4959, 5100}; // before byte alignment
 static const uint16_t ml1915_h600[] = {7017, 6600};
 enum { ML1915_MARGIN_HMM = 441, ML1915_LEFT = 112, ML1915_TOP = 105 };
+// B1163-dellPJL 0.4.9 uses a narrower raster than the physical page.
+// Keep the original origin and send every band, including white bands.
+static const uint16_t dell_h300[] = {3507, 3300};
+static const uint16_t dell_w600[] = {4864, 5000};
+static const uint16_t dell_h600[] = {7014, 6600};
 extern const printer_driver_t samsung_ml1915_driver, samsung_ml191x_252x_driver, dell_b1163_driver,
     xerox_phaser_3140_driver, hp_laser_mfp_1136_driver;
 
@@ -38,7 +43,7 @@ typedef struct {
     printer_io_t io;
     int dpi, paper, width, height, row_bytes, band_nr, band_y, pages;
     int src_w, src_h, bpp, next_y;
-    bool open, failed, ml1915, hp1136, band_has_ink;
+    bool open, failed, ml1915, dell, hp1136, band_has_ink;
     size_t band_bytes, out_cap;
     uint8_t *col_buf;
     uint8_t *out_buf;
@@ -236,10 +241,14 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     j->io = *io;
     j->dpi = dpi;
     j->paper = paper;
-    j->ml1915 = d == &samsung_ml1915_driver || d == &samsung_ml191x_252x_driver || d == &dell_b1163_driver ||
+    j->ml1915 = d == &samsung_ml1915_driver || d == &samsung_ml191x_252x_driver ||
                 d == &xerox_phaser_3140_driver;
+    j->dell = d == &dell_b1163_driver;
     j->hp1136 = d == &hp_laser_mfp_1136_driver;
-    if (j->hp1136) {
+    if (j->dell) {
+        j->width = dell_w600[paper];
+        j->height = dell_h600[paper];
+    } else if (j->hp1136) {
         j->width = hp1136_band_w1200[paper];
         j->height = dots(d->papers[paper].height, dpi);
     } else {
@@ -284,9 +293,24 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
             "@PJL SET DENSITY=3\n"
             "@PJL SET RET=NORMAL\n"
             "@PJL ENTER LANGUAGE = QPDL\n";
-    // Avoid printer-wide @PJL DEFAULT changes in the model-specific path.
-    bool safe_pjl = j->ml1915 || j->hp1136;
-    if (raw_write(j, safe_pjl ? pjl_ml1915 : pjl, safe_pjl ? sizeof(pjl_ml1915) - 1 : sizeof(pjl) - 1)) {
+    // Dell's job settings and CRLF framing are distinct from Samsung's.
+    static const char pjl_dell[] =
+        UEL "@PJL SET COPIES=1\r\n"
+            "@PJL SET COLORMODE=MONO\r\n"
+            "@PJL SET RESOLUTION=600\r\n"
+            "@PJL SET IMAGEQUALITY=0\r\n"
+            "@PJL SET DUPLEX=OFF\r\n"
+            "@PJL SET PAPERTYPE=OFF\r\n"
+            "@PJL SET BANNERSHEET=OFF\r\n"
+            "@PJL SET TIMESTAMP=OFF\r\n"
+            "@PJL SET ECONOMODE=OFF\r\n"
+            "@PJL SET ALTITUDE=NORMAL\r\n"
+            "@PJL SET DENSITY=3\r\n"
+            "@PJL SET XIGNOREFF=OFF\r\n"
+            "@PJL SET ECOPRINTING=PRINTERDEFAULT\r\n"
+            "@PJL ENTER LANGUAGE = QPDL\r\n";
+    const char *header = j->dell ? pjl_dell : (j->ml1915 || j->hp1136) ? pjl_ml1915 : pjl;
+    if (raw_write(j, header, strlen(header))) {
         free(j->col_buf);
         free(j->out_buf);
         free(j->err_cur);
@@ -308,11 +332,12 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
     put_be16(phdr + 2, 1);
     phdr[4] = qpdl_paper_code[j->paper];
     put_be16(phdr + 5, qpdl_w300[j->paper]);
-    put_be16(phdr + 7, ((j->ml1915 || j->hp1136) ? ml1915_h300 : qpdl_h300)[j->paper]);
+    const bool v3 = j->ml1915 || j->hp1136 || j->dell;
+    put_be16(phdr + 7, (j->dell ? dell_h300 : v3 ? ml1915_h300 : qpdl_h300)[j->paper]);
     phdr[9] = 1;  // Auto paper source
-    phdr[11] = 1; // Simplex
-    phdr[14] = (j->ml1915 || j->hp1136) ? 3 : 2;
-    phdr[15] = (j->ml1915 || j->hp1136) ? 1 : 0;
+    phdr[11] = j->dell ? 0 : 1; // Dell sets DUPLEX=OFF in PJL.
+    phdr[14] = v3 ? 3 : 2;
+    phdr[15] = v3 ? 1 : 0;
     phdr[16] = (uint8_t)(j->dpi / 100);
     if (raw_write(j, phdr, sizeof(phdr)))
         return -1;
@@ -517,8 +542,8 @@ const printer_driver_t samsung_ml191x_252x_driver = {
     .test_page = test_page,
 };
 
-// Dell B1160 / B1163 / B1165: the Samsung ML-2160 / SCX-3400 engine, so the
-// same QPDL v3 (ml1915) wire path. B1163 was observed as 413c:523e with
+// Dell B1160 / B1163 / B1165 share the 0x11 encoder with Samsung but use
+// Dell PJL and page geometry. B1163 was observed as 413c:523e with
 // MDL "B1163 Mono MFP"; B1163w and B1165nfw use 413c:523d / 413c:523c.
 const printer_driver_t dell_b1163_driver = {
     .id = "dell-b1163",
@@ -533,10 +558,10 @@ const printer_driver_t dell_b1163_driver = {
     .nresolutions = 1,
     .papers = papers,
     .npapers = 2,
-    .margin_left = ML1915_MARGIN_HMM,
-    .margin_right = ML1915_MARGIN_HMM,
-    .margin_top = ML1915_MARGIN_HMM,
-    .margin_bottom = ML1915_MARGIN_HMM,
+    .margin_left = MARGIN_HMM,
+    .margin_right = MARGIN_HMM,
+    .margin_top = MARGIN_HMM,
+    .margin_bottom = MARGIN_HMM,
     .job_begin = job_begin,
     .page_begin = page_begin,
     .page_line = page_line,

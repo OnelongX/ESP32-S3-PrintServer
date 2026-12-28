@@ -4,6 +4,7 @@ Wire layout and decoding cross-checked against OpenPrinting/SpliX, revision
 7a802180c7b50802aaa16bbd2b3e326237286730 (src/qpdl.cpp, tools/algo0x11.cpp).
 No USB access; not a general QPDL parser or a model of printer acceptance.
 """
+import hashlib
 import struct
 
 ENTER = b'@PJL ENTER LANGUAGE = QPDL\n'
@@ -43,7 +44,7 @@ def decode_11(data, size):
     return out
 
 
-def inspect(job, *, dpi=600, model=False, letter=False, blank=False, hp1136=False):
+def inspect(job, *, dpi=600, model=False, letter=False, blank=False, hp1136=False, dell=False):
     if hp1136:
         if dpi != 1200:
             raise ValueError('HP Laser MFP 1136 fixture is 1200 dpi only')
@@ -54,9 +55,16 @@ def inspect(job, *, dpi=600, model=False, letter=False, blank=False, hp1136=Fals
         if dpi != 600:
             raise ValueError('ML-1915 fixture is 600 dpi only')
         width, band_count = (5104, 50) if letter else (4960, 54)
+    if dell:
+        if dpi != 600 or model or hp1136:
+            raise ValueError('Dell fixture requires its own 600 dpi profile')
+        width, band_count = (5000, 52) if letter else (4864, 55)
+        # Golden 357-byte preamble from the 0.4.9 B1163-dellPJL factory image.
+        if hashlib.sha256(job[:357]).hexdigest() != '399bd30afd3b6d33e9355a9dbf47019f180981f22c757a9033b48578115b8f5f':
+            raise ValueError('unexpected Dell PJL options or line endings')
     if len(job) > 96 * 1024 or not job.startswith(b'\x1b%-12345X') or not job.endswith(END):
         raise ValueError('bad QPDL job framing')
-    pjl, marker, data = job[:-len(END)].partition(ENTER)
+    pjl, marker, data = job[:-len(END)].partition(ENTER.rstrip(b'\n') + b'\r\n' if dell else ENTER)
     if not marker:
         raise ValueError('missing QPDL PJL transition')
     if (model or hp1136) and (b'@PJL DEFAULT' in pjl or b'@PJL SET RET=NORMAL\n' not in pjl):
@@ -65,9 +73,11 @@ def inspect(job, *, dpi=600, model=False, letter=False, blank=False, hp1136=Fals
     while pos < len(data):
         h = data[pos:pos + 17]
         size = (2550, 3300) if letter else (2480, 3509 if (model or hp1136) else 3508)
-        version, planes = (3, 1) if (model or hp1136) else (2, 0)
+        if dell and not letter:
+            size = (2480, 3507)
+        version, planes = (3, 1) if (model or hp1136 or dell) else (2, 0)
         expected = struct.pack('>BBHBHH8B', 0, dpi // 100, 1, 0 if letter else 2, *size,
-                               1, 0, 1, 0, 0, version, planes, dpi // 100)
+                               1, 0, 0 if dell else 1, 0, 0, version, planes, dpi // 100)
         if h != expected or len(pages) >= 2:
             raise ValueError('unexpected QPDL page header')
         pos += 17
@@ -102,6 +112,11 @@ def inspect(job, *, dpi=600, model=False, letter=False, blank=False, hp1136=Fals
         if (not bands and not blank) or data[pos:pos + 3] != b'\x01\x00\x01':
             raise ValueError('bad QPDL page footer')
         pos += 3
+        if dell:
+            x = (200, 1000)[len(pages)]
+            expected_box = (x, 246, x + 320, 386)
+            if bands != band_count or (dots, box) != ((0, None) if blank else (44800, expected_box)):
+                raise ValueError(f'unexpected Dell raster: {bands=} {dots=} {box=}')
         if model:
             source_x = (200, 1000)[len(pages)]
             expected_box = (source_x - 112, 141, source_x + 208, 281)

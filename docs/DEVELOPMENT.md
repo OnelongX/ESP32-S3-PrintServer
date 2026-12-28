@@ -33,6 +33,7 @@ macOS 需 Command Line Tools、CUPS 的 ipptool 和样例、Python 3、Node 20 �
 
 - 检查 IEEE 1284 字段、异常长度和型号白名单。网页脚本解析与控件引用测试。
 - 覆盖 Get-Printer-Attributes、Print-Job、Create-Job / Send-Document、URF、PWG、单色及非法输入。
+- `python tests/ipp-raster.py` 在 Windows 和 Linux 可单独验证 300 / 600 / 1200 dpi、高清裁切边缘、多页、USB 输出头与分段读取。高清 AirPrint 使用 `ipp://设备地址:631/ipp/hd`，现有 300 dpi 队列使用 `/ipp/print`。真机验收时核对 Bonjour 服务、实际出纸、断开 USB 后队列状态，以及 `/state` 的 `lastJob`。
 - 比较参考 ZjStream 与浏览器、C 编码结果。软件测试无法证明真实打印质量和设备稳定性。
 - 实机回归包括首次导入、打印机冷启动、手机照片、电脑多页、弱网、拔插及打印中升级互斥。V2.3 还需测试签名正确与错误、传输中断和更新后首次启动。
 

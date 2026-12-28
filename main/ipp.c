@@ -7,18 +7,22 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+#include "drivers/hp1020/raster.h"
 #ifdef ESP_PLATFORM
 #include "lwip/sockets.h"
 #include "mdns.h"
 #include "esp_timer.h"
 #include "esp_mac.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 static SemaphoreHandle_t accept_lock;
 extern int status(void),jobs(void);
-extern bool submit(uint8_t*,size_t);
+extern bool submit_ipp(uint8_t*,size_t,unsigned);
+extern unsigned ipp_target(bool hd);
+extern unsigned ipp_page_usb_ms(void);
 static int now(void){return esp_timer_get_time()/1000000;}
 #define PORT 631
 #else
@@ -29,6 +33,7 @@ static int now(void){return esp_timer_get_time()/1000000;}
 #define PORT 18632
 static int status(void){return 2;}
 static int now(void){return time(NULL)%1000000;}
+static unsigned ipp_target(bool hd){(void)hd;return 1;}
 #endif
 #ifdef ESP_PLATFORM
 extern const char *printer_name(void);
@@ -37,14 +42,23 @@ extern const char *printer_name(void);
 #define NAME "OnePrintHP USB Printer"
 #endif
 #define A4 "iso_a4_210x297mm"
+#define IPP_STANDARD "/ipp/print"
+#define IPP_HD "/ipp/hd"
+#define HD_NAME "HP LaserJet 1020 Plus HD"
+#define HD_MARGIN 407
 typedef uint8_t U;
-extern int raster(void*,int(*)(void*,U*,int),bool(*)(U*,size_t));
 static char uuid[48]="urn:uuid:6ed33d32-03bb-4a43-84ac-000000000000";
+static char hd_uuid[48]="urn:uuid:6ed33d32-03bb-4a43-84ad-000000000000";
 static atomic_int jid,js,created,done;
+static unsigned job_target;
+static bool job_hd;
 static atomic_bool busy;
 #ifdef ESP_PLATFORM
 static atomic_int last_net,last_cpu,last_usb;
-static int64_t usb_us;
+static int64_t usb_stall_us,send_started;
+static unsigned usb_ms;
+static int previous_jobs;
+static bool page_pending;
 void metrics(int *out){
  out[0]=last_net;out[1]=last_cpu;out[2]=last_usb;out[3]=busy;
 }
@@ -70,17 +84,29 @@ unsigned web_submit(U *p,size_t n){
 #endif
  atomic_flag_clear(&lock);return ok;
 }
+#ifdef ESP_PLATFORM
+static bool drain_page(void){
+ if(!page_pending)return true;
+ int64_t start=esp_timer_get_time();
+ bool ok=false;
+ do{
+  if(ipp_target(job_hd)!=job_target||status()==4||js!=5)break;
+  if(jobs()!=previous_jobs&&ready()){usb_ms+=ipp_page_usb_ms();ok=true;break;}
+  vTaskDelay(pdMS_TO_TICKS(5));
+ }while(esp_timer_get_time()-send_started<30000000);
+ usb_stall_us+=esp_timer_get_time()-start;
+ page_pending=false;
+ return ok;
+}
+#endif
 static bool emit(U *p,size_t n){
 #ifdef ESP_PLATFORM
- int64_t started=esp_timer_get_time();
- int before=jobs();
- if(js!=5||!submit(p,n)){free(p);return false;}
- for(int i=0;i<3000;i++){
-  if(jobs()!=before&&ready()){usb_us+=esp_timer_get_time()-started;return true;}
-  if(status()==4||js!=5)return false;
-  vTaskDelay(pdMS_TO_TICKS(5));
- }
- return false;
+ if(!drain_page()||js!=5){free(p);return false;}
+ previous_jobs=jobs();
+ send_started=esp_timer_get_time();
+ if(!submit_ipp(p,n,job_target)){free(p);return false;}
+ page_pending=true;
+ return job_hd||drain_page();
 #else
  static int seq;
  char file[64];snprintf(file,sizeof file,"tests/job-%d.zjs",++seq);
@@ -91,8 +117,8 @@ static bool emit(U *p,size_t n){
 typedef struct {
  int fd,at,end,len,used;
  int64_t wait_us;
- bool chunk,first,eof,reuse;
- U in[4096],out[6144];
+ bool chunk,first,eof,reuse,hd;
+ U in[16384],out[6144];
  int pos,op,id,copies;
  char uri[96],web[80],fmt[80],media[80],sides[64],compression[32];
 } Conn;
@@ -124,25 +150,40 @@ static bool getline_http(Conn *c,char *s,int cap){
  }
  return false;
 }
-static int body(void *arg,U *p,int n){
+static unsigned request_limit(const Conn *c){return (c->hd?512u:128u)*1024u*1024u;}
+
+// Read within one HTTP framing unit. The raster decoder buffers regular reads,
+// while the IPP attribute parser still gets exact reads.
+static int body_some(void *arg,U *p,int n){
  Conn *c=arg;int left=n;
- while(left){
-  if(!c->len&&c->chunk&&!c->eof){
+ if(!c->len&&c->chunk&&!c->eof){
    char line[128],*end;
    if(!c->first&&(!getline_http(c,line,sizeof line)||*line))return -1;
    c->first=false;
    if(!getline_http(c,line,sizeof line))return -1;
    unsigned long z=strtoul(line,&end,16);
-   if(end==line||(*end&&*end!=';')||z>134217728)return -1;
+   if(end==line||(*end&&*end!=';')||z>request_limit(c)-(unsigned)c->used)return -1;
    c->len=z;
    if(!z){c->eof=true;if(!getline_http(c,line,sizeof line)||*line)return -1;}
-  }
-  if(!c->len)return left==n?0:-1;
-  int k=c->len<left?c->len:left;
-  if((c->used+=k)>134217728||!take(c,p,k))return -1;
-  left-=k;c->len-=k;p+=k;
+ }
+ if(!c->len||!left)return 0;
+ int count=c->len<left?c->len:left;
+ if(!take(c,p,count))return -1;
+ c->used+=count;
+ c->len-=count;
+ return count;
+}
+static int body(void *arg,U *p,int n){
+ int left=n;
+ while(left){
+  int got=body_some(arg,p,left);
+  if(got<=0)return !got&&left==n?0:-1;
+  left-=got;p+=got;
  }
  return 1;
+}
+static int raster_body(void *arg,U *p,int n){
+ return js==5&&ipp_target(job_hd)==job_target?body_some(arg,p,n):-1;
 }
 static int number(U *p){return (int)((uint32_t)p[0]<<24|p[1]<<16|p[2]<<8|p[3]);}
 static bool parse(Conn *c){
@@ -186,16 +227,26 @@ static void sizecol(Conn *c,const char *k,bool full){
  if(full){MEMBER("media-size");S(0x34,"","");}
  MEMBER("x-dimension");I("",21000);MEMBER("y-dimension");I("",29700);S(0x37,"","");
  if(full){
-  MEMBER("media-bottom-margin");I("",500);MEMBER("media-left-margin");I("",500);
-  MEMBER("media-right-margin");I("",500);MEMBER("media-top-margin");I("",500);
+  int margin=c->hd?HD_MARGIN:500;
+  MEMBER("media-bottom-margin");I("",margin);MEMBER("media-left-margin");I("",margin);
+  MEMBER("media-right-margin");I("",margin);MEMBER("media-top-margin");I("",margin);
   S(0x37,"","");
  }
+}
+static void resolution(Conn *c,const char *key,unsigned dpi){
+ U value[]={0,0,dpi>>8,dpi,0,0,dpi>>8,dpi,3};
+ add(c,0x32,key,value,sizeof value);
+}
+static void resolutions(Conn *c,const char *key){
+ resolution(c,key,300);
+ if(c->hd){resolution(c,"",600);resolution(c,"",1200);}
 }
 static void attrs(Conn *c){
  c->out[c->pos++]=4;
  S(0x45,"printer-uri-supported",c->uri);S(0x45,"printer-more-info",c->web);
- S(0x45,"printer-uuid",uuid);K("uri-authentication-supported","none");K("uri-security-supported","none");
- S(0x42,"printer-name",NAME);S(0x41,"printer-info",NAME);S(0x41,"printer-make-and-model",NAME);
+ S(0x45,"printer-uuid",c->hd?hd_uuid:uuid);K("uri-authentication-supported","none");K("uri-security-supported","none");
+ const char *name=c->hd?HD_NAME:NAME;
+ S(0x42,"printer-name",name);S(0x41,"printer-info",name);S(0x41,"printer-make-and-model",name);
  S(0x41,"printer-location","OnePrintHP LAN");K("ipp-versions-supported","1.1");K("","2.0");
  int ops[]={2,4,5,6,8,9,10,11};
  for(int i=0;i<8;i++)E(i?"":"operations-supported",ops[i]);
@@ -210,12 +261,12 @@ static void attrs(Conn *c){
  I("multiple-operation-time-out",120);K("multiple-operation-time-out-action","abort-job");
  S(0x49,"document-format-default","application/octet-stream");
  S(0x49,"document-format-supported","image/urf");S(0x49,"","image/pwg-raster");S(0x49,"","application/octet-stream");
- K("compression-supported","none");K("urf-supported","W8");K("","RS300");K("","DM1");K("","IS1");K("","OB9");
+ K("compression-supported","none");K("urf-supported","W8");K("",c->hd?"RS1200":"RS300");K("","DM1");K("","IS1");K("","OB9");
  K("pwg-raster-document-type-supported","sgray_8");K("","black_1");
  K("pwg-raster-document-sheet-back","normal");
- U dpi[]={0,0,1,44,0,0,1,44,3};
- add(c,0x32,"pwg-raster-document-resolution-supported",dpi,9);
- add(c,0x32,"printer-resolution-supported",dpi,9);add(c,0x32,"printer-resolution-default",dpi,9);
+ resolutions(c,"pwg-raster-document-resolution-supported");
+ resolutions(c,"printer-resolution-supported");
+ resolution(c,"printer-resolution-default",c->hd?1200:300);
  K("sides-supported","one-sided");K("sides-default","one-sided");
  K("print-color-mode-supported","monochrome");K("print-color-mode-default","monochrome");
  E("print-quality-supported",4);E("print-quality-default",4);
@@ -224,8 +275,9 @@ static void attrs(Conn *c){
  E("orientation-requested-supported",3);E("orientation-requested-default",3);
  K("media-supported",A4);K("media-ready",A4);K("media-default",A4);
  K("media-col-supported","media-size");K("","media-left-margin");K("","media-top-margin");K("","media-right-margin");K("","media-bottom-margin");
- I("media-left-margin-supported",500);I("media-top-margin-supported",500);
- I("media-right-margin-supported",500);I("media-bottom-margin-supported",500);
+ int margin=c->hd?HD_MARGIN:500;
+ I("media-left-margin-supported",margin);I("media-top-margin-supported",margin);
+ I("media-right-margin-supported",margin);I("media-bottom-margin-supported",margin);
  sizecol(c,"media-size-supported",false);sizecol(c,"media-col-default",true);
  sizecol(c,"media-col-ready",true);sizecol(c,"media-col-database",true);
  K("job-creation-attributes-supported","job-name");K("","media");K("","media-col");K("","print-color-mode");
@@ -244,11 +296,13 @@ static void job(Conn *c){
 }
 static int handle(Conn *c){
  int op=c->op;
+ unsigned target=ipp_target(c->hd);
  if(js==3&&now()-created>120){js=8;done=now();busy=false;}
+ if(c->hd&&!target)return 0x507;
  if(op==11){attrs(c);return 0;}
- if(op==10){if(busy)job(c);return 0;}
+ if(op==10){if(busy&&job_hd==c->hd)job(c);return 0;}
  if(op==8||op==9||op==6){
-  if(!jid||c->id!=jid)return 0x406;
+  if(!jid||c->id!=jid||job_hd!=c->hd)return 0x406;
   if(op==9){job(c);return 0;}
   if(op==8){if(js>5)return 0x404;if(js==3)busy=false;js=7;done=now();return 0;}
   if(js!=3)return 0x404;
@@ -257,21 +311,27 @@ static int handle(Conn *c){
  if(*c->compression&&strcmp(c->compression,"none"))return 0x40f;
  if(c->copies!=1||(*c->sides&&strcmp(c->sides,"one-sided"))||(*c->media&&strcasecmp(c->media,"A4")&&strcmp(c->media,A4)))return 0x40b;
  if(op==4)return 0;
- if((busy&&op!=6)||!ready())return 0x507;
- if(op!=6){jid++;created=now();busy=true;}
+ if((busy&&op!=6)||!ready()||!target)return 0x507;
+ if(op!=6){jid++;created=now();busy=true;job_target=target;job_hd=c->hd;}
+ else if(target!=job_target){js=8;done=now();busy=false;return 0x507;}
  if(op==5){js=3;job(c);return 0;}
  js=5;
  atomic_flag_clear(&lock);
 #ifdef ESP_PLATFORM
  int64_t start=esp_timer_get_time();
- c->wait_us=0;usb_us=0;
-#endif
- int result=raster(c,body,emit);
-#ifdef ESP_PLATFORM
+ c->wait_us=usb_stall_us=0;
+ usb_ms=0;
+ page_pending=false;
+ bool (*drain)(void)=c->hd?drain_page:NULL;
+ int result=raster(c,raster_body,emit,drain,c->hd);
+ if(!drain_page()&&result>0)result=-2;
  if(result>0){
-  last_net=c->wait_us/1000;last_usb=usb_us/1000;
-  last_cpu=(esp_timer_get_time()-start-c->wait_us-usb_us)/1000;
+  last_net=c->wait_us/1000;last_usb=usb_ms;
+  int64_t convert=esp_timer_get_time()-start-c->wait_us-usb_stall_us;
+  last_cpu=convert>0?convert/1000:0;
  }
+#else
+ int result=raster(c,raster_body,emit,NULL,c->hd);
 #endif
  while(atomic_flag_test_and_set(&lock)){
 #ifdef ESP_PLATFORM
@@ -284,7 +344,9 @@ static int handle(Conn *c){
 }
 static void serve(Conn *c,bool again){
  char s[1024];
- if(!getline_http(c,s,sizeof s)||(strncmp(s,"POST /ipp/print ",16)&&strncmp(s,"POST / ",7)))return;
+ if(!getline_http(c,s,sizeof s))return;
+ c->hd=!strncmp(s,"POST " IPP_HD " ",sizeof("POST " IPP_HD " ")-1);
+ if(!c->hd&&strncmp(s,"POST " IPP_STANDARD " ",sizeof("POST " IPP_STANDARD " ")-1)&&strncmp(s,"POST / ",7))return;
  if(!strstr(s," HTTP/1.1"))again=false;
  bool expect=false,ipp=false;c->first=true;c->copies=1;
  for(int i=0;;i++){
@@ -293,7 +355,10 @@ static void serve(Conn *c,bool again){
   char *v=strchr(s,':');if(!v)return;*v++=0;while(*v==' '||*v=='\t')v++;
   if(!strcasecmp(s,"Connection")&&strcasecmp(v,"keep-alive"))again=false;
   if(!strcasecmp(s,"Content-Length")){
-   unsigned long l=strtoul(v,NULL,10);if(l>134217728)return;c->len=l;
+   char *end;
+   unsigned long l=strtoul(v,&end,10);
+   if(v==end||*end||l>request_limit(c))return;
+   c->len=(int)l;
   }
   if(!strcasecmp(s,"Transfer-Encoding")&&!strcasecmp(v,"chunked"))c->chunk=true;
   if(!strcasecmp(s,"Expect")&&!strcasecmp(v,"100-continue"))expect=true;
@@ -307,7 +372,7 @@ static void serve(Conn *c,bool again){
  struct sockaddr_in sa={0};socklen_t len=sizeof sa;
  getsockname(c->fd,(struct sockaddr*)&sa,&len);
  char ip[32];inet_ntop(AF_INET,&sa.sin_addr,ip,sizeof ip);
- snprintf(c->uri,sizeof c->uri,"ipp://%s:%d/ipp/print",ip,PORT);
+ snprintf(c->uri,sizeof c->uri,"ipp://%s:%d%s",ip,PORT,c->hd?IPP_HD:IPP_STANDARD);
  snprintf(c->web,sizeof c->web,"http://%s/",ip);
  int rc=0x400;
  if(parse(c)){
@@ -346,7 +411,11 @@ static void worker(void *arg){
   struct timeval tv={.tv_sec=45};
   setsockopt(sock,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof tv);
   setsockopt(sock,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof tv);
-  Conn *c=calloc(1,sizeof *c);
+#ifdef ESP_PLATFORM
+  Conn *c=heap_caps_malloc(sizeof *c,MALLOC_CAP_SPIRAM);
+#else
+  Conn *c=malloc(sizeof *c);
+#endif
   if(c){
    for(int requests=0;requests<4;requests++){
     memset(c,0,sizeof *c);c->fd=sock;
@@ -376,6 +445,7 @@ static int listen_ipp(void){
 bool start_ipp(void){
  U mac[6];esp_read_mac(mac,ESP_MAC_WIFI_STA);
  snprintf(uuid+33,sizeof(uuid)-33,"%02x%02x%02x%02x%02x%02x",mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);
+ memcpy(hd_uuid+33,uuid+33,sizeof(hd_uuid)-33);
  int fd=listen_ipp();if(fd<0){ESP_LOGE("IPP","listen failed");return false;}
  accept_lock=xSemaphoreCreateMutex();if(!accept_lock){close(fd);return false;}
  int workers=0;
@@ -387,7 +457,8 @@ bool start_ipp(void){
 }
 void advertise(bool enabled){
  static const char *visible;
- const char *name=NAME;
+ bool hd=ipp_target(true)!=0;
+ const char *name=hd?HD_NAME:NAME;
  if(visible&&enabled&&!strcmp(visible,name))return;
  if(visible){
   if(mdns_service_remove("_ipp","_tcp")!=ESP_OK)return;
@@ -396,7 +467,13 @@ void advertise(bool enabled){
  if(!enabled)return;
  char product[64];snprintf(product,sizeof product,"(%s)",name);
  mdns_instance_name_set(name);
- mdns_txt_item_t txt[]={{"txtvers","1"},{"qtotal","1"},{"rp","ipp/print"},{"ty",name},{"product",product},{"pdl","image/urf,image/pwg-raster"},{"URF","W8,RS300,DM1,IS1,OB9"},{"Color","F"},{"Duplex","F"},{"UUID",uuid+9},{"note","OnePrintHP LAN"}};
+ // The bundled mDNS component prepends TXT entries, so supply txtvers last.
+ mdns_txt_item_t txt[]={
+  {"note","OnePrintHP LAN"},{"UUID",(hd?hd_uuid:uuid)+9},{"Duplex","F"},{"Color","F"},
+  {"URF",hd?"W8,RS1200,DM1,IS1,OB9":"W8,RS300,DM1,IS1,OB9"},
+  {"pdl","image/urf,image/pwg-raster"},{"product",product},{"ty",name},
+  {"rp",hd?"ipp/hd":"ipp/print"},{"qtotal","1"},{"txtvers","1"}
+ };
  if(mdns_service_add(name,"_ipp","_tcp",631,txt,sizeof txt/sizeof *txt)!=ESP_OK)return;
  visible=name;
  ESP_ERROR_CHECK_WITHOUT_ABORT(mdns_service_subtype_add_for_host(name,"_ipp","_tcp",NULL,"_universal"));

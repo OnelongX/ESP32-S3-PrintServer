@@ -39,12 +39,21 @@ const char *printer_name(void){
 }
 static usb_host_client_handle_t cl;
 static usb_device_handle_t dev;
-static usb_transfer_t *x;
+#define USB_BLOCK 4096
+static usb_transfer_t *x,*second_out;
 static int addr,iface,ep;
-static bool done,removed,claimed,pending;
+static bool removed,claimed;
+static unsigned pending;
 static QueueHandle_t queue;
 #include "esp_random.h"
-typedef struct { uint8_t *p; size_t n; unsigned ticket,generation,rev; bool mono; int64_t deadline; } page_t;
+typedef struct {
+ uint8_t *p;
+ size_t n;
+ unsigned ticket,generation,rev;
+ bool mono;
+ int64_t deadline;
+ unsigned ipp_generation;
+} page_t;
 static void release_page(page_t *pg){
  if(pg->rev){
   volatile uint8_t *b=pg->p;
@@ -73,16 +82,34 @@ unsigned firmware_target(driver_id_t id){
 unsigned cloud_generation(void){return state==WRONG?atomic_load(&cloud_epoch):0;}
 
 static atomic_int submitted;
+static atomic_uint ipp_usb_ms;
+unsigned ipp_page_usb_ms(void){return atomic_load(&ipp_usb_ms);}
 int status(void){ return state; }
 int jobs(void){return submitted;}
-static bool enqueue(uint8_t *p,size_t n,unsigned ticket){
+unsigned ipp_target(bool hd){
+ unsigned generation=usb_epoch;
+ int current=state;
+ if(current!=READY&&current!=SENT&&current!=PRINT)return 0;
+ usb_report_t report;
+ get_report(&report);
+ bool compatible=hd?report.vendor==0x03f0&&report.product==0x2b17:local_encoder(&report);
+ return compatible&&generation==usb_epoch?generation:0;
+}
+static bool enqueue(uint8_t *p,size_t n,unsigned ticket,unsigned ipp_generation){
  int prev=state;
  if((prev!=READY&&prev!=SENT)||!queue||!atomic_compare_exchange_strong(&state,&prev,PRINT))return false;
- page_t pg={.p=p,.n=n,.ticket=ticket};
+ if(ipp_generation&&ipp_generation!=usb_epoch){
+  int printing=PRINT;
+  atomic_compare_exchange_strong(&state,&printing,prev);
+  return false;
+ }
+ page_t pg={.p=p,.n=n,.ticket=ticket,.ipp_generation=ipp_generation};
  if(xQueueSend(queue,&pg,0)!=pdTRUE){state=FAIL;return false;}
  return true;
 }
-bool submit(uint8_t *p,size_t n){return enqueue(p,n,0);}
+bool submit_ipp(uint8_t *p,size_t n,unsigned generation){
+ return generation&&enqueue(p,n,0,generation);
+}
 unsigned submit_web_page(uint8_t *p,size_t n){
  unsigned ticket;
  bool repeat;
@@ -91,7 +118,7 @@ unsigned submit_web_page(uint8_t *p,size_t n){
   repeat=ticket==0;
   for(int i=0;i<RECENT_WEB;i++)if(abs(web_done[i])==(int)ticket)repeat=true;
  }while(repeat);
- return enqueue(p,n,ticket)?ticket:0;
+ return enqueue(p,n,ticket,0)?ticket:0;
 }
 // A nonzero revision pins a remote job to the original authorization.
 unsigned submit_cloud(uint8_t *p,size_t n,unsigned generation,unsigned rev,bool mono){
@@ -104,7 +131,8 @@ unsigned submit_cloud(uint8_t *p,size_t n,unsigned generation,unsigned rev,bool 
   repeat=!ticket;
   for(int i=0;i<RECENT_WEB;i++)if(abs(web_done[i])==(int)ticket)repeat=true;
  }while(repeat);
- page_t pg={p,n,ticket,generation,rev,mono,esp_timer_get_time()+90000000};
+ page_t pg={.p=p,.n=n,.ticket=ticket,.generation=generation,.rev=rev,.mono=mono,
+            .deadline=esp_timer_get_time()+90000000};
  if(xQueueSend(queue,&pg,0)!=pdTRUE){state=FAIL;return 0;}
  return ticket;
 }
@@ -115,21 +143,37 @@ static void client(const usb_host_client_event_msg_t *m,void *arg){
  if(m->event==USB_HOST_CLIENT_EVENT_NEW_DEV&&!dev)addr=m->new_dev.address;
  if(m->event==USB_HOST_CLIENT_EVENT_DEV_GONE && m->dev_gone.dev_hdl==dev){usb_epoch++;cloud_epoch=0;removed=true;}
 }
-static void complete(usb_transfer_t *t){pending=false;done=true;}
-static bool transfer(bool ctrl,int len){
- done=false;x->num_bytes=len;x->bEndpointAddress=ctrl?0:ep;
- esp_err_t e=ctrl?usb_host_transfer_submit_control(cl,x):usb_host_transfer_submit(x);
+static unsigned slot_mask(const usb_transfer_t *t){return t==x?1u:2u;}
+static void complete(usb_transfer_t *t){pending&=~slot_mask(t);}
+static bool start_transfer(usb_transfer_t *t,bool ctrl,int len){
+ if(removed||(pending&slot_mask(t)))return false;
+ t->num_bytes=len;t->bEndpointAddress=ctrl?0:ep;
+ esp_err_t e=ctrl?usb_host_transfer_submit_control(cl,t):usb_host_transfer_submit(t);
  if(e!=ESP_OK)return false;
- pending=true;
+ pending|=slot_mask(t);
+ return true;
+}
+static bool finish_transfer(usb_transfer_t *t,bool ctrl){
+ unsigned mask=slot_mask(t);
  int64_t limit=esp_timer_get_time()+30000000;
- while(!done&&!removed && esp_timer_get_time()<limit)usb_host_client_handle_events(cl,20);
- return done&&!removed&&x->status==USB_TRANSFER_STATUS_COMPLETED&&(ctrl||x->actual_num_bytes==len);
+ while((pending&mask)&&!removed&&esp_timer_get_time()<limit)usb_host_client_handle_events(cl,20);
+ return !(pending&mask)&&!removed&&t->status==USB_TRANSFER_STATUS_COMPLETED&&
+        (ctrl||t->actual_num_bytes==t->num_bytes);
 }
 static bool sendbytes(const uint8_t *p,size_t n){
- while(n){
-  int k=n>4096?4096:n;memcpy(x->data_buffer,p,k);
-  if(!transfer(false,k))return false;
-  n-=k;p+=k;
+ if(pending||removed||!x)return false;
+ usb_transfer_t *slots[]={x,second_out};
+ unsigned count=second_out?2:1, queued=0, completed=0;
+ while(n||completed<queued){
+  while(n&&queued-completed<count){
+   usb_transfer_t *t=slots[queued%count];
+   size_t block=n>USB_BLOCK?USB_BLOCK:n;
+   memcpy(t->data_buffer,p,block);
+   if(!start_transfer(t,false,(int)block))return false;
+   queued++;p+=block;n-=block;
+  }
+  if(!finish_transfer(slots[completed%count],false))return false;
+  completed++;
  }
  return true;
 }
@@ -156,10 +200,11 @@ static bool remote_send(page_t *pg){
  return ok&&!remote_stop(pg);
 }
 static int identify(void){
- memset(x->data_buffer,0,4096);
+ if(pending||removed)return -1;
+ memset(x->data_buffer,0,1032);
  usb_setup_packet_t *s=(void*)x->data_buffer;
  s->bmRequestType=0xa1;s->wIndex=(uint16_t)(iface<<8);s->wLength=1024;
- if(!transfer(true,1032)||x->actual_num_bytes<=10)return -1;
+ if(!start_transfer(x,true,1032)||!finish_transfer(x,true)||x->actual_num_bytes<=10)return -1;
  if(!parse_id(&device.id,x->data_buffer+8,x->actual_num_bytes-8))return -1;
  return device.id.started?1:0;
 }
@@ -224,8 +269,14 @@ static int init_device(int a){
  if(usb_host_interface_claim(cl,dev,iface,0)!=ESP_OK)return FAIL;
  claimed=true;
  stage("分配 USB 缓冲区");
- if(usb_host_transfer_alloc(4096,0,&x)!=ESP_OK)return FAIL;
+ if(usb_host_transfer_alloc(USB_BLOCK,0,&x)!=ESP_OK)return FAIL;
  x->device_handle=dev;x->callback=complete;
+ usb_transfer_t *extra=NULL;
+ if(device.vendor==0x03f0&&device.product==0x2b17&&
+    usb_host_transfer_alloc(USB_BLOCK,0,&extra)==ESP_OK){
+  extra->device_handle=dev;extra->callback=complete;
+  second_out=extra;
+ }
  stage("读取 IEEE 1284 标识");
  int id=identify();
  if(!supported(&device)){
@@ -247,6 +298,7 @@ static bool detach(void){
   claimed=false;
  }
  if(x){if(usb_host_transfer_free(x)!=ESP_OK)return false;x=NULL;}
+ if(second_out){if(usb_host_transfer_free(second_out)!=ESP_OK)return false;second_out=NULL;}
  if(usb_host_device_close(cl,dev)!=ESP_OK)return false;
  dev=NULL;removed=false;ep=iface=0;device=(usb_report_t){.iface=-1};
  stage("已断开，等待重新连接");
@@ -283,7 +335,10 @@ static void printer(void *arg){
   if(xQueueReceive(queue,&pg,0)){
    bool local=local_encoder(&device);
    bool target=pg.generation?(pg.generation==cloud_epoch&&!local):local;
+   if(pg.ipp_generation&&pg.ipp_generation!=usb_epoch)target=false;
+   int64_t start=pg.ipp_generation?esp_timer_get_time():0;
    bool ok=state==PRINT&&target&&!removed&&(pg.rev?remote_send(&pg):sendbytes(pg.p,pg.n));
+   if(start)atomic_store(&ipp_usb_ms,(unsigned)((esp_timer_get_time()-start)/1000));
    release_page(&pg);if(ok)submitted++;
    stage(ok?"上一页已传至 USB":"USB 传输失败");state=ok?(pg.generation?WRONG:SENT):FAIL;web_finish(pg.ticket,ok);
   }

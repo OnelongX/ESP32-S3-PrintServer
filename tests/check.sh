@@ -15,5 +15,6 @@ tests/setup
 node tests/web.cjs "$@"
 node tests/panel.cjs "$@"
 python3 tests/regressions.py "$@"
+python3 tests/ipp-raster.py --ipp
 bash tests/run.sh
 bash tests/large.sh

@@ -1,6 +1,6 @@
 # OnePrintHP · ESP32-S3 局域网打印工作台
 
-OnePrintHP 当前版本为 **1.0.0**，界面和文档处理来自 OnePrint 0.5.8 工作区。目标板为 ESP32-S3 N16R8。项目保留 HP 的 USB 匹配、启动文件、ZjStream 编码、IPP 和 USB 传输流程。
+OnePrintHP 当前开发版本为 **1.0.1**，目标板为 ESP32-S3 N16R8。HP LaserJet 1020 / 1020 Plus（`03f0:2b17`）就绪时，AirPrint 会广播「HP LaserJet 1020 Plus HD」，支持 A4 黑白 1200 × 600 dpi 输出。旧队列仍可通过 `/ipp/print` 使用 300 dpi。高清模式已通过离线回归，OnePrintHP 真机出纸待验收。
 
 ## 使用
 

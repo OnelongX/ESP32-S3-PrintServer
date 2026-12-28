@@ -17,6 +17,7 @@ extern void start_printer(void);
 ASSET(web); ASSET(pdf); ASSET(worker);
 static esp_netif_t *sta,*ap;
 static volatile bool portal_dns_ok;
+#include "drivers/hp1020/raster.h"
 #include "network.h"
 #include "ap_address.h"
 static bool from_ap(httpd_req_t *r){

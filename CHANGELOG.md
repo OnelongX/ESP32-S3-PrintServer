@@ -1,5 +1,11 @@
 # 版本记录
 
+## OnePrintHP 1.0.1
+
+- HP LaserJet 1020 / 1020 Plus（`03f0:2b17`）增加独立 AirPrint 高清队列，输出原生 1200 × 600 dpi ZjStream。传统 IPP 队列继续使用 300 dpi。
+- 按 DNS-SD TXT 序列要求发送 `txtvers`，为高清队列分配独立的 UUID 和资源路径。
+- 批量读取栅格并跳过空白编码。HP 1020 使用两个 4 KiB USB 缓冲，高清多页任务可在发送上一页时编码下一页。状态接口显示最近交付发送的页面输入 DPI、输出位深和编码字节数。
+
 ## OnePrintHP 1.0.0
 
 - 点击「支持 Onelong」后由浏览器从 OnePrint 官网加载微信二维码。固件不再保存图片，加载失败时可重试。

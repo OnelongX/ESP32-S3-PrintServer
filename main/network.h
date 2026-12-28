@@ -238,6 +238,16 @@ static esp_err_t report(httpd_req_t *r,bool hotspot){
  cJSON_AddNumberToObject(res,"convert_ms",t[1]);
  cJSON_AddNumberToObject(res,"usb_ms",t[2]);
  cJSON_AddBoolToObject(res,"native_busy",t[3]);
+ unsigned raster_metrics[3];
+ hp_ipp_raster_metrics(raster_metrics);
+ if(raster_metrics[0]){
+  cJSON *last=cJSON_AddObjectToObject(res,"lastJob");
+  if(last){
+   cJSON_AddNumberToObject(last,"dpi",raster_metrics[0]);
+   cJSON_AddNumberToObject(last,"outBpp",raster_metrics[1]);
+   cJSON_AddNumberToObject(last,"zjsBytes",raster_metrics[2]);
+  }
+ }
  cJSON_AddBoolToObject(res,"ap",hotspot);
  cJSON_AddBoolToObject(res,"wifiRecovered",wifi_recovered);
  cJSON_AddStringToObject(res,"ip",addr);

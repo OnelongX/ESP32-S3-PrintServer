@@ -1,11 +1,13 @@
 #include "recovery.h"
 #include <stdint.h>
 #include "driver/gpio.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "sdkconfig.h"
@@ -13,6 +15,8 @@
 static const char *TAG = "recovery";
 #define NS_SETUP "net_setup"
 #define NS_CLOUD "cloud_v1"
+#define NS_PFW_AUTO "printer_fw_auto"
+#define NS_PFW_AUTH "printer_fw_auth"
 #define NS_RECOVERY "recovery"
 // GPIO0 (BOOT) cannot be used here: holding it through reset enters the ROM
 // serial-download mode and the app never runs. The second button is a normal
@@ -60,10 +64,17 @@ void recovery_clear_settings(void)
 {
     ensure_nvs();
     nvs_handle_t h;
+    // Deliberately preserve ap_pass_v1 (in net_setup) and lan_admin/password_v1
+    // so physical recovery cannot strip hotspot or administrator protection.
     if (nvs_open(NS_SETUP, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_erase_key(h, "wifi_v2");
         nvs_erase_key(h, "wifi_v1");
         nvs_erase_key(h, "usbip_v1");
         nvs_erase_key(h, "print_dpi");
+        nvs_erase_key(h, "prt_tgt_v1");
+        nvs_erase_key(h, "scn_tgt_v1");
+        nvs_erase_key(h, "prt_queues_v1");
+        nvs_erase_key(h, "acl_v1");
         nvs_erase_key(h, "setup_once");
         uint8_t one = 1;
         nvs_set_u8(h, "setup_once", one); // next boot starts the setup hotspot
@@ -77,6 +88,16 @@ void recovery_clear_settings(void)
     }
     if (nvs_open("usbip", NVS_READWRITE, &h) == ESP_OK) {
         nvs_erase_key(h, "enabled");
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    if (nvs_open(NS_PFW_AUTO, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_erase_all(h);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    if (nvs_open(NS_PFW_AUTH, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_erase_all(h);
         nvs_commit(h);
         nvs_close(h);
     }
@@ -152,8 +173,13 @@ static void recovery_task(void *arg)
     esp_restart();
 }
 
-void recovery_trigger(void)
+bool recovery_trigger(void)
 {
-    if (xTaskCreate(recovery_task, "recovery", 4096, NULL, 5, NULL) != pdPASS)
+    // Recovery erases NVS keys while flash cache is disabled, so its stack must reside in internal RAM.
+    if (xTaskCreateWithCaps(recovery_task, "recovery", 4096, NULL, 5, NULL,
+                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
         ESP_LOGE(TAG, "cannot start the recovery task");
+        return false;
+    }
+    return true;
 }

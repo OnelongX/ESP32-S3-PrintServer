@@ -1,4 +1,4 @@
-﻿// HP LaserJet Pro CP1025 / CP1025nw color ZjStream (LJZjsColor) driver.
+// HP LaserJet Pro CP1025 / CP1025nw color ZjStream (LJZjsColor) driver.
 // Clean-room ITU-T T.82 JBIG1 per CMYK plane, ZJS chunks modeled on the
 // foo2zjs CP1025 layout: START_PAGE PLANE=4, planes Y/M/C/K each with
 // START_PLANE + BIH/BID + END_JBIG + END_PLANE, dot counts at END_PAGE.
@@ -9,6 +9,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#endif
 
 // The engine puts the raster at its printable origin, not at the paper corner.
 // foo2zjs and HPLIP crop these margins; sending the whole sheet shifts the
@@ -31,7 +35,7 @@ struct cp_job {
     printer_io_t io;
     int dpi, paper, raw_w, width, height, row_bytes;
     int src_w, src_h, bpp, next_y, lines, pages;
-    bool open, failed;
+    bool open, failed, refused;
     jbig1_enc_t enc[4];
     bool enc_init[4];
     cp_buf_t plane[4];
@@ -150,11 +154,55 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     return j;
 }
 
+#ifndef ESP_PLATFORM
+static size_t s_test_free, s_test_largest;
+void hp_cp1025_test_psram(size_t free_bytes, size_t largest_block);
+void hp_cp1025_test_psram(size_t free_bytes, size_t largest_block)
+{
+    s_test_free = free_bytes;
+    s_test_largest = largest_block;
+}
+#endif
+
+static size_t psram_free(void)
+{
+#ifdef ESP_PLATFORM
+    return heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+#else
+    return s_test_free ? s_test_free : (size_t)-1;
+#endif
+}
+
+static size_t psram_largest(void)
+{
+#ifdef ESP_PLATFORM
+    return heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+#else
+    return s_test_largest ? s_test_largest : (size_t)-1;
+#endif
+}
+
+// Four 600 dpi JBIG1 CMYK plane buffers + error-diffusion rows need headroom
+// in PSRAM so a complex colour page does not fail mid-stream after START_PAGE.
+static bool color_fits(const cp_job_t *j)
+{
+    const size_t plane_budget = 512u * 1024u;
+    const size_t per_plane = plane_budget + (size_t)j->row_bytes +
+                             2u * ((size_t)j->width + 2u) * sizeof(int16_t);
+    return 4u * per_plane <= psram_free() && plane_budget <= psram_largest();
+}
+
 static int page_begin(void *job, int src_w, int src_h, int bpp)
 {
     cp_job_t *j = job;
-    if (!j || j->open || j->failed || src_w < 1 || src_w > 10000 || src_h < 1 || src_h > 20000 ||
+    if (!j || j->open || j->failed || j->refused || src_w < 1 || src_w > 10000 || src_h < 1 || src_h > 20000 ||
         (bpp != 1 && bpp != 3)) return -1;
+    if (bpp == 3 && !color_fits(j)) {
+        if (j->io.note)
+            j->io.note(j->io.ctx, "color-out-of-memory", 0, 0);
+        j->refused = true;
+        return -1;
+    }
     for (int p = 0; p < 4; p++) {
         j->row[p] = malloc((size_t)j->row_bytes);
         j->err_cur[p] = calloc((size_t)(j->width + 2), sizeof(int16_t));
@@ -162,12 +210,19 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
         j->emit_ctx[p].job = j; j->emit_ctx[p].idx = p;
         memset(&j->plane[p], 0, sizeof(j->plane[p]));
         if (!j->row[p] || !j->err_cur[p] || !j->err_nxt[p] ||
-            jbig1_enc_init(&j->enc[p], j->width, j->height, CP_L0, cp_emit, &j->emit_ctx[p]) != 0)
+            jbig1_enc_init(&j->enc[p], j->width, j->height, CP_L0, cp_emit, &j->emit_ctx[p]) != 0) {
+            cp_cleanup(j);
+            j->failed = true;
             return -1;
+        }
         j->enc_init[p] = true;
         uint8_t bih[20];
         jbig1_enc_bih(&j->enc[p], bih);
-        if (buf_append(&j->plane[p], bih, sizeof(bih))) return -1;
+        if (buf_append(&j->plane[p], bih, sizeof(bih))) {
+            cp_cleanup(j);
+            j->failed = true;
+            return -1;
+        }
         j->dots[p] = 0;
     }
     uint8_t spg[13 * 12];
@@ -286,13 +341,16 @@ static int page_end(void *job)
             if (n > 65536u) n = 65536u;
             bool last = off + n >= b->len;
             size_t plen = n + (last ? 16u : 0u);
-            uint8_t *tmp = malloc(plen);
-            if (!tmp) return -1;
-            memcpy(tmp, b->data + off, n);
-            if (last) memset(tmp + n, 0, 16);
-            int rc = zj_chunk(j, 5 /* ZJT_JBIG_BID */, 0, 0, tmp, plen);
-            free(tmp);
-            if (rc) return -1;
+            uint8_t hdr[16];
+            static const uint8_t pad[16] = {0};
+            put_be32(hdr + 0, (uint32_t)(16u + plen));
+            put_be32(hdr + 4, 5 /* ZJT_JBIG_BID */);
+            put_be32(hdr + 8, 0);
+            put_be16(hdr + 12, 0);
+            put_be16(hdr + 14, 0x5a5au);
+            if (raw_write(j, hdr, sizeof(hdr)) || raw_write(j, b->data + off, n) ||
+                (last && raw_write(j, pad, sizeof(pad))))
+                return -1;
             off += n;
         }
         if (zj_chunk(j, 6 /* ZJT_END_JBIG */, 0, 0, NULL, 0) ||
@@ -313,7 +371,7 @@ static int job_end(void *job)
 {
     cp_job_t *j = job;
     if (j->open && page_end(j)) j->failed = true;
-    if (!j->failed && j->pages) {
+    if (!j->failed) {
         static const char eoj[] = "\033%-12345X@PJL EOJ\n\033%-12345X";
         if (zj_chunk(j, 1 /* ZJT_END_DOC */, 0, 0, NULL, 0) ||
             raw_write(j, eoj, sizeof(eoj) - 1) ||

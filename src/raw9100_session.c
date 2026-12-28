@@ -24,3 +24,24 @@ raw9100_result_t raw9100_session(const raw9100_io_t *io, void *ctx, uint8_t *buf
     io->end(ctx, result != RAW9100_OK);
     return result;
 }
+
+bool raw9100_is_loopback_v4(const uint8_t ipv4[4])
+{
+    return ipv4 != NULL && ipv4[0] == 127;
+}
+
+bool raw9100_is_loopback_v6(const uint8_t ipv6[16])
+{
+    if (!ipv6)
+        return false;
+    for (int i = 0; i < 10; i++) {
+        if (ipv6[i] != 0)
+            return false;
+    }
+    if (ipv6[10] == 0 && ipv6[11] == 0 && ipv6[12] == 0 &&
+        ipv6[13] == 0 && ipv6[14] == 0 && ipv6[15] == 1)
+        return true;
+    if (ipv6[10] == 0xff && ipv6[11] == 0xff && ipv6[12] == 127)
+        return true;
+    return false;
+}

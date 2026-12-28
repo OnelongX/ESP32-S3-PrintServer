@@ -57,6 +57,8 @@ static void net_printer_maintenance_end(void);
 #define pdMS_TO_TICKS(x) (x)
 static void vTaskDelay(unsigned);
 static int xTaskCreatePinnedToCore(void(*)(void*),const char*,unsigned,void*,int,void*,int);
+#define MALLOC_CAP_INTERNAL 4
+#define xTaskCreatePinnedToCoreWithCaps(f,n,s,a,p,h,c,caps) ((void)(caps),xTaskCreatePinnedToCore((f),(n),(s),(a),(p),(h),(c)))
 static void vTaskDelete(void*);
 static void events_poke(void);
 static size_t events_json_str(char*,size_t,size_t,const char*);

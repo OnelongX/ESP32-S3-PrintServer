@@ -144,6 +144,9 @@ namespace OnePrintTray
             if (data.Length < 12) return;
             int qd = (data[4] << 8) | data[5];
             int an = (data[6] << 8) | data[7];
+            int ns = (data[8] << 8) | data[9];
+            int ar = (data[10] << 8) | data[11];
+            int total = an + ns + ar;
             int offset = 12;
             for (int i = 0; i < qd; i++)
             {
@@ -152,7 +155,7 @@ namespace OnePrintTray
                 if (offset + 4 > data.Length) return;
                 offset += 4;
             }
-            for (int i = 0; i < an; i++)
+            for (int i = 0; i < total; i++)
             {
                 string name;
                 if (!ReadName(data, ref offset, out name)) return;
@@ -169,8 +172,9 @@ namespace OnePrintTray
                     if (ReadName(data, ref tmp, out instance))
                     {
                         instance = TrimLocal(instance);
+                        string trimmedName = TrimLocal(name);
                         if (instance.EndsWith("_usbip._tcp", StringComparison.OrdinalIgnoreCase) ||
-                            name.EndsWith("_usbip._tcp", StringComparison.OrdinalIgnoreCase))
+                            trimmedName.EndsWith("_usbip._tcp", StringComparison.OrdinalIgnoreCase))
                         {
                             OnePrintTarget t;
                             if (!targets.TryGetValue(instance, out t))
@@ -190,9 +194,19 @@ namespace OnePrintTray
                         int tmp = offset + 6;
                         if (ReadName(data, ref tmp, out target))
                         {
+                            string trimmedName = TrimLocal(name);
                             string key = LookupKey(name, targets);
-                            OnePrintTarget t;
-                            if (key != null && targets.TryGetValue(key, out t))
+                            OnePrintTarget t = null;
+                            if (key != null)
+                            {
+                                targets.TryGetValue(key, out t);
+                            }
+                            else if (trimmedName.EndsWith("_usbip._tcp", StringComparison.OrdinalIgnoreCase))
+                            {
+                                t = new OnePrintTarget();
+                                targets[trimmedName] = t;
+                            }
+                            if (t != null)
                             {
                                 t.Port = port;
                                 t.Host = TrimLocal(target);
@@ -265,33 +279,35 @@ namespace OnePrintTray
             name = null;
             StringBuilder sb = new StringBuilder();
             int p = offset;
+            int nextOffset = -1;
             int guard = 0;
+            bool terminated = false;
             while (p < data.Length)
             {
                 if (guard++ > 128) return false;
                 int len = data[p];
-                if (len == 0) { p++; break; }
+                if (len == 0)
+                {
+                    p++;
+                    terminated = true;
+                    break;
+                }
                 if ((len & 0xC0) == 0xC0)
                 {
                     if (p + 1 >= data.Length) return false;
                     int ptr = ((len & 0x3F) << 8) | data[p + 1];
-                    string rest;
                     if (ptr >= data.Length) return false;
-                    int q = ptr;
-                    if (!ReadName(data, ref q, out rest)) return false;
-                    if (sb.Length > 0 && rest.Length > 0) sb.Append('.');
-                    sb.Append(rest);
-                    p += 2;
-                    offset = p;
-                    name = sb.ToString();
-                    return true;
+                    if (nextOffset < 0) nextOffset = p + 2;
+                    p = ptr;
+                    continue;
                 }
-                if (p + 1 + len > data.Length) return false;
+                if ((len & 0xC0) != 0 || p + 1 + len > data.Length) return false;
                 if (sb.Length > 0) sb.Append('.');
                 sb.Append(Encoding.ASCII.GetString(data, p + 1, len));
                 p += 1 + len;
             }
-            offset = p;
+            if (!terminated) return false;
+            offset = nextOffset >= 0 ? nextOffset : p;
             name = sb.ToString();
             return true;
         }

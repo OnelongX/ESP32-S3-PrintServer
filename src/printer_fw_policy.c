@@ -33,6 +33,20 @@ const printer_fw_profile_t *printer_fw_profile(uint16_t vid, uint16_t pid)
         if (profiles[i].pid == pid) return &profiles[i];
     return NULL;
 }
+bool printer_fw_conflicting_model(uint16_t vid, uint16_t pid, const char *product)
+{
+    if (vid != 0x03f0 || !product) return false;
+    while (*product == ' ' || *product == '\t') product++;
+    if (!strncasecmp(product, "HP ", 3)) product += 3;
+    if (!*product) return false;
+    for (size_t i=0; i<sizeof profiles/sizeof profiles[0]; i++) {
+        if (profiles[i].pid == pid) continue;
+        const char *model = profiles[i].model;
+        if (!strncasecmp(model, "HP ", 3)) model += 3;
+        if (!strcasecmp(product, model)) return true;
+    }
+    return false;
+}
 const printer_fw_profile_t *printer_fw_profile_by_sha(const uint8_t sha[32])
 {
     for (size_t i=0; i<sizeof profiles/sizeof profiles[0]; i++)

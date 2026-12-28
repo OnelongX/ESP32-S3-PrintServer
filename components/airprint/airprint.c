@@ -304,6 +304,7 @@ struct airprint_http {
     char method[8];
     char path[128];
     char host[96];
+    char origin[112];
     char if_none_match[48];
     char auth_token[64];
     char admin_session[65];
@@ -311,6 +312,7 @@ struct airprint_http {
     socklen_t peer_len;
     char content_type[48];
     bool length_valid, transfer_encoding;
+    bool sec_cross_site;
     bool keep_alive;
     bool web_listener;
     bool http10;                // HTTP/1.0 client: no chunked responses
@@ -672,6 +674,40 @@ const char *airprint_http_auth_token(airprint_http_t *c)
 const char *airprint_http_admin_session(airprint_http_t *c)
 {
     return c->admin_session;
+}
+
+static bool authority_matches_host(const char *auth, const char *host)
+{
+    if (!auth || !*auth || !host || !*host)
+        return false;
+    if (!strcasecmp(auth, host))
+        return true;
+    size_t al = strlen(auth), hl = strlen(host);
+    if (al > 3 && !memcmp(auth + al - 3, ":80", 3) && al - 3 == hl && !strncasecmp(auth, host, hl))
+        return true;
+    if (hl > 3 && !memcmp(host + hl - 3, ":80", 3) && hl - 3 == al && !strncasecmp(auth, host, al))
+        return true;
+    return false;
+}
+
+bool airprint_http_cross_site(airprint_http_t *c)
+{
+    if (!c)
+        return false;
+    if (c->sec_cross_site)
+        return true;
+    if (c->origin[0]) {
+        const char *auth = NULL;
+        if (!strncasecmp(c->origin, "http://", 7))
+            auth = c->origin + 7;
+        else if (!strncasecmp(c->origin, "https://", 8))
+            auth = c->origin + 8;
+        else
+            return true;
+        if (!authority_matches_host(auth, c->host))
+            return true;
+    }
+    return false;
 }
 
 bool airprint_token_matches(const char *expected, const char *actual)
@@ -3471,6 +3507,7 @@ static void *conn_thread(void *arg)
         c->body_eof = c->body_broken = false;
         c->in_chunks = false;
         c->host[0] = 0;
+        c->origin[0] = 0;
         c->if_none_match[0] = 0;
         c->auth_token[0] = 0;
         c->admin_session[0] = 0;
@@ -3478,6 +3515,7 @@ static void *conn_thread(void *arg)
         c->content_type[0] = 0;
         c->length_valid = false;
         c->transfer_encoding = false;
+        c->sec_cross_site = false;
         bool expect_continue = false, has_length = false, te_invalid = false;
         int hl, nheaders = 0;
         while ((hl = read_line(c, line, sizeof(line))) > 0) {
@@ -3549,6 +3587,14 @@ static void *conn_thread(void *arg)
                     tok++;
                 if (strlen(tok) < sizeof(c->auth_token))
                     snprintf(c->auth_token, sizeof(c->auth_token), "%s", tok);
+            } else if (!strcasecmp(line, "Sec-Fetch-Site")) {
+                if (strcasecmp(v, "same-origin") != 0 && strcasecmp(v, "none") != 0)
+                    c->sec_cross_site = true;
+            } else if (!strcasecmp(line, "Origin")) {
+                if (strlen(v) >= sizeof(c->origin))
+                    c->sec_cross_site = true;
+                else
+                    snprintf(c->origin, sizeof(c->origin), "%s", v);
             }
         }
         if (hl == -2) {

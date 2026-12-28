@@ -30,3 +30,5 @@ int printer_fw_device_fwver(const char *device_id, char *out, size_t cap);
 // when the model pins no build. A cold printer (no FWVER) is never ok: a reported
 // FWVER alone is not proof of a working build, older builds print blank pages.
 bool printer_fw_fwver_ok(uint16_t vid, uint16_t pid, const char *device_id);
+// True when a USB product descriptor identifies a different reviewed HP model.
+bool printer_fw_conflicting_model(uint16_t vid, uint16_t pid, const char *product);

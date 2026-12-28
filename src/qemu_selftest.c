@@ -889,8 +889,20 @@ static void recovery_selftest(void)
     }
     bool ok = true;
     if (nvs_open("net_setup", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "wifi_v2", one);
         nvs_set_u8(h, "wifi_v1", one);
+        nvs_set_u8(h, "ap_pass_v1", one);
         ESP_ERROR_CHECK(nvs_set_u16(h, "print_dpi", 300));
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    if (nvs_open("lan_admin", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "password_v1", one);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    if (nvs_open("printer_fw_auth", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "token_v1", one);
         nvs_commit(h);
         nvs_close(h);
     }
@@ -905,10 +917,28 @@ static void recovery_selftest(void)
         nvs_close(h);
     }
     recovery_clear_settings();
-    if (nvs_open("net_setup", NVS_READONLY, &h) == ESP_OK) {
+    if (nvs_open("net_setup", NVS_READWRITE, &h) == ESP_OK) {
+        ok = ok && nvs_get_u8(h, "wifi_v2", &value) == ESP_ERR_NVS_NOT_FOUND;
         ok = ok && nvs_get_u8(h, "wifi_v1", &value) == ESP_ERR_NVS_NOT_FOUND;
+        ok = ok && nvs_get_u8(h, "ap_pass_v1", &value) == ESP_OK && value == 1;
         ok = ok && nvs_get_u16(h, "print_dpi", &dpi) == ESP_ERR_NVS_NOT_FOUND;
         ok = ok && nvs_get_u8(h, "setup_once", &value) == ESP_OK && value == 1;
+        nvs_erase_key(h, "ap_pass_v1");
+        nvs_commit(h);
+        nvs_close(h);
+    } else {
+        ok = false;
+    }
+    if (nvs_open("lan_admin", NVS_READWRITE, &h) == ESP_OK) {
+        ok = ok && nvs_get_u8(h, "password_v1", &value) == ESP_OK && value == 1;
+        nvs_erase_key(h, "password_v1");
+        nvs_commit(h);
+        nvs_close(h);
+    } else {
+        ok = false;
+    }
+    if (nvs_open("printer_fw_auth", NVS_READONLY, &h) == ESP_OK) {
+        ok = ok && nvs_get_u8(h, "token_v1", &value) == ESP_ERR_NVS_NOT_FOUND;
         nvs_close(h);
     } else {
         ok = false;

@@ -2487,6 +2487,31 @@ static void test_scan_target_validation(void)
     puts("PASS scan target validation");
 }
 
+static bool mock_is_self_addr(void *ctx, const struct sockaddr *sa, socklen_t len)
+{
+    (void)ctx;
+    if (sa->sa_family == AF_INET && len >= (socklen_t)sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *in4 = (const struct sockaddr_in *)sa;
+        return ntohl(in4->sin_addr.s_addr) == 0xC0A80197u; // 192.168.1.151
+    }
+    return false;
+}
+
+static void test_scan_target_self_ip_rejection(void)
+{
+    scan_target_config_t cfg;
+    scan_target_defaults(&cfg);
+    scan_target_hooks_t hooks = {.allow_loopback = false, .is_self_addr = mock_is_self_addr};
+    scan_target_init(&cfg, &hooks);
+
+    char model[96] = "", err[96] = "";
+    assert(net_scan_probe("192.168.1.151", 443, "/eSCL", 200, model, sizeof(model), err, sizeof(err)) < 0);
+    assert(strcmp(err, "cannot target bridge itself") == 0);
+    assert(net_scan_probe("192.168.1.151", 80, "/eSCL", 200, model, sizeof(model), err, sizeof(err)) < 0);
+    assert(strcmp(err, "cannot target bridge itself") == 0);
+    puts("PASS scan target self-IP rejection on HTTP & HTTPS 443");
+}
+
 static void fill_mock_jpeg(uint8_t *buf, size_t n)
 {
     memset(buf, 0x42, n);
@@ -2729,6 +2754,7 @@ int main(void)
     test_snmp_detect();
     test_loopback_tcp9100();
     test_scan_target_validation();
+    test_scan_target_self_ip_rejection();
     test_net_scan_escl_loopback();
     test_concurrent_net_print_and_net_scan();
     return 0;

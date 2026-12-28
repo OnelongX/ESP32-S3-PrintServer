@@ -31,6 +31,14 @@ int main(void)
     REQUIRE(dst.oom && dst.len == sizeof(expected));
     ipp_out_free(&dst);
     ipp_out_free(&empty);
+
+    char str_buf[16];
+    ipp_attr_t zero_attr = {0};
+    REQUIRE(!strcmp(ipp_attr_str(&zero_attr, str_buf, sizeof(str_buf)), ""));
+    REQUIRE(!strcmp(ipp_attr_str(&zero_attr, str_buf, 1), ""));
+    REQUIRE(ipp_attr_is(&zero_attr, ""));
+    REQUIRE(!ipp_attr_is(&zero_attr, "urf"));
+    REQUIRE(ipp_attr_int(&zero_attr, -7) == -7);
     puts("IPP empty fields and fragments: wire bytes unchanged");
     return 0;
 }

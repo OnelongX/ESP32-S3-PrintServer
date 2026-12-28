@@ -131,7 +131,7 @@ void ipp_request_free(ipp_request_t *req)
 static bool name_eq(const ipp_attr_t *a, const char *name)
 {
     size_t n = strlen(name);
-    return a->name_len == n && memcmp(a->name, name, n) == 0;
+    return a->name_len == n && (n == 0 || (a->name && memcmp(a->name, name, n) == 0));
 }
 
 int ipp_find_index(const ipp_request_t *req, uint8_t group, const char *name)
@@ -156,14 +156,17 @@ const char *ipp_attr_str(const ipp_attr_t *a, char *out, size_t out_len)
     if (!a)
         return out;
     size_t n = a->value_len < out_len - 1 ? a->value_len : out_len - 1;
-    memcpy(out, a->value, n);
+    if (n && a->value)
+        memcpy(out, a->value, n);
+    else
+        n = 0;
     out[n] = 0;
     return out;
 }
 
 int ipp_attr_int(const ipp_attr_t *a, int def)
 {
-    if (!a || (a->tag != IPP_TAG_INTEGER && a->tag != IPP_TAG_ENUM) || a->value_len != 4)
+    if (!a || (a->tag != IPP_TAG_INTEGER && a->tag != IPP_TAG_ENUM) || a->value_len != 4 || !a->value)
         return def;
     return (int32_t)((uint32_t)a->value[0] << 24 | a->value[1] << 16 | a->value[2] << 8 | a->value[3]);
 }
@@ -171,7 +174,7 @@ int ipp_attr_int(const ipp_attr_t *a, int def)
 bool ipp_attr_is(const ipp_attr_t *a, const char *s)
 {
     size_t n = strlen(s);
-    return a && a->value_len == n && memcmp(a->value, s, n) == 0;
+    return a && a->value_len == n && (n == 0 || (a->value && memcmp(a->value, s, n) == 0));
 }
 
 // --- response ---------------------------------------------------------------

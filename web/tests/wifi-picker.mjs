@@ -7,7 +7,7 @@ import { join } from 'node:path';
 const source = file => readFile(new URL('../../src/' + file, import.meta.url), 'utf8');
 const [portal, picker, main] = await Promise.all(['wifi_portal.c', 'wifi_picker.html', 'airprint_esp.c'].map(source));
 const strings = code => [...code.matchAll(/"(?:\\.|[^"\\])*"/g)].map(m => JSON.parse(m[0])).join('');
-const chunk = key => strings(portal.split('static const char ' + key + '[] = ')[1].split(';\n')[0]);
+const chunk = key => strings(portal.split('static const char ' + key + '[] = ')[1].split(/;\r?\n/)[0]);
 const pageParts = main.split('const char *parts[] = {')[1].split('wifi_portal_page_foot()')[0].split('wifi_picker_html,');
 const browser = await chromium.launch(process.env.BROWSER_EXE ? {executablePath:process.env.BROWSER_EXE} : {channel:'chrome'});
 const rows = [

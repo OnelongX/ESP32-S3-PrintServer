@@ -30,7 +30,9 @@ class HardwareRules(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='oneprint-policy-') as tmp:
             path = Path(tmp)
             (path / 'policy_under_test.h').write_text('\n'.join((
-                stack, function(scan, 'create_scan_worker'), function(esp, 'http_touches_flash'))), 'utf8')
+                stack, function(scan, 'create_scan_worker'),
+                function(esp, 'scan_last_jpg_has_id'),
+                function(esp, 'http_touches_flash'))), 'utf8')
             exe = path / ('policy.exe' if os.name == 'nt' else 'policy')
             subprocess.run([os.environ.get('CC', 'gcc'), '-std=c11', '-Wall', '-Werror',
                             '-I', tmp, ROOT / 'host/scan_worker_policy.c', '-o', exe], check=True)

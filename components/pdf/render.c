@@ -875,7 +875,7 @@ static int do_inline_image(pdf_render_t *r, cs_t *cs, int depth)
     char key[64];
     size_t klen = 0;
     int width = 0, height = 0, bpc = 8, comps = 1;
-    bool mask = false, jpeg = false;
+    bool has_bpc = false, mask = false, jpeg = false, reverse_decode = false;
     size_t data_start = 0;
 
     for (;;) {
@@ -902,7 +902,7 @@ static int do_inline_image(pdf_render_t *r, cs_t *cs, int depth)
             data_start = cs->pos;
             break;
         }
-        // a value: number, name, array or string
+        // a value: number, name, keyword (true/false), array or string
         int kind;
         double num = 0;
         const uint8_t *p = NULL;
@@ -915,18 +915,21 @@ static int do_inline_image(pdf_render_t *r, cs_t *cs, int depth)
         }
         free(owned);
         if (kind == TK_NUM) {
+            int iv = (num >= -1e8 && num <= 1e8) ? (int)num : -1;
             if (!strcmp(key, "W") || !strcmp(key, "Width"))
-                width = (int)num;
+                width = iv;
             else if (!strcmp(key, "H") || !strcmp(key, "Height"))
-                height = (int)num;
-            else if (!strcmp(key, "BPC") || !strcmp(key, "BitsPerComponent"))
-                bpc = (int)num;
-        } else if (kind == TK_NAME) {
-            if (!strcmp(key, "IM") || !strcmp(key, "ImageMask"))
+                height = iv;
+            else if (!strcmp(key, "BPC") || !strcmp(key, "BitsPerComponent")) {
+                bpc = iv;
+                has_bpc = true;
+            }
+        } else if (kind == TK_NAME || kind == TK_OP) {
+            if (!strcmp(key, "IM") || !strcmp(key, "ImageMask")) {
                 mask = len == 4 && !memcmp(p, "true", 4);
-            else if (!strcmp(key, "F") || !strcmp(key, "Filter")) {
+            } else if (kind == TK_NAME && (!strcmp(key, "F") || !strcmp(key, "Filter"))) {
                 jpeg = (len == 3 && !memcmp(p, "DCT", 3)) || (len == 9 && !memcmp(p, "DCTDecode", 9));
-            } else if (!strcmp(key, "CS") || !strcmp(key, "ColorSpace")) {
+            } else if (kind == TK_NAME && (!strcmp(key, "CS") || !strcmp(key, "ColorSpace"))) {
                 if ((len == 1 && p[0] == 'G') || (len == 10 && !memcmp(p, "DeviceGray", 10)))
                     comps = 1;
                 else if ((len == 3 && !memcmp(p, "RGB", 3)) || (len == 9 && !memcmp(p, "DeviceRGB", 9)))
@@ -934,9 +937,26 @@ static int do_inline_image(pdf_render_t *r, cs_t *cs, int depth)
                 else if ((len == 4 && !memcmp(p, "CMYK", 4)) || (len == 10 && !memcmp(p, "DeviceCMYK", 10)))
                     comps = 4;
             }
+        } else if (kind == TK_ARR && (!strcmp(key, "D") || !strcmp(key, "Decode"))) {
+            cs_t sub = {.buf = cs->buf, .len = ae, .pos = as};
+            int k0 = 0, k1 = 0;
+            double d0 = 0, d1 = 1;
+            const uint8_t *sp = NULL;
+            size_t sl = 0, sas = 0, sae = 0;
+            uint8_t *so0 = NULL, *so1 = NULL;
+            bool ok0 = cs_next(&sub, &k0, &d0, &sp, &sl, &so0, &sas, &sae) != 0;
+            bool ok1 = ok0 && cs_next(&sub, &k1, &d1, &sp, &sl, &so1, &sas, &sae) != 0;
+            free(so0);
+            free(so1);
+            if (ok0 && ok1 && k0 == TK_NUM && k1 == TK_NUM && d0 == 1.0 && d1 == 0.0)
+                reverse_decode = true;
         }
     }
-    (void)bpc;
+    if (mask) {
+        comps = 1;
+        if (!has_bpc)
+            bpc = 1;
+    }
 
     // the data ends at the next "EI" preceded by whitespace
     size_t end = data_start;
@@ -956,6 +976,8 @@ static int do_inline_image(pdf_render_t *r, cs_t *cs, int depth)
 
     if (width <= 0 || height <= 0 || !data_len)
         return PDF_OK;
+    if (width > 32767 || height > 32767)
+        return PDF_ERR_FORMAT;
 
     float dev[6];
     pdf_mat_identity(dev);
@@ -998,28 +1020,55 @@ static int do_inline_image(pdf_render_t *r, cs_t *cs, int depth)
             }
         }
     } else {
-        size_t row = ((size_t)width * (size_t)comps * 8 + 7) / 8;
-        size_t need = row * (size_t)height;
-        if (data_len < need) {
+        if ((bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8) || (mask && bpc != 1)) {
+            r->nops--;
+            return PDF_ERR_UNSUPPORTED;
+        }
+        uint64_t row64 = ((uint64_t)width * (uint64_t)comps * (uint64_t)bpc + 7u) / 8u;
+        uint64_t need64 = row64 * (uint64_t)height;
+        if (row64 > SIZE_MAX || need64 > (uint64_t)data_len) {
             r->nops--;
             return PDF_ERR_FORMAT;
         }
-        uint8_t *px = malloc((size_t)width * (size_t)height * (size_t)(comps >= 3 ? 3 : 1));
+        size_t row = (size_t)row64;
+        int outc = (!mask && comps >= 3) ? 3 : 1;
+        uint64_t px_bytes64 = (uint64_t)width * (uint64_t)height * (uint64_t)outc;
+        if (px_bytes64 > PDF_DISPLAY_MEM || r->mem > PDF_DISPLAY_MEM - (size_t)px_bytes64) {
+            r->nops--;
+            return PDF_ERR_MEMORY;
+        }
+        size_t px_bytes = (size_t)px_bytes64;
+        uint8_t *px = malloc(px_bytes);
         if (!px) {
             r->nops--;
             return PDF_ERR_MEMORY;
         }
-        int outc = comps >= 3 ? 3 : 1;
+        const unsigned maxval = (1u << bpc) - 1u;
+        const bool invert = comps == 1 && (reverse_decode != mask);
         for (int y = 0; y < height; y++) {
             const uint8_t *src = cs->buf + data_start + (size_t)y * row;
             for (int x = 0; x < width; x++) {
-                uint8_t *o = px + ((size_t)y * width + x) * outc;
-                if (comps >= 3) {
-                    o[0] = src[x * comps];
-                    o[1] = src[x * comps + 1];
-                    o[2] = src[x * comps + 2];
+                uint8_t vals[4] = {0, 0, 0, 0};
+                if (bpc == 8) {
+                    for (int c = 0; c < comps; c++)
+                        vals[c] = src[(size_t)x * (size_t)comps + (size_t)c];
                 } else {
-                    o[0] = src[x];
+                    for (int c = 0; c < comps; c++) {
+                        size_t bit = ((size_t)x * (size_t)comps + (size_t)c) * (size_t)bpc;
+                        unsigned v = (src[bit >> 3] >> (8 - (int)(bit & 7u) - bpc)) & maxval;
+                        vals[c] = (uint8_t)(v * 255u / maxval);
+                    }
+                }
+                uint8_t *o = px + ((size_t)y * (size_t)width + (size_t)x) * (size_t)outc;
+                if (comps == 4 && outc == 3) {
+                    for (int c = 0; c < 3; c++)
+                        o[c] = (uint8_t)(((255 - vals[c]) * (255 - vals[3]) + 127) / 255);
+                } else if (outc == 3) {
+                    o[0] = vals[0];
+                    o[1] = vals[1];
+                    o[2] = vals[2];
+                } else {
+                    o[0] = invert ? (uint8_t)(255 - vals[0]) : vals[0];
                 }
             }
         }
@@ -1027,6 +1076,7 @@ static int do_inline_image(pdf_render_t *r, cs_t *cs, int depth)
         op->img.height = height;
         op->img.comps = outc;
         op->img.data = px;
+        r->mem += px_bytes;
         pdf_mat_invert(dev, op->m);
         st = PDF_OK;
     }

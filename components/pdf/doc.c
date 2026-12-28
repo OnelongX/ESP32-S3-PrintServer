@@ -114,11 +114,11 @@ static int decode_chain(pdf_doc_t *doc, pdf_obj_t *stream, const uint8_t **data,
             if (st == PDF_OK && parms)
                 st = apply_predictor_parms(doc, parms, nb, &nl);
         } else if (!strcmp(name, "ASCIIHexDecode") || !strcmp(name, "AHx")) {
-            st = pdf_asciihex_decode(cur, cur_len, &nb, &nl);
+            st = pdf_asciihex_decode(cur, cur_len, &nb, &nl, budget);
         } else if (!strcmp(name, "ASCII85Decode") || !strcmp(name, "A85")) {
-            st = pdf_ascii85_decode(cur, cur_len, &nb, &nl);
+            st = pdf_ascii85_decode(cur, cur_len, &nb, &nl, budget);
         } else if (!strcmp(name, "RunLengthDecode") || !strcmp(name, "RL")) {
-            st = pdf_runlength_decode(cur, cur_len, &nb, &nl);
+            st = pdf_runlength_decode(cur, cur_len, &nb, &nl, budget);
         } else {
             // DCTDecode, JPXDecode, CCITTFaxDecode, JBIG2Decode and Crypt are
             // image or encryption filters; they are not decoded here.

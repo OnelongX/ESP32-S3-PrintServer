@@ -59,17 +59,17 @@
   }
 </script>
 {#if stale || error || typeof settings?.remotePrint==='boolean'}
-<section class="card card-pad">
+<section class="card card-pad" class:stale-card={stale && !!settings}>
   <h2>远程打印</h2>
-  {#if stale}<p role="alert">无法刷新设备状态，请检查连接和管理员登录状态。</p>
-    <button class="btn" onclick={read}>重新读取</button>{/if}
+  {#if stale}<div class="row wrap stale-bar"><p role="alert">无法刷新设备状态，以下为上次读取结果，请检查连接和管理员登录状态。</p>
+    <button class="btn" onclick={read}>重新读取</button></div>{/if}
   {#if error}<p role="alert">{error}</p>{/if}
-  {#if settings && !stale}
+  {#if settings}
     <p class="muted small">开启后，云管理员和持码人都能发送打印任务。关闭会暂停接收新任务，重新开启后原二维码仍可用。</p>
-    <div class="row wrap"><span role="status">{settings.remotePrint?'已开启':'已关闭'} · {link}</span>
-      <button class="btn" disabled={busy || (!settings.enabled && !settings.remotePrint)} onclick={()=>change(settings?.remotePrint?'print-off':'print-on')}>{settings.remotePrint?'关闭远程打印':'开启远程打印'}</button>
+    <div class="row wrap"><span role="status">{settings.remotePrint?'已开启':'已关闭'} · {stale?'状态待刷新（上次：'+link+'）':link}</span>
+      <button class="btn" disabled={busy || stale || (!settings.enabled && !settings.remotePrint)} onclick={()=>change(settings?.remotePrint?'print-off':'print-on')}>{settings.remotePrint?'关闭远程打印':'开启远程打印'}</button>
       {#if !settings.online && settings.enabled && settings.registration!=='revoked'}
-        <button class="btn" disabled={busy} onclick={()=>change('reconnect')}>重新连接</button>
+        <button class="btn" disabled={busy || stale} onclick={()=>change('reconnect')}>重新连接</button>
       {/if}
     </div>
     {#if settings.remotePrint && settings.online && printNotes[settings.remoteState||'']}
@@ -81,11 +81,11 @@
     {#if settings.autoManaged}
       <div class="row wrap ota">
         <span>云端升级授权 · {ota?'已允许':'未授权'}</span>
-        <button class="btn" disabled={busy} onclick={()=>change(ota?'ota-off':'ota-on')}>{ota?'关闭升级授权':'允许云端升级'}</button>
+        <button class="btn" disabled={busy || stale} onclick={()=>change(ota?'ota-off':'ota-on')}>{ota?'关闭升级授权':'允许云端升级'}</button>
       </div>
       <p class="muted small">仅允许安装已签名的新版固件。更改后，管理台会在设备下次上报时更新。</p>
     {:else if !settings.enabled || ((settings.flags??0)&1)}
-      <button class="btn" onclick={()=>advanced=!advanced}>{advanced?'收起授权设置':'管理云连接与升级授权'}</button>
+      <button class="btn" disabled={stale} onclick={()=>advanced=!advanced}>{advanced?'收起授权设置':'管理云连接与升级授权'}</button>
     {/if}
   {/if}
 </section>
@@ -97,4 +97,7 @@
 <style>
   code {overflow-wrap:anywhere}
   .ota {border-top:1px solid var(--border);margin-top:16px;padding-top:16px}
+  .stale-bar {margin-bottom:10px}
+  .stale-bar p {margin:0}
+  .stale-card .muted, .stale-card [role=status] {opacity:0.75}
 </style>

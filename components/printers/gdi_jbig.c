@@ -12,6 +12,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#endif
+
 #define DPI 600
 #define UEL "\033%-12345X"
 #define PART 65536          // Ricoh, HBPL and LAVAFLOW printers dislike longer pieces
@@ -52,7 +56,7 @@ struct job {
     const model_t *m;
     int paper, left, width, height, padded, stride;
     int src_w, src_h, bpp, next_y, y, planes, pages;
-    bool open, failed, first_part;
+    bool open, failed, refused, first_part;
     plane_t p[4];               // C, M, Y, K; a gray page uses only the last
     uint8_t ink[4][5120];       // port: per-row ink lives on the heap; 20 KB on the 16 KB stack would overflow
 };
@@ -560,11 +564,56 @@ fail:
     return NULL;
 }
 
+#ifndef ESP_PLATFORM
+static size_t s_test_free, s_test_largest;
+void gdi_jbig_test_psram(size_t free_bytes, size_t largest_block);
+void gdi_jbig_test_psram(size_t free_bytes, size_t largest_block)
+{
+    s_test_free = free_bytes;
+    s_test_largest = largest_block;
+}
+#endif
+
+static size_t psram_free(void)
+{
+#ifdef ESP_PLATFORM
+    return heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+#else
+    return s_test_free ? s_test_free : (size_t)-1;
+#endif
+}
+
+static size_t psram_largest(void)
+{
+#ifdef ESP_PLATFORM
+    return heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+#else
+    return s_test_largest ? s_test_largest : (size_t)-1;
+#endif
+}
+
+static bool color_fits(const job_t *j)
+{
+    // Strip-framed CLJ flushes every 100 rows; whole-page HBPL2/LAVA/OPL buffer 4 JBIG planes.
+    const size_t plane_budget = j->m->framing == CLJ ? 128u * 1024u : 512u * 1024u;
+    size_t missing = 0;
+    for (int i = 0; i < 4; i++)
+        if (j->p[i].cap < plane_budget)
+            missing += plane_budget - j->p[i].cap;
+    return missing <= psram_free() && plane_budget <= psram_largest();
+}
+
 static int page_begin(void *job, int src_w, int src_h, int bpp)
 {
     job_t *j = job;
-    if (j->open || j->failed || src_w < 1 || src_w > 20000 || src_h < 1 || src_h > 30000 || (bpp != 1 && bpp != 3))
+    if (j->open || j->failed || j->refused || src_w < 1 || src_w > 20000 || src_h < 1 || src_h > 30000 || (bpp != 1 && bpp != 3))
         return -1;
+    if (bpp == 3 && j->p[0].row && !color_fits(j)) {
+        if (j->io.note)
+            j->io.note(j->io.ctx, "color-out-of-memory", 0, 0);
+        j->refused = true;
+        return -1;
+    }
     j->src_w = src_w;
     j->src_h = src_h;
     j->bpp = bpp;

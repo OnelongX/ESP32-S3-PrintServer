@@ -197,17 +197,24 @@ static void attempt_overlap(void) {
 }
 static void policy_tests(void) {
  uint16_t pid=0;
- const char *bad[]={"", "?pid=", "?pid=0", "?pid=0000", "?pid=14117", "?pid=0x4117", "?pid=4117x", "?pid=+4117", "?pid=-4117", "?pid=4117%00", "?pid=4117%", "?pid=4117%ZZ", "?pid=4817", "?pid=4917", "?pid=0517", "?pid=4117&pid=4117", "?pid=4117&%70id=2b17", "?pid=4117&pid", "?pid=4117&pid="};
+ const char *bad[]={"", "?pid=", "?pid=0", "?pid=0000", "?pid=14117", "?pid=0x4117", "?pid=4117x", "?pid=+4117", "?pid=-4117", "?pid=4117%00", "?pid=4117%", "?pid=4117%ZZ", "?pid=4217", "?pid=4317", "?pid=0517", "?pid=4117&pid=4117", "?pid=4117&%70id=2b17", "?pid=4117&pid", "?pid=4117&pid="};
  for(size_t i=0;i<sizeof bad/sizeof bad[0];i++)CHECK(!printer_fw_parse_pid(bad[i],&pid));
  CHECK(printer_fw_parse_pid("?pid=%34%31%31%37",&pid) && pid==0x4117);
  CHECK(printer_fw_parse_pid("?name=a%2B.dl&pid=2B17",&pid) && pid==0x2b17);
+ CHECK(printer_fw_parse_pid("?pid=4817",&pid) && pid==0x4817);
+ CHECK(printer_fw_parse_pid("?pid=4917",&pid) && pid==0x4917);
  CHECK(!printer_fw_parse_pid("?pid=4117",NULL));
  CHECK(!printer_fw_profile(0x04a9,0x4117));CHECK(!printer_fw_profile(0x03f0,0));
  const printer_fw_profile_t *a=printer_fw_profile(0x03f0,0x4117),*b=printer_fw_profile(0x03f0,0x2b17);
  CHECK(a && b);CHECK(!printer_fw_payload_error(0x03f0,a->pid,a->length,a->sha256));
  CHECK(!printer_fw_payload_error(0x03f0,b->pid,b->length,b->sha256));
+ CHECK(!printer_fw_payload_error(0x03f0,0x4817,a->length,a->sha256));
  CHECK(printer_fw_payload_error(0x03f0,0,a->length,a->sha256));
- CHECK(printer_fw_payload_error(0x03f0,0x4817,a->length,a->sha256));
+ CHECK(printer_fw_payload_error(0x03f0,0x0517,a->length,a->sha256));
+ CHECK(!printer_fw_conflicting_model(0x03f0,0x2b17,"HP LaserJet 1020"));
+ CHECK(!printer_fw_conflicting_model(0x03f0,0x2b17,""));
+ CHECK(printer_fw_conflicting_model(0x03f0,0x2b17,"HP LaserJet 1018"));
+ CHECK(printer_fw_conflicting_model(0x03f0,0x4817,"LaserJet P1008"));
  CHECK(!printer_fw_payload_error(0x03f0,a->pid,b->length,a->sha256));
  CHECK(!printer_fw_payload_error(0x03f0,a->pid,a->length,b->sha256));
  uint8_t changed[32];memcpy(changed,a->sha256,32);changed[31]^=1;
@@ -231,7 +238,7 @@ static void digest_tests(void) {
 }
 static void http_tests(void) {
  static unsigned char previous[sizeof flash];
- const char *bad[]={"?name=fixture.dl","?pid=0","?pid=14117","?pid=4117junk","?pid=4117&pid=2b17","?pid=4817","?pid=4117&name=%00","?pid=4117&name=one&name=two"};
+ const char *bad[]={"?name=fixture.dl","?pid=0","?pid=14117","?pid=4117junk","?pid=4117&pid=2b17","?pid=0517","?pid=4117&name=%00","?pid=4117&name=one&name=two"};
  for(size_t i=0;i<sizeof bad/sizeof bad[0];i++){
   reset();seed(0);memcpy(previous,flash,sizeof flash);char path[128];snprintf(path,sizeof path,"/api/printer-fw%s",bad[i]);airprint_http_t h=post(path);
   CHECK(!strcmp(h.status,"400 Bad Request"));CHECK(erase_calls==0);CHECK(!memcmp(previous,flash,sizeof flash));CHECK(atomic_load(&s_owner)==PFW_IDLE);
@@ -619,6 +626,10 @@ static void format_gate_tests(void) {
  CHECK(!usb_bytes && !wait_begin_calls && !s_write_attempted);
  CHECK(!strcmp(s_last_upload,"failed"));
  CHECK(strstr(s_last_error,"bare ELF") && strstr(s_last_error,"ACL/PJL"));
+ // HTTP upload also refuses a bare ELF or unpushable archive before touching flash.
+ reset();memset(body,0x5a,sizeof body);body[0]=0x7f;body[1]='E';body[2]='L';body[3]='F';
+ airprint_http_t bad_fmt=post("/api/printer-fw?pid=2b17");
+ CHECK(!strcmp(bad_fmt.status,"400 Bad Request") && !erase_calls && strstr(bad_fmt.response,"bare ELF"));
  // Same attachment with the synthetic ACL/PJL envelope is delivered.
  reset();digest_mode=1;fixture_digest_pid=0x2b17;seed(0x2b17);attach();device.pid=0x2b17;
  strcpy(device.device_id,"MFG:Hewlett-Packard;MDL:HP LaserJet 1020;CMD:ACL;");

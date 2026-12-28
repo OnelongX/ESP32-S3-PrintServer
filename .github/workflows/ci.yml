@@ -49,24 +49,21 @@ jobs:
             exit 1
           fi
 
-      - name: Run headless Playwright workbench E2E
+      - name: Run headless Playwright workbench & site E2E
         working-directory: web
         shell: bash
-        # TODO(workbench-e2e): the harness still asserts UI that no longer
-        # exists ("USB/IP 独占模式" banner, the auto-detect section being hidden
-        # in USB/IP mode, a "未启用" card label). Until those expectations are
-        # reconciled with the current views this step reports its result without
-        # blocking the C suite and the firmware build.
-        continue-on-error: true
         run: |
           ./node_modules/.bin/playwright-core install --with-deps chromium
           BROWSER_EXE=$(node -e "import('playwright-core').then(p=>console.log(p.chromium.executablePath()))")
-          set -o pipefail
-          if ! BROWSER_EXE="$BROWSER_EXE" node tests/workbench.mjs 2>&1 | tee /tmp/workbench.log; then
-            TAIL=$(tail -n 25 /tmp/workbench.log | tr '\n' ' ' | cut -c1-1800 || true)
-            echo "::error title=Workbench E2E Failed::${TAIL}"
-            exit 1
-          fi
+          set -euo pipefail
+          for suite in tests/workbench.mjs tests/wifi-picker.mjs tests/ota-ui.mjs tests/site-tools.mjs tests/cups-quality.mjs tests/scan-recovery.mjs; do
+            echo "== Playwright: $suite"
+            if ! BROWSER_EXE="$BROWSER_EXE" node "$suite" 2>&1 | tee /tmp/workbench.log; then
+              TAIL=$(tail -n 25 /tmp/workbench.log | tr '\n' ' ' | cut -c1-1800 || true)
+              echo "::error title=Playwright E2E Failed ($suite)::${TAIL}"
+              exit 1
+            fi
+          done
 
       - uses: actions/upload-artifact@v4
         with:

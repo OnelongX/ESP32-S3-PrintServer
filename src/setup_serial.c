@@ -1,9 +1,11 @@
 // One request per line on the existing 115200 8N1 console. Never echo RX.
 #include "setup_serial.h"
 #include "driver/uart.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,7 +60,8 @@ void setup_serial_start(void)
         ESP_LOGW("setup","UART0 unavailable");
         return;
     }
-    if (xTaskCreate(serial_task,"com_setup",6144,NULL,2,NULL)!=pdPASS) {
+    if (xTaskCreateWithCaps(serial_task,"com_setup",6144,NULL,2,NULL,
+                            MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)!=pdPASS) {
         uart_driver_delete(UART_NUM_0);
         ESP_LOGW("setup","serial task unavailable");
     }

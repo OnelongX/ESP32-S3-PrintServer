@@ -1377,7 +1377,8 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
 }
 bool cloud_http(airprint_http_t *h,const char *method,const char *path,const char *csrf)
 {
-    if(strcmp(path,"/api/settings/cloud"))return false;
+    size_t plen=strcspn(path,"?#");
+    if(plen!=19||memcmp(path,"/api/settings/cloud",19))return false;
     if(!atomic_load(&started)||!settings_lock||xSemaphoreTake(settings_lock,0)!=pdTRUE) {
         airprint_http_close_after_response(h);
         reply(h,"503 Service Unavailable","{}");

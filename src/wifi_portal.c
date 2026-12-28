@@ -740,8 +740,40 @@ static uint32_t le32(const uint8_t *p)
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
+static bool portal_cross_site(httpd_req_t *r)
+{
+    char sfs[32];
+    if (httpd_req_get_hdr_value_str(r, "Sec-Fetch-Site", sfs, sizeof(sfs)) == ESP_OK &&
+        strcasecmp(sfs, "same-origin") != 0 && strcasecmp(sfs, "none") != 0)
+        return true;
+    char orig[64];
+    if (httpd_req_get_hdr_value_str(r, "Origin", orig, sizeof(orig)) == ESP_OK &&
+        strcmp(orig, "http://" WIFI_SETUP_IP) != 0 &&
+        strcmp(orig, "http://" WIFI_SETUP_IP ":8080") != 0 &&
+        strcmp(orig, "http://" WIFI_SETUP_IP ":80") != 0)
+        return true;
+    return false;
+}
+
+static bool portal_query_token_valid(httpd_req_t *r)
+{
+    char q[128], qtok[WIFI_SETUP_TOKEN_BYTES + 4] = "";
+    if (httpd_req_get_url_query_str(r, q, sizeof(q)) != ESP_OK ||
+        httpd_query_key_value(q, "token", qtok, sizeof(qtok)) != ESP_OK ||
+        strlen(qtok) != WIFI_SETUP_TOKEN_BYTES)
+        return false;
+    unsigned diff = 0;
+    for (size_t i = 0; i < WIFI_SETUP_TOKEN_BYTES; ++i)
+        diff |= (unsigned char)qtok[i] ^ (unsigned char)s_token[i];
+    return diff == 0;
+}
+
 static esp_err_t firmware_page(httpd_req_t *r)
 {
+    if (!local_host(r))
+        return text(r, "403 Forbidden", "请直接打开 http://" WIFI_SETUP_IP ":8080/ 进入配网。");
+    if (!manage_available())
+        return text(r, "409 Conflict", "正在连接无线网络，请返回配网页查看结果。");
     esp_err_t err = begin(r, "200 OK", false);
     if (err != ESP_OK)
         return err;
@@ -751,8 +783,11 @@ static esp_err_t firmware_page(httpd_req_t *r)
          "在断电时会损坏设备。</p>");
     SEND("<p>完整镜像（-full.bin）请用串口 + 官方烧录工具（或 esptool）从 0x0 写入，"
          "服务包「02-官方烧录工具」里已附带。签名包写入备用分区，失败可回滚。</p>");
-    SEND("<form method=post action=/update enctype=multipart/form-data>"
-         "<label>签名包<input type=file name=firmware accept='.espota' required></label>"
+    char form_open[160];
+    snprintf(form_open, sizeof(form_open),
+             "<form method=post action='/update?token=%s' enctype=multipart/form-data>", s_token);
+    SEND(form_open);
+    SEND("<label>签名包<input type=file name=firmware accept='.espota' required></label>"
          "<button>上传并重启</button></form>");
     SEND("<p><a href=/>返回配网</a></p>");
     return end(r);
@@ -760,6 +795,12 @@ static esp_err_t firmware_page(httpd_req_t *r)
 
 static esp_err_t firmware_post(httpd_req_t *r)
 {
+    if (!local_host(r) || portal_cross_site(r))
+        return text(r, "403 Forbidden", "请直接打开 http://" WIFI_SETUP_IP ":8080/update 恢复固件。");
+    if (!manage_available())
+        return text(r, "409 Conflict", "正在连接无线网络，请返回配网页查看结果。");
+    if (!portal_query_token_valid(r))
+        return text(r, "403 Forbidden", "表单令牌已失效，请刷新恢复固件页面后重试。");
     const size_t total = r->content_len;
     if (total < 512 || total > 20 * 1024 * 1024)
         return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "文件大小无效");
@@ -769,11 +810,17 @@ static esp_err_t firmware_post(httpd_req_t *r)
     const char *b = strstr(ct, "boundary=");
     if (!b)
         return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "不是 multipart 表单");
+    const char *bval = b + 9;
+    if (*bval == '"')
+        bval++;
     char boundary[96];
-    snprintf(boundary, sizeof(boundary), "--%s", b + 9);
-    size_t bl = strlen(boundary);
-    while (bl && boundary[bl - 1] == '"')
-        boundary[--bl] = 0;
+    size_t bval_len = strcspn(bval, "\"; \t\r\n");
+    if (bval_len == 0 || bval_len + 2 >= sizeof(boundary))
+        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "multipart 边界无效");
+    memcpy(boundary, "--", 2);
+    memcpy(boundary + 2, bval, bval_len);
+    size_t bl = 2 + bval_len;
+    boundary[bl] = 0;
     // Multipart part headers, terminated by a blank line (bounded).
     char head[512];
     size_t hn = 0;
@@ -788,7 +835,8 @@ static esp_err_t firmware_post(httpd_req_t *r)
             break;
         }
     }
-    if (!ready)
+    if (!ready || hn < bl + 2 || memcmp(head, boundary, bl) != 0 ||
+        (head[bl] != '\r' && head[bl] != '\n'))
         return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "表单格式无效");
     stream_ota_t s = {.req = r};
     uint8_t sniff[4];
@@ -860,6 +908,10 @@ esp_err_t wifi_portal_start(esp_netif_t *ap, esp_netif_t *sta, const wifi_setup_
     config.server_port = 8080;  // 80 stays free for the main web on the AP
     config.open_fn = open_ap_client;
     config.stack_size = 6144;
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 0)
+    // Portal handlers write NVS and run recovery OTA flash writes directly.
+    config.task_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+#endif
     config.max_open_sockets = 3;
     config.max_uri_handlers = 16;
     config.lru_purge_enable = true;

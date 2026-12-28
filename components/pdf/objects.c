@@ -68,20 +68,22 @@ void pdf_buf_init(pdf_buf_t *b, size_t limit)
 
 static bool buf_grow(pdf_buf_t *b, size_t need)
 {
+    if (need > b->limit || b->n > b->limit - need) {
+        b->oom = true;
+        return false;
+    }
     if (b->n + need <= b->cap)
         return true;
     size_t cap = b->cap ? b->cap : 256;
     while (cap < b->n + need) {
-        if (cap > b->limit)
+        if (cap > b->limit / 2) {
+            cap = b->limit;
             break;
+        }
         cap *= 2;
     }
-    if (cap < b->n + need)
-        cap = b->n + need;
-    if (b->limit && cap > b->limit && b->n + need > b->limit) {
-        b->oom = true;
-        return false;
-    }
+    if (cap > b->limit)
+        cap = b->limit;
     uint8_t *p = realloc(b->p, cap);
     if (!p) {
         b->oom = true;

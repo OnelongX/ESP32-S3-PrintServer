@@ -81,6 +81,28 @@ int main(void)
     run(&(fixture_t){.input_len = sizeof(binary), .read_stop = 5}, RAW9100_READ_ERROR, 1, 0, 1, true);
     run(&(fixture_t){.input_len = 2, .fail_write = true}, RAW9100_WRITE_ERROR, 1, 0, 1, true);
     run(&(fixture_t){.input_len = 2, .fail_flush = true}, RAW9100_WRITE_ERROR, 1, 1, 1, true);
-    puts("RAW 9100 session: 7 cases passed");
+
+    // Dual-stack IPv4 + IPv6 loopback recognition (USB/IP proxy -> 127.0.0.1:9100 on AF_INET6 socket)
+    assert(raw9100_is_loopback_v4((const uint8_t[]){127, 0, 0, 1}));
+    assert(raw9100_is_loopback_v4((const uint8_t[]){127, 255, 1, 2}));
+    assert(!raw9100_is_loopback_v4((const uint8_t[]){192, 168, 1, 50}));
+    assert(!raw9100_is_loopback_v4((const uint8_t[]){0, 0, 0, 0}));
+    assert(!raw9100_is_loopback_v4(NULL));
+
+    const uint8_t v6_loopback[16] = {0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,1};
+    const uint8_t v6_mapped_lo[16] = {0,0,0,0, 0,0,0,0, 0,0,0xff,0xff, 127,0,0,1};
+    const uint8_t v6_mapped_lo2[16] = {0,0,0,0, 0,0,0,0, 0,0,0xff,0xff, 127,12,34,56};
+    const uint8_t v6_mapped_lan[16] = {0,0,0,0, 0,0,0,0, 0,0,0xff,0xff, 192,168,1,50};
+    const uint8_t v6_unspec[16] = {0};
+    const uint8_t v6_ll[16] = {0xfe,0x80,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,1};
+    assert(raw9100_is_loopback_v6(v6_loopback));
+    assert(raw9100_is_loopback_v6(v6_mapped_lo));
+    assert(raw9100_is_loopback_v6(v6_mapped_lo2));
+    assert(!raw9100_is_loopback_v6(v6_mapped_lan));
+    assert(!raw9100_is_loopback_v6(v6_unspec));
+    assert(!raw9100_is_loopback_v6(v6_ll));
+    assert(!raw9100_is_loopback_v6(NULL));
+
+    puts("RAW 9100 session & dual-stack loopback: 19 cases passed");
     return 0;
 }

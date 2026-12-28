@@ -84,10 +84,16 @@ int main(void) {
     largest = 120 * 1024; // QEMU without PSRAM
     assert(create_scan_worker() == 0);
 
-    const char *writes[] = {"/setup/connect", "/api/settings/network", "/api/settings/led", "/api/settings/print",
+    const char *writes[] = {"/setup/connect", "/setup/connect?x=1", "/api/settings/network", "/api/settings/led", "/api/settings/print",
         "/api/settings/access", "/api/printer-target", "/api/scan-target", "/api/printer-fw",
-        "/api/printer-fw/upload", "/api/cups-print", NULL};
+        "/api/printer-fw/upload", "/api/cups-print", "/api/cups-print?job=1", NULL};
     for (int i = 0; writes[i]; i++) assert(http_touches_flash(writes[i]));
     assert(!http_touches_flash("/scan/last") && !http_touches_flash("/setup/scan"));
+    assert(scan_last_jpg_has_id("/scan/last.jpg?id=abc123&from=0"));
+    assert(scan_last_jpg_has_id("/scan/last.jpg?from=0&id=abc123#top"));
+    assert(!scan_last_jpg_has_id("/scan/last.jpg"));
+    assert(!scan_last_jpg_has_id("/scan/last.jpg?from=0"));
+    assert(!scan_last_jpg_has_id("/scan/last.jpg?id="));
+    assert(!scan_last_jpg_has_id("/scan/last.jpg?id=&from=0"));
     puts("PASS scan worker with 19 KiB internal block, restoration, QEMU fallback and flash dispatch");
 }

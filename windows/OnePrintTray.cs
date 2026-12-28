@@ -108,22 +108,13 @@ namespace OnePrintTray
             string log = Path.Combine(BaseDir(), "status.txt");
             string exe = UsbipPath();
             if (exe == null) { File.WriteAllText(log, "usbip.exe not found", Encoding.UTF8); return 1; }
-            ProcessStartInfo psi = new ProcessStartInfo(exe, "port");
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-            psi.RedirectStandardOutput = true;
-            psi.RedirectStandardError = true;
-            using (Process p = Process.Start(psi))
-            {
-                string o = p.StandardOutput.ReadToEnd();
-                string e = p.StandardError.ReadToEnd();
-                p.WaitForExit(30000);
-                OnePrintTarget t = AirUsbDiscovery.Discover(1500, "");
-                string airusb = t == null ? "airusb=none"
-                    : "airusb=" + t.Host + " port=" + t.Port + " busid=" + t.BusId + " model=" + (t.Model ?? "?");
-                File.WriteAllText(log, o + e + Environment.NewLine + airusb, Encoding.UTF8);
-                return p.HasExited ? p.ExitCode : 1;
-            }
+            string output;
+            int code = RunProcess(exe, "port", 30000, out output);
+            OnePrintTarget t = AirUsbDiscovery.Discover(1500, "");
+            string airusb = t == null ? "airusb=none"
+                : "airusb=" + t.Host + " port=" + t.Port + " busid=" + t.BusId + " model=" + (t.Model ?? "?");
+            File.WriteAllText(log, output + Environment.NewLine + airusb, Encoding.UTF8);
+            return code == 0 ? 0 : 1;
         }
 
         private static int CleanWhatIf()
@@ -144,13 +135,26 @@ namespace OnePrintTray
             psi.CreateNoWindow = true;
             psi.RedirectStandardOutput = true;
             psi.RedirectStandardError = true;
-            using (Process p = Process.Start(psi))
+            StringBuilder stdout = new StringBuilder();
+            StringBuilder stderr = new StringBuilder();
+            using (Process p = new Process())
             {
-                string o = p.StandardOutput.ReadToEnd();
-                string e = p.StandardError.ReadToEnd();
+                p.StartInfo = psi;
+                p.OutputDataReceived += delegate(object sender, DataReceivedEventArgs ev)
+                {
+                    if (ev.Data != null) lock (stdout) stdout.AppendLine(ev.Data);
+                };
+                p.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs ev)
+                {
+                    if (ev.Data != null) lock (stderr) stderr.AppendLine(ev.Data);
+                };
+                p.Start();
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
                 bool done = p.WaitForExit(timeoutMs);
-                if (!done) { try { p.Kill(); } catch { } }
-                output = o + e;
+                if (done) p.WaitForExit();
+                else { try { p.Kill(); } catch { } }
+                lock (stdout) lock (stderr) output = stdout.ToString() + stderr.ToString();
                 return done ? p.ExitCode : -1;
             }
         }
@@ -402,12 +406,18 @@ namespace OnePrintTray
 
         private bool IsCanonPrinter()
         {
+            string host = (device ?? "").Trim();
+            if (host.Length == 0) return false;
             try
             {
-                using (System.Net.WebClient wc = new System.Net.WebClient())
+                System.Net.HttpWebRequest req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create("http://" + host + "/api/state");
+                req.Timeout = 2500;
+                req.ReadWriteTimeout = 2500;
+                using (System.Net.WebResponse resp = req.GetResponse())
+                using (Stream s = resp.GetResponseStream())
+                using (StreamReader sr = new StreamReader(s, Encoding.UTF8))
                 {
-                    wc.Encoding = Encoding.UTF8;
-                    string json = wc.DownloadString("http://" + device + "/api/state");
+                    string json = sr.ReadToEnd();
                     return json.IndexOf("Canon MG25", StringComparison.OrdinalIgnoreCase) >= 0
                         || json.IndexOf("MG2500", StringComparison.OrdinalIgnoreCase) >= 0
                         || json.IndexOf("MG2580", StringComparison.OrdinalIgnoreCase) >= 0;
@@ -419,35 +429,50 @@ namespace OnePrintTray
         private void Attach()
         {
             if (busy || paused) return;
-            if (IsCanonPrinter())
-            {
-                Post(delegate { SetState(State.Paused, "Canon MG25xx 不支持 USB/IP 挂载（会蓝屏），请直连 PC"); });
-                return;
-            }
             busy = true;
-            Post(delegate { SetState(State.Attaching, "正在连接..."); });
-            string output;
-            int code = RunScript("-Device " + Quote(device) + " -BusId " + Quote(busid), out output);
-            Log("attach exit=" + code + Environment.NewLine + output);
-            if (code == 0)
+            try
             {
-                string queue = ParseQueue(output);
-                Post(delegate { SetState(State.Ready, queue != null ? "就绪: " + queue : "已连接"); });
+                if (string.IsNullOrEmpty((device ?? "").Trim())) AutoHost();
+                if (string.IsNullOrEmpty((device ?? "").Trim()))
+                {
+                    Post(delegate { SetState(State.Disconnected, "未发现设备（请检查局域网或设置 IP）"); });
+                    return;
+                }
+                if (IsCanonPrinter())
+                {
+                    Post(delegate { SetState(State.Paused, "Canon MG25xx 不支持 USB/IP 挂载（会蓝屏），请直连 PC"); });
+                    return;
+                }
+                Post(delegate { SetState(State.Attaching, "正在连接..."); });
+                string output;
+                int code = RunScript("-Device " + Quote(device) + " -BusId " + Quote(busid), out output);
+                Log("attach exit=" + code + Environment.NewLine + output);
+                if (code == 0)
+                {
+                    string queue = ParseQueue(output);
+                    Post(delegate { SetState(State.Ready, queue != null ? "就绪: " + queue : "已连接"); });
+                }
+                else
+                {
+                    Post(delegate { SetState(State.Error, "连接失败（检查设备/usbip-win2）"); });
+                }
             }
-            else
-            {
-                Post(delegate { SetState(State.Error, "连接失败（检查设备/usbip-win2）"); });
-            }
-            busy = false;
+            finally { busy = false; }
         }
 
         private void Check()
         {
             if (busy || paused) return;
+            string host = (device ?? "").Trim();
+            if (host.Length == 0)
+            {
+                Attach();
+                return;
+            }
             busy = true;
             string output;
             int code = RunUsbip("port", out output);
-            bool attached = code == 0 && output.IndexOf(device, StringComparison.OrdinalIgnoreCase) >= 0;
+            bool attached = code == 0 && FindPort(output, host) >= 0;
             busy = false;
             if (attached)
             {
@@ -465,7 +490,7 @@ namespace OnePrintTray
                 string output;
                 RunUsbip("port", out output);
                 int port = FindPort(output, device);
-                if (port > 0) RunUsbip("detach -p " + port, out output);
+                if (port >= 0) RunUsbip("detach -p " + port, out output);
                 Log("detach" + Environment.NewLine + output);
                 Post(delegate { SetState(State.Paused, "已断开（暂停自动连接）"); });
             });
@@ -517,8 +542,46 @@ namespace OnePrintTray
             return (nl > 0 ? rest.Substring(0, nl) : rest).Trim();
         }
 
+        private static bool IsHostChar(char c)
+        {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                   (c >= '0' && c <= '9') || c == '.' || c == '-';
+        }
+
+        private static bool LineMatchesHost(string line, string target)
+        {
+            int scheme = line.IndexOf("usbip://", StringComparison.OrdinalIgnoreCase);
+            if (scheme >= 0)
+            {
+                int start = scheme + 8;
+                bool bracketed = start < line.Length && line[start] == '[';
+                if (bracketed) start++;
+                int end = start;
+                while (end < line.Length)
+                {
+                    char c = line[end];
+                    if (bracketed ? c == ']' : (c == ':' || c == '/' || char.IsWhiteSpace(c))) break;
+                    end++;
+                }
+                string uriHost = line.Substring(start, end - start);
+                return string.Equals(uriHost, target, StringComparison.OrdinalIgnoreCase);
+            }
+            int pos = 0;
+            while ((pos = line.IndexOf(target, pos, StringComparison.OrdinalIgnoreCase)) >= 0)
+            {
+                bool leftOk = pos == 0 || !IsHostChar(line[pos - 1]);
+                int after = pos + target.Length;
+                bool rightOk = after >= line.Length || !IsHostChar(line[after]);
+                if (leftOk && rightOk) return true;
+                pos = after;
+            }
+            return false;
+        }
+
         private static int FindPort(string output, string host)
         {
+            string target = (host ?? "").Trim().Trim('[', ']');
+            if (target.Length == 0 || string.IsNullOrEmpty(output)) return -1;
             int port = -1;
             foreach (string raw in output.Split('\n'))
             {
@@ -529,7 +592,7 @@ namespace OnePrintTray
                     int n;
                     if (colon > 5 && int.TryParse(line.Substring(5, colon - 5).Trim(), out n)) port = n;
                 }
-                else if (port > 0 && line.IndexOf(host, StringComparison.OrdinalIgnoreCase) >= 0) return port;
+                else if (port >= 0 && LineMatchesHost(line, target)) return port;
             }
             return -1;
         }

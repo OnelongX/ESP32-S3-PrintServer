@@ -234,10 +234,33 @@ if ($Clean) {
 }
 if (-not $Device) { throw 'Specify -Device, or use -Clean.' }
 
+function Test-UsbipUriHost([string]$Uri, [string]$TargetHost) {
+    if (-not $Uri -or -not $TargetHost) { return $false }
+    $clean = $TargetHost.Trim().Trim('[', ']')
+    if (-not $clean) { return $false }
+    $escaped = [regex]::Escape($clean)
+    return $Uri -match "^usbip://(?:\[$escaped\]|$escaped)(?:[:/]|`$)"
+}
+
+function Test-PrinterDriverInstalled([string]$Name) {
+    if (-not $Name) { return $false }
+    if (Get-Command Get-PrinterDriver -ErrorAction SilentlyContinue) {
+        if (Get-PrinterDriver -Name $Name -ErrorAction SilentlyContinue) { return $true }
+    }
+    $envs = 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Environments'
+    foreach ($ver in @('Version-3', 'Version-4')) {
+        foreach ($arch in @('Windows x64', 'Windows ARM64', 'Windows NT x86')) {
+            $key = Join-Path $envs "$arch\Drivers\$ver\$Name"
+            if (Test-Path -LiteralPath $key) { return $true }
+        }
+    }
+    return $false
+}
+
 # --- attach ---------------------------------------------------------------
 $exe = Find-Usbip
 $ports = Get-UsbipPorts $exe
-$remote = $ports | Where-Object { $_.Uri -and $_.Uri -match [regex]::Escape($Device) } | Select-Object -First 1
+$remote = $ports | Where-Object { Test-UsbipUriHost $_.Uri $Device } | Select-Object -First 1
 if (-not $remote) {
     Write-Host "Attaching ${Device}:${BusId} ..."
     $out = & $exe attach -r $Device -b $BusId --once -t 2>&1
@@ -291,10 +314,9 @@ if (-not $queue) {
     }
     $driver = $DriverName
     if (-not $driver) {
-        # DeviceDesc is the model name the vendor INF installed.
+        # DeviceDesc is the model name the vendor INF installed (v3 or v4).
         $driver = ($node.DeviceDesc -replace '^@[^;]*;', '') -replace ';$', ''
-        $driverKey = "HKLM:\SYSTEM\CurrentControlSet\Control\Print\Environments\Windows x64\Drivers\Version-3\$driver"
-        if (-not (Test-Path $driverKey)) {
+        if (-not (Test-PrinterDriverInstalled $driver)) {
             Write-Host "Installing the inbox Microsoft PCL6 class driver ..."
             Add-PrinterDriver -Name 'Microsoft PCL6 Class Driver' -InfPath (Join-Path $env:windir 'INF\prnms005.inf') -ErrorAction Stop
             $driver = 'Microsoft PCL6 Class Driver'
@@ -316,7 +338,7 @@ if ($TestPage) {
 
 if ($Detach) {
     $ports = Get-UsbipPorts $exe
-    $mine = $ports | Where-Object { $_.Uri -and $_.Uri -match [regex]::Escape($Device) } | Select-Object -First 1
+    $mine = $ports | Where-Object { Test-UsbipUriHost $_.Uri $Device } | Select-Object -First 1
     if ($mine) {
         & $exe detach -p $mine.Port
     }

@@ -37,7 +37,7 @@ int main(void)
     const printer_fw_profile_t *p1018=printer_fw_profile(0x03f0,0x4117);
     CHECK(p1020 && p1020->length==128999 && p1020->fwver && !strcmp(p1020->fwver,"20080222"));
     CHECK(p1018 && p1018->length==129143 && !p1018->fwver);
-    CHECK(!printer_fw_payload_error(0x03f0,p1020->pid,p1020->length,p1020->sha256));CHECK(!printer_fw_payload_error(0x03f0,p1020->pid,p1018->length,p1020->sha256));CHECK(!printer_fw_payload_error(0x03f0,p1018->pid,1,p1020->sha256));CHECK(!printer_fw_payload_error(0x03f0,p1020->pid,p1020->length,NULL));CHECK(printer_fw_payload_error(0x03f0,0,p1020->length,p1020->sha256));CHECK(printer_fw_payload_error(0x03f0,0x4817,p1020->length,p1020->sha256)); /* payload length and digest are no longer pinned; an explicit known model still is */
+    CHECK(!printer_fw_payload_error(0x03f0,p1020->pid,p1020->length,p1020->sha256));CHECK(!printer_fw_payload_error(0x03f0,p1020->pid,p1018->length,p1020->sha256));CHECK(!printer_fw_payload_error(0x03f0,p1018->pid,1,p1020->sha256));CHECK(!printer_fw_payload_error(0x03f0,p1020->pid,p1020->length,NULL));CHECK(!printer_fw_payload_error(0x03f0,0x4817,p1020->length,p1020->sha256));CHECK(printer_fw_payload_error(0x03f0,0,p1020->length,p1020->sha256));CHECK(printer_fw_payload_error(0x03f0,0x0517,p1020->length,p1020->sha256)); /* payload length and digest are no longer pinned; an explicit known model still is */
     CHECK(!printer_fw_payload_error(0x03f0,p1018->pid,p1018->length,p1018->sha256));
 
     char v[32];

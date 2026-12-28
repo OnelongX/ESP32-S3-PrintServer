@@ -17,8 +17,8 @@ typedef struct pdf_font {
     pdf_obj_t *dict;
     bool two_byte;                 // Type0 with a two byte code space
     uint16_t gid[256];             // simple fonts: code -> glyph index
-    uint16_t *cid_gid;             // CIDToGIDMap stream, big endian
-    size_t cid_gid_len;
+    uint8_t *cid_gid;              // CIDToGIDMap stream, big-endian 2 bytes per CID
+    size_t cid_gid_len;            // number of 2-byte CID entries (stream_bytes / 2)
     float upem;
     float *widths;                 // /Widths or /W, in 1/1000 text units
     int first_char, nwidths;
@@ -28,6 +28,13 @@ typedef struct pdf_font {
     FT_Face face;
 #endif
 } pdf_font_t;
+
+unsigned pdf_cid_to_gid(const uint8_t *cid_gid, size_t cid_gid_len, unsigned code)
+{
+    if (cid_gid && code < cid_gid_len)
+        return ((unsigned)cid_gid[code * 2] << 8) | cid_gid[code * 2 + 1];
+    return code;
+}
 
 // --- width tables ---------------------------------------------------------
 
@@ -505,10 +512,7 @@ int pdf_font_show(pdf_render_t *r, const uint8_t *text, size_t len, double *adva
         if (ready) {
             unsigned gid;
             if (f->two_byte) {
-                if (f->cid_gid && code < f->cid_gid_len)
-                    gid = ((unsigned)f->cid_gid[code * 2] << 8) | f->cid_gid[code * 2 + 1];
-                else
-                    gid = code;
+                gid = pdf_cid_to_gid(f->cid_gid, f->cid_gid_len, code);
             } else {
                 gid = code < 256 ? f->gid[code] : 0;
             }

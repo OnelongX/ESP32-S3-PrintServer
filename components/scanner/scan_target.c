@@ -22,6 +22,7 @@
 #include "events.h"
 
 #ifdef ESP_PLATFORM
+#include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #endif
 
@@ -765,12 +766,63 @@ static esp_err_t https_escl_event(esp_http_client_event_t *event)
     return ESP_OK;
 }
 
+static bool resolve_allowed_https_addr(const char *host, uint16_t port, char *addr_lit, size_t cap,
+                                       char *err, size_t err_len)
+{
+    char port_str[8];
+    snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
+    struct addrinfo hints = {0};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct in_addr v4;
+    if (inet_pton(AF_INET, host, &v4) == 1)
+        hints.ai_flags |= AI_NUMERICHOST;
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) {
+        set_err(err, err_len, "host resolution failed");
+        return false;
+    }
+    char last_err[96] = "disallowed address";
+    bool found = false;
+    for (const struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        if (forbidden_addr(ai->ai_addr, ai->ai_addrlen, s_hooks.allow_loopback, last_err, sizeof(last_err)))
+            continue;
+        if (ai->ai_family == AF_INET && ai->ai_addrlen >= (socklen_t)sizeof(struct sockaddr_in)) {
+            const struct sockaddr_in *in4 = (const struct sockaddr_in *)ai->ai_addr;
+            if (inet_ntop(AF_INET, &in4->sin_addr, addr_lit, (socklen_t)cap)) {
+                found = true;
+                break;
+            }
+        }
+#ifdef AF_INET6
+        if (ai->ai_family == AF_INET6 && ai->ai_addrlen >= (socklen_t)sizeof(struct sockaddr_in6)) {
+            const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)ai->ai_addr;
+            char raw6[64];
+            if (inet_ntop(AF_INET6, &in6->sin6_addr, raw6, sizeof(raw6))) {
+                int n = snprintf(addr_lit, cap, "[%s]", raw6);
+                if (n > 0 && (size_t)n < cap) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+#endif
+    }
+    freeaddrinfo(res);
+    if (!found)
+        set_err(err, err_len, last_err);
+    return found;
+}
+
 static int https_escl_request(const char *host, uint16_t port, const char *path,
                               const char *method, const char *body, https_escl_ctx_t *ctx,
                               int timeout_ms, char *err, size_t err_len)
 {
-    char url[384];
-    int n = snprintf(url, sizeof(url), "https://%s:%u%s", host, (unsigned)port, path);
+    char resolved[72];
+    if (!resolve_allowed_https_addr(host, port, resolved, sizeof(resolved), err, err_len))
+        return -1;
+    char url[384], hval[80];
+    int n = snprintf(url, sizeof(url), "https://%s:%u%s", resolved, (unsigned)port, path);
     if (n <= 0 || (size_t)n >= sizeof(url)) {
         set_err(err, err_len, "HTTPS URL too long");
         return -1;
@@ -782,6 +834,7 @@ static int https_escl_request(const char *host, uint16_t port, const char *path,
         .buffer_size_tx = 1024,
         .disable_auto_redirect = true,
         .keep_alive_enable = false,
+        .crt_bundle_attach = esp_crt_bundle_attach,
         .skip_cert_common_name_check = true,
         .event_handler = https_escl_event,
         .user_data = ctx,
@@ -791,6 +844,8 @@ static int https_escl_request(const char *host, uint16_t port, const char *path,
         set_err(err, err_len, "HTTPS client allocation failed");
         return -1;
     }
+    host_header_val(host, port, hval, sizeof(hval));
+    esp_http_client_set_header(client, "Host", hval);
     esp_http_client_set_method(client, !strcasecmp(method, "POST") ? HTTP_METHOD_POST : HTTP_METHOD_GET);
     if (body && esp_http_client_set_post_field(client, body, (int)strlen(body)) != ESP_OK) {
         esp_http_client_cleanup(client);
@@ -860,6 +915,8 @@ int net_scan_probe(const char *host, uint16_t port, const char *root, int timeou
     snprintf(check.root, sizeof(check.root), "%s", root && root[0] ? root : SCAN_TARGET_DEFAULT_ROOT);
     normalize_root(check.root, sizeof(check.root));
     if (!scan_target_validate(&check, s_hooks.allow_loopback, err, err_len))
+        return -1;
+    if (self_ip_check(check.host, err, err_len))
         return -1;
 
 #ifdef ESP_PLATFORM

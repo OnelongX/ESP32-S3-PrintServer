@@ -213,8 +213,8 @@ int pdf_inflate_zlib(const uint8_t *in, size_t in_len, uint8_t **out, size_t *ou
 typedef int (*pdf_inflate_sink_t)(void *ctx, const uint8_t *data, size_t len);
 int pdf_inflate_zlib_stream(const uint8_t *in, size_t in_len, size_t limit, pdf_inflate_sink_t sink, void *ctx);
 int pdf_lzw_decode(const uint8_t *in, size_t in_len, int early_change, uint8_t **out, size_t *out_len, size_t limit);
-int pdf_ascii85_decode(const uint8_t *in, size_t in_len, uint8_t **out, size_t *out_len);
-int pdf_asciihex_decode(const uint8_t *in, size_t in_len, uint8_t **out, size_t *out_len);
-int pdf_runlength_decode(const uint8_t *in, size_t in_len, uint8_t **out, size_t *out_len);
+int pdf_ascii85_decode(const uint8_t *in, size_t in_len, uint8_t **out, size_t *out_len, size_t limit);
+int pdf_asciihex_decode(const uint8_t *in, size_t in_len, uint8_t **out, size_t *out_len, size_t limit);
+int pdf_runlength_decode(const uint8_t *in, size_t in_len, uint8_t **out, size_t *out_len, size_t limit);
 int pdf_apply_predictor(uint8_t *data, size_t len, size_t *out_len, int predictor, int colors, int bpc, int columns);
 int pdf_png_predict_row(uint8_t filter, uint8_t *row, const uint8_t *prev, size_t len, size_t bpp);

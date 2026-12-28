@@ -132,7 +132,7 @@ async function readPart(id: string, from: number) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 20000);
     try {
-      const r = await fetch(`${scanUrl(id)}&from=${from}`, {
+      const r = await (attempt === 0 ? fetchAuth : fetch)(`${scanUrl(id)}&from=${from}`, {
         cache: 'no-store', headers: authHeaders(), signal: controller.signal,
       });
       if (r.ok) {

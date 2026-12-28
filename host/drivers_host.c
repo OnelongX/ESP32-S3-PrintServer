@@ -8,8 +8,10 @@
 #include <stdio.h>
 #include <string.h>
 
-// oki_hiperc.c pins the PSRAM figures its colour check sees (host tests only).
+// Colour laser encoders pin the PSRAM figures their colour checks see (host tests only).
 void oki_hiperc_test_psram(size_t free_bytes, size_t largest_block);
+void hp_cp1025_test_psram(size_t free_bytes, size_t largest_block);
+void gdi_jbig_test_psram(size_t free_bytes, size_t largest_block);
 
 static int failures;
 
@@ -116,6 +118,59 @@ static void check_oki_hiperc(void)
         fail(d, "job_end after a monochrome page");
 
     oki_hiperc_test_psram(0, 0);
+}
+
+static void check_jbig_color_psram(void)
+{
+    static const char *const ids[] = {
+        "hp-cp1025-color", "xerox-hbpl2-color", "km-lavaflow", "km-opl", "hp-clj2600"
+    };
+    sink_t s;
+    printer_io_t io = {.write = sink_write, .note = sink_note, .ctx = &s};
+    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+        const printer_driver_t *d = printer_driver_find(ids[i]);
+        if (!d) {
+            printf("FAIL %s: not registered\n", ids[i]);
+            failures++;
+            continue;
+        }
+        hp_cp1025_test_psram(6u << 20, 4u << 20);
+        gdi_jbig_test_psram(6u << 20, 4u << 20);
+        memset(&s, 0, sizeof(s));
+        void *job = d->job_begin(d, &io, 600, 0);
+        if (!job || d->page_begin(job, 4960, 7016, 3) || d->job_end(job))
+            fail(d, "colour 600 dpi refused on normal 8 MB PSRAM headroom");
+
+        hp_cp1025_test_psram(256u * 1024u, 256u * 1024u);
+        gdi_jbig_test_psram(256u * 1024u, 256u * 1024u);
+        memset(&s, 0, sizeof(s));
+        job = d->job_begin(d, &io, 600, 0);
+        if (!job) {
+            fail(d, "600 dpi job_begin failed");
+            continue;
+        }
+        const size_t header = s.len;
+        if (!d->page_begin(job, 4960, 7016, 3))
+            fail(d, "colour 600 dpi accepted under starved PSRAM");
+        else if (strcmp(s.note, "color-out-of-memory"))
+            fail(d, "refused colour page did not report color-out-of-memory");
+        else if (s.len != header)
+            fail(d, "refused colour page wrote page data before aborting");
+        if (d->job_end(job))
+            fail(d, "refused colour job reported link failure");
+
+        memset(&s, 0, sizeof(s));
+        job = d->job_begin(d, &io, 600, 0);
+        if (!job || d->page_begin(job, 4960, 7016, 1) || d->job_end(job))
+            fail(d, "monochrome 600 dpi refused by colour PSRAM gate");
+    }
+    hp_cp1025_test_psram(0, 0);
+    gdi_jbig_test_psram(0, 0);
+
+    const printer_driver_t *cp = printer_driver_find("hp-cp1025-color");
+    memset(&s, 0, sizeof(s));
+    if (cp && cp->test_page(cp, &io, 600, NULL))
+        fail(cp, "test_page streaming ZJT_JBIG_BID failed");
 }
 
 // PCL-XL page attributes: a one-sided page carries SimplexPageMode (0x34) and
@@ -560,6 +615,7 @@ int main(void)
     }
 
     check_oki_hiperc();
+    check_jbig_color_psram();
     check_pclxl_duplex();
     check_field_matches();
     check_field_streams();

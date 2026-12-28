@@ -99,6 +99,17 @@ static void serve(int fd)
     close(fd);
 }
 
+static bool peer_is_loopback(const struct sockaddr_storage *peer)
+{
+    if (peer->ss_family == AF_INET)
+        return raw9100_is_loopback_v4((const uint8_t *)&((const struct sockaddr_in *)peer)->sin_addr.s_addr);
+#ifdef AF_INET6
+    if (peer->ss_family == AF_INET6)
+        return raw9100_is_loopback_v6(((const struct sockaddr_in6 *)peer)->sin6_addr.s6_addr);
+#endif
+    return false;
+}
+
 static void listener(void *arg)
 {
     int listener_fd = (int)(intptr_t)arg;
@@ -114,9 +125,9 @@ static void listener(void *arg)
         socklen_t local_len = sizeof(local);
         bool has_local = getsockname(fd, (struct sockaddr *)&local, &local_len) == 0;
         // The USB/IP proxy is a local loopback client; the ACL is for remote
-        // clients and must not block the proxy's local 9100 forwarding.
-        bool loopback = peer.ss_family == AF_INET &&
-                        ((const struct sockaddr_in *)&peer)->sin_addr.s_addr == htonl(INADDR_LOOPBACK);
+        // clients and must not block the proxy's local 9100 forwarding
+        // (including ::ffff:127.0.0.1 on the dual-stack AF_INET6 listener).
+        bool loopback = peer_is_loopback(&peer);
         if (!loopback && !access_control_allows(&peer, has_local ? &local : NULL, ACCESS_PRINT)) {
             const struct linger reset = {.l_onoff = 1, .l_linger = 0};
             setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset));

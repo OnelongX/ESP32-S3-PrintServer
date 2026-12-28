@@ -254,6 +254,7 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/x-espprint-settings' },
       });
+      if (reply.status === 401) throw new Error('请先输入设备管理密码。');
       if (reply.status === 409) throw new Error('设备正在处理任务，请在空闲后重试。');
       if (reply.status === 503) throw new Error('设备无法启动重启任务，请稍后重试。');
       if (!reply.ok) throw new Error('重启请求失败，请检查设备连接。');

@@ -23,6 +23,7 @@
 #include "psa/crypto.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "local_config.h"
 #include "printer_target.h"
 #include "scan_service.h"
@@ -513,12 +514,7 @@ static void fw_upload_task(void *arg)
         err=ESP_ERR_INVALID_STATE; goto transfer_done;
     }
     // A known conflicting model must never override the pinned USB product ID.
-    const char *product=info.product;
-    if (!strncasecmp(product,"HP ",3)) product+=3;
-    const printer_fw_profile_t *header_profile=printer_fw_profile(hdr.vid,hdr.pid);
-    const char *header_model=header_profile ? header_profile->model : "";
-    if (!strncasecmp(header_model,"HP ",3)) header_model+=3;
-    if (header_profile && !strcasecmp(product,header_model)) {
+    if (printer_fw_conflicting_model(hdr.vid,hdr.pid,info.product)) {
         err=ESP_ERR_INVALID_STATE;
         set_upload_state_for(gen,"failed","USB printer identity conflict");
         goto release;
@@ -711,7 +707,8 @@ static void printer_fw_maybe_upload_async(const usb_printer_info_t *info)
     s_auto_attempts++;
     s_next_attempt_us=now+PFW_RETRY_US;
     portEXIT_CRITICAL(&s_status_mux);
-    if (xTaskCreatePinnedToCore(fw_upload_task,"fw_upload",6144,NULL,4,NULL,1)!=pdPASS) {
+    if (xTaskCreatePinnedToCoreWithCaps(fw_upload_task,"fw_upload",6144,NULL,4,NULL,1,
+                                        MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)!=pdPASS) {
         set_upload_state_for(gen,"failed","cannot spawn upload task");
         atomic_store(&s_owner,PFW_IDLE);
     }
@@ -771,7 +768,9 @@ void printer_fw_start(void)
 #ifdef PRINTSERVER_EMBED_HP1020_FW
     seed_builtin_firmware();
 #endif
-    if (xTaskCreatePinnedToCore(fw_supervisor,"fw_supervisor",8192,NULL,2,NULL,1)!=pdPASS)
+    // fw_supervisor performs HTTPS downloads and prn_fw flash writes, so its stack must stay in internal RAM.
+    if (xTaskCreatePinnedToCoreWithCaps(fw_supervisor,"fw_supervisor",8192,NULL,2,NULL,1,
+                                        MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)!=pdPASS)
         set_upload_state("failed","cannot spawn firmware supervisor");
 }
 static void send_json(airprint_http_t *h,const char *status,const char *body)
@@ -1140,18 +1139,17 @@ static void handle_post(airprint_http_t *h,const char *path)
         free(data);
         post_error(h,"408 Request Timeout","{\"error\":\"upload timed out; old firmware preserved\"}"); return;
     }
+    printer_fw_format_t format=(data && got>=2)?printer_fw_format_classify(data,got<256?got:256):PFW_FMT_UNKNOWN;
     const char *reason=hash_ok?printer_fw_payload_error(0x03f0,pid,got,digest):"SHA-256 computation failed";
+    if (!reason && !printer_fw_format_pushable(format)) reason="unpushable firmware format";
     if (err!=ESP_OK || got!=(size_t)total || reason) {
         // Keep the existing phrase first: the web workbench maps it to a message.
         char detail[240];
         snprintf(detail,sizeof detail,"incomplete or unreviewed firmware for selected model; old firmware preserved");
-        if (reason && data && got>=2) {
-            printer_fw_format_t format=printer_fw_format_classify(data,got<256?got:256);
-            if (!printer_fw_format_pushable(format))
-                snprintf(detail,sizeof detail,
-                         "incomplete or unreviewed firmware for selected model (payload is %s; this model needs an ACL/PJL image); old firmware preserved",
-                         printer_fw_format_name(format));
-        }
+        if (reason && data && got>=2 && !printer_fw_format_pushable(format))
+            snprintf(detail,sizeof detail,
+                     "incomplete or unreviewed firmware for selected model (payload is %s; this model needs an ACL/PJL image); old firmware preserved",
+                     printer_fw_format_name(format));
         char body[320];
         snprintf(body,sizeof body,"{\"error\":\"%s\"}",detail);
         free(data);

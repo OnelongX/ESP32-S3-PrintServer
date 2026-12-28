@@ -48,6 +48,7 @@ host/ml1915_qpdl_host "$OUT/hp1136-a4.bin" hp1136
 host/hp1110_host "$OUT/hp1110-test.prn"
 python3 tools/test_hp_1110_1136.py
 host/printer_fw_host
+host/printer_fw_format_host
 host/printer_fw_online_host
 host/printer_fw_manifest_host
 python3 tools/test_capt_evidence.py
@@ -57,6 +58,7 @@ python3 tools/test_zjstream_inspect.py
 python3 tools/test_printer_catalog.py
 host/scan_host selftest 2>/dev/null | tail -1
 host/ipp_out_host
+host/pdf_filters_host
 host/airprint_host selftest
 python3 tools/test_print_diagnostics.py
 python3 tools/test_ipp_async_pdf.py

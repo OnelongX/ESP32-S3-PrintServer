@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 const site=fileURLToPath(new URL('../../site/',import.meta.url));
-const browser=await chromium.launch(process.env.BROWSER_EXE?{executablePath:process.env.BROWSER_EXE}:{channel:'msedge'});
+const browser=await (process.env.BROWSER_EXE?chromium.launch({executablePath:process.env.BROWSER_EXE}):chromium.launch({channel:'chrome'}).catch(()=>chromium.launch({channel:'msedge'})));
 const page=await browser.newPage();
 const errors=[];
 page.setDefaultTimeout(4500);

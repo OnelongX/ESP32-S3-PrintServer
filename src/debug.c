@@ -14,6 +14,7 @@
 #include "esp_core_dump.h"
 #include "esp_heap_caps.h"
 #include "esp_http_server.h"
+#include "esp_idf_version.h"
 #include "esp_image_format.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
@@ -625,6 +626,10 @@ esp_err_t debug_server_start(bool (*busy)(void))
     cfg.server_port = DEBUG_HTTP_PORT;
     cfg.ctrl_port = DEBUG_HTTP_PORT + 1;
     cfg.stack_size = 6144;
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 0)
+    // Debug /ota and /coredump/erase write/erase flash directly on the httpd task.
+    cfg.task_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+#endif
     cfg.max_open_sockets = 3;
     cfg.max_uri_handlers = 12;
     cfg.lru_purge_enable = true;

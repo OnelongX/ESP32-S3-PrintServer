@@ -17,5 +17,7 @@ typedef struct {
 void management_init(const management_hooks_t *hooks);
 bool management_restarting(void);
 bool management_http(airprint_http_t *h, const char *method, const char *path);
+bool management_local_authority(airprint_http_t *h);
+void management_copy_csrf(char out[WIFI_SETUP_TOKEN_BYTES + 1]);
 
 void management_note_worker_failure(void);

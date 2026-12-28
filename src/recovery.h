@@ -15,7 +15,7 @@ bool recovery_boot(void);
 void recovery_healthy(void);
 
 // Local, CSRF-protected trigger from the device's own settings page.
-void recovery_trigger(void);
+bool recovery_trigger(void);
 
 // Test hooks (QEMU self test). They perform the same NVS operations without
 // restarting the device.

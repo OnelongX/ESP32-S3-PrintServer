@@ -13,10 +13,10 @@ static int hexval(uint8_t c)
     return -1;
 }
 
-int pdf_asciihex_decode(const uint8_t *in, size_t in_len, uint8_t **out, size_t *out_len)
+int pdf_asciihex_decode(const uint8_t *in, size_t in_len, uint8_t **out, size_t *out_len, size_t limit)
 {
     pdf_buf_t b;
-    pdf_buf_init(&b, in_len / 2 + 16);
+    pdf_buf_init(&b, limit);
     int hi = -1;
     for (size_t i = 0; i < in_len; i++) {
         uint8_t c = in[i];
@@ -43,11 +43,11 @@ int pdf_asciihex_decode(const uint8_t *in, size_t in_len, uint8_t **out, size_t 
     return *out || !*out_len ? PDF_OK : PDF_ERR_MEMORY;
 }
 
-int pdf_ascii85_decode(const uint8_t *in, size_t in_len, uint8_t **out, size_t *out_len)
+int pdf_ascii85_decode(const uint8_t *in, size_t in_len, uint8_t **out, size_t *out_len, size_t limit)
 {
     pdf_buf_t b;
-    pdf_buf_init(&b, in_len + 16);
-    uint32_t tuple = 0;
+    pdf_buf_init(&b, limit);
+    uint64_t tuple = 0;
     int count = 0;
     size_t i = 0;
     if (in_len >= 2 && in[0] == '<' && in[1] == '~')
@@ -71,8 +71,12 @@ int pdf_ascii85_decode(const uint8_t *in, size_t in_len, uint8_t **out, size_t *
             free(b.p);
             return PDF_ERR_FORMAT;
         }
-        tuple = tuple * 85 + (uint32_t)(c - '!');
+        tuple = tuple * 85 + (uint64_t)(c - '!');
         if (++count == 5) {
+            if (tuple > 0xffffffffULL) {
+                free(b.p);
+                return PDF_ERR_FORMAT;
+            }
             uint8_t t[4] = {(uint8_t)(tuple >> 24), (uint8_t)(tuple >> 16), (uint8_t)(tuple >> 8), (uint8_t)tuple};
             if (!pdf_buf_write(&b, t, 4)) {
                 free(b.p);
@@ -89,6 +93,10 @@ int pdf_ascii85_decode(const uint8_t *in, size_t in_len, uint8_t **out, size_t *
     if (count > 1) {
         for (int k = count; k < 5; k++)
             tuple = tuple * 85 + 84;
+        if (tuple > 0xffffffffULL) {
+            free(b.p);
+            return PDF_ERR_FORMAT;
+        }
         uint8_t t[4] = {(uint8_t)(tuple >> 24), (uint8_t)(tuple >> 16), (uint8_t)(tuple >> 8), (uint8_t)tuple};
         if (!pdf_buf_write(&b, t, (size_t)count - 1)) {
             free(b.p);
@@ -99,10 +107,10 @@ int pdf_ascii85_decode(const uint8_t *in, size_t in_len, uint8_t **out, size_t *
     return *out || !*out_len ? PDF_OK : PDF_ERR_MEMORY;
 }
 
-int pdf_runlength_decode(const uint8_t *in, size_t in_len, uint8_t **out, size_t *out_len)
+int pdf_runlength_decode(const uint8_t *in, size_t in_len, uint8_t **out, size_t *out_len, size_t limit)
 {
     pdf_buf_t b;
-    pdf_buf_init(&b, in_len * 2 + 16);
+    pdf_buf_init(&b, limit);
     size_t i = 0;
     while (i < in_len) {
         uint8_t n = in[i++];
@@ -300,9 +308,11 @@ int pdf_apply_predictor(uint8_t *data, size_t len, size_t *out_len, int predicto
         return PDF_ERR_FORMAT;
 
     size_t bpp = ((size_t)colors * (size_t)bpc + 7) / 8;
-    size_t row_len = ((size_t)columns * (size_t)colors * (size_t)bpc + 7) / 8;
-    if (row_len == 0)
+    uint64_t row_bits = (uint64_t)columns * (uint64_t)colors * (uint64_t)bpc;
+    uint64_t row_bytes = (row_bits + 7) / 8;
+    if (row_bytes == 0 || row_bytes >= SIZE_MAX)
         return PDF_ERR_FORMAT;
+    size_t row_len = (size_t)row_bytes;
 
     if (predictor == 2) {
         if (bpc != 8)

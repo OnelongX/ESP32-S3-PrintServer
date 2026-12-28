@@ -139,3 +139,5 @@ int pdf_image_prepare(pdf_render_t *r, pdf_obj_t *xobj, const float dev[6], int 
 // the display list cannot take the outlines (the page then fails, it is never
 // printed with missing text).
 int pdf_font_show(pdf_render_t *r, const uint8_t *text, size_t len, double *advance_out);
+// Big-endian CIDToGIDMap stream lookup (2 bytes per CID entry).
+unsigned pdf_cid_to_gid(const uint8_t *cid_gid, size_t cid_gid_len, unsigned code);

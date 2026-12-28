@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -22,3 +23,5 @@ typedef enum {
 } raw9100_result_t;
 
 raw9100_result_t raw9100_session(const raw9100_io_t *io, void *ctx, uint8_t *buf, size_t cap);
+bool raw9100_is_loopback_v4(const uint8_t ipv4[4]);
+bool raw9100_is_loopback_v6(const uint8_t ipv6[16]);

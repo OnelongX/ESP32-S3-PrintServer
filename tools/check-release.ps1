@@ -51,9 +51,35 @@ if (Test-Path -LiteralPath $full) {
     if ($len -ne 16777216) { $errors += "full image is $len bytes, expected 16777216" }
 }
 
+function Resolve-EsptoolPython([string]$RepoRoot) {
+    $candidates = @()
+    if ($env:IDF_PYTHON_ENV_PATH) {
+        $candidates += (Join-Path $env:IDF_PYTHON_ENV_PATH 'Scripts\python.exe')
+        $candidates += (Join-Path $env:IDF_PYTHON_ENV_PATH 'bin/python')
+    }
+    $envRoot = Join-Path $RepoRoot '..\idf-tools\python_env'
+    if (Test-Path -LiteralPath $envRoot) {
+        $envs = Get-ChildItem -LiteralPath $envRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending
+        foreach ($e in $envs) {
+            $candidates += (Join-Path $e.FullName 'Scripts\python.exe')
+        }
+    }
+    foreach ($cmd in @('python', 'python3')) {
+        $found = Get-Command $cmd -ErrorAction SilentlyContinue
+        if ($found) { $candidates += $found.Source }
+    }
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path -LiteralPath $c)) {
+            & $c -m esptool version *> $null
+            if ($LASTEXITCODE -eq 0) { return $c }
+        }
+    }
+    return $null
+}
+
 $app = Join-Path $rel "firmware/OnePrint-$Version.app.bin"
-$py = Join-Path $root '..\idf-tools\python_env\idf6.1_py3.13_env\Scripts\python.exe'
-if ((Test-Path -LiteralPath $app) -and (Test-Path -LiteralPath $py)) {
+$py = Resolve-EsptoolPython $root
+if ((Test-Path -LiteralPath $app) -and $py) {
     $info = & $py -m esptool --chip esp32s3 image-info $app 2>&1 | Out-String
     if ($LASTEXITCODE -eq 0) {
         if ($info -notmatch "App version:\s*$([regex]::Escape($Version))") {

@@ -27,6 +27,7 @@
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "airprint_esp.h"
 #include "airprint.h"
 #include "debug.h"
@@ -511,10 +512,14 @@ void app_main(void)
     ESP_ERROR_CHECK(xTaskCreate(button_task, "button", 3072, NULL, 5, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_LOGI(TAG, "ready: press BOOT (or GPIO%d) to scan, twice for a test page", CONFIG_PRINT_BUTTON2_GPIO);
 
-    ESP_ERROR_CHECK(xTaskCreate(ota_confirm_task, "ota_confirm", 3072, NULL, 2, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
-    if (xTaskCreate(network_task, "network", 6144, (void *)(intptr_t)debug, 4, NULL) != pdPASS)
+    // These startup tasks write otadata or NVS while flash cache is disabled, so pin their stacks to internal RAM.
+    ESP_ERROR_CHECK(xTaskCreateWithCaps(ota_confirm_task, "ota_confirm", 3072, NULL, 2, NULL,
+                                        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    if (xTaskCreateWithCaps(network_task, "network", 6144, (void *)(intptr_t)debug, 4, NULL,
+                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS)
         ESP_LOGE(TAG, "cannot start network task");
-    if (xTaskCreate(recovery_health_task, "recovery_ok", 2048, NULL, 1, NULL) != pdPASS)
+    if (xTaskCreateWithCaps(recovery_health_task, "recovery_ok", 2048, NULL, 1, NULL,
+                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS)
         ESP_LOGW(TAG, "cannot start the recovery health task");
 }
 #endif

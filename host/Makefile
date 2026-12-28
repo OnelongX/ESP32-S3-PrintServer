@@ -22,7 +22,7 @@ INC = -I../components/canon_bjl/include -I../components/airprint/include -I../co
       -I../components/scanner/include -I../components/scanner -I../components/webui/include \
       -I../components/oled/include
 
-all: shared_buf_host ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_format_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host capt_host capt_sim bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host hp_usb_escl_host hp_usb_ipp_host status_led_host ml1915_qpdl_host hp1110_host drivers_host
+all: shared_buf_host ipp_out_host pdf_filters_host printer_fw_manifest_host printer_fw_online_host printer_fw_format_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host capt_host capt_sim bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host hp_usb_escl_host hp_usb_ipp_host status_led_host ml1915_qpdl_host hp1110_host drivers_host
 
 bjl_host: bjl_host.c $(BJL) $(PRINTERS) $(JPEG_ENC) ../components/airprint/printer_driver.c ../components/canon_bjl/include/*.h \
           ../components/airprint/include/printer_driver.h
@@ -85,8 +85,11 @@ ipp_out_host: ipp_out_host.c ../components/airprint/ipp.c ../components/airprint
 	$(CC) $(CFLAGS) -I../components/airprint/include $(filter %.c,$^) -o $@
 
 # PDF reader: page geometry and content streams of a document, or --fuzz.
-pdf_host: pdf_host.c $(PDF) ../components/pdf/include/pdf.h ../components/pdf/pdf_internal.h
-	$(CC) $(CFLAGS) -I../components/pdf/include $(filter %.c,$^) -o $@
+pdf_host: pdf_host.c $(PDF_RENDER) $(JPEG_ENC) ../components/pdf/include/pdf.h ../components/pdf/pdf_internal.h
+	$(CC) $(CFLAGS) -I../components/pdf/include -I../components/pdf -I../components/scanner/include $(filter %.c,$^) -lm -o $@
+
+pdf_filters_host: pdf_filters_host.c $(PDF_RENDER) $(JPEG_ENC) ../components/pdf/include/pdf.h ../components/pdf/pdf_internal.h
+	$(CC) $(CFLAGS) -I../components/pdf/include -I../components/pdf -I../components/scanner/include $(filter %.c,$^) -lm -o $@
 
 # PDF renderer: synthetic geometry with analytically known pixels, real
 # documents, and the PWG round trip through components/airprint/raster.c.
@@ -182,4 +185,4 @@ status_led_host: status_led_host.c ../src/led_state.h
 	$(CC) $(CFLAGS) -I../src status_led_host.c -o $@
 
 clean:
-	rm -rf pdf_host pdf_render_host pdf_jpeg_host pdf_inflate_host inflate_comp.bin inflate_raw.bin pdf_content.bin ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_format_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host capt_host capt_sim capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host hp_usb_escl_host hp_usb_ipp_host status_led_host ml1915_qpdl_host drivers_host out *.prn *.png *.raw
+	rm -rf pdf_host pdf_filters_host pdf_render_host pdf_jpeg_host pdf_inflate_host inflate_comp.bin inflate_raw.bin pdf_content.bin ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_format_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host capt_host capt_sim capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host hp_usb_escl_host hp_usb_ipp_host status_led_host ml1915_qpdl_host drivers_host out *.prn *.png *.raw

@@ -60,7 +60,41 @@ try {
   await page.getByText('打印副本',{exact:true}).waitFor();
   assert.deepEqual(offsets,[0,64,64,0]);
   assert.equal(await page.getByText(/未能保存到本地/).count(),0);
-  console.log('PASS: interrupted read, storage failure, original link and retry');
+
+  // Verify LAN_TOKEN 401 prompt + automatic retry with X-Print-Token on /scan/last.jpg
+  const pageAuth = await browser.newPage({viewport:{width:390,height:844}});
+  pageAuth.setDefaultTimeout(7000);
+  const seenTokens = [];
+  await pageAuth.addInitScript(() => {
+    window.EventSource = class extends EventTarget {
+      constructor(){ super(); window.stream = this; }
+      close(){}
+    };
+    window.prompt = () => 'secret-lan-token';
+  });
+  await pageAuth.route('**/*', async route => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const path = url.pathname;
+    if (path === '/' || /^\/assets\/[\w.-]+\.(m?js|css)$/.test(path))
+      return route.fulfill({path:fileURLToPath(new URL('../dist'+(path==='/'?'/index.html':path),import.meta.url))});
+    if (path === '/api/state') return route.fulfill({json:state});
+    if (path !== '/scan/last.jpg') return route.fulfill({status:404});
+    const tok = req.headers()['x-print-token'] || '';
+    seenTokens.push(tok);
+    if (tok !== 'secret-lan-token')
+      return route.fulfill({status:401,contentType:'text/plain',body:'Unauthorized'});
+    return route.fulfill({contentType:'image/jpeg',headers:{'X-Scan-State':'done'},body:jpeg});
+  });
+  await pageAuth.goto('http://workbench.test/');
+  await pageAuth.waitForFunction(() => window.stream !== undefined);
+  await pageAuth.evaluate(data => window.stream.dispatchEvent(new MessageEvent('state',{data:JSON.stringify(data)})),state);
+  await pageAuth.getByText('扫描',{exact:true}).filter({visible:true}).first().click();
+  await pageAuth.getByText('打印副本',{exact:true}).waitFor();
+  assert.deepEqual(seenTokens,['','secret-lan-token']);
+  await pageAuth.close();
+
+  console.log('PASS: interrupted read, storage failure, original link, retry and LAN_TOKEN 401 prompt');
 } finally {
   await browser.close();
 }

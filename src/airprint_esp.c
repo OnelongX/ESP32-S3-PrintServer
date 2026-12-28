@@ -28,6 +28,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "admin_auth.h"
 #include "local_config.h"
 #include "mdns.h"
 #include "management.h"
@@ -454,15 +455,47 @@ static void dev_job_close(void *ctx, bool ok)
 #define LAN_TOKEN ""
 #endif
 
+static bool scan_last_jpg_has_id(const char *path)
+{
+    const char *q = strchr(path, '?');
+    if (!q)
+        return false;
+    for (const char *p = q + 1; *p && *p != '#';) {
+        const char *amp = strchr(p, '&');
+        size_t len = amp ? (size_t)(amp - p) : strcspn(p, "#");
+        if (len > 3 && !memcmp(p, "id=", 3) && p[3] != '&' && p[3] != '#')
+            return true;
+        if (!amp)
+            break;
+        p = amp + 1;
+    }
+    return false;
+}
+
 static bool protected_scan_route(const char *method, const char *path)
 {
     if (!LAN_TOKEN[0])
         return false;
-    if (!strcmp(method, "POST") && (!strncmp(path, "/scan/last", 10) || !strncmp(path, "/scan/cancel", 12)))
+    size_t n = strcspn(path, "?#");
+    if (!strcmp(method, "POST") &&
+        ((n == 10 && !memcmp(path, "/scan/last", 10)) || (n == 12 && !memcmp(path, "/scan/cancel", 12))))
         return true;
-    if (!strcmp(method, "GET") && !strncmp(path, "/scan/stream.jpg", 16))
+    if ((!strcmp(method, "GET") || !strcmp(method, "HEAD")) &&
+        n == 16 && !memcmp(path, "/scan/stream.jpg", 16))
         return true;
     return false;
+}
+
+static bool scan_last_jpg_requires_token(airprint_http_t *h, const char *method, const char *path)
+{
+    if (!LAN_TOKEN[0])
+        return false;
+    size_t n = strcspn(path, "?#");
+    if ((strcmp(method, "GET") && strcmp(method, "HEAD")) || n != 14 || memcmp(path, "/scan/last.jpg", 14))
+        return false;
+    if (admin_session_valid(airprint_http_admin_session(h)) || scan_last_jpg_has_id(path))
+        return false;
+    return true;
 }
 
 static void url_decode_field(const char *src, char *dst, size_t cap)
@@ -518,10 +551,15 @@ static void setup_stream(airprint_http_t *h, const char *const *fragments, size_
 static void setup_page(airprint_http_t *h)
 {
     // Stream immutable fragments. The SSID list is fetched only on demand.
+    // Use field name "csrf" (not "token") so wifi_picker.html keeps /setup/scan.
+    char csrf[WIFI_SETUP_TOKEN_BYTES + 1], csrf_field[96];
+    management_copy_csrf(csrf);
+    snprintf(csrf_field, sizeof csrf_field, "<input type=hidden name=csrf value=%s>", csrf);
     const char *parts[] = {
         wifi_portal_page_head(), wifi_portal_page_shell(),
         "<h1>连接无线网络</h1><p>选择设备要加入的 2.4 GHz Wi-Fi。</p>"
         "<form action=/setup/connect method=post autocomplete=off>",
+        csrf_field,
         wifi_picker_html,
         "<label for=pw>Wi-Fi 密码</label><input id=pw name=password type=password maxlength=64 aria-describedby=hint>"
         "<small id=hint>开放网络无需密码。</small><button>连接并保存</button></form>"
@@ -529,6 +567,8 @@ static void setup_page(airprint_http_t *h)
         wifi_portal_page_foot()
     };
     setup_stream(h, parts, sizeof parts / sizeof parts[0]);
+    wifi_setup_clear(csrf, sizeof csrf);
+    wifi_setup_clear(csrf_field, sizeof csrf_field);
 }
 
 // A separate GET survives reloads without resubmitting credentials. HEAD
@@ -569,6 +609,22 @@ static void setup_result_page(airprint_http_t *h, bool probe)
     setup_stream(h, fragments, sizeof fragments / sizeof fragments[0]);
 }
 
+static void setup_send_html(airprint_http_t *h, const char *status, const char *msg)
+{
+    const char *head = wifi_portal_page_head(), *shell = wifi_portal_page_shell(), *foot = wifi_portal_page_foot();
+    size_t need = strlen(head) + strlen(shell) + strlen(msg) + strlen(foot) + 1;
+    char *body = malloc(need);
+    if (body) {
+        int written = snprintf(body, need, "%s%s%s%s", head, shell, msg, foot);
+        airprint_http_send_ex(h, status, "text/html; charset=utf-8",
+                              "Cache-Control: no-store\r\n", body, written > 0 ? (size_t)written : 0);
+        free(body);
+    } else {
+        airprint_http_send_ex(h, status, "text/html; charset=utf-8",
+                              "Cache-Control: no-store\r\n", msg, strlen(msg));
+    }
+}
+
 static bool setup_http(airprint_http_t *h, const char *method, const char *path)
 {
     // The AP remains up after joining a router. Stop redirecting as soon
@@ -583,18 +639,51 @@ static bool setup_http(airprint_http_t *h, const char *method, const char *path)
         airprint_http_send_ex(h, "302 Found", "text/plain", headers, "", 0);
         return true;
     }
-    if ((!strcmp(method, "GET") || !strcmp(method, "HEAD")) && !strcmp(path, "/setup/result")) {
+    size_t plen = strcspn(path, "?#");
+    bool is_setup = plen == 6 && !memcmp(path, "/setup", 6);
+    bool is_result = plen == 13 && !memcmp(path, "/setup/result", 13);
+    bool is_scan = plen == 11 && !memcmp(path, "/setup/scan", 11);
+    bool is_scan_status = plen == 18 && !memcmp(path, "/setup/scan-status", 18);
+    bool is_connect = plen == 14 && !memcmp(path, "/setup/connect", 14);
+    if (!is_setup && !is_result && !is_scan && !is_scan_status && !is_connect)
+        return false;
+
+    bool json_route = is_scan || is_scan_status;
+    if (!management_local_authority(h) || (!strcmp(method, "POST") && airprint_http_cross_site(h))) {
+        airprint_http_close_after_response(h);
+        if (json_route) {
+            static const char bad[] = "{\"error\":\"invalid_host\"}";
+            airprint_http_send_ex(h, "403 Forbidden", "application/json", "Cache-Control: no-store\r\n", bad, sizeof(bad) - 1);
+        } else {
+            setup_send_html(h, "403 Forbidden", "<h1>请求被拒绝</h1><p role=alert>请直接通过设备局域网 IP 或本机配网地址访问。</p>");
+        }
+        return true;
+    }
+    if (!active && admin_state() != ADMIN_OPEN && !admin_session_valid(airprint_http_admin_session(h))) {
+        airprint_http_close_after_response(h);
+        if (json_route) {
+            static const char req[] = "{\"error\":\"admin_required\"}";
+            airprint_http_send_ex(h, "401 Unauthorized", "application/json", "Cache-Control: no-store\r\n", req, sizeof(req) - 1);
+        } else {
+            setup_send_html(h, "401 Unauthorized",
+                            "<h1>需要管理员登录</h1><p role=alert>设备已启用管理员保护，请先进入工作台登录后再切换 Wi-Fi。</p>"
+                            "<a href=\"" WIFI_WORKBENCH_PATH "\">前往工作台登录</a>");
+        }
+        return true;
+    }
+
+    if ((!strcmp(method, "GET") || !strcmp(method, "HEAD")) && is_result) {
         setup_result_page(h, !strcmp(method, "HEAD"));
         return true;
     }
-    if ((!strcmp(method, "GET") || !strcmp(method, "HEAD")) && !strcmp(path, "/setup")) {
+    if ((!strcmp(method, "GET") || !strcmp(method, "HEAD")) && is_setup) {
         if (!strcmp(method, "HEAD"))
             airprint_http_send_ex(h, "200 OK", "text/html; charset=utf-8", "Cache-Control: no-store\r\n", "", 0);
         else
             setup_page(h);
         return true;
     }
-    if (!strcmp(method, "POST") && !strcmp(path, "/setup/scan")) {
+    if (!strcmp(method, "POST") && is_scan) {
         esp_err_t err = wifi_portal_request_scan(!wifi_setup_active());
         const char *status = err == ESP_OK ? "202 Accepted" :
                              err == ESP_ERR_TIMEOUT ? "429 Too Many Requests" : "503 Service Unavailable";
@@ -602,19 +691,20 @@ static bool setup_http(airprint_http_t *h, const char *method, const char *path)
         airprint_http_send(h, status, "application/json", response, strlen(response));
         return true;
     }
-    if (!strcmp(method, "GET") && !strcmp(path, "/setup/scan-status")) {
+    if (!strcmp(method, "GET") && is_scan_status) {
         char json[WIFI_SCAN_JSON_CAP];
         size_t len = wifi_portal_scan_json(json, sizeof json);
         airprint_http_send_ex(h, len ? "200 OK" : "500 Internal Server Error",
                               "application/json; charset=utf-8", "Cache-Control: no-store\r\n", json, len);
         return true;
     }
-    if (!strcmp(method, "POST") && !strcmp(path, "/setup/connect")) {
+    if (!strcmp(method, "POST") && is_connect) {
         char raw[768] = {0};
         int n = airprint_http_read_body(h, raw, sizeof raw - 1);
         if (n < 0) n = 0;
         raw[n] = 0;
         wifi_setup_credentials_t credentials = {0};
+        char supplied_csrf[WIFI_SETUP_TOKEN_BYTES + 4] = {0};
         for (char *p = raw; p && *p;) {
             char *amp = strchr(p, '&');
             if (amp) *amp = 0;
@@ -625,8 +715,22 @@ static bool setup_http(airprint_http_t *h, const char *method, const char *path)
                     url_decode_field(eq + 1, credentials.ssid, sizeof credentials.ssid);
                 else if (!strcmp(p, "password"))
                     url_decode_field(eq + 1, credentials.password, sizeof credentials.password);
+                else if (!strcmp(p, "csrf") && eq[1])
+                    url_decode_field(eq + 1, supplied_csrf, sizeof supplied_csrf);
             }
             p = amp ? amp + 1 : NULL;
+        }
+        char expected_csrf[WIFI_SETUP_TOKEN_BYTES + 1];
+        management_copy_csrf(expected_csrf);
+        bool csrf_ok = supplied_csrf[0] != 0 && airprint_token_matches(expected_csrf, supplied_csrf);
+        wifi_setup_clear(supplied_csrf, sizeof supplied_csrf);
+        wifi_setup_clear(expected_csrf, sizeof expected_csrf);
+        if (!csrf_ok) {
+            wifi_setup_clear(&credentials, sizeof credentials);
+            wifi_setup_clear(raw, sizeof raw);
+            airprint_http_close_after_response(h);
+            setup_send_html(h, "403 Forbidden", "<p role=alert>表单校验已失效，请重新打开配网页面提交。</p><a href=/setup>返回配网</a>");
+            return true;
         }
         bool ok = wifi_setup_valid(&credentials);
         bool accepted = active && ok && wifi_portal_submit_manual(&credentials);
@@ -646,14 +750,11 @@ static bool setup_http(airprint_http_t *h, const char *method, const char *path)
         } else {
             msg = "<p>请检查网络名称和密码。开放网络请留空密码。</p><a href=/setup>返回重试</a>";
         }
-        static char body[8192];
-        snprintf(body, sizeof body, "%s%s%s%s", wifi_portal_page_head(),
-                           wifi_portal_page_shell(), msg, wifi_portal_page_foot());
-        airprint_http_send_ex(h, ok ? "202 Accepted" : "400 Bad Request", "text/html; charset=utf-8",
-                              "Cache-Control: no-store\r\n", body, strlen(body));
+        setup_send_html(h, ok ? "202 Accepted" : "400 Bad Request", msg);
         return true;
     }
-    return false;
+    airprint_http_send_ex(h, "405 Method Not Allowed", "text/plain", "Cache-Control: no-store\r\n", "", 0);
+    return true;
 }
 static bool web_dispatch(airprint_http_t *h, const char *method, const char *path)
 {
@@ -670,12 +771,13 @@ static bool web_dispatch(airprint_http_t *h, const char *method, const char *pat
 // stack for the duration of the flash operation.
 static bool http_touches_flash(const char *path)
 {
-    return !strcmp(path, "/setup/connect") ||
+    size_t n = strcspn(path, "?#");
+    return (n == 14 && !memcmp(path, "/setup/connect", 14)) ||
            !strncmp(path, "/api/settings/", 14) ||
-           !strncmp(path, "/api/printer-target", 19) ||
-           !strncmp(path, "/api/scan-target", 16) ||
-           !strncmp(path, "/api/printer-fw", 15) ||
-           !strcmp(path, "/api/cups-print");
+           (n >= 19 && !memcmp(path, "/api/printer-target", 19) && (n == 19 || path[19] == '/')) ||
+           (n >= 16 && !memcmp(path, "/api/scan-target", 16) && (n == 16 || path[16] == '/')) ||
+           (n >= 15 && !memcmp(path, "/api/printer-fw", 15) && (n == 15 || path[15] == '/')) ||
+           (n == 15 && !memcmp(path, "/api/cups-print", 15));
 }
 
 typedef struct {
@@ -694,7 +796,8 @@ static void *internal_http_thread(void *arg)
 
 static bool web_http(airprint_http_t *h, const char *method, const char *path)
 {
-    if (protected_scan_route(method, path) && !airprint_token_matches(LAN_TOKEN, airprint_http_auth_token(h))) {
+    if ((protected_scan_route(method, path) || scan_last_jpg_requires_token(h, method, path)) &&
+        !airprint_token_matches(LAN_TOKEN, airprint_http_auth_token(h))) {
         airprint_http_send_ex(h, "401 Unauthorized", "text/plain; charset=utf-8",
                               "WWW-Authenticate: Bearer realm=\"ESPPrint\"\r\nCache-Control: no-store\r\n",
                               "Unauthorized", 12);
@@ -703,7 +806,9 @@ static bool web_http(airprint_http_t *h, const char *method, const char *path)
     // Raw flash/partition reads (/api/printer-fw reads the prn_fw partition)
     // and every flash write must run on an internal stack. NVS-only reads are
     // safe on the PSRAM connection stack and must not compete for internal RAM.
-    bool internal = !strncmp(path, "/api/printer-fw", 15) || !strcmp(path, "/api/cups-print");
+    size_t plen = strcspn(path, "?#");
+    bool internal = (plen >= 15 && !memcmp(path, "/api/printer-fw", 15) && (plen == 15 || path[15] == '/')) ||
+                    (plen == 15 && !memcmp(path, "/api/cups-print", 15));
     if (!internal) {
         bool write = strcmp(method, "GET") != 0 && strcmp(method, "HEAD") != 0;
         internal = write && http_touches_flash(path);
@@ -991,8 +1096,9 @@ static esp_err_t announce(const char *hostname)
     snprintf(adminurl, sizeof(adminurl), "http://%s.local/", hostname);
     if (has_printer && drv) {
         char product[64], urf[64];
+        int duplex = printer_driver_duplex(drv, s_cfg.printer_id);
         snprintf(product, sizeof(product), "(%s)", drv->usb_mdl);
-        printer_driver_urf(drv, printer_driver_duplex(drv, s_cfg.printer_id), urf, sizeof(urf));
+        printer_driver_urf(drv, duplex, urf, sizeof(urf));
         // Bonjour Printing / AirPrint TXT record
         mdns_txt_item_t txt[] = {
             {"txtvers", "1"},
@@ -1007,7 +1113,7 @@ static esp_err_t announce(const char *hostname)
             {"URF", urf},
             {"UUID", s_uuid},
             {"Color", drv->color ? "T" : "F"},
-            {"Duplex", "F"},
+            {"Duplex", duplex ? "T" : "F"},
             {"Copies", "F"},
             {"kind", "document"},
             {"PaperMax", "<legal-A4"},     // up to A4
@@ -1107,6 +1213,30 @@ static void set_scan_identity(void)
     s_scan_cfg.make_model = model ? model : s_cfg.make_model;
 }
 
+// Advertise the USB/IP listener where the listener is known to be up.
+// AirUSB and its Windows app discover the standard _usbip._tcp service on
+// port 3240; the project-specific _oneprint-usbip service is optional.
+static void announce_usbip(void)
+{
+    if (!usbip_listening()) {
+        usbip_discovery_registered(false);
+        return;
+    }
+    mdns_txt_item_t txt[] = {{"v", "1"}, {"busid", USBIP_BUSID}};
+    esp_err_t advertised = mdns_service_add(s_cfg.name, "_oneprint-usbip", "_tcp", USBIP_PORT,
+                                            txt, sizeof(txt) / sizeof(txt[0]));
+    if (advertised != ESP_OK)
+        ESP_LOGW(TAG, "cannot announce USB/IP: %s", esp_err_to_name(advertised));
+    mdns_txt_item_t airusb_txt[] = {{"model", "OnePrint"}, {"v", "1"}, {"busid", USBIP_BUSID}};
+    esp_err_t airusb = mdns_service_add(s_cfg.name, "_usbip", "_tcp", USBIP_PORT,
+                                        airusb_txt, sizeof(airusb_txt) / sizeof(airusb_txt[0]));
+    usbip_discovery_registered(airusb == ESP_OK);
+    if (airusb != ESP_OK)
+        ESP_LOGW(TAG, "cannot announce AirUSB _usbip: %s", esp_err_to_name(airusb));
+    else
+        ESP_LOGI(TAG, "announced AirUSB _usbip._tcp (port %d, busid %s)", USBIP_PORT, USBIP_BUSID);
+}
+
 void airprint_esp_driver_changed(void)
 {
     if (!s_identity_ready)
@@ -1120,6 +1250,7 @@ void airprint_esp_driver_changed(void)
     set_scan_identity();
     if (strcmp(MODE, "dev") != 0) {
         mdns_service_remove_all();
+        announce_usbip();
         if (print_job_active_driver() || scan_available(NULL))
             announce(s_hostname);
     }
@@ -1341,24 +1472,7 @@ esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_j
         if (err != ESP_OK)
             ESP_LOGW(TAG, "cannot enable mDNS on STA: %s", esp_err_to_name(err));
     }
-    // Advertise the USB/IP listener where the listener is known to be up.
-    // AirUSB and its Windows app discover the standard _usbip._tcp service on
-    // port 3240; the project-specific _oneprint-usbip service is optional.
-    if (usbip_listening()) {
-        mdns_txt_item_t txt[] = {{"v", "1"}, {"busid", USBIP_BUSID}};
-        esp_err_t advertised = mdns_service_add(s_cfg.name, "_oneprint-usbip", "_tcp", USBIP_PORT,
-                                                txt, sizeof(txt) / sizeof(txt[0]));
-        if (advertised != ESP_OK)
-            ESP_LOGW(TAG, "cannot announce USB/IP: %s", esp_err_to_name(advertised));
-        mdns_txt_item_t airusb_txt[] = {{"model", "OnePrint"}, {"v", "1"}, {"busid", USBIP_BUSID}};
-        esp_err_t airusb = mdns_service_add(s_cfg.name, "_usbip", "_tcp", USBIP_PORT,
-                                            airusb_txt, sizeof(airusb_txt) / sizeof(airusb_txt[0]));
-        usbip_discovery_registered(airusb == ESP_OK);
-        if (airusb != ESP_OK)
-            ESP_LOGW(TAG, "cannot announce AirUSB _usbip: %s", esp_err_to_name(airusb));
-        else
-            ESP_LOGI(TAG, "announced AirUSB _usbip._tcp (port %d, busid %s)", USBIP_PORT, USBIP_BUSID);
-    }
+    announce_usbip();
     xSemaphoreTake(s_identity_lock, portMAX_DELAY);
     if (s_cfg.driver != print_job_driver())
         set_identity(print_job_driver());

@@ -73,7 +73,7 @@
 | `canon_mf3010_mfp.yaml` | `04a9:2759` | Canon i-SENSYS MF3010 (CAPT/UFRII + Vendor Scan) | `canon_capt` |
 | `canon_mf4750_mfp.yaml` | `04a9:2774` | Canon imageCLASS MF4750 (IPP-USB MFP + ADF) | `airprint_ippusb` |
 | `canon_pixma_g1810.yaml` | `04a9:183e` | Canon PIXMA G1810 (Single-Function Ink Tank) | `airprint_ippusb` |
-| `canon_pixma_g2810.yaml` | `04a9:183f` | Canon PIXMA G2810 (Ink Tank MFP + Vendor Scan) | `airprint_ippusb` |
+| `canon_pixma_g2810.yaml` | `04a9:183a` | Canon PIXMA G2810（USB 上报 `G2010 series`） | `canon-g2810-bjr` · Lite 本地打印已验证，扫描待验证 |
 | `canon_pixma_g3800.yaml` | `04a9:1794` | Canon PIXMA G3800 (Inkjet Tank + IPP-USB + Scan) | `airprint_ippusb` |
 | `canon_pixma_g3810.yaml` | `04a9:1840` | Canon PIXMA G3810 (Ink Tank MFP + AirPrint IPP-USB + Scan) | `airprint_ippusb` |
 | `canon_pixma_g3820.yaml` | `04a9:18b5` | Canon PIXMA G3820 (Ink Tank MFP + AirPrint IPP-USB + Scan) | `airprint_ippusb` |

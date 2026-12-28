@@ -22,6 +22,8 @@
   import { addFilesToWork, exportPdf, pageItems } from '../lib/process.svelte';
   import {
     cancelScan,
+    retryScan,
+    scanUrl,
     scanProgress,
     scanUi,
     sourceLabel,
@@ -401,7 +403,13 @@
       {/if}
       <p class:err={st?.state === 'failed'} class="small">{statusText}</p>
       {#if scanUi.error}<p class="err small">{scanUi.error}</p>{/if}
-      {#if scanUi.lastFile && !scanning}
+      {#if scanUi.error && scanUi.retryId && st?.state === 'done' && st.last_id === scanUi.retryId && !scanning}
+        {@const id = scanUi.retryId}
+        <div class="row wrap actions">
+          <button class="btn primary" onclick={() => retryScan(id)}>重新接收</button>
+          <a class="btn" href={scanUrl(id)} target="_blank" rel="noopener">打开原图</a>
+        </div>
+      {:else if scanUi.lastFile && !scanning}
         {@const f = scanUi.lastFile}
         <div class="row wrap actions">
           <button class="btn primary" onclick={() => openPrint(f)}><Printer size={17} /> 打印副本</button>

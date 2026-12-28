@@ -60,6 +60,7 @@ class ScanUi {
   streaming = $state(false); // a 600 dpi stream to this page
   streamLines = $state(0);
   error = $state('');
+  retryId = $state('');
   lastFile = $state.raw<StoredFile | null>(null); // the newest scan saved here
 }
 export const scanUi = new ScanUi();
@@ -121,39 +122,76 @@ async function save(id: string, blob: Blob): Promise<{ file: StoredFile | null; 
   }
 }
 
+export function scanUrl(id: string) {
+  return `/scan/last.jpg?id=${encodeURIComponent(id)}`;
+}
+
+// Only retry GETs. Keep the same offset until the whole body is received.
+async function readPart(id: string, from: number) {
+  for (let attempt = 0; following === id; attempt++) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 20000);
+    try {
+      const r = await fetch(`${scanUrl(id)}&from=${from}`, {
+        cache: 'no-store', headers: authHeaders(), signal: controller.signal,
+      });
+      if (r.ok) {
+        const bytes = new Uint8Array(await r.arrayBuffer());
+        if (r.headers.has('Content-Length') && Number(r.headers.get('Content-Length')) !== bytes.length)
+          throw new Error('收到的扫描件不完整');
+        return { state: r.headers.get('X-Scan-State') || 'done', bytes };
+      }
+      if (r.status < 500) return { status: r.status };
+      throw new Error(`设备暂时无法提供扫描件（HTTP ${r.status}）`);
+    } catch (e) {
+      if (attempt >= 2) throw e;
+    } finally {
+      clearTimeout(timeout);
+    }
+    await new Promise((resolve) => setTimeout(resolve, POLL_MS * (attempt + 1)));
+  }
+}
+
+export function retryScan(id: string) {
+  if (id && scanUi.retryId === id && device.scan?.last_id === id) void follow(id);
+}
+
 // Reads a kept scan as it grows, then saves it.
 async function follow(id: string) {
   if (following === id) return;
+  if (following) settle(following, null);
   following = id;
   scanUi.error = '';
+  scanUi.retryId = '';
+  scanUi.received = 0;
+  scanUi.lastFile = null;
   const parts: BlobPart[] = [];
   let from = 0;
   let state = 'scanning';
-  let shown = 0;
+  let saving = false;
   try {
     for (;;) {
-      const r = await fetch(`/scan/last.jpg?id=${encodeURIComponent(id)}&from=${from}`, { cache: 'no-store' });
-      if (r.status === 404) {
-        state = 'gone';
-        break;
+      const part = await readPart(id, from);
+      if (!part || following !== id) return;
+      if (!part.bytes) {
+        if (part.status === 404) throw new Error('设备已不再保留这份扫描件');
+        throw new Error(`读取扫描件失败（HTTP ${part.status}）`);
       }
-      if (!r.ok) throw new Error(`读取扫描件失败（HTTP ${r.status}）`);
-      state = r.headers.get('X-Scan-State') || 'done';
-      const b = new Uint8Array(await r.arrayBuffer());
+      state = part.state;
+      const b = part.bytes;
       if (b.length) {
         parts.push(b);
         from += b.length;
         scanUi.received = from;
-      }
-      if (from && from !== shown) {
         setPreview(parts, id);
-        shown = from;
       }
       if (state !== 'scanning') break;
       await new Promise((res) => setTimeout(res, POLL_MS));
       if (following !== id) return;
     }
-    if (state === 'done' && from) {
+    if (state === 'done') {
+      if (!from) throw new Error('设备返回了空文件');
+      saving = true;
       const { file, fresh } = await save(id, new Blob(parts, { type: 'image/jpeg' }));
       if (fresh) toast('扫描件已保存到本地文件', 'ok');
       settle(id, file);
@@ -161,7 +199,11 @@ async function follow(id: string) {
       settle(id, null);
     }
   } catch (e) {
-    scanUi.error = `无法接收扫描件：${displayError(e, '请检查设备连接')}`;
+    if (following !== id) return;
+    scanUi.retryId = id;
+    scanUi.error = saving
+      ? `已收到扫描件，未能保存到本地：${displayError(e, '请检查浏览器存储权限或打开原图')}`
+      : `扫描件接收失败：${displayError(e, '请重新接收扫描件')}`;
     settle(id, null);
   } finally {
     if (following === id) following = '';
@@ -171,12 +213,15 @@ async function follow(id: string) {
 async function check(st: ScanState | null) {
   if (!st || st.state === 'waiting') return;
   if (st.mode === 'last' && st.id && (st.state === 'scanning' || (st.state === 'done' && st.last_id === st.id))) {
+    if (following === st.id || scanUi.retryId === st.id) return;
     if (st.state === 'scanning') {
       void follow(st.id);
     } else if (st.recent) {
       try {
-        if (!(await imported()).includes(st.id)) void follow(st.id);
+        if (!(await imported()).includes(st.id) && device.scan?.id === st.id && scanUi.retryId !== st.id) void follow(st.id);
       } catch (e) {
+        if (device.scan?.id !== st.id || following === st.id) return;
+        scanUi.retryId = st.id;
         scanUi.error = `无法保存扫描件：${displayError(e, '浏览器存储不可用')}`;
         settle(st.id, null);
       }

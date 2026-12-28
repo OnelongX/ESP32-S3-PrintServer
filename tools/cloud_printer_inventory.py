@@ -11,6 +11,7 @@ or `none`) are the compatibility worklist.
 import argparse
 import csv
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -66,6 +67,8 @@ def main():
     parser.add_argument("--out", default="printers.csv")
     parser.add_argument("--missing", help="write the no-driver rows to this CSV")
     args = parser.parse_args()
+    if not args.host:
+        sys.exit("pass --host <ssh-host> or set ONEPRINT_SSH_HOST")
     command = "python3 -c " + shlex.quote(QUERY.replace("/srv/oneprint-control/control.sqlite", args.db))
     result = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", args.host, command],
                             capture_output=True, text=True, timeout=90)

@@ -22,7 +22,7 @@ extern const printer_driver_t brother_7360_driver, brother_7380_driver, brother_
     generic_pclxl_driver,
     generic_pclxl_color_driver, generic_ps_driver, generic_pclm_driver,
     hp_m153_m154_driver, hp_m125_m126_driver, generic_ipp_pwg_driver, epson_escpr_driver, epson_l1110_driver, epson_lq630k_driver, generic_spl2_driver,
-    hp_laser_mfp_1136_driver, hp_deskjet1110_driver, hp_zjstream_driver, hp_zjstream_pro_driver,
+    hp_laser_mfp_1136_driver, hp_deskjet1110_driver, hp_zjstream_driver, hp_zjstream_1018_driver, hp_zjstream_pro_driver,
     samsung_qpdl_color1_driver, samsung_qpdl_color2_driver, samsung_qpdl_color5_driver, samsung_qpdl_color620_driver,
     samsung_ml1915_driver, samsung_ml191x_252x_driver, dell_b1163_driver, xerox_phaser_3140_driver,
     hp_xqx_driver, thermal_escpos_80_driver, thermal_escpos_58_driver, thermal_tspl_driver, aiyin_t300_driver, thermal_zpl_driver;
@@ -54,7 +54,7 @@ const printer_driver_t *const printer_drivers[] = {
     &hp_laser_mfp_1136_driver, &hp_deskjet1110_driver,
     &samsung_ml1915_driver, &samsung_ml191x_252x_driver, &dell_b1163_driver, &xerox_phaser_3140_driver,
     &samsung_qpdl_color1_driver, &samsung_qpdl_color2_driver, &samsung_qpdl_color5_driver, &samsung_qpdl_color620_driver,
-    &hp_zjstream_driver, &hp_zjstream_pro_driver, &hp_xqx_driver, &thermal_escpos_80_driver,
+    &hp_zjstream_driver, &hp_zjstream_1018_driver, &hp_zjstream_pro_driver, &hp_xqx_driver, &thermal_escpos_80_driver,
     &thermal_escpos_58_driver, &thermal_tspl_driver, &aiyin_t300_driver, &thermal_zpl_driver,
     // New driver families merged from the reference bridge.
     &canon_capt_v1_driver, &canon_carps_driver, &canon_lbp6030_driver, &canon_ufrii_jbig_driver,
@@ -511,17 +511,21 @@ static bool cmd_has_token(const char *cmd, bool (*pred)(const char *t, size_t le
 // an ACL command set alone must never unlock this encoder: an unknown PID has
 // no reviewed cold-boot firmware, so sending ZjStream to it would print blank
 // or garbage pages instead of failing cleanly.
-static bool hp_zjstream_pid(uint16_t pid)
+static bool hp_zjstream_1020_pid(uint16_t pid)
+{
+    return pid == 0x2b17; // LaserJet 1020 / 1020 Plus (supports 1200x600 bpp=2 HD)
+}
+
+static bool hp_zjstream_1018_pid(uint16_t pid)
 {
     switch (pid) {
-    case 0x2b17: // LaserJet 1020 / 1020 Plus
     case 0x4117: // LaserJet 1018
     case 0x0517: // LaserJet 1000
     case 0x1317: // LaserJet 1005
     case 0x2c17: // LaserJet 1022
     case 0x2d17: // LaserJet 1022n
     case 0x3017: // LaserJet 1022nw
-    case 0x5817: // reviewed 1020-family variant
+    case 0x5817: // reviewed 600-dpi ZjStream variant
         return true;
     default:
         return false;
@@ -531,9 +535,14 @@ static bool hp_zjstream_pid(uint16_t pid)
 // A caller that reports no USB identity at all (the LAN SNMP probe) has no PID
 // to gate on and keeps the model-name path. Any reported USB identity must
 // present a reviewed product ID, so an unknown PID stays locked out.
-static bool hp_zjstream_identity_ok(uint16_t vid, uint16_t pid)
+static bool hp_zjstream_1020_identity_ok(uint16_t vid, uint16_t pid)
 {
-    return (!vid && !pid) || hp_zjstream_pid(pid);
+    return (!vid && !pid) || hp_zjstream_1020_pid(pid);
+}
+
+static bool hp_zjstream_1018_identity_ok(uint16_t vid, uint16_t pid)
+{
+    return (!vid && !pid) || hp_zjstream_1018_pid(pid);
 }
 
 // The Pro (P1102/P1566/M1132) and XQX (P1005/P1505) encoders follow the same
@@ -800,7 +809,9 @@ static const printer_driver_t *match_by_cmd(uint16_t vid, uint16_t pid, const ch
         return &pantum_pl_driver;
     if (cmd_has_token(cmd, is_spl_tok) || (samsung_mfg && cmd_has_token(cmd, is_gdi_tok)))
         return &generic_spl2_driver;
-    if (hp_mfg && hp_zjstream_identity_ok(vid, pid) && cmd_has_token(cmd, is_acl_tok))
+    if (hp_mfg && hp_zjstream_1018_pid(pid) && cmd_has_token(cmd, is_acl_tok))
+        return &hp_zjstream_1018_driver;
+    if (hp_mfg && hp_zjstream_1020_identity_ok(vid, pid) && cmd_has_token(cmd, is_acl_tok))
         return &hp_zjstream_driver;
     if (hp_mfg && hp_xqx_identity_ok(vid, pid) && cmd_has_token(cmd, is_xqx_tok))
         return &hp_xqx_driver;
@@ -936,11 +947,12 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
             return &canon_capt_lbp6000_driver;
     }
     if (vid == 0x03f0) {
-        // HP LaserJet 1020-series PID fallback. The 1022n/nw share the
-        // 1022 encoder and need no runtime firmware, but their USB PIDs
-        // differ from the base 1022.
-        if (hp_zjstream_pid(pid))
+        // HP LaserJet 1020 (03f0:2b17) supports 1200x600 bpp=2 HD; 1018/1022
+        // family PIDs stay on the 600-dpi 1-bpp ZjStream profile.
+        if (hp_zjstream_1020_pid(pid))
             return &hp_zjstream_driver;
+        if (hp_zjstream_1018_pid(pid))
+            return &hp_zjstream_1018_driver;
         if (hp_zjstream_pro_pid(pid))
             return &hp_zjstream_pro_driver;
         if (hp_xqx_pid(pid))
@@ -1258,11 +1270,13 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
             return &hp_zjstream_pro_driver;
         // PID-bound like the branch above: a name alone cannot unlock it
         // unless the caller reports no USB identity at all.
-        if (hp_zjstream_identity_ok(vid, pid) &&
-            (has_substr_ci(name, "LaserJet 1020") || has_substr_ci(name, "LaserJet 1018") ||
-             has_substr_ci(name, "LaserJet 1022") || has_substr_ci(name, "LaserJet 1000") ||
-             has_substr_ci(name, "LaserJet 1005") || has_substr_ci(name, "M1319")))
+        if (hp_zjstream_1020_identity_ok(vid, pid) && has_substr_ci(name, "LaserJet 1020"))
             return &hp_zjstream_driver;
+        if (hp_zjstream_1018_identity_ok(vid, pid) &&
+            (has_substr_ci(name, "LaserJet 1018") || has_substr_ci(name, "LaserJet 1022") ||
+             has_substr_ci(name, "LaserJet 1000") || has_substr_ci(name, "LaserJet 1005") ||
+             has_substr_ci(name, "M1319")))
+            return &hp_zjstream_1018_driver;
     }
     // The newer SpliX hp.drv.in QPDL v3 special-bandwidth profile for the
     // observed HP Laser MFP 1136-1139 / 1188 series. Require the model name
@@ -1374,6 +1388,7 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
             // USB-identity bound unless the caller reports no USB identity at
             // all (LAN probe).
             (d != &hp_zjstream_driver || (!vid && !pid)) &&
+            (d != &hp_zjstream_1018_driver || (!vid && !pid)) &&
             (d != &hp_zjstream_pro_driver || (!vid && !pid)) &&
             (d != &hp_xqx_driver || (!vid && !pid)) && d->usb_mdl &&
             (!vid || !expected_vid || expected_vid == vid) && same_model(d->usb_mdl, mdl) &&

@@ -14,13 +14,20 @@ static uint16_t le16(const uint8_t *p)
     return (uint16_t)((uint16_t)p[0] | (uint16_t)p[1] << 8);
 }
 
-// Same shape as the USB printer matcher's device_id_field: ';' separated
-// KEY:value, trimmed, the value must fit without truncation.
-static bool field(const char *id, const char *key, const char *long_key, char *out, size_t cap)
+typedef struct {
+    const char *p;
+    size_t len;
+} span_t;
+
+// Same ';' separated KEY:value shape as the USB printer matcher's
+// device_id_field, returning a trimmed zero-copy slice into id so >40-byte raw
+// IEEE-1284 fields (commonly CMD) neither abort catalog matching on wildcard
+// rules nor truncate into false 40-byte prefix matches.
+static span_t field_span(const char *id, const char *key, const char *long_key)
 {
-    out[0] = 0;
+    span_t empty = {NULL, 0};
     if (!id)
-        return true;
+        return empty;
     size_t klen_want = strlen(key), llen_want = strlen(long_key);
     for (const char *p = id; *p;) {
         const char *end = strchr(p, ';');
@@ -42,17 +49,12 @@ static bool field(const char *id, const char *key, const char *long_key, char *o
                     v++;
                 while (end > v && isspace((unsigned char)end[-1]))
                     end--;
-                size_t n = (size_t)(end - v);
-                if (n >= cap)
-                    return false;
-                memcpy(out, v, n);
-                out[n] = 0;
-                return true;
+                return (span_t){v, (size_t)(end - v)};
             }
         }
         p = *end ? end + 1 : end;
     }
-    return true;
+    return empty;
 }
 
 static bool span_ok(size_t len, size_t max)
@@ -100,10 +102,9 @@ bool printer_catalog_parse(const uint8_t *blob, size_t len, printer_catalog_t *o
     return true;
 }
 
-static bool text_eq(const char *a, const char *b)
+static bool span_eq(const char *a, size_t la, const char *b, size_t lb)
 {
-    size_t la = strlen(a), lb = strlen(b);
-    return la && la == lb && !strncasecmp(a, b, la);
+    return a && b && la && la == lb && !strncasecmp(a, b, la);
 }
 
 bool printer_catalog_match(const printer_catalog_t *cat, uint16_t vid, uint16_t pid, const char *device_id,
@@ -111,56 +112,47 @@ bool printer_catalog_match(const printer_catalog_t *cat, uint16_t vid, uint16_t 
 {
     if (!cat || !cat->blob || !id_out || id_cap == 0)
         return false;
-    char mfg[PRINTER_CATALOG_MAX_FIELD + 1], mdl[PRINTER_CATALOG_MAX_FIELD + 1], cmd[PRINTER_CATALOG_MAX_FIELD + 1];
-    if (!field(device_id, "MFG", "MANUFACTURER", mfg, sizeof(mfg)) ||
-        !field(device_id, "MDL", "MODEL", mdl, sizeof(mdl)) || !field(device_id, "CMD", "COMMAND SET", cmd, sizeof(cmd)))
-        return false;
-    const char *model = mdl[0] ? mdl : product ? product : "";
+    span_t mfg = field_span(device_id, "MFG", "MANUFACTURER");
+    span_t mdl = field_span(device_id, "MDL", "MODEL");
+    span_t cmd = field_span(device_id, "CMD", "COMMAND SET");
+    span_t model = mdl.len ? mdl : (span_t){product, product ? strlen(product) : 0};
 
     size_t at = PRINTER_CATALOG_HEADER;
     for (uint32_t i = 0; i < cat->count; i++) {
+        if (at + 8u > cat->body)
+            return false;
         uint16_t evid = le16(cat->blob + at);
         uint16_t epid = le16(cat->blob + at + 2);
         uint8_t id_len = cat->blob[at + 4], mfg_len = cat->blob[at + 5], mdl_len = cat->blob[at + 6],
                 cmd_len = cat->blob[at + 7];
+        size_t step = 8u + id_len + mfg_len + mdl_len + cmd_len;
+        if (at + step > cat->body)
+            return false;
         const char *id = (const char *)(cat->blob + at + 8);
         const char *emfg = id + id_len;
         const char *emdl = emfg + mfg_len;
         const char *ecmd = emdl + mdl_len;
-        at += 8u + id_len + mfg_len + mdl_len + cmd_len;
+        at += step;
 
-        char want[PRINTER_CATALOG_MAX_FIELD + 1];
         if (evid || epid) {
             if (evid != vid || epid != pid)
                 continue;
-        } else if (!mdl_len || !model[0]) {
+        } else if (!mdl_len || !model.len) {
             continue;
         }
         if (mfg_len) {
-            if (mfg_len > PRINTER_CATALOG_MAX_FIELD)
-                continue;
-            memcpy(want, emfg, mfg_len);
-            want[mfg_len] = 0;
-            if (!mfg[0] || !text_eq(want, mfg))
+            if (mfg_len > PRINTER_CATALOG_MAX_FIELD || !span_eq(emfg, mfg_len, mfg.p, mfg.len))
                 continue;
         }
         if (mdl_len) {
-            if (mdl_len > PRINTER_CATALOG_MAX_FIELD)
-                continue;
-            memcpy(want, emdl, mdl_len);
-            want[mdl_len] = 0;
-            if (!model[0] || !text_eq(want, model))
+            if (mdl_len > PRINTER_CATALOG_MAX_FIELD || !span_eq(emdl, mdl_len, model.p, model.len))
                 continue;
         }
         if (cmd_len) {
-            if (cmd_len > PRINTER_CATALOG_MAX_FIELD)
-                continue;
-            memcpy(want, ecmd, cmd_len);
-            want[cmd_len] = 0;
-            if (!cmd[0] || !text_eq(want, cmd))
+            if (cmd_len > PRINTER_CATALOG_MAX_FIELD || !span_eq(ecmd, cmd_len, cmd.p, cmd.len))
                 continue;
         }
-        if ((size_t)id_len >= id_cap)
+        if (id_len == 0 || (size_t)id_len >= id_cap)
             return false;
         memcpy(id_out, id, id_len);
         id_out[id_len] = 0;

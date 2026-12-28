@@ -20,6 +20,7 @@ python3 tools/test_n16r8_harness.py
 make -C host -s
 host/log_ring_host
 host/catalog_host
+host/jbig1_hd_host
 host/drivers_host
 host/shared_buf_host
 host/bjl_host selftest

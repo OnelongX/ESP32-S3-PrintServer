@@ -11,6 +11,9 @@
 
 #define STRIPE_L0 128
 #define MARGIN_HMM 423
+// Physical unprintable border for HP LaserJet 1020 native 1200x600 dpi half-dot
+// modulation (foo2zjs -z1): 96 dots at 600 dpi (192 dots at 1200 dpi, 4.064 mm).
+#define HD_CLIP_600 96
 #define UEL "\033%-12345X"
 
 // Paper codes are the Windows DEVMODE DMPAPER_* values (wingdi.h); ZJI_DMPAPER
@@ -42,13 +45,16 @@ static const bool family_envelope[] = {false, false, false, false, false, true, 
 
 typedef struct {
     printer_io_t io;
-    int dpi, src_dpi, paper, raw_w, width, height, row_bytes;
+    int dpi, src_dpi, paper, video_x, video_bpp, raw_w, width, height, row_bytes;
     int src_w, src_h, bpp, next_y, lines, pages;
-    bool pro, open, failed, jbig_init;
+    int hd_clip;
+    bool pro, hd, open, failed, jbig_init;
+    bool hd_have_top, hd_have_pair, hd_top_blank, hd_bot_blank;
     const uint32_t *paper_codes;
     jbig1_enc_t jbig;
     uint8_t *cur_row;
     int16_t *err_cur, *err_nxt;
+    uint8_t *hd_top, *hd_bot, *hd_cur;
 } zj_job_t;
 
 static int dots(int hundredth_mm, int dpi)
@@ -102,6 +108,16 @@ static int zj_emit_bid(void *ctx, const uint8_t *data, size_t len)
     return zj_chunk(ctx, 5 /* ZJT_JBIG_BID */, 0, 0, data, len);
 }
 
+static void zj_free_buffers(zj_job_t *j)
+{
+    free(j->cur_row);
+    free(j->err_cur);
+    free(j->err_nxt);
+    free(j->hd_top);
+    free(j->hd_bot);
+    free(j->hd_cur);
+}
+
 static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dpi, int paper)
 {
     if (!io || !io->write || !printer_driver_has_dpi(d, dpi) || paper < 0 || paper >= d->npapers)
@@ -114,10 +130,29 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     j->dpi = 600;
     j->paper = paper;
     j->pro = d && !strcmp(d->id, "hp-zjstream-pro");
+    j->hd = (dpi == 1200);
     j->paper_codes = j->pro ? dm_paper_codes : family_paper_codes;
-    j->raw_w = dots(d->papers[paper].width, j->dpi);
-    j->width = (j->raw_w + 127) & ~127;
-    j->height = dots(d->papers[paper].height, j->dpi);
+
+    if (j->hd) {
+        int full_w600 = dots(d->papers[paper].width, 600) & ~1;
+        int full_h600 = dots(d->papers[paper].height, 600);
+        if (full_w600 <= 2 * HD_CLIP_600 + 64 || full_h600 <= 2 * HD_CLIP_600 + 64) {
+            free(j);
+            return NULL;
+        }
+        j->video_bpp = 2;
+        j->video_x = full_w600 - 2 * HD_CLIP_600;
+        j->raw_w = 2 * j->video_x;
+        j->width = (j->raw_w + 127) & ~127;
+        j->height = full_h600 - 2 * HD_CLIP_600;
+        j->hd_clip = 2 * HD_CLIP_600;
+    } else {
+        j->video_bpp = 1;
+        j->raw_w = dots(d->papers[paper].width, j->dpi);
+        j->video_x = j->raw_w;
+        j->width = (j->raw_w + 127) & ~127;
+        j->height = dots(d->papers[paper].height, j->dpi);
+    }
     j->row_bytes = j->width / 8;
     if (j->width < 128 || j->height < 1) {
         free(j);
@@ -127,10 +162,14 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     j->cur_row = calloc((size_t)j->row_bytes, 1);
     j->err_cur = calloc((size_t)(j->raw_w + 2), sizeof(int16_t));
     j->err_nxt = calloc((size_t)(j->raw_w + 2), sizeof(int16_t));
-    if (!j->cur_row || !j->err_cur || !j->err_nxt) {
-        free(j->cur_row);
-        free(j->err_cur);
-        free(j->err_nxt);
+    if (j->hd) {
+        j->hd_top = malloc((size_t)j->raw_w);
+        j->hd_bot = malloc((size_t)j->raw_w);
+        j->hd_cur = malloc((size_t)j->raw_w);
+    }
+    if (!j->cur_row || !j->err_cur || !j->err_nxt ||
+        (j->hd && (!j->hd_top || !j->hd_bot || !j->hd_cur))) {
+        zj_free_buffers(j);
         free(j);
         return NULL;
     }
@@ -159,9 +198,7 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
         (envelope && raw_write(j, pjl_envelope, sizeof(pjl_envelope) - 1)) ||
         raw_write(j, pjl_tail, sizeof(pjl_tail) - 1) ||
         zj_chunk(j, 0 /* ZJT_START_DOC */, doc_items, doc_rsvd, sdoc, doc_items * 12u)) {
-        free(j->cur_row);
-        free(j->err_cur);
-        free(j->err_nxt);
+        zj_free_buffers(j);
         free(j);
         return NULL;
     }
@@ -186,9 +223,9 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
     size_t idx = 0;
     if (!j->pro)
         put_item_u32(spg + (idx++) * 12, 23 /* ZJI_ECONOMODE */, 0);
-    put_item_u32(spg + (idx++) * 12, 17 /* ZJI_VIDEO_X */, (uint32_t)j->raw_w);
+    put_item_u32(spg + (idx++) * 12, 17 /* ZJI_VIDEO_X */, (uint32_t)j->video_x);
     put_item_u32(spg + (idx++) * 12, 18 /* ZJI_VIDEO_Y */, (uint32_t)j->height);
-    put_item_u32(spg + (idx++) * 12, 16 /* ZJI_VIDEO_BPP */, 1);
+    put_item_u32(spg + (idx++) * 12, 16 /* ZJI_VIDEO_BPP */, (uint32_t)j->video_bpp);
     put_item_u32(spg + (idx++) * 12, 12 /* ZJI_RASTER_X */, (uint32_t)j->width);
     put_item_u32(spg + (idx++) * 12, 13 /* ZJI_RASTER_Y */, (uint32_t)j->height);
     put_item_u32(spg + (idx++) * 12, 7 /* ZJI_NBIE */, 1);
@@ -214,13 +251,17 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
     j->bpp = bpp;
     j->next_y = 0;
     j->lines = 0;
+    j->hd_have_top = false;
+    j->hd_have_pair = false;
+    j->hd_top_blank = true;
+    j->hd_bot_blank = true;
     memset(j->cur_row, 0, (size_t)j->row_bytes);
     memset(j->err_cur, 0, (size_t)(j->raw_w + 2) * sizeof(int16_t));
     memset(j->err_nxt, 0, (size_t)(j->raw_w + 2) * sizeof(int16_t));
     return 0;
 }
 
-static int zj_dither_row(zj_job_t *j, const uint8_t *px, int scale)
+static int zj_dither_samples(zj_job_t *j, const uint8_t *px, int px_w, int bpp_in, int scale)
 {
     memset(j->cur_row, 0, (size_t)j->row_bytes);
     memset(j->err_nxt, 0, (size_t)(j->raw_w + 2) * sizeof(int16_t));
@@ -232,15 +273,24 @@ static int zj_dither_row(zj_job_t *j, const uint8_t *px, int scale)
             // A4 at 300 dpi is 2480 pixels, while the native 600 dpi row
             // is 4961: use the full source width instead of leaving the
             // last output column white.
-            sx = (int)(((long long)x * j->src_w) / j->raw_w);
-            if (sx >= j->src_w)
-                sx = j->src_w - 1;
+            sx = (int)(((long long)x * px_w) / j->raw_w);
+            if (sx >= px_w)
+                sx = px_w - 1;
         }
-        if (sx >= j->src_w)
+        if (sx >= px_w)
             continue;
-        const uint8_t *p = px + (size_t)sx * (size_t)j->bpp;
-        int lum = j->bpp == 1 ? p[0] : (int)((77u * p[0] + 150u * p[1] + 29u * p[2] + 128u) >> 8);
-        int val = lum + j->err_cur[x + 1];
+        const uint8_t *p = px + (size_t)sx * (size_t)bpp_in;
+        int lum = bpp_in == 1 ? p[0] : (int)((77u * p[0] + 150u * p[1] + 29u * p[2] + 128u) >> 8);
+        int16_t ecur = j->err_cur[x + 1];
+        if (ecur == 0) {
+            if (lum == 255)
+                continue;
+            if (lum == 0) {
+                j->cur_row[x >> 3] |= (uint8_t)(0x80u >> (x & 7));
+                continue;
+            }
+        }
+        int val = lum + ecur;
         if (val < 0)
             val = 0;
         else if (val > 255)
@@ -268,12 +318,127 @@ static int zj_blank_row(zj_job_t *j)
     return jbig1_enc_row(&j->jbig, NULL);
 }
 
+// Edge-preserving 2:1 vertical downsampler for square 1200x1200 input onto
+// native 1200x600 output: keeps crisp top edges, preserves isolated 1-row odd
+// hairlines when `below` returns to white, and averages smooth gray gradients.
+static inline uint8_t hd_reduce_sample(uint8_t top, uint8_t bot, uint8_t below)
+{
+    if (top == bot)
+        return top;
+    if (top < 48 && bot >= 235)
+        return top;
+    if (top >= 235 && bot < 48)
+        return below >= 235 ? bot : top;
+    return (uint8_t)(((unsigned)top + (unsigned)bot + 1u) >> 1);
+}
+
+static bool hd_extract_gray(const zj_job_t *j, const uint8_t *px, uint8_t *dst)
+{
+    if (!px)
+        return true;
+    bool all_white = true;
+    const int clip_x = j->hd_clip;
+    const int avail = j->src_w > clip_x ? j->src_w - clip_x : 0;
+    const int copy_w = avail < j->raw_w ? avail : j->raw_w;
+    if (j->bpp == 1) {
+        const uint8_t *src = px + clip_x;
+        for (int x = 0; x < copy_w; x++) {
+            uint8_t v = src[x];
+            dst[x] = v;
+            if (v != 255)
+                all_white = false;
+        }
+    } else {
+        const uint8_t *src = px + (size_t)clip_x * 3u;
+        for (int x = 0; x < copy_w; x++) {
+            const uint8_t *p = src + (size_t)x * 3u;
+            uint8_t v = (uint8_t)((77u * p[0] + 150u * p[1] + 29u * p[2] + 128u) >> 8);
+            dst[x] = v;
+            if (v != 255)
+                all_white = false;
+        }
+    }
+    if (copy_w < j->raw_w)
+        memset(dst + copy_w, 255, (size_t)(j->raw_w - copy_w));
+    return all_white;
+}
+
+static int hd_emit_pair(zj_job_t *j, const uint8_t *below)
+{
+    if (j->lines >= j->height)
+        return 0;
+    bool all_white = true;
+    for (int x = 0; x < j->raw_w; x++) {
+        uint8_t t = j->hd_top_blank ? 255 : j->hd_top[x];
+        uint8_t b = j->hd_bot_blank ? 255 : j->hd_bot[x];
+        uint8_t n = below ? below[x] : 255;
+        uint8_t r = hd_reduce_sample(t, b, n);
+        j->hd_top[x] = r;
+        if (r != 255)
+            all_white = false;
+    }
+    return all_white ? zj_blank_row(j) : zj_dither_samples(j, j->hd_top, j->raw_w, 1, 1);
+}
+
+static int hd_page_line(zj_job_t *j, int y, const uint8_t *px)
+{
+    const int bot_y = j->hd_clip + 2 * j->height;
+    if (y < j->hd_clip || y > bot_y)
+        return 0;
+    if (y == bot_y) {
+        if (!j->hd_have_pair)
+            return 0;
+        bool cur_blank = hd_extract_gray(j, px, j->hd_cur);
+        j->hd_have_pair = false;
+        return hd_emit_pair(j, cur_blank ? NULL : j->hd_cur);
+    }
+
+    int rel_y = y - j->hd_clip;
+    bool cur_blank = hd_extract_gray(j, px, j->hd_cur);
+    if ((rel_y & 1) == 0) {
+        if (j->hd_have_pair) {
+            j->hd_have_pair = false;
+            if (hd_emit_pair(j, cur_blank ? NULL : j->hd_cur))
+                return -1;
+        }
+        if (cur_blank) {
+            j->hd_top_blank = true;
+        } else {
+            uint8_t *tmp = j->hd_top;
+            j->hd_top = j->hd_cur;
+            j->hd_cur = tmp;
+            j->hd_top_blank = false;
+        }
+        j->hd_have_top = true;
+        return 0;
+    }
+
+    j->hd_have_top = false;
+    if (j->hd_top_blank && cur_blank)
+        return j->lines < j->height ? zj_blank_row(j) : 0;
+    if (!j->hd_top_blank && !cur_blank && memcmp(j->hd_top, j->hd_cur, (size_t)j->raw_w) == 0)
+        return j->lines < j->height ? zj_dither_samples(j, j->hd_top, j->raw_w, 1, 1) : 0;
+    if (cur_blank) {
+        j->hd_bot_blank = true;
+    } else {
+        uint8_t *tmp = j->hd_bot;
+        j->hd_bot = j->hd_cur;
+        j->hd_cur = tmp;
+        j->hd_bot_blank = false;
+    }
+    j->hd_have_pair = true;
+    return 0;
+}
+
 static int page_line(void *job, int y, const uint8_t *px)
 {
     zj_job_t *j = job;
     if (!j->open || j->failed || y != j->next_y || y >= j->src_h)
         return -1;
     j->next_y++;
+    if (j->hd)
+        return hd_page_line(j, y, px);
+
     int scale = j->src_dpi == j->dpi ? 1 : (j->src_dpi == 300 && j->dpi == 600 ? 2 : 0);
     if (!scale)
         return -1;
@@ -283,7 +448,7 @@ static int page_line(void *job, int y, const uint8_t *px)
     for (int sub = 0; sub < scale; sub++) {
         if (j->lines >= j->height)
             break;
-        int rc = px ? zj_dither_row(j, px, scale) : zj_blank_row(j);
+        int rc = px ? zj_dither_samples(j, px, j->src_w, j->bpp, scale) : zj_blank_row(j);
         if (rc)
             return -1;
     }
@@ -295,6 +460,18 @@ static int page_end(void *job)
     zj_job_t *j = job;
     if (!j->open || j->failed)
         return -1;
+    if (j->hd) {
+        if (j->hd_have_pair) {
+            j->hd_have_pair = false;
+            if (hd_emit_pair(j, NULL))
+                return -1;
+        } else if (j->hd_have_top) {
+            j->hd_have_top = false;
+            j->hd_bot_blank = true;
+            if (hd_emit_pair(j, NULL))
+                return -1;
+        }
+    }
     while (j->lines < j->height) {
         j->lines++;
         if (jbig1_enc_row(&j->jbig, NULL))
@@ -323,9 +500,7 @@ static int job_end(void *job)
     int rc = j->failed ? -1 : 0;
     if (j->jbig_init)
         jbig1_enc_free(&j->jbig);
-    free(j->cur_row);
-    free(j->err_cur);
-    free(j->err_nxt);
+    zj_free_buffers(j);
     free(j);
     return rc;
 }
@@ -376,6 +551,33 @@ const printer_driver_t hp_zjstream_driver = {
     .usb_mdl = "HP LaserJet 1020",
     .usb_vid = 0x03f0,
     .usb_pid = 0x2b17,
+    .color = false,
+    .scanner = false,
+    .resolutions = {300, 600, 1200},
+    .nresolutions = 3,
+    .papers = family_papers,
+    .npapers = (int)(sizeof family_papers / sizeof family_papers[0]),
+    .margin_left = MARGIN_HMM,
+    .margin_right = MARGIN_HMM,
+    .margin_top = MARGIN_HMM,
+    .margin_bottom = MARGIN_HMM,
+    .job_begin = job_begin,
+    .page_begin = page_begin,
+    .page_line = page_line,
+    .page_end = page_end,
+    .job_end = job_end,
+    .test_page = test_page,
+};
+
+// Classic 1018 / 1000 / 1005 / 1022 / M1319 family: 600x600 1-bpp engine only
+// (never advertise 1200 dpi or send ZJI_VIDEO_BPP=2 half-dot modulation).
+const printer_driver_t hp_zjstream_1018_driver = {
+    .id = "hp-zjstream-1018",
+    .make_model = "HP LaserJet 1018 / 1022 / ZjStream",
+    .usb_mfg = "Hewlett-Packard",
+    .usb_mdl = "HP LaserJet 1018",
+    .usb_vid = 0x03f0,
+    .usb_pid = 0x4117,
     .color = false,
     .scanner = false,
     .resolutions = {300, 600},

@@ -111,38 +111,103 @@ static void qm_byte_out(jbig1_enc_t *e)
     e->qm_ct = 8;
 }
 
-static void qm_encode(jbig1_enc_t *e, int cx, int pix)
+#if defined(__GNUC__) || defined(__clang__)
+#define JBIG1_NOINLINE __attribute__((noinline))
+#else
+#define JBIG1_NOINLINE
+#endif
+
+static JBIG1_NOINLINE uint32_t qm_renorm(jbig1_enc_t *e, uint32_t qm_a)
+{
+    do {
+        qm_a <<= 1;
+        e->qm_c <<= 1;
+        if (--e->qm_ct == 0)
+            qm_byte_out(e);
+    } while (qm_a < 0x8000u);
+    return qm_a;
+}
+
+static JBIG1_NOINLINE uint32_t qm_mps_renorm(jbig1_enc_t *e, int cx, uint8_t ss, uint8_t mps,
+                                             uint32_t qe, uint32_t qm_a)
+{
+    if (qm_a < qe) {
+        e->qm_c += qm_a;
+        qm_a = qe;
+    }
+    e->st[cx] = (uint8_t)((mps << 7) | qm_tab[ss].nmps);
+    return qm_renorm(e, qm_a);
+}
+
+static JBIG1_NOINLINE uint32_t qm_lps_renorm(jbig1_enc_t *e, int cx, uint8_t ss, uint8_t mps,
+                                             uint32_t qe, uint32_t qm_a)
+{
+    qm_a -= qe;
+    if (qm_a >= qe) {
+        e->qm_c += qm_a;
+        qm_a = qe;
+    }
+    mps ^= qm_tab[ss].sw;
+    e->st[cx] = (uint8_t)((mps << 7) | qm_tab[ss].nlps);
+    return qm_renorm(e, qm_a);
+}
+
+static inline uint32_t qm_encode_step(jbig1_enc_t *e, uint32_t qm_a, int cx, uint8_t pix)
 {
     uint8_t entry = e->st[cx];
     uint8_t ss = entry & 0x7fu;
     uint8_t mps = (uint8_t)(entry >> 7);
     uint32_t qe = qm_tab[ss].qe;
 
-    if (pix != mps) {
-        e->qm_a -= qe;
-        if (e->qm_a >= qe) {
-            e->qm_c += e->qm_a;
-            e->qm_a = qe;
-        }
-        mps ^= qm_tab[ss].sw;
-        e->st[cx] = (uint8_t)((mps << 7) | qm_tab[ss].nlps);
-    } else {
-        e->qm_a -= qe;
-        if (e->qm_a & 0xffff8000u)
-            return;
-        if (e->qm_a < qe) {
-            e->qm_c += e->qm_a;
-            e->qm_a = qe;
-        }
-        e->st[cx] = (uint8_t)((mps << 7) | qm_tab[ss].nmps);
+    if (pix == mps) {
+        qm_a -= qe;
+        if (qm_a & 0xffff8000u)
+            return qm_a;
+        return qm_mps_renorm(e, cx, ss, mps, qe, qm_a);
     }
+    return qm_lps_renorm(e, cx, ss, mps, qe, qm_a);
+}
 
-    do {
-        e->qm_a <<= 1;
-        e->qm_c <<= 1;
-        if (--e->qm_ct == 0)
-            qm_byte_out(e);
-    } while (e->qm_a < 0x8000u);
+// Batch-encode `count` consecutive zero pixels under template context 0.
+// While st[0] has MPS=0 and qm_a - k*qe >= 0x8000, st[0] and qm_c do not change,
+// allowing interval subtraction in O(1) per renormalization cycle.
+static inline uint32_t qm_encode_zeros(jbig1_enc_t *e, uint32_t qm_a, unsigned count)
+{
+    while (count) {
+        uint8_t entry = e->st[0];
+        uint8_t ss = entry & 0x7fu;
+        uint32_t qe = qm_tab[ss].qe;
+        if (!(entry & 0x80u)) {
+            uint32_t margin = qm_a - 0x8000u;
+            unsigned skip = margin / qe;
+            if (count <= skip)
+                return qm_a - (uint32_t)count * qe;
+            qm_a -= (uint32_t)skip * qe;
+            count -= skip;
+            count--;
+            qm_a = qm_mps_renorm(e, 0, ss, 0, qe, qm_a - qe);
+        } else {
+            count--;
+            qm_a = qm_lps_renorm(e, 0, ss, 1u, qe, qm_a);
+        }
+    }
+    return qm_a;
+}
+
+static bool row_all_zero(const uint8_t *buf, int n)
+{
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        uint32_t w;
+        memcpy(&w, buf + i, sizeof(w));
+        if (w != 0)
+            return false;
+    }
+    for (; i < n; i++) {
+        if (buf[i] != 0)
+            return false;
+    }
+    return true;
 }
 
 static int qm_flush_stripe(jbig1_enc_t *e)
@@ -198,6 +263,7 @@ int jbig1_enc_init(jbig1_enc_t *e, int width, int height, uint32_t l0, jbig1_emi
     e->prev_row = calloc((size_t)e->row_bytes, 1);
     if (!e->prev_row)
         return -1;
+    e->prev_zero = true;
     qm_init_stripe(e, true);
     return 0;
 }
@@ -208,14 +274,14 @@ void jbig1_enc_bih(const jbig1_enc_t *e, uint8_t bih[20])
     bih[0] = 0; // DL
     bih[1] = 0; // D
     bih[2] = 1; // P
-    bih[4] = (uint8_t)((uint32_t)e->width >> 24);
-    bih[5] = (uint8_t)((uint32_t)e->width >> 16);
-    bih[6] = (uint8_t)((uint32_t)e->width >> 8);
-    bih[7] = (uint8_t)(uint32_t)e->width;
-    bih[8] = (uint8_t)((uint32_t)e->height >> 24);
-    bih[9] = (uint8_t)((uint32_t)e->height >> 16);
-    bih[10] = (uint8_t)((uint32_t)e->height >> 8);
-    bih[11] = (uint8_t)(uint32_t)e->height;
+    bih[4] = (uint32_t)e->width >> 24;
+    bih[5] = (uint32_t)e->width >> 16;
+    bih[6] = (uint32_t)e->width >> 8;
+    bih[7] = (uint8_t)e->width;
+    bih[8] = (uint32_t)e->height >> 24;
+    bih[9] = (uint32_t)e->height >> 16;
+    bih[10] = (uint32_t)e->height >> 8;
+    bih[11] = (uint8_t)e->height;
     bih[12] = (uint8_t)(e->l0 >> 24);
     bih[13] = (uint8_t)(e->l0 >> 16);
     bih[14] = (uint8_t)(e->l0 >> 8);
@@ -235,42 +301,79 @@ int jbig1_enc_row(jbig1_enc_t *e, const uint8_t *row_bits)
     if (e->no_tp) {
     } else if (row_bits) {
         ltp = (memcmp(row_bits, e->prev_row, (size_t)e->row_bytes) == 0);
-    } else {
+    } else if (e->prev_zero) {
         ltp = true;
-        for (int i = 0; i < e->row_bytes; i++) {
-            if (e->prev_row[i] != 0) {
-                ltp = false;
-                break;
-            }
-        }
+    } else if (row_all_zero(e->prev_row, e->row_bytes)) {
+        e->prev_zero = true;
+        ltp = true;
     }
 
+    uint32_t qm_a = e->qm_a;
     if (!e->no_tp)
-        qm_encode(e, 0x195 /* TPB2CX */, ltp == e->ltp_old ? 1 : 0);
+        qm_a = qm_encode_step(e, qm_a, 0x195 /* TPB2CX */, ltp == e->ltp_old ? 1u : 0u);
     e->ltp_old = ltp;
 
     if (!ltp) {
+        const uint8_t *prev = e->prev_row;
         uint32_t h1 = 0;
-        uint32_t h2 = (uint32_t)e->prev_row[0] << 8;
-        int bytes = e->row_bytes;
-        for (int byte_i = 0; byte_i < bytes; byte_i++) {
+        uint32_t h2 = (uint32_t)prev[0] << 8;
+        const int bytes = e->row_bytes;
+        const int full_bytes = e->width >> 3;
+        unsigned zero_run = 0;
+
+        for (int byte_i = 0; byte_i < bytes;) {
+            if (byte_i + 4 <= full_bytes && !(h1 & 0x0f00u) && !(h2 & 0x7ff00u)) {
+                uint32_t cur4 = 0, prv4;
+                if (row_bits)
+                    memcpy(&cur4, row_bits + byte_i, 4);
+                memcpy(&prv4, prev + byte_i, 4);
+                if ((cur4 | prv4) == 0) {
+                    uint8_t next_prv = (byte_i + 4 < bytes) ? prev[byte_i + 4] : 0;
+                    if (!(next_prv & 0xc0u)) {
+                        zero_run += 32;
+                        h1 = 0;
+                        h2 = (uint32_t)next_prv << 8;
+                        byte_i += 4;
+                        continue;
+                    }
+                }
+            }
             h1 |= row_bits ? row_bits[byte_i] : 0;
             if (byte_i + 1 < bytes)
-                h2 |= e->prev_row[byte_i + 1];
-            const int bits = byte_i + 1 < bytes ? 8 : e->width - 8 * byte_i;
+                h2 |= prev[byte_i + 1];
+            if (byte_i < full_bytes && !(h1 & 0x0fffu) && !(h2 & 0x7ffc0u)) {
+                zero_run += 8;
+                h1 <<= 8;
+                h2 <<= 8;
+                byte_i++;
+                continue;
+            }
+            if (zero_run) {
+                qm_a = qm_encode_zeros(e, qm_a, zero_run);
+                zero_run = 0;
+            }
+            const int bits = byte_i < full_bytes ? 8 : (e->width - 8 * byte_i);
             for (int bit = 0; bit < bits; bit++) {
                 h1 <<= 1;
                 h2 <<= 1;
                 int cx = (int)(((h2 >> 10) & 0x3f0u) | ((h1 >> 9) & 0x00fu));
-                qm_encode(e, cx, (int)((h1 >> 8) & 1u));
+                qm_a = qm_encode_step(e, qm_a, cx, (uint8_t)((h1 >> 8) & 1u));
             }
+            byte_i++;
         }
-        if (row_bits)
+        if (zero_run)
+            qm_a = qm_encode_zeros(e, qm_a, zero_run);
+
+        if (row_bits) {
             memcpy(e->prev_row, row_bits, (size_t)e->row_bytes);
-        else
+            e->prev_zero = false;
+        } else if (!e->prev_zero) {
             memset(e->prev_row, 0, (size_t)e->row_bytes);
+            e->prev_zero = true;
+        }
     }
 
+    e->qm_a = qm_a;
     e->lines++;
     if (((uint32_t)e->lines % e->l0) == 0 && e->lines < e->height) {
         if (qm_flush_stripe(e))

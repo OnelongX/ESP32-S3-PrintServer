@@ -5,10 +5,12 @@
 
 #include "catalog.h"
 
+static int checks;
 static int failures;
 
 #define CHECK(cond)                                                                    \
     do {                                                                               \
+        checks++;                                                                      \
         if (!(cond)) {                                                                 \
             fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);            \
             failures++;                                                                \
@@ -160,6 +162,83 @@ static void match_cases(void)
     CHECK(!strcmp(match(dlen, 0x1111, 0x2222, "MFG:X;", NULL), "first"));
 }
 
+static void long_device_id_cases(void)
+{
+    const char *exact40 = "1234567890123456789012345678901234567890";
+    const char *over41 = "1234567890123456789012345678901234567890X";
+    entry_t es[] = {
+        {0x03f0, 0x8b2a, "generic-pclxl", "HP", "LaserJet Enterprise M507", NULL},
+        {0x04f9, 0x007a, "generic-brlaser", "Brother", NULL, "PJL,HBP"},
+        {0x04b8, 0x1142, "epson-escpr", NULL, NULL, NULL},
+        {0x1234, 0x4040, "exact-40-check", exact40, exact40, exact40},
+        {0, 0, "generic-ps", "Acme", "Laser 9", NULL},
+    };
+    size_t len = build(es, sizeof es / sizeof es[0], 9);
+
+    // Raw CMD > 40 bytes (55 bytes) must not reject rules whose cmd is wildcard (empty).
+    const char *hp = match(
+        len, 0x03f0, 0x8b2a,
+        "MFG:HP;MDL:LaserJet Enterprise M507;CMD:PJL,MLC,BIDI-ECP,PCL,PCLXL,POSTSCRIPT,PDF,PWGRASTER,URF;", NULL);
+    CHECK(hp && !strcmp(hp, "generic-pclxl"));
+
+    // Long COMMAND SET key > 40 bytes with leading/trailing spaces also matches wildcard cmd.
+    const char *hp_long_key = match(
+        len, 0x03f0, 0x8b2a,
+        "MANUFACTURER: HP ; MODEL: LaserJet Enterprise M507 ; "
+        "COMMAND SET:  PJL,MLC,BIDI-ECP,PCL,PCLXL,POSTSCRIPT,PDF,PWGRASTER,URF  ;",
+        NULL);
+    CHECK(hp_long_key && !strcmp(hp_long_key, "generic-pclxl"));
+
+    // Model-only (0:0) rule with wildcard cmd still matches when raw CMD > 40 bytes.
+    const char *ps = match(
+        len, 0x9999, 0x8888,
+        "MFG:Acme;MDL:Laser 9;CMD:PJL,POSTSCRIPT,POSTSCRIPT2,POSTSCRIPT3,PDF,TIFF,JPEG,URF,PWGRASTER;", NULL);
+    CHECK(ps && !strcmp(ps, "generic-ps"));
+
+    // Raw MDL > 40 bytes matches when rule mdl is wildcard, while still enforcing mfg and cmd.
+    const char *br = match(
+        len, 0x04f9, 0x007a,
+        "MFG:Brother;MDL:HL-L2365DW Monochrome Wireless Laser Printer Series;CMD:PJL,HBP;", NULL);
+    CHECK(br && !strcmp(br, "generic-brlaser"));
+    CHECK(match(len, 0x04f9, 0x007a,
+                "MFG:Brother;MDL:HL-L2365DW Monochrome Wireless Laser Printer Series;CMD:PJL,PCL;", NULL) == NULL);
+
+    // Raw MFG, MDL, and CMD all > 40 bytes match a pure VID:PID wildcard rule (plus NULL device_id).
+    const char *ep = match(
+        len, 0x04b8, 0x1142,
+        "MFG:SEIKO EPSON CORPORATION IMAGING PRODUCTS DIVISION;"
+        "MDL:EPSON EcoTank L3158 All-in-One Ink Tank Printer Series;"
+        "CMD:ESCPL2,BDC,D4,D4PX,ESCPR1,ESCPR7,END4,GENEP,URF,PWGRASTER;",
+        NULL);
+    CHECK(ep && !strcmp(ep, "epson-escpr"));
+    CHECK(!strcmp(match(len, 0x04b8, 0x1142, NULL, NULL), "epson-escpr"));
+    CHECK(match(len, 0x03f0, 0x8b2a, NULL, NULL) == NULL);
+
+    // Exact 40-byte non-empty MFG/MDL/CMD matches, but 41-byte values sharing the same 40-byte
+    // prefix must NEVER truncate into a false match.
+    char ok_id[256], bad_mfg[256], bad_mdl[256], bad_cmd[256];
+    snprintf(ok_id, sizeof ok_id, "MFG: %s ;MDL: %s ;CMD: %s ;", exact40, exact40, exact40);
+    snprintf(bad_mfg, sizeof bad_mfg, "MFG:%s;MDL:%s;CMD:%s;", over41, exact40, exact40);
+    snprintf(bad_mdl, sizeof bad_mdl, "MFG:%s;MDL:%s;CMD:%s;", exact40, over41, exact40);
+    snprintf(bad_cmd, sizeof bad_cmd, "MFG:%s;MDL:%s;CMD:%s;", exact40, exact40, over41);
+    CHECK(!strcmp(match(len, 0x1234, 0x4040, ok_id, NULL), "exact-40-check"));
+    CHECK(match(len, 0x1234, 0x4040, bad_mfg, NULL) == NULL);
+    CHECK(match(len, 0x1234, 0x4040, bad_mdl, NULL) == NULL);
+    CHECK(match(len, 0x1234, 0x4040, bad_cmd, NULL) == NULL);
+    // Product descriptor fallback also rejects 41-byte prefix collisions against 40-byte mdl.
+    snprintf(ok_id, sizeof ok_id, "MFG:%s;CMD:%s;", exact40, exact40);
+    CHECK(!strcmp(match(len, 0x1234, 0x4040, ok_id, exact40), "exact-40-check"));
+    CHECK(match(len, 0x1234, 0x4040, ok_id, over41) == NULL);
+
+    // Output buffer id_cap boundary: exact strlen(id) fails, strlen(id) + 1 succeeds.
+    printer_catalog_t cat;
+    CHECK(printer_catalog_parse(blob, len, &cat));
+    char tight[12];
+    CHECK(!printer_catalog_match(&cat, 0x04b8, 0x1142, NULL, NULL, tight, strlen("epson-escpr")));
+    CHECK(printer_catalog_match(&cat, 0x04b8, 0x1142, NULL, NULL, tight, strlen("epson-escpr") + 1));
+    CHECK(!strcmp(tight, "epson-escpr"));
+}
+
 static void malformed_entry(void)
 {
     entry_t one = {0x04a9, 0x176d, "canon-mg2500", NULL, NULL, NULL};
@@ -177,11 +256,12 @@ int main(void)
 {
     parse_cases();
     match_cases();
+    long_device_id_cases();
     malformed_entry();
     if (failures) {
-        fprintf(stderr, "catalog_host: %d failure(s)\n", failures);
+        fprintf(stderr, "catalog_host: %d failure(s) out of %d checks\n", failures, checks);
         return 1;
     }
-    printf("catalog_host: all checks passed\n");
+    printf("catalog_host: all checks passed (%d checks)\n", checks);
     return 0;
 }

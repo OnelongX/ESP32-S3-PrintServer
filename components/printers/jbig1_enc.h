@@ -15,7 +15,7 @@ typedef int (*jbig1_emit_fn)(void *ctx, const uint8_t *data, size_t len);
 typedef struct {
     int width, height, row_bytes, lines;
     uint32_t l0;
-    bool failed, ltp_old;
+    bool failed, ltp_old, prev_zero;
     bool no_tp; // set after init: no typical prediction (OPTIONS 0x40), ORDER 0
     uint32_t qm_c, qm_a, qm_sc;
     int qm_ct, qm_buf;

@@ -22,7 +22,7 @@ INC = -I../components/canon_bjl/include -I../components/airprint/include -I../co
       -I../components/scanner/include -I../components/scanner -I../components/webui/include \
       -I../components/oled/include
 
-all: shared_buf_host ipp_out_host pdf_filters_host printer_fw_manifest_host printer_fw_online_host printer_fw_format_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host capt_host capt_sim bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host hp_usb_escl_host hp_usb_ipp_host status_led_host ml1915_qpdl_host hp1110_host drivers_host
+all: shared_buf_host ipp_out_host pdf_filters_host printer_fw_manifest_host printer_fw_online_host printer_fw_format_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host jbig1_hd_host capt_host capt_sim bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host hp_usb_escl_host hp_usb_ipp_host status_led_host ml1915_qpdl_host hp1110_host drivers_host
 
 bjl_host: bjl_host.c $(BJL) $(PRINTERS) $(JPEG_ENC) ../components/airprint/printer_driver.c ../components/canon_bjl/include/*.h \
           ../components/airprint/include/printer_driver.h
@@ -51,6 +51,9 @@ hp1110_host: hp1110_host.c ../components/printers/hp_deskjet1110.c ../components
 	$(CC) $(CFLAGS) $(INC) hp1110_host.c ../components/printers/hp_deskjet1110.c ../components/airprint/printer_driver.c -lm -o $@
 catalog_host: catalog_host.c ../components/printers/catalog.c ../components/printers/catalog.h
 	$(CC) $(CFLAGS) $(INC) -I../components/printers catalog_host.c ../components/printers/catalog.c -o $@
+
+jbig1_hd_host: jbig1_hd_host.c ../components/printers/jbig1_enc.c ../components/printers/jbig1_enc.h ../components/printers/hp_zjstream.c ../components/airprint/printer_driver.c
+	$(CC) $(CFLAGS) $(INC) -I../components/printers jbig1_hd_host.c ../components/printers/jbig1_enc.c ../components/printers/hp_zjstream.c ../components/airprint/printer_driver.c -o $@
 
 capt_alloc.o: ../components/printers/canon_capt.c ../components/airprint/include/printer_driver.h
 	$(CC) $(CFLAGS) $(INC) -DCAPT_POLL_SLEEP_US=0 -Dmalloc=capt_test_malloc -Dcalloc=capt_test_calloc -Dfree=capt_test_free -c $< -o $@
@@ -185,4 +188,4 @@ status_led_host: status_led_host.c ../src/led_state.h
 	$(CC) $(CFLAGS) -I../src status_led_host.c -o $@
 
 clean:
-	rm -rf pdf_host pdf_filters_host pdf_render_host pdf_jpeg_host pdf_inflate_host inflate_comp.bin inflate_raw.bin pdf_content.bin ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_format_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host capt_host capt_sim capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host hp_usb_escl_host hp_usb_ipp_host status_led_host ml1915_qpdl_host drivers_host out *.prn *.png *.raw
+	rm -rf pdf_host pdf_filters_host pdf_render_host pdf_jpeg_host pdf_inflate_host inflate_comp.bin inflate_raw.bin pdf_content.bin ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_format_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host jbig1_hd_host capt_host capt_sim capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host hp_usb_escl_host hp_usb_ipp_host status_led_host ml1915_qpdl_host hp1110_host drivers_host out *.prn *.png *.raw

@@ -500,11 +500,16 @@ static void hp1020_usb_identity_test(void)
           "HP 1020: 600 dpi native test page CRC");
     free(mem.buf);
 
-    CHECK(d->nresolutions == 2 && d->resolutions[0] == 300 && d->resolutions[1] == 600,
-          "HP 1020: accepts 300 dpi input and keeps 600 dpi as the default");
+    CHECK(d->nresolutions == 3 && d->resolutions[0] == 300 && d->resolutions[1] == 600 &&
+              d->resolutions[2] == 1200 && printer_driver_default_dpi(d) == 600,
+          "HP 1020: accepts 300/600/1200 dpi input and keeps 600 dpi as the default");
     char urf[160];
     printer_driver_urf(d, printer_driver_duplex(d, NULL), urf, sizeof urf);
-    CHECK(strstr(urf, "RS300-600") != NULL, "HP 1020: advertises both raster resolutions");
+    CHECK(strstr(urf, "RS300-600-1200") != NULL, "HP 1020: advertises 300/600/1200 raster resolutions");
+    const printer_driver_t *d1018 = printer_driver_match_usb(0x03f0, 0x4117, "", "HP LaserJet 1018");
+    CHECK(d1018 && !strcmp(d1018->id, "hp-zjstream-1018") && d1018->nresolutions == 2 &&
+              d1018->resolutions[0] == 300 && d1018->resolutions[1] == 600,
+          "HP 1018: stays on 300/600 dpi 1-bpp ZjStream profile");
     mem_t mem300 = {0};
     io.ctx = &mem300;
     CHECK(d->test_page(d, &io, 300, "HP1020 300dpi input") == 0,
@@ -514,6 +519,14 @@ static void hp1020_usb_identity_test(void)
     CHECK(bjl_crc32(0, mem300.buf, mem300.len) == 0x5401f27eU,
           "HP 1020: 300 dpi upscaled test page CRC");
     free(mem300.buf);
+
+    mem_t mem1200 = {0};
+    io.ctx = &mem1200;
+    CHECK(d->test_page(d, &io, 1200, "HP1020 1200dpi HD") == 0,
+          "HP 1020: encode 1200 dpi HD input test page");
+    CHECK(zj_page_resolution(&mem1200, 600),
+          "HP 1020: 1200 dpi HD input emits 600x600 engine clock with bpp=2");
+    free(mem1200.buf);
 }
 
 // Drivers ported from the oneprint/lite reference carry their own invariants in
@@ -860,14 +873,14 @@ static int cmd_selftest(void)
             {0x04e8, 0x3441, "MFG:Samsung;CMD:PCL6,SPL,FWV;MDL:SL-M2870;", "generic-pclxl"},
             {0x03f0, 0x2b17, "", "hp-zjstream"},
             {0x03f0, 0x2b17, "MFG:Hewlett-Packard;MDL:HP LaserJet 1020 Plus;CMD:ZJS;", "hp-zjstream"},
-            {0x03f0, 0x4117, "MFG:Hewlett-Packard;MDL:HP LaserJet 1018;", "hp-zjstream"},
-            {0x03f0, 0x1317, "", "hp-zjstream"},
-            {0x03f0, 0x2c17, "", "hp-zjstream"},
-            {0x03f0, 0x2d17, "", "hp-zjstream"},
-            {0x03f0, 0x2d17, "MFG:Hewlett-Packard;MDL:HP LaserJet 1022n;CMD:ZJS;", "hp-zjstream"},
-            {0x03f0, 0x3017, "", "hp-zjstream"},
-            {0x03f0, 0x3017, "MFG:Hewlett-Packard;MDL:HP LaserJet 1022nw;CMD:ZJS;", "hp-zjstream"},
-            {0x03f0, 0x5817, "", "hp-zjstream"},
+            {0x03f0, 0x4117, "MFG:Hewlett-Packard;MDL:HP LaserJet 1018;", "hp-zjstream-1018"},
+            {0x03f0, 0x1317, "", "hp-zjstream-1018"},
+            {0x03f0, 0x2c17, "", "hp-zjstream-1018"},
+            {0x03f0, 0x2d17, "", "hp-zjstream-1018"},
+            {0x03f0, 0x2d17, "MFG:Hewlett-Packard;MDL:HP LaserJet 1022n;CMD:ZJS;", "hp-zjstream-1018"},
+            {0x03f0, 0x3017, "", "hp-zjstream-1018"},
+            {0x03f0, 0x3017, "MFG:Hewlett-Packard;MDL:HP LaserJet 1022nw;CMD:ZJS;", "hp-zjstream-1018"},
+            {0x03f0, 0x5817, "", "hp-zjstream-1018"},
             // The classic ZjStream family is USB-identity bound: an unknown PID
             // must not be unlocked by a model name or an ACL command set.
             {0x03f0, 0x9999, "MFG:Hewlett-Packard;CMD:ACL;MDL:HP LaserJet 1020;", NULL},

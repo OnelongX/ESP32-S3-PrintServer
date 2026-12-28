@@ -1099,32 +1099,34 @@ static esp_err_t announce(const char *hostname)
         int duplex = printer_driver_duplex(drv, s_cfg.printer_id);
         snprintf(product, sizeof(product), "(%s)", drv->usb_mdl);
         printer_driver_urf(drv, duplex, urf, sizeof(urf));
-        // Bonjour Printing / AirPrint TXT record
+        // Bonjour Printing / AirPrint TXT record.
+        // espressif/mdns prepends each item onto its internal TXT linked list,
+        // so list items in reverse wire order to emit txtvers=1 first (RFC 6763 6.5).
         mdns_txt_item_t txt[] = {
-            {"txtvers", "1"},
-            {"qtotal", "1"},
-            {"rp", "ipp/print"},
-            {"ty", s_cfg.make_model},
-            {"product", product},
-            {"note", ""},
-            {"adminurl", adminurl},
-            {"priority", "50"},
-            {"pdl", s_cfg.pdf_spool_bytes ? AIRPRINT_PDL_PDF : AIRPRINT_PDL},
-            {"URF", urf},
-            {"UUID", s_uuid},
-            {"Color", drv->color ? "T" : "F"},
-            {"Duplex", duplex ? "T" : "F"},
-            {"Copies", "F"},
-            {"kind", "document"},
-            {"PaperMax", "<legal-A4"},     // up to A4
-            {"usb_MFG", drv->usb_mfg},
-            {"usb_MDL", drv->usb_mdl},
-            {"air", "none"},
-            {"Transparent", "T"},
-            {"Binary", "T"},
-            {"TBCP", "F"},
-            {"Scan", scan ? "T" : "F"},    // the eSCL scanner below, same UUID
             {"Fax", "F"},
+            {"Scan", scan ? "T" : "F"},    // the eSCL scanner below, same UUID
+            {"TBCP", "F"},
+            {"Binary", "T"},
+            {"Transparent", "T"},
+            {"air", "none"},
+            {"usb_MDL", drv->usb_mdl},
+            {"usb_MFG", drv->usb_mfg},
+            {"PaperMax", "<legal-A4"},     // up to A4
+            {"kind", "document"},
+            {"Copies", "F"},
+            {"Duplex", duplex ? "T" : "F"},
+            {"Color", drv->color ? "T" : "F"},
+            {"UUID", s_uuid},
+            {"URF", urf},
+            {"pdl", s_cfg.pdf_spool_bytes ? AIRPRINT_PDL_PDF : AIRPRINT_PDL},
+            {"priority", "50"},
+            {"adminurl", adminurl},
+            {"note", ""},
+            {"product", product},
+            {"ty", s_cfg.make_model},
+            {"rp", "ipp/print"},
+            {"qtotal", "1"},
+            {"txtvers", "1"},
         };
         err = mdns_service_add(s_cfg.name, "_ipp", "_tcp", IPP_PORT, txt, sizeof(txt) / sizeof(txt[0]));
         if (err != ESP_OK)
@@ -1145,22 +1147,23 @@ static esp_err_t announce(const char *hostname)
     const char *scan_model = strcmp(MODE, "dev") != 0 ? print_job_usb_scan_model() : NULL;
     if (!scan_model)
         scan_model = s_cfg.make_model;
-    // eSCL scanner (AirScan): macOS Image Capture / Preview, sane-airscan, Windows
+    // eSCL scanner (AirScan): macOS Image Capture / Preview, sane-airscan, Windows.
+    // Reverse order so espressif/mdns emits txtvers=1 first on the wire.
     char icon[96];
     snprintf(icon, sizeof(icon), "http://%s.local/icon.png", hostname);
     mdns_txt_item_t scan_txt[] = {
-        {"txtvers", "1"},
-        {"vers", "2.0"},
-        {"rs", "eSCL"},
-        {"ty", scan_model},
-        {"note", ""},
-        {"pdl", "image/jpeg"},
-        {"cs", "color,grayscale"},
-        {"is", "platen"},
-        {"duplex", "F"},
-        {"UUID", s_uuid},
-        {"adminurl", adminurl},
         {"representation", icon},
+        {"adminurl", adminurl},
+        {"UUID", s_uuid},
+        {"duplex", "F"},
+        {"is", "platen"},
+        {"cs", "color,grayscale"},
+        {"pdl", "image/jpeg"},
+        {"note", ""},
+        {"ty", scan_model},
+        {"rs", "eSCL"},
+        {"vers", "2.0"},
+        {"txtvers", "1"},
     };
     err = mdns_service_add(s_cfg.name, "_uscan", "_tcp", WEB_PORT, scan_txt, sizeof(scan_txt) / sizeof(scan_txt[0]));
     if (err != ESP_OK)

@@ -249,3 +249,47 @@ bool wifi_setup_ap_parse(const char *body, size_t len, const char *token, wifi_s
     wifi_setup_clear(confirm, sizeof(confirm));
     return ok;
 }
+
+const char *wifi_setup_home_redirect(const char *method, const char *path,
+                                     bool active, bool saved, bool connecting)
+{
+    if (strcmp(method, "GET") && strcmp(method, "HEAD")) return NULL;
+    if (!strcmp(path, WIFI_WORKBENCH_PATH)) return NULL;
+    const char *setup = connecting ? "/setup/result" : "/setup";
+    size_t len = strcspn(path, "?#");
+    if ((len == 1 && path[0] == '/') ||
+        (len == sizeof("/index.html") - 1 && !memcmp(path, "/index.html", len)))
+        return active && !saved ? setup : NULL;
+
+    // Captive-portal checks should reach the same page without an extra hop.
+    static const char *const probes[] = {
+        "/generate_204", "/gen_204", "/hotspot-detect.html", "/connecttest.txt",
+        "/ncsi.txt", "/success.txt", "/canonical.html", "/mobile/status.php",
+        "/fwlink", "/redirect", "/library/test/success.html", "/.well-known/captive-portal"
+    };
+    for (size_t i = 0; i < sizeof probes / sizeof probes[0]; ++i)
+        if (len == strlen(probes[i]) && !memcmp(path, probes[i], len))
+            return active && !saved ? setup : "/";
+    return NULL;
+}
+
+// OnePrint's basic DHCP form over HTTP or a physical serial connection.
+bool setup_form(const char *body, size_t len, wifi_setup_credentials_t *cfg)
+{
+    if (!len || body[len-1]=='&') return false;
+    const char *end=body+len;
+    unsigned seen=0;
+    while (body<end) {
+        const char *p=memchr(body,'&',end-body);
+        if (!p) p=end;
+        if (p-body>=5 && !memcmp(body,"ssid=",5) && !(seen&1)) {
+            if (!decode(cfg->ssid,sizeof cfg->ssid,body+5,p)) return false;
+            seen|=1;
+        } else if (p-body>=9 && !memcmp(body,"password=",9) && !(seen&2)) {
+            if (!decode(cfg->password,sizeof cfg->password,body+9,p)) return false;
+            seen|=2;
+        } else return false;
+        body=p==end?p:p+1;
+    }
+    return seen==3 && wifi_setup_valid(cfg);
+}

@@ -119,8 +119,26 @@ static void check_network(void)
     #undef NAME
 }
 
+static void check_home_redirect(void)
+{
+    assert(!strcmp(wifi_setup_home_redirect("GET", "/", true, false, false), "/setup"));
+    assert(!strcmp(wifi_setup_home_redirect("HEAD", "/index.html?t=1", true, false, false), "/setup"));
+    assert(!strcmp(wifi_setup_home_redirect("GET", "/?t=1", true, false, true), "/setup/result"));
+    assert(!strcmp(wifi_setup_home_redirect("GET", "/generate_204", true, false, false), "/setup"));
+    assert(!strcmp(wifi_setup_home_redirect("GET", "/hotspot-detect.html", true, false, true), "/setup/result"));
+    assert(!strcmp(wifi_setup_home_redirect("GET", "/generate_204", true, true, false), "/"));
+    assert(!wifi_setup_home_redirect("GET", "/", false, false, false));
+    assert(!wifi_setup_home_redirect("GET", "/", true, true, false));
+    assert(!wifi_setup_home_redirect("POST", "/", true, false, false));
+    const char *paths[] = {WIFI_WORKBENCH_PATH, "/setup", "/setup/result", "/update",
+                           "/api/settings/network", "/assets/app.js", "/index.html.bak"};
+    for (size_t i = 0; i < sizeof paths / sizeof paths[0]; ++i)
+        assert(!wifi_setup_home_redirect("GET", paths[i], true, false, false));
+}
+
 int main(void)
 {
+    check_home_redirect();
     check("ssid=Open&password=" AUTH, "Open", "");
     check("password=pass%26a%3D%2B&token=" TOKEN "&ssid=+%E5%AE%B6+2.4G+", " \xe5\xae\xb6 2.4G ", "pass&a=+");
     check("ssid=01234567890123456789012345678901&password=" TOKEN TOKEN AUTH,

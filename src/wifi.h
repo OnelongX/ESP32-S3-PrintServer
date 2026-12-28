@@ -18,6 +18,7 @@ const char *wifi_hostname(void);
 const char *wifi_discovery_name(void);
 bool wifi_uses_static_ip(void);
 // Network settings only: never expose the saved Wi-Fi credentials over HTTP.
+void wifi_get_setup_network(wifi_setup_network_t *out);
 bool wifi_get_network_config(wifi_setup_network_t *out);
 esp_err_t wifi_update_network_config(const wifi_setup_network_t *network);
 // Request setup on the next boot without erasing the stored configuration.

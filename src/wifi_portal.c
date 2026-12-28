@@ -973,3 +973,5 @@ esp_err_t wifi_portal_stop(void)
     }
     return err;
 }
+
+bool wifi_portal_failed(void) { return atomic_load(&s_state)==FAILED; }

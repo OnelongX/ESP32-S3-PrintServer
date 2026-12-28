@@ -87,3 +87,35 @@ reset.addEventListener('click', () => {
   play.focus();
   reset.hidden = true;
 });
+
+const qrDialog=document.querySelector('#qr-dialog');
+for(const button of document.querySelectorAll('.contact .qr')){
+  button.addEventListener('click',()=>{
+    const contact=button.classList.contains('wechat');
+    const preview=document.querySelector('#qr-large');
+    preview.className=button.className;
+    preview.replaceChildren(button.querySelector('span').cloneNode(true));
+    document.querySelector('#qr-title').textContent=contact?'微信联系作者':button.textContent+' · 支持项目';
+    qrDialog.querySelector('p').textContent=contact?'用微信扫一扫，或搜索 IamOnelong':'自愿赞赏，请在付款前核对收款人。';
+    qrDialog.querySelector('a').href=button.querySelector('img').src;
+    qrDialog.showModal();
+  });
+}
+qrDialog.querySelector('button').onclick=()=>qrDialog.close();
+const copyWechat=document.querySelector('#copy-wechat');
+let copyTimer;
+copyWechat.onclick=async()=>{
+  const name=copyWechat.querySelector('strong'),status=copyWechat.querySelector('span');
+  clearTimeout(copyTimer);
+  try{
+    await navigator.clipboard.writeText(name.textContent);
+    status.textContent='已复制';
+  }catch{
+    const range=document.createRange();
+    range.selectNodeContents(name);
+    const selection=window.getSelection();
+    selection.removeAllRanges();selection.addRange(range);
+    status.textContent='手动复制';
+  }
+  copyTimer=setTimeout(()=>{status.textContent='复制';},2400);
+};

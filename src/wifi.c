@@ -1,3 +1,4 @@
+#include "setup_serial.h"
 #include "wifi.h"
 #include "access_control.h"
 
@@ -39,6 +40,7 @@ static int s_retries;  // event loop only
 static esp_netif_t *s_netif;
 static esp_netif_t *s_ap_netif;
 static void (*s_ap_ready_hook)(void);
+static wifi_setup_network_t s_setup_network; // published before the AP HTTP service starts
 static wifi_setup_network_t s_network; // immutable once s_ready is published
 static SemaphoreHandle_t s_scan_lock;
 
@@ -332,10 +334,9 @@ static esp_err_t provision(const wifi_setup_config_t *saved, bool configured, bo
         err = wait_for_netif_state(ap, true) ? ESP_OK : ESP_ERR_TIMEOUT;
     if (err == ESP_OK)
         captive_dns_start();
-    // The AP netif is up: let the caller start the printing services (IPP,
-    // AirPrint/mDNS) on the hotspot before the portal takes over.
-    if (err == ESP_OK && s_ap_ready_hook)
-        s_ap_ready_hook();
+    // The portal can serve settings for minutes before the station is ready.
+    // Keep this snapshot separate from the candidate being tried by provision().
+    s_setup_network = saved->network;
     if (err == ESP_OK)
         err = wifi_portal_start(ap, s_netif, &saved->network, configured,
                                 HOSTNAME, PRINTER_NAME, physical);
@@ -343,10 +344,13 @@ static esp_err_t provision(const wifi_setup_config_t *saved, bool configured, bo
         esp_wifi_stop();
         return err;
     }
+    // Publish setup before opening port 80. Even the first captive-portal
+    // request must see the setup route and a form ready for submission.
     atomic_store(&s_setup_active, true);
-    // Setup AP: offer the print data path (RAW 9100) while the portal runs.
-    // IPP/web stay off: the portal owns port 80 and the airprint stack needs
-    // the station netif (raw9100_start is idempotent).
+    if (s_ap_ready_hook)
+        s_ap_ready_hook();
+    // RAW 9100 can run alongside the AP workbench on port 80 and
+    // the recovery portal on 8080 (raw9100_start is idempotent).
     if (raw9100_configured() && raw9100_start(NULL) != ESP_OK)
         ESP_LOGW("wifi", "setup AP: RAW 9100 unavailable");
     while (true) {
@@ -459,6 +463,9 @@ esp_err_t wifi_start(void)
         ESP_RETURN_ON_ERROR(err, TAG, "AP config");
     }
     ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "start");
+#ifndef PRINTSERVER_QEMU_SELFTEST
+    setup_serial_start();
+#endif
     // A sleeping station answers mDNS and IPP slowly.
     ESP_RETURN_ON_ERROR(esp_wifi_set_ps(WIFI_PS_NONE), TAG, "power save");
     if (repeater) {
@@ -498,6 +505,11 @@ const char *wifi_discovery_name(void)
 bool wifi_uses_static_ip(void)
 {
     return atomic_load(&s_ready) && s_network.static_ip;
+}
+
+void wifi_get_setup_network(wifi_setup_network_t *out)
+{
+    *out = s_setup_network;
 }
 
 bool wifi_get_network_config(wifi_setup_network_t *out)

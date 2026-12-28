@@ -38,3 +38,5 @@ bool wifi_portal_connecting(void);
 void wifi_portal_success_html(char *html, size_t capacity, const char *ip);
 void wifi_portal_result(bool success, const char *ip, const char *reason);
 esp_err_t wifi_portal_stop(void);
+
+bool wifi_portal_failed(void);

@@ -51,6 +51,7 @@ async function get(url,limit){
 }
 export async function getPackage(file){
   if(file){
+    requireValid(/\.espota$/i.test(file.name),'请选择 .espota 签名包。应用 .bin 和全量 full.bin 不能直接在这里刷入。');
     requireValid(file.size<=max&&file.size>=4236);
     return verifyPackage(new Uint8Array(await file.arrayBuffer()));
   }
@@ -61,7 +62,7 @@ export async function getPackage(file){
     r.url===origin+'/ota/v1/'+target+'/'+r.sha256+'.espota','稳定版清单无效或尚未发布。');
   return verifyPackage(await get(r.url,r.size),r);
 }
-export async function program(port,verified,progress){
+export async function program(port,verified,progress,log=()=>{}){
   const {Transport,ESPLoader}=await import('./assets/esptool.js');
   const transport=new Transport(port);
   // Query ROM security state before loading the stub. Baud changes may reset
@@ -75,12 +76,26 @@ export async function program(port,verified,progress){
       return super.runStub();
     }
   }
-  const loader=new StandardLoader({transport,baudrate:460800,romBaudrate:115200,terminal:{clean(){},write(){},writeLine(){}}});
+  // Bound partial lines from esptool and avoid putting device identifiers in exported logs.
+  let partial='';
+  const terminal={
+    clean(){partial='';},
+    write(s){partial=(partial+String(s)).slice(-512);},
+    writeLine(s){
+      const line=(partial+String(s)).replace(/(?:[0-9a-f]{2}:){5}[0-9a-f]{2}/gi,'[MAC]');
+      partial='';
+      log(line);
+    }
+  };
+  const loader=new StandardLoader({transport,baudrate:460800,romBaudrate:115200,terminal});
   try{
     await loader.main();
     requireValid(loader.chip.CHIP_NAME==='ESP32-S3','芯片不是 ESP32-S3，未写入。');
     requireValid(await loader.detectFlashSize()==='16MB','未检测到 16 MB 闪存，未写入。');
     requireValid(await loader.chip.getPsramCap(loader)===1,'未检测到 8 MB 内置 PSRAM，未写入。');
+    log('已确认 ESP32-S3 · 16 MB Flash · 8 MB PSRAM','ok');
+    const labels=['应用','引导程序','分区表','OTA 启动选择'];
+    let current=-1;
     const fileArray=[
       {address:0x20000,data:verified.pkg.slice(140)},
       {address:0,data:bytes(boot)},
@@ -90,9 +105,14 @@ export async function program(port,verified,progress){
     const size=fileArray.reduce((n,f)=>n+f.data.length,0);
     await loader.writeFlash({fileArray,flashSize:'keep',flashFreq:'keep',flashMode:'keep',eraseAll:false,compress:true,
       reportProgress:(i,w,n)=>{
+        if(i!==current){
+          current=i;
+          log('写入'+labels[i]+' · 0x'+fileArray[i].address.toString(16).padStart(5,'0'));
+        }
         const prior=fileArray.slice(0,i).reduce((s,f)=>s+f.data.length,0);
         progress(Math.min(99,Math.floor(100*(prior+fileArray[i].data.length*w/n)/size)));
       }});
+    log('写入结束，正在重启设备…');
     await loader.after('hard_reset');
     progress(100);
   }finally{await transport.disconnect().catch(()=>{});}

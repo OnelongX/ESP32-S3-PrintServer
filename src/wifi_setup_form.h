@@ -54,3 +54,10 @@ typedef struct {
 bool wifi_setup_parse_fields(const char *body, size_t len, size_t max, const char *token,
                              const wifi_setup_field_t *fields, size_t count);
 void wifi_setup_clear(void *ptr, size_t n);
+
+// Only automatic home navigation. An explicit workbench link stays usable offline.
+#define WIFI_WORKBENCH_PATH "/?workbench=1"
+const char *wifi_setup_home_redirect(const char *method, const char *path,
+                                     bool active, bool saved, bool connecting);
+
+bool setup_form(const char *body,size_t len,wifi_setup_credentials_t *cfg);

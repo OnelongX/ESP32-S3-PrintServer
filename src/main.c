@@ -382,6 +382,7 @@ static void settings_restart(void)
 
 static management_hooks_t s_settings_hooks = {
     .default_hostname = HOSTNAME,
+    .read_setup_network = wifi_get_setup_network,
     .read_network = wifi_get_network_config,
     .save_network = wifi_update_network_config,
     .enter_restart = settings_enter_restart,

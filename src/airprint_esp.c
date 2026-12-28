@@ -490,6 +490,18 @@ static void setup_reboot_task(void *arg)
     esp_restart();
 }
 
+bool airprint_enter_setup(void)
+{
+    static atomic_bool requested;
+    if (management_restarting() || web_ota_busy() || s_job_running || s_dev_scanning ||
+        usb_printer_job_active() || net_printer_job_active() || scan_service_active() ||
+        atomic_exchange(&requested, true)) return false;
+    if (wifi_request_setup() == ESP_OK &&
+        xTaskCreate(setup_reboot_task, "setup_reboot", 2048, NULL, 5, NULL) == pdPASS) return true;
+    atomic_store(&requested, false);
+    return false;
+}
+
 static void setup_stream(airprint_http_t *h, const char *const *fragments, size_t count)
 {
     if (airprint_http_stream_begin(h, "text/html; charset=utf-8", "Cache-Control: no-store\r\n") < 0) return;
@@ -512,7 +524,7 @@ static void setup_page(airprint_http_t *h)
         wifi_picker_html,
         "<label for=pw>Wi-Fi 密码</label><input id=pw name=password type=password maxlength=64 aria-describedby=hint>"
         "<small id=hint>开放网络无需密码。</small><button>连接并保存</button></form>"
-        "<hr><a href=/>返回工作台</a>",
+        "<hr><a href=\"" WIFI_WORKBENCH_PATH "\">进入工作台</a>",
         wifi_portal_page_foot()
     };
     setup_stream(h, parts, sizeof parts / sizeof parts[0]);
@@ -558,28 +570,27 @@ static void setup_result_page(airprint_http_t *h, bool probe)
 
 static bool setup_http(airprint_http_t *h, const char *method, const char *path)
 {
-    // Phones and laptops probe these URLs immediately after joining an AP.
-    // Return a real redirect so the captive-portal assistant opens the local
-    // setup page instead of waiting for an Internet response.
-    if ((!strcmp(method, "GET") || !strcmp(method, "HEAD")) &&
-        (!strcmp(path, "/generate_204") || !strcmp(path, "/gen_204") ||
-         !strcmp(path, "/hotspot-detect.html") ||
-         !strcmp(path, "/connecttest.txt") || !strcmp(path, "/ncsi.txt") ||
-         !strcmp(path, "/success.txt") || !strcmp(path, "/canonical.html") ||
-         !strcmp(path, "/mobile/status.php") || !strcmp(path, "/fwlink") ||
-         !strcmp(path, "/redirect") || !strcmp(path, "/library/test/success.html") ||
-         !strcmp(path, "/.well-known/captive-portal"))) {
-        airprint_http_send_ex(h, "302 Found", "text/plain; charset=utf-8",
-                              "Location: http://" WIFI_SETUP_IP "/\r\n",
-                              "OnePrint setup\n", 15);
+    // The AP remains up after joining a router. Stop redirecting as soon
+    // as the trial has been saved, including the success-page grace period.
+    bool active = wifi_setup_active();
+    bool saved = active && wifi_portal_saved_ip() != NULL;
+    const char *landing = wifi_setup_home_redirect(method, path, active, saved,
+                                                  active && wifi_portal_connecting());
+    if (landing) {
+        char headers[112];
+        snprintf(headers, sizeof headers, "Location: http://" WIFI_SETUP_IP "%s\r\nCache-Control: no-store\r\n", landing);
+        airprint_http_send_ex(h, "302 Found", "text/plain", headers, "", 0);
         return true;
     }
     if ((!strcmp(method, "GET") || !strcmp(method, "HEAD")) && !strcmp(path, "/setup/result")) {
         setup_result_page(h, !strcmp(method, "HEAD"));
         return true;
     }
-    if (!strcmp(method, "GET") && !strcmp(path, "/setup")) {
-        setup_page(h);
+    if ((!strcmp(method, "GET") || !strcmp(method, "HEAD")) && !strcmp(path, "/setup")) {
+        if (!strcmp(method, "HEAD"))
+            airprint_http_send_ex(h, "200 OK", "text/html; charset=utf-8", "Cache-Control: no-store\r\n", "", 0);
+        else
+            setup_page(h);
         return true;
     }
     if (!strcmp(method, "POST") && !strcmp(path, "/setup/scan")) {
@@ -616,7 +627,6 @@ static bool setup_http(airprint_http_t *h, const char *method, const char *path)
             }
             p = amp ? amp + 1 : NULL;
         }
-        bool active = wifi_setup_active();
         bool ok = wifi_setup_valid(&credentials);
         bool accepted = active && ok && wifi_portal_submit_manual(&credentials);
         wifi_setup_clear(&credentials, sizeof credentials);
@@ -629,8 +639,7 @@ static bool setup_http(airprint_http_t *h, const char *method, const char *path)
         const char *msg;
         if (ok && !active) {
             // Normal mode requires the existing setup boot to start the provisioning loop.
-            ok = wifi_request_setup() == ESP_OK &&
-                 xTaskCreate(setup_reboot_task, "setup_reboot", 2048, NULL, 5, NULL) == pdPASS;
+            ok = airprint_enter_setup();
             msg = ok ? "<h1>正在进入配网模式</h1><p>请连接 OnePrint 热点，打开 <a href='http://" WIFI_SETUP_IP "/setup'>" WIFI_SETUP_IP "</a> 后重新选择 Wi-Fi。</p>"
                      : "<p>无法进入配网模式。</p><a href=/setup>返回重试</a>";
         } else {

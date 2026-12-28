@@ -32,7 +32,7 @@ try {
   let lightEnabled = true, loseLightWrite = false, rejectLightOnce = false;
   const lightState = () => ({token:settingsToken,enabled:lightEnabled});
   const transientSettings = new Set(['/api/settings/admin', '/api/settings/network', '/api/settings/access', '/api/settings/led']);
-  let accessUnavailable = false;
+  let accessUnavailable = false, networkMissing = false, setupOnly = false;
   const queuePath='/api/settings/printer-queues';
   const qualityPath = '/api/settings/print';
   const queues={defaultDpi:600,dpi300:true,dpi600:true,token:settingsToken,maxNetwork:4,drivers:['generic-pcl5e','generic-ps'],queues:[
@@ -62,6 +62,7 @@ try {
     const req=route.request(),u=new URL(req.url()),path=u.pathname;
     if (u.origin==='http://workbench.test' && req.method()==='GET') {
 
+      if (path==='/api/settings/network' && networkMissing) return route.fulfill({status:404,body:'Not found'});
       if (path==='/api/settings/access' && accessUnavailable) return route.fulfill({status:503,json:{error:'unavailable'}});
       if (transientSettings.delete(path)) {
         return route.abort('connectionreset');
@@ -240,7 +241,7 @@ try {
       }
       if(path==='/api/usb-printer') return route.fulfill({json:{connected:true,model:'Brother MFC-7360',vid:0x04f9,pid:0x0270,driver:'brother-mfc7360',scan:true}});
       if(path===cupsPath) return route.fulfill({json:cupsOffer});
-      if(path==='/api/settings/network') return route.fulfill({json:networkSettings});
+      if(path==='/api/settings/network') return route.fulfill({json:{...networkSettings,setupOnly}});
       if(path===queuePath) return route.fulfill({json:queues});
       if(path==='/api/settings/access') return route.fulfill({json:accessSettings});
       if(path==='/api/printer-target') return route.fulfill({status:200, json:{...targetCfg, drivers:targetDrivers}});
@@ -453,6 +454,18 @@ try {
   await noVirtualUsb();
   assert.equal(await main.getByRole('link',{name:/重新打开工作台/}).getAttribute('href'),'http://192.168.1.80/#/settings');
   assert.equal(transientSettings.size,0,'transient settings failures recovered');
+  networkMissing=true;
+  await page.reload();
+  await main.getByText(/此固件未提供网络设置接口/).waitFor();
+  assert.equal(await main.getByRole('link',{name:'切换 Wi-Fi'}).getAttribute('href'),'/setup');
+  networkMissing=false;
+  setupOnly=true;
+  await main.getByRole('button',{name:'重试读取网络设置'}).click();
+  assert.equal(await main.getByRole('link',{name:'立即配网'}).getAttribute('href'),'/setup');
+  assert.equal(await main.getByRole('button',{name:'保存名称与网络'}).count(),0);
+  setupOnly=false;
+  await main.getByRole('button',{name:'刷新连接状态'}).click();
+  await main.getByLabel(/打印机发现名称/).waitFor();
   accessUnavailable=true;
   await page.reload();
   await main.getByLabel(/打印机发现名称/).fill('保留未保存名称');

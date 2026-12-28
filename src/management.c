@@ -103,13 +103,17 @@ static void get_health(airprint_http_t *h)
 static void get_network(airprint_http_t *h)
 {
     wifi_setup_network_t cfg;
-    if (!s_hooks->read_network(&cfg)) {
+    bool setup_only = !s_hooks->read_network(&cfg);
+    if (setup_only && s_hooks->read_setup_network) {
+        s_hooks->read_setup_network(&cfg);
+    } else if (setup_only) {
         json(h, "503 Service Unavailable", "{\"error\":\"network_unavailable\"}");
         return;
     }
-    char buf[640]; // Validated values are bounded; JSON at most doubles name bytes.
+    char buf[672]; // Includes the optional setup flag and escaped names.
     size_t p = snprintf(buf, sizeof(buf), "{\"token\":\"%s\",\"mode\":\"%s\"",
                         s_csrf, cfg.static_ip ? "static" : "dhcp");
+    if (setup_only) p += snprintf(buf + p, sizeof(buf) - p, ",\"setupOnly\":true");
     const struct { const char *key, *value; } fields[] = {
         {"ip", cfg.ip}, {"mask", cfg.mask}, {"gateway", cfg.gateway},
         {"dns", cfg.dns}, {"hostname", cfg.hostname}, {"name", cfg.name},

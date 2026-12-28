@@ -65,10 +65,10 @@ Use an **ESP32-S3-N16R8** board (16 MB Flash, 8 MB Octal PSRAM), a suitable supp
 
 ### 2. Join Wi-Fi
 
-1. On an unconfigured board, connect to **`OnePrint-Setup-XXXXXX`**, the initial hotspot is open with no password; set one later in hotspot management. Keep the connection if your phone reports no internet.
-2. Open **`http://192.168.4.1/`**, select a **2.4 GHz** Wi-Fi network and submit its credentials. Failed connection attempts do not replace the saved working configuration.
-3. While the setup hotspot is active, use **`/manage`** to change its default password. If setup has already closed the hotspot, reopen it with BOOT as described below.
-4. Rejoin the same LAN as the bridge. Open the IP shown by setup, or **`http://oneprint.local/`** when `.local` resolution is available.
+1. Connect to **`OnePrint-Setup-XXXXXX`**. A new hotspot is open by default. Keep the connection if your phone reports no internet.
+2. Open **`http://192.168.4.1/`**. In setup mode the home page redirects to the Wi-Fi form. Use the workbench link below the form to work offline. To set a hotspot password, visit `http://192.168.4.1:8080/manage` before submitting your Wi-Fi credentials.
+3. Select a **2.4 GHz** Wi-Fi network and submit its credentials. Reopening the home page during connection shows progress. Failed attempts preserve the saved configuration.
+4. Once connected, the home page opens the workbench. Join the same LAN and open the IP shown by setup, or **`http://oneprint.local/`** when `.local` resolution is available.
 
 Existing discovery names and hostnames survive upgrades; use the device's saved name/IP if it is not `oneprint.local`. To reopen setup while idle, hold **BOOT for at least 6 seconds and release** (wake a sleeping OLED first). The portal can restore DHCP without re-entering the saved Wi-Fi password. It also opens after about 30 seconds of failed Wi-Fi connection.
 

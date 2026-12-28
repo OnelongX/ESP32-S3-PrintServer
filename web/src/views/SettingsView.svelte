@@ -25,7 +25,7 @@
   const selected = $derived(tabs.find(t=>t.id===tab)?.id ?? '');
 
 
-  type Network = { token: string; mode: 'dhcp' | 'static'; name: string; hostname: string; ip: string; mask: string; gateway: string; dns: string; defaultHostname: string };
+  type Network = { setupOnly?: boolean; token: string; mode: 'dhcp' | 'static'; name: string; hostname: string; ip: string; mask: string; gateway: string; dns: string; defaultHostname: string };
   type Permissions = { name: string; print: boolean; scan: boolean };
   type Rule = Permissions & { kind: 'ip' | 'mac'; address: string };
   type AccessReply = { token: string; enabled: boolean; setupOnly?: boolean; currentMac?: string; devices: (Permissions & { ip?: string; mac?: string })[] };
@@ -67,17 +67,29 @@
 
   let loadingAccess = $state(false);
   let loadingNetwork = $state(false);
-  let failedNetwork = $state(false);
+  let failedNetwork = $state('');
+  let authExpired = $state(false);
   let generation = 0;
   async function loadNetwork(){
+    if (loadingNetwork) return;
     const ticket = generation;
     loadingNetwork = true;
-    failedNetwork = false;
+    failedNetwork = '';
+    authExpired = false;
     try {
       const data = await api<Network>(networkUrl);
-      if (generation === ticket) network = data;
-    } catch {
-      if (generation === ticket) failedNetwork = true;
+      if (generation !== ticket) return;
+      if (!data.token || !['dhcp','static'].includes(data.mode)) {
+        failedNetwork = '设备返回的网络设置不完整，请重新打开工作台或检查固件版本。';
+        return;
+      }
+      network = data;
+    } catch (err) {
+      if (generation !== ticket) return;
+      const status = err instanceof SettingsError ? err.status : 0;
+      authExpired = status === 401 || status === 403;
+      failedNetwork = status === 404 ? '此固件未提供网络设置接口（HTTP 404）。请从设备配网页切换 Wi-Fi。'
+        : err instanceof SettingsError ? err.message : '读取网络设置失败，请检查设备连接。';
     } finally {
       if (generation === ticket) loadingNetwork = false;
     }
@@ -108,7 +120,8 @@
 
   async function load() {
     generation++;
-    loadingAccess = loadingNetwork = failedNetwork = false;
+    loadingAccess = loadingNetwork = authExpired = false;
+    failedNetwork = '';
     loading = true;
     loadError = '';
     network = null;
@@ -273,6 +286,14 @@
       {/each}
     </nav>
   {/if}
+  {#if !maintenance && selected==='network' && (!network || failedNetwork) && unlocked && !authExpired}
+    <section class="card card-pad" aria-label="设备配网">
+      <div class="row wrap"><h2 class="grow">无线网络</h2>
+        <a class="btn" href="/setup"><Wifi size={16}/>切换 Wi-Fi</a>
+      </div>
+      <p class="muted small">当前地址：{device.network?.ipv4 || '—'} · 配网页可独立打开。</p>
+    </section>
+  {/if}
   {#if loading}
     <p role="status">正在读取设置…</p>
   {:else if loadError}
@@ -324,7 +345,15 @@
     {/if}
     {#if unlocked && (maintenance || selected==='network' || selected==='support')}
     {#if failedNetwork}
-      <div class="card card-pad"><p role="alert">无法读取网络与恢复设置。</p><button class="btn" onclick={loadNetwork}>重试</button></div>
+      <div class="card card-pad">
+        <p role="alert">{failedNetwork}</p>
+        <div class="row wrap">
+          <button class="btn" onclick={() => authExpired ? load() : loadNetwork()}>{authExpired ? '重新检查登录状态' : '重试读取网络设置'}</button>
+          {#if (maintenance || selected==='support') && !authExpired}
+            <a class="btn" href="/setup"><Wifi size={16}/>打开配网页</a>
+          {/if}
+        </div>
+      </div>
     {:else if !network}
       <p role="status">正在读取设置…</p>
     {:else if selected==='support' && !maintenance}
@@ -335,6 +364,15 @@
     {:else if maintenance}
       <RemotePrint csrf={network.token} />
       <RecoverySettings csrf={network.token} />
+    {:else if network.setupOnly}
+      <section class="card card-pad" aria-label="首次配网">
+        <h2>连接 Wi-Fi</h2>
+        <p>设备正在配网模式。连接 2.4 GHz Wi-Fi 后，即可设置打印机名称和静态 IP。</p>
+        <div class="row wrap">
+          <a class="btn primary" href="/setup"><Wifi size={16}/>立即配网</a>
+          <button class="btn" disabled={loadingNetwork} onclick={loadNetwork}>{loadingNetwork ? '正在刷新…' : '刷新连接状态'}</button>
+        </div>
+      </section>
     {:else}
     <section class="card card-pad" aria-labelledby="network-heading">
       <div class="row wrap"><h2 class="grow" id="network-heading">名称与网络</h2>

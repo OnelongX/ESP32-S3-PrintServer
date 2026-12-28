@@ -1,49 +1,121 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>PrintBridge 安装助手</title>
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OnePrint · 串口配网</title>
 <style>
-*{box-sizing:border-box}body{background:#f6f5ef;color:#192c2b;font:16px/1.65 system-ui,sans-serif;margin:0}main{max-width:745px;margin:auto;padding:42px 20px}header{display:flex;align-items:center;gap:10px;text-transform:uppercase;font-size:14px;letter-spacing:1.5px;font-weight:700}i{width:22px;height:22px;background:#ed6029;border-radius:5px;transform:rotate(12deg)}h1{font-size:clamp(29px,5vw,42px);line-height:1.2;letter-spacing:-1px;margin:26px 0 12px}section{background:white;padding:20px 26px;border:1px solid #e2e3dc;border-radius:16px;margin:14px 0}h2{margin:2px 0 12px;font-size:20px}b{color:#ba4314;font:600 15px monospace;margin-right:16px}button,.go{display:inline-block;background:#0e6658;color:white;border:0;border-radius:9px;padding:11px 17px;margin:5px 6px 5px 0;text-decoration:none;cursor:pointer;font:inherit}button:disabled{opacity:.52;cursor:wait}a{color:#116959}small{color:#536a64;display:block;font-size:14px}p{margin:8px 0}output{display:block;font:16px/1.8 ui-monospace,monospace;background:#e9f4ed;white-space:pre-wrap;padding:13px 15px;border-radius:8px;margin:10px 0;overflow-wrap:anywhere}#clear{background:#eee;color:#243332}footer{font-size:13px;text-align:center;color:#50635d;padding:10px 0}code{font-size:15px}
-</style></head><body><main>
-<header><i></i>PrintBridge / ESP32-S3</header>
-<h1>让老打印机连上 Wi-Fi</h1>
-<p>适用于已烧录 PrintBridge 的 ESP32-S3 N16R8。请在电脑上用新版 Chrome 或 Edge 打开本文件，先保持联网。</p>
-<section><h2><b>01</b>可选，离线准备 1020 启动文件</h2>
-<p>联网时也可在设备网页按型号获取驱动。下面的链接仅限 HP LaserJet 1020 系列。请先阅读 HP 插件许可，确认适用于自己的 HP 设备后自行下载。保留原文件，无需安装或运行。已经有对应 .fw 文件可跳过。</p>
-<a href="https://developers.hp.com/hp-linux-imaging-and-printing/binary_plugin.html" target="_blank" rel="noopener">查阅 HP 插件说明 ↗</a>　
-<a href="https://www.openprinting.org/download/printdriver/auxfiles/HP/plugins/hp_laserjet_1020.plugin" rel="noopener" target="_blank" class="go">前往 OpenPrinting 下载插件</a>
-<small>文件名 hp_laserjet_1020.plugin。浏览器若自动解压，请改用 Chrome 重新下载并保留原文件。</small></section>
-<section><h2><b>02</b>读取这块板子的连接信息</h2>
-<p>将 USB 数据线接在板子的 UART 口。关闭占用串口的烧录页和串口监视器。点击下方按钮并选择开发板，随后短按一次 RST / EN。</p>
-<button id="connect">选择串口并读取</button><button id="clear">清除显示</button>
-<output id="result" aria-live="polite">尚未读取。助手不会向串口写入数据。</output>
-<small>此页仅在本地读取，不上传、保存或显示其他日志。请勿公开截图。</small></section>
-<section><h2><b>03</b>连接板子热点并完成设置</h2>
-<p>记下上面的三项信息。电脑 Wi-Fi 切换到相应的 HP1020 热点，选择保持连接。用网页访问码登录下方页面，可先导入已下载的文件，或在配网时选择型号并确认插件许可。展开「选择或更换网络」，填写 2.4 GHz Wi-Fi，等到出现局域网 IP。</p>
-<a href="http://192.168.4.1/" target="_blank" rel="noopener" class="go">打开 192.168.4.1 ↗</a>
-<p>把电脑和手机切回家里 Wi-Fi。保持板子独立供电，原生 USB 口通过 OTG 接打印机，等到网页显示「已就绪」再打印。</p></section>
-<footer>PrintBridge · 本地设置助手 · 仅用于可信局域网</footer></main>
+*{box-sizing:border-box}body{background:#f1f6f5;color:#16312d;font:16px/1.6 system-ui,sans-serif;margin:0}
+main{margin:6vh auto;padding:28px;background:white;border:1px solid #d6e4df;border-radius:20px;max-width:min(480px,94%);box-shadow:0 14px 45px #1438290b}
+b{color:#08745e}h1{font-size:25px;margin:4px 0}p,small{color:#546962;font-size:14px}input,select,button,a{display:block;width:100%;border-radius:10px;padding:11px;font:inherit;border:1px solid #cbdad5;background:white;color:inherit;min-width:0}
+button,a{background:#06765d;color:white;cursor:pointer;font-weight:600;text-align:center}button:disabled{opacity:.48;cursor:default}
+fieldset{padding:0;border:0;min-width:0;margin:16px 0 0}label{display:block;margin-bottom:14px}div{display:flex;gap:8px;margin-bottom:12px}div button{width:88px;background:#edf7f4;color:#07644d}output{display:block;padding:12px;background:#f1f6f5;border-radius:10px;margin:15px 0;overflow-wrap:anywhere}[hidden]{display:none}
+</style><main>
+<b>OnePrint / OnePrintHP</b><h1>USB 串口配网</h1><p>用电脑上的 Edge 或 Chrome 打开，接好 USB 数据线，关闭其他串口工具。选择设备的 COM 口后配置 2.4 GHz Wi-Fi。</p>
+<button id="open">选择串口</button><output id="status" aria-live="polite">等待连接设备 · 115200</output><a id="visit" hidden target="_blank" rel="noopener">打开打印工作台</a>
+<form><fieldset id="fields" disabled><div><select aria-label="附近网络" id="near"><option value="">手动输入网络名称</option></select><button type="button" id="scan">扫描</button></div>
+<label>Wi-Fi 名称<input id="ssid" required autocomplete="off"></label><label>Wi-Fi 密码<input id="pw" type="password" autocomplete="off" placeholder="开放网络留空"></label>
+<button>连接并保存</button></fieldset></form><p>仅通过本地串口提交，不在浏览器保存密码。已联网的 OnePrint 会先重启进入配网模式。</p></main>
 <script>
-const connect=document.querySelector('#connect'),result=document.querySelector('#result');
-document.querySelector('#clear').onclick=()=>{result.textContent='已清除。'};
-connect.onclick=async()=>{
- if(!navigator.serial){result.textContent='请把本网页下载到电脑并用最新版 Chrome 或 Edge 打开。';return}
- let port,reader,timer,finished=false;
- connect.disabled=true;
+const $=id=>document.getElementById(id), say=t=>$('status').textContent=t, pause=ms=>new Promise(r=>setTimeout(r,ms));
+let port,reader,reading,pending,active=false,epoch=0;
+function finish(value,error){
+ if(!pending)return;
+ const p=pending;pending=null;clearTimeout(p.timer);
+ if(error)p.reject(error);else p.resolve(value);
+}
+async function readLoop(){
+ const decoder=new TextDecoder();let text='';
  try{
-  port=await navigator.serial.requestPort();
-  await port.open({baudRate:115200});
-  await port.setSignals({dataTerminalReady:false,requestToSend:false});
-  reader=port.readable.getReader();
-  result.textContent='串口已打开，请短按板上的 RST / EN，勿按 BOOT。';
-  timer=setTimeout(()=>reader.cancel().catch(()=>{}),45000);
-  let buf='';const decoder=new TextDecoder();
   while(true){
-   const {value,done}=await reader.read();if(done)break;
-   buf=(buf+decoder.decode(value,{stream:true})).slice(-2048);
-   const m=buf.match(/PRINTBRIDGE ([^\s]+) ([0-9a-fA-F]+) ([0-9a-fA-F]+)[\r\n]/);
-   if(m){result.textContent='热点名称   '+m[1]+'\n热点密码   '+m[2]+'\n网页访问码 '+m[3];finished=true;break}
+   const {done,value}=await reader.read();if(done)break;
+   text+=decoder.decode(value,{stream:true});
+   const lines=text.split('\n');text=lines.pop().slice(-10000);
+   for(const line of lines){
+    const m=line.trim().match(/^ONEPRINT (\d{3}) (\{.*\})$/);
+    if(m){try{finish({...JSON.parse(m[2]),code:Number(m[1])})}catch{}}
+   }
   }
-  if(!finished)result.textContent='未读到连接信息。请确认已刷对应版本，接在 UART 口，再次读取并按 RST。';
- }catch(e){result.textContent='读取未完成。请确认选择了正确串口、数据线可传输且串口未被占用。'+e.name}
- finally{clearTimeout(timer);if(reader){await reader.cancel().catch(()=>{});reader.releaseLock()}if(port)await port.close().catch(()=>{});connect.disabled=false}
+ }catch{}finally{
+  reader.releaseLock();reader=null;finish(null,Error('串口已断开'));
+  if(port){say('串口已断开，请重新选择。');void closePort()}
+ }
+}
+async function closePort(){
+ const old=port;port=null;epoch++;active=false;
+ $('fields').disabled=true;$('pw').value='';$('visit').hidden=true;
+ try{await reader?.cancel();await reading;await old?.close()}catch{}
+ $('open').textContent='选择串口';
+}
+async function request(command){
+ if(!port||pending)throw Error('请重新连接串口。');
+ const writer=port.writable.getWriter();
+ try{
+  const response=new Promise((resolve,reject)=>{
+   pending={resolve,reject,timer:setTimeout(()=>finish(null,Error('串口响应超时，请检查固件版本或重新选择串口。')),9000)};
+  });
+  writer.write(new TextEncoder().encode(command+'\n')).catch(()=>finish(null,Error('串口写入失败')));
+  return await response;
+ }finally{writer.releaseLock()}
+}
+async function run(fn){
+ if(active)return;const id=epoch;active=true;$('fields').disabled=true;
+ try{await fn(id)}catch(e){if(epoch===id)say(e.message)}
+ finally{if(epoch===id){active=false;$('fields').disabled=!port}}
+}
+function show(r){
+ const ok=r.state==='online'&&/^\d{1,3}(\.\d{1,3}){3}$/.test(r.ip);
+ $('visit').hidden=!ok;
+ if(ok){$('visit').href='http://'+r.ip+'/';say('已连接 · '+r.ip)}
+ else say(({recovered:'连接失败，已恢复原网络。',pending:'正在连接…',idle:'设备已连接，可以扫描或手动填写。',error:'连接失败，请核对网络名称和密码。'})[r.state]||'请检查设备状态');
+}
+$('open').onclick=async()=>{
+ if(port){await closePort();say('已断开');return}
+ $('open').disabled=true;
+ try{
+  const chosen=await navigator.serial.requestPort();await chosen.open({baudRate:115200});
+  port=chosen;reader=port.readable.getReader();reading=readLoop();$('open').textContent='断开串口';
+  say('正在读取设备信息…');
+  await run(async id=>{await pause(800);if(epoch===id)show(await request('GET /setup/result'))});
+ }catch(e){say(e.name==='NotFoundError'?'未选择串口':'无法打开串口，请检查占用。')}
+ finally{$('open').disabled=false}
 };
-</script></body></html>
+$('near').onchange=()=>{$('ssid').value=$('near').value;$('pw').value=''};
+$('scan').onclick=()=>run(async id=>{
+ say('扫描附近网络…');let r=await request('POST /setup/scan');
+ if(![202,429].includes(r.code))throw Error('设备忙，请稍后再试。');
+ for(let i=0;i<20;i++){
+  await pause(600);if(epoch!==id)return;r=await request('GET /setup/scan-status');
+  if(r.state==='ready'){
+   $('near').replaceChildren(new Option('手动输入网络名称',''));
+   for(const n of r.networks){const o=new Option(n.ssid+' · '+n.rssi+' dBm'+(n.secure?'':' · 开放'),n.ssid);o.disabled=n.supported===false;$('near').add(o)}
+   say('发现 '+r.networks.length+' 个网络');return;
+  }
+  if(r.state==='error')break;
+ }
+ throw Error('扫描未完成，可以手动输入。');
+});
+document.querySelector('form').onsubmit=e=>{
+ e.preventDefault();
+ run(async id=>{
+  const ssid=$('ssid').value,password=$('pw').value;
+  if(!ssid||new TextEncoder().encode(ssid).length>32||password&&!/^(?:[ -~]{8,63}|[0-9A-Fa-f]{64})$/.test(password))throw Error('请核对名称和密码长度。');
+  $('pw').value='';$('visit').hidden=true;say('提交中…');
+  const command='POST /setup/connect '+new URLSearchParams({ssid,password});
+  let r=await request(command);
+  if(r.code===202){
+   say('OnePrint 正在重启进入配网模式，请保持串口连接…');
+   await pause(4000);
+   for(let i=0;i<15;i++){
+    if(epoch!==id)return;
+    const info=await request('GET /setup/result');
+    if(info.setup && info.state==='idle'){r=await request(command);break}
+    await pause(1000);
+   }
+  }
+  if(r.code!==303)throw Error(r.code===409?'请先进入配网模式或等待上一次连接结束。':'提交失败，请检查配网信息。');
+  for(let i=0;i<75;i++){
+   await pause(1000);if(epoch!==id)return;
+   const result=await request('GET /setup/result');show(result);if(result.code!==202)return;
+  }
+  say('连接超时，请检查路由器后重新连接串口。');
+ });
+};
+if(!navigator.serial){$('open').disabled=true;say('请用桌面版 Chrome 或 Edge 打开本地文件。')}
+</script></html>

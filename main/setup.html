@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Wi-Fi 配网 · OnePrintHP</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eff5f3;font:16px/1.55 system-ui,sans-serif;color:#162f2b}
+main{width:min(100% - 32px,480px);margin:clamp(20px,8vh,86px) auto}header,.row{display:flex;gap:12px;align-items:center;justify-content:space-between}
+header{margin:0 5px 20px;color:#086451}a{color:#086451;text-decoration:none;font-size:14px}
+form{background:white;border:1px solid #dae5e1;border-radius:20px;padding:clamp(18px,5vw,32px);box-shadow:0 10px 36px #153f3109}
+h1{font-size:25px;margin:0 0 5px}p,small{color:#536760;font-size:14px;margin:4px 0 14px}fieldset{border:none;margin:0;padding:0;min-width:0}
+label{display:block;font-size:14px;font-weight:600;margin:16px 0 6px}
+button,input,select{border:1px solid #bdcec8;background:white;color:inherit;border-radius:10px;padding:11px;font:inherit;width:100%;min-width:0}
+button{cursor:pointer;color:white;background:#08745e;font-weight:600;border-color:transparent}button:disabled{opacity:.5;cursor:default}
+#save{margin-top:20px}
+.ssidField{position:relative}#ssid{padding-right:50px}
+#scan{position:absolute;right:2px;top:2px;bottom:2px;width:46px;padding:0;background:#e7f5ef;color:#086451;border-radius:0 9px 9px 0}
+#scan svg{display:block;margin:auto}button:focus-visible,input:focus-visible{outline:2px solid #08745e;outline-offset:2px}
+#scanModal{width:min(100% - 28px,440px);max-height:85vh;max-height:85dvh;color:inherit;padding:0;border:none;border-radius:20px;box-shadow:0 18px 60px #102f2b40}
+#scanModal::backdrop{background:#102f2b80}
+#scanModal[open]{display:flex;flex-direction:column}
+.scanHead,.scanActions{padding:14px 18px}.scanHead b{font-size:19px}
+#scanClose{width:36px;height:36px;padding:0;background:#eef7f3;color:#086451;font-size:23px;line-height:1}
+.scanActions{border-top:1px solid #e3eee9}.scanActions button{padding:10px 4px;font-size:14px}#manual{background:#e7f5ef;color:#086451}
+#scanInfo{padding:0 18px 14px;font-size:14px;color:#536760}
+#scanInfo.busy{padding:30px 12px 44px;text-align:center}
+.busy:before{content:"";display:block;width:30px;height:30px;margin:0 auto 14px;border:3px solid #c9e3d9;border-top-color:#08745e;border-radius:50%;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+#scanList{overflow-y:auto;overscroll-behavior:contain;padding:0 12px}
+.networkChoice{display:flex;align-items:center;justify-content:space-between;gap:10px;text-align:left;background:white;color:#163d34;border:0;border-top:1px solid #e3eee9;border-radius:0;padding:14px 8px}
+.networkChoice:is(:hover,:focus-visible,[aria-pressed=true]){background:#eef7f3;color:#086451;border-radius:10px;outline-offset:-2px}
+.networkChoice span{overflow-wrap:anywhere;white-space:pre-wrap}
+.networkChoice small{margin:0;font-size:13px;font-weight:400;flex:none}
+output{display:block;margin:18px 0 0;padding:12px;background:#eef7f3;color:#125744;border-radius:10px;overflow-wrap:anywhere;font-size:14px}
+output.error{color:#9c391d;background:#fff2ec}#open{display:block;margin-top:12px;text-align:center}#open[hidden]{display:none}
+footer{margin:16px 6px;color:#536760;font-size:13px}
+</style></head><body>
+<main><header><b>OnePrintHP</b><a href="/">返回工作台 →</a></header>
+<form autocomplete="off"><h1>Wi-Fi 配网</h1><p>选择附近的 2.4 GHz 网络，或手动填写名称。</p>
+<fieldset id="fields">
+<label for="ssid">网络名称</label>
+<div class="ssidField">
+ <input id="ssid" name="ssid" required spellcheck="false" autocapitalize="none" placeholder="选择或输入 Wi-Fi 名称">
+ <button type="button" id="scan" aria-haspopup="dialog" aria-controls="scanModal" aria-label="扫描并选择网络" title="扫描附近的 Wi-Fi">
+  <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m4 7 6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+ </button>
+</div>
+<label for="password">Wi-Fi 密码</label><input type="password" id="password" name="password" maxlength="64" placeholder="开放网络留空" autocomplete="off">
+<button id="save">保存并连接</button></fieldset>
+<output id="status" aria-live="polite">正在读取连接状态…</output>
+<a id="open" hidden>打开局域网工作台 →</a></form>
+<dialog id="scanModal" aria-labelledby="scanTitle">
+ <div class="scanHead row"><b id="scanTitle">选择 Wi-Fi</b><button id="scanClose" type="button" aria-label="关闭" autofocus>×</button></div>
+ <div id="scanInfo" role="status"></div>
+ <div id="scanList"></div>
+ <div class="scanActions row"><button id="manual" type="button">手动输入</button><button id="rescan" type="button">重新扫描</button></div>
+</dialog>
+<footer>此页面使用明文 HTTP。仅在可信网络中配网，也可以使用 USB 串口助手。切换网络时若页面断开，请重连 OnePrintHP-Setup 热点后打开 192.168.4.1/setup。</footer>
+</main><script>
+const $=id=>document.getElementById(id),pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const headers={Accept:'application/json','X-OnePrint-Setup':'1'};
+let busy=false;
+function say(text,error=false){
+ $('status').textContent=text;$('status').className=error?'error':'';
+ $('open').hidden=true;
+}
+async function request(path,opts={}){
+ return fetch('/setup/'+path,{headers,cache:'no-store',signal:AbortSignal.timeout(10000),...opts});
+}
+async function result(){
+ const r=await request('result');
+ if(!r.ok)throw Error();
+ const d=await r.json();
+ if(d.state==='online'){
+  say('已连接 · '+d.ip);
+  if(/^\d{1,3}(\.\d{1,3}){3}$/.test(d.ip)){
+   $('open').href='http://'+d.ip+'/';$('open').hidden=false;
+  }
+ }else if(d.state==='recovered')say('连接失败，已恢复原网络。',true);
+ else if(d.state==='error')say('连接失败，请检查名称、密码和信号。错误码 '+d.reason,true);
+ else if(d.state==='pending')say('正在连接，等待分配 IP…');
+ else say('尚未连接 Wi-Fi');
+ return d.state;
+}
+const modal=$('scanModal'),info=$('scanInfo'),list=$('scanList');
+let activeScan;
+function closeScan(){
+ activeScan?.abort();modal.close();
+}
+$('scanClose').onclick=closeScan;
+modal.oncancel=()=>activeScan?.abort();
+modal.onclick=e=>{
+ if(e.target!==modal)return;
+ const r=modal.getBoundingClientRect();
+ if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)closeScan();
+};
+$('manual').onclick=()=>{closeScan();$('ssid').select()};
+function renderNetworks(networks){
+ info.textContent=networks.length?'发现 '+networks.length+' 个 2.4 GHz 网络':'没有发现网络，请重新扫描或手动输入。';
+ for(const n of networks.sort((a,b)=>b.rssi-a.rssi)){
+  const b=document.createElement('button'),name=document.createElement('span'),meta=document.createElement('small');
+  b.type='button';b.className='networkChoice';b.disabled=n.supported===false;
+  b.setAttribute('aria-pressed',String($('ssid').value===n.ssid));
+  name.textContent=n.ssid;
+  meta.textContent=(b.disabled?'暂不支持':n.secure?'加密':'开放')+' · '+n.rssi+' dBm';
+  b.append(name,meta);
+  b.onclick=()=>{
+   if($('ssid').value!==n.ssid||!n.secure)$('password').value='';
+   $('ssid').value=n.ssid;closeScan();$(n.secure?'password':'save').focus();
+  };
+  list.append(b);
+ }
+}
+async function scan(){
+ if(busy||activeScan&&!activeScan.signal.aborted)return;
+ const task=activeScan=new AbortController(),signal=task.signal;
+ list.replaceChildren();$('rescan').disabled=true;
+ info.className='busy';info.textContent='正在扫描附近的 Wi-Fi…';
+ if(!modal.open)modal.showModal();
+ const timer=setTimeout(()=>task.abort(),15000);
+ try{
+  const r=await request('scan',{method:'POST',signal});
+  if(!r.ok&&r.status!==429)throw Error();
+  for(let i=0;i<24;i++){
+   await pause(450);
+   if(signal.aborted)throw Error();
+   const reply=await request('scan-status',{signal});
+   if(!reply.ok)throw Error();
+   const d=await reply.json();
+   if(signal.aborted)throw Error();
+   if(d.state==='error')break;
+   if(d.state==='ready'){renderNetworks(d.networks);return}
+  }
+  throw Error();
+ }catch{
+  if(activeScan===task)info.textContent='扫描未完成，请重新扫描或手动输入。';
+ }finally{
+  clearTimeout(timer);
+  if(activeScan===task){activeScan=null;info.className='';$('rescan').disabled=false}
+ }
+}
+$('scan').onclick=$('rescan').onclick=scan;
+$('ssid').onkeydown=e=>{if(e.key==='ArrowDown'){e.preventDefault();scan()}};
+document.querySelector('form').onsubmit=async e=>{
+ e.preventDefault();if(busy)return;
+ const ssid=$('ssid').value,password=$('password').value;
+ if(!ssid||new TextEncoder().encode(ssid).length>32||password&&!/^(?:[ -~]{8,63}|[0-9a-fA-F]{64})$/.test(password)){
+  say('名称最多 32 字节。密码为 8–63 位 ASCII 或 64 位十六进制，开放网络留空。',true);return;
+ }
+ busy=true;$('fields').disabled=true;$('password').value='';say('正在提交配置…');
+ try{
+  const r=await request('connect',{method:'POST',body:new URLSearchParams({ssid,password})});
+  if(!r.ok){say('未能保存，请检查网络信息后重试。',true);return}
+  for(let i=0;i<75;i++){
+   await pause(1000);
+   if(await result()!=='pending')return;
+  }
+  say('等待超时，请重新查看连接状态。',true);
+ }catch{say('连接可能已切换。请重连打印桥热点查看结果。',true)}
+ finally{busy=false;$('fields').disabled=false}
+};
+$('fields').disabled=true;
+result().catch(()=>say('无法读取状态，请检查与打印桥的连接。',true)).finally(()=>{$('fields').disabled=false});
+</script></body></html>

@@ -23,6 +23,8 @@ tests/make
 tests/large
 tests/golden
 tests/identity
+tests/remote
+tests/cloud_routes
 tests/portal
 tests/known
 tests/*.raw
@@ -33,3 +35,6 @@ tests/*.zjs
 dist/
 private*/
 .env*
+
+host/out/
+*.espota

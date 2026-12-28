@@ -22,6 +22,14 @@ int main(void){
   if(i==0x2b17)want=DRIVER_HP1020;
   else if(i==0x4117)want=DRIVER_HP1018;
   else if(i==0x2c17||i==0x2d17||i==0x3017)want=DRIVER_HP1022;
+  else if(i==0x1317)want=DRIVER_HP1005;
+  else if(i==0x3d17)want=DRIVER_HPP1005;
+  else if(i==0x3e17)want=DRIVER_HPP1006;
+  else if(i==0x4817)want=DRIVER_HPP1007;
+  else if(i==0x4917)want=DRIVER_HPP1008;
+  else if(i==0x3f17)want=DRIVER_HPP1505;
+  usb_report_t r={.vendor=0x03f0,.product=i};
+  assert(local_encoder(&r)==(want==DRIVER_HP1018||want==DRIVER_HP1020||want==DRIVER_HP1022));
   assert(driver_for(0x03f0,i)==want);
   assert(driver_for(i,0x2b17)==(i==0x03f0?DRIVER_HP1020:DRIVER_NONE));
   assert(driver_for(i,0x4117)==(i==0x03f0?DRIVER_HP1018:DRIVER_NONE));

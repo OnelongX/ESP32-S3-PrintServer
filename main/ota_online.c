@@ -1,5 +1,5 @@
-// Online OTA from the project's GitHub Releases (or a custom API/.ota URL).
-// The downloaded PB23OTA1 file is verified with the firmware's embedded public
+// OnePrint cloud OTA using the ESPSIGN1 signed package format.
+// The downloaded ESPSIGN1 file is verified with the firmware's embedded public
 // key before the boot partition is switched; failures keep the running image.
 #include <stdio.h>
 #include <string.h>
@@ -17,12 +17,11 @@
 #include "esp_ota_ops.h"
 #include "esp_app_desc.h"
 #include "cJSON.h"
-#include "mbedtls/sha256.h"
 #include "ota_verify.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-#define OTA_DEFAULT_URL "https://api.github.com/repos/DWCD-Bingo/ESP32-PrintBridge/releases?per_page=5"
+#define OTA_DEFAULT_URL "https://oneprint.cloud/api/v1/ota/esp32-oneprinthp-n16r8/stable.json"
 #define OTA_URL_MAX 256
 #define OTA_LOC_MAX 1024
 #define OTA_JSON_MAX (128 * 1024)
@@ -71,7 +70,7 @@ static esp_err_t on_http_event(esp_http_client_event_t *e){
  return ESP_OK;
 }
 
-// Open a GET request and follow up to 5 redirects manually (GitHub Release
+// Open a GET request and follow up to 5 redirects manually (OnePrint cloud
 // assets redirect to objects.githubusercontent.com). Returns NULL on failure.
 static esp_http_client_handle_t http_open(const char *url,int *status,int *err){
  char cur[OTA_LOC_MAX];
@@ -89,7 +88,7 @@ static esp_http_client_handle_t http_open(const char *url,int *status,int *err){
   cfg.user_data=&ctx;
   esp_http_client_handle_t c=esp_http_client_init(&cfg);
   if(!c){*err=-2;return NULL;}
-  esp_http_client_set_header(c,"User-Agent","ESP32-PrintBridge");
+  esp_http_client_set_header(c,"User-Agent","OnePrintHP");
   esp_http_client_set_header(c,"Accept","*/*");
   if(esp_http_client_open(c,0)!=ESP_OK){
    esp_http_client_cleanup(c);*err=-3;return NULL;
@@ -148,7 +147,7 @@ static bool read_exact(esp_http_client_handle_t c,uint8_t *p,size_t n,int64_t de
 static bool ends_with_ota(const char *s){
  const char *q=strchr(s,'?');
  size_t n=q?(size_t)(q-s):strlen(s);
- return n>4&&!strncasecmp(s+n-4,".ota",4);
+ return n>7&&(!strncasecmp(s+n-7,".espota",7)||!strncasecmp(s+n-4,".ota",4));
 }
 
 static bool parse_ver(const char *s,unsigned *a,unsigned *b,unsigned *c){
@@ -163,13 +162,13 @@ static bool parse_ver(const char *s,unsigned *a,unsigned *b,unsigned *c){
 static void ota_task(void *arg){
  (void)arg;
  bool locked=false,keep=false;
- uint8_t header[128],first[1024],hash[32];
+ uint8_t header[OTA_SIGNED_PREFIX],first[1024];
  uint8_t *buf=NULL;
  char *json=NULL;
  char *url=NULL,msg[180];
  esp_http_client_handle_t c=NULL;
  esp_ota_handle_t handle=0;
- mbedtls_sha256_context hctx;mbedtls_sha256_init(&hctx);
+ psa_hash_operation_t hctx=PSA_HASH_OPERATION_INIT;
  msg[0]=0;
 
  if(!maintenance_begin()){set_stage(5,"打印或启动任务尚未完成，请稍后再试");goto finish;}
@@ -190,7 +189,7 @@ static void ota_task(void *arg){
   if(n<0){
    if(n==-6){
     if(status==403||status==429)
-     snprintf(msg,sizeof msg,"更新源返回 HTTP %d（GitHub API 可能触发限流，请稍后重试或改用 .ota 直链/镜像）",status);
+     snprintf(msg,sizeof msg,"更新源返回 HTTP %d（OnePrint 云端暂时不可用，请稍后重试或改用 .espota 直链）",status);
     else
      snprintf(msg,sizeof msg,"更新源返回 HTTP %d，请检查地址或稍后重试",status);
    }else if(n==-8)snprintf(msg,sizeof msg,"更新源返回内容过大，无法解析");
@@ -199,35 +198,28 @@ static void ota_task(void *arg){
   }
   cJSON *root=cJSON_Parse(json);
   heap_caps_free(json);json=NULL;
-  if(!root){set_stage(5,"更新源返回内容无法解析，请填写 GitHub Releases API 地址或 .ota 直链");goto finish;}
+  if(!root){set_stage(5,"更新源返回内容无法解析，请填写 OnePrint stable.json 地址或 .espota 直链");goto finish;}
+  const char *asset=NULL;
+  // OnePrint cloud returns one immutable release object, keyed by its hash.
+  const char *target=cJSON_GetStringValue(cJSON_GetObjectItem(root,"target"));
+  const char *channel=cJSON_GetStringValue(cJSON_GetObjectItem(root,"channel"));
+  cJSON *release=cJSON_GetObjectItem(root,"release");
+  const char *tag=cJSON_GetStringValue(release?cJSON_GetObjectItem(release,"version"):NULL);
+  const char *u=cJSON_GetStringValue(release?cJSON_GetObjectItem(release,"url"):NULL);
   unsigned x,y,z,best_major=0,best_minor=0,best_patch=0;
   if(!parse_ver(esp_app_get_description()->version,&x,&y,&z)){
    cJSON_Delete(root);set_stage(5,"当前版本格式错误");goto finish;
   }
-  const char *asset=NULL;
-  // A maintenance release or a preview can appear ahead of a stable OTA.
-  for(cJSON *it=cJSON_IsArray(root)?root->child:root;it;it=it->next){
-   if(cJSON_IsTrue(cJSON_GetObjectItem(it,"draft"))||cJSON_IsTrue(cJSON_GetObjectItem(it,"prerelease")))continue;
-   const char *tag=cJSON_GetStringValue(cJSON_GetObjectItem(it,"tag_name"));
-   unsigned a,b,d;
-   if(!parse_ver(tag,&a,&b,&d)||a!=x||strlen(tag)>=sizeof st.tag)continue;
-   if(asset&&(a<best_major||(a==best_major&&(b<best_minor||(b==best_minor&&d<=best_patch)))))continue;
-   char expected[80];
-   snprintf(expected,sizeof expected,"PrintBridge-v%u.%u.%u.ota",a,b,d);
-   cJSON *entry,*assets=cJSON_GetObjectItem(it,"assets");
-   cJSON_ArrayForEach(entry,assets){
-    const char *name=cJSON_GetStringValue(cJSON_GetObjectItem(entry,"name"));
-    const char *u=cJSON_GetStringValue(cJSON_GetObjectItem(entry,"browser_download_url"));
-    if(!name||strcasecmp(name,expected)||!u||!*u)continue;
-    asset=u;best_major=a;best_minor=b;best_patch=d;
-    snprintf(st.tag,sizeof st.tag,"%s",tag);
-    break;
+  if(target&&channel&&!strcmp(target,"esp32-oneprinthp-n16r8")&&!strcmp(channel,"stable")&&tag&&u){
+   unsigned a,d,e;
+   if(parse_ver(tag,&a,&d,&e)&&strlen(tag)<sizeof st.tag){
+    asset=u;best_major=a;best_minor=d;best_patch=e;snprintf(st.tag,sizeof st.tag,"%s",tag);
    }
   }
   if(!asset){
-   cJSON_Delete(root);set_stage(5,"未找到与本机兼容的稳定版 PrintBridge OTA 文件");goto finish;
+   cJSON_Delete(root);set_stage(5,"未找到与本机兼容的稳定版 OnePrintHP OTA 文件");goto finish;
   }
-  if(best_minor<y||(best_minor==y&&best_patch<=z)){
+  if(best_major<x||(best_major==x&&(best_minor<y||(best_minor==y&&best_patch<=z)))){
    snprintf(msg,sizeof msg,"当前已是最新版本 V%s（更新源 %s）",esp_app_get_description()->version,st.tag);
    cJSON_Delete(root);set_stage(6,msg);goto finish;
   }
@@ -250,17 +242,17 @@ static void ota_task(void *arg){
  const esp_partition_t *slot=esp_ota_get_next_update_partition(NULL);
  int64_t deadline=esp_timer_get_time()+180000000;
  if(!read_exact(c,header,sizeof header,deadline)){set_stage(5,"下载中断，已保留当前版本，请重试");goto finish;}
- uint32_t len=0;memcpy(&len,header+8,4);
+ uint32_t len=0;memcpy(&len,header+40,4);
  if(!slot||len<1024||len>slot->size||!authorized(header,len)){
   set_stage(5,"固件签名或格式校验未通过，已保留当前版本");goto finish;
  }
  int64_t clen=esp_http_client_get_content_length(c);
- if(clen>0&&(uint64_t)clen!=(uint64_t)len+128){
+ if(clen>0&&(uint64_t)clen!=(uint64_t)len+OTA_SIGNED_PREFIX){
   set_stage(5,"固件大小与签名信息不符，已保留当前版本");goto finish;
  }
  if(!read_exact(c,first,sizeof first,deadline)){set_stage(5,"下载中断，已保留当前版本，请重试");goto finish;}
  char ver[24]={0};
- if(!image_target_ex(first,false,ver,sizeof ver)){
+ if(!image_target_ex(first,header,false,ver,sizeof ver)){
   set_stage(5,"目标固件版本未高于当前版本或机型不匹配，已保留当前版本");goto finish;
  }
  if(st.tag[0]){
@@ -272,27 +264,27 @@ static void ota_task(void *arg){
  set_stage(2,"正在下载并写入固件…");
  buf=heap_caps_malloc(4096,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
  if(!buf){set_stage(5,"内存不足，请稍后重试");goto finish;}
- if(mbedtls_sha256_starts(&hctx,0)||esp_ota_begin(slot,OTA_WITH_SEQUENTIAL_WRITES,&handle)!=ESP_OK){
+ if(psa_hash_setup(&hctx,PSA_ALG_SHA_256)!=PSA_SUCCESS||esp_ota_begin(slot,OTA_WITH_SEQUENTIAL_WRITES,&handle)!=ESP_OK){
   set_stage(5,"写入备用分区失败，已保留当前版本");goto finish;
  }
- if(mbedtls_sha256_update(&hctx,first,sizeof first)||esp_ota_write(handle,first,sizeof first)!=ESP_OK){
+ if(!ota_chunk(&hctx,first,sizeof first,len,header)||esp_ota_write(handle,first,sizeof first)!=ESP_OK){
   set_stage(5,"写入备用分区失败，已保留当前版本");goto finish;
  }
  size_t got=sizeof first;st.done=(unsigned)got;
  while(got<len){
   size_t want=(len-got)>4096?4096:(len-got);
   if(!read_exact(c,buf,want,deadline)){set_stage(5,"下载中断，已保留当前版本，请重试");goto finish;}
-  if(mbedtls_sha256_update(&hctx,buf,want)||esp_ota_write(handle,buf,want)!=ESP_OK){
+  if(!ota_chunk(&hctx,buf,want,len-got,header)||esp_ota_write(handle,buf,want)!=ESP_OK){
    set_stage(5,"写入备用分区失败，已保留当前版本");goto finish;
   }
   got+=want;st.done=(unsigned)got;
  }
  set_stage(3,"正在校验签名并完成写入…");
- if(mbedtls_sha256_finish(&hctx,hash)||memcmp(hash,header+12,32)){
+ if(!ota_digest_ok(&hctx,header)){
   set_stage(5,"固件完整性校验失败，已保留当前版本");goto finish;
  }
  esp_err_t oe=esp_ota_end(handle);handle=0;
- if(oe!=ESP_OK||esp_ota_set_boot_partition(slot)!=ESP_OK){
+ if(oe!=ESP_OK||!ota_slot_ok(slot,len,header)||esp_ota_set_boot_partition(slot)!=ESP_OK){
   set_stage(5,"切换启动分区失败，已保留当前版本");goto finish;
  }
  st.done=st.total;
@@ -306,7 +298,7 @@ finish:
  if(buf)heap_caps_free(buf);
  if(json)heap_caps_free(json);
  if(url)heap_caps_free(url);
- mbedtls_sha256_free(&hctx);
+ psa_hash_abort(&hctx);
  if(locked&&!keep)maintenance_end();
  if(keep){
   vTaskDelay(pdMS_TO_TICKS(1200));

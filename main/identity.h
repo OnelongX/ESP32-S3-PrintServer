@@ -17,6 +17,10 @@ typedef struct {
 static inline bool supported(const usb_report_t *d){
  return driver_for(d->vendor,d->product)!=DRIVER_NONE;
 }
+static inline bool local_encoder(const usb_report_t *d){
+ const driver_entry_t *e=driver_lookup(driver_for(d->vendor,d->product));
+ return e&&e->local_print;
+}
 static inline bool parse_id(printer_id_t *dst,const uint8_t *p,size_t len){
  *dst=(printer_id_t){0};
  if(len<3 || len>1024)return false;
@@ -43,8 +47,11 @@ static inline bool parse_id(printer_id_t *dst,const uint8_t *p,size_t len){
  return dst->make[0]||dst->model[0]||dst->commands[0]||dst->started;
 }
 void get_report(usb_report_t *);
+unsigned firmware_target(driver_id_t id);
 bool hp_installed(driver_id_t);
+bool hp_ram_only(const driver_entry_t *);
 bool hp_any_installed(void);
 bool hp_store(driver_id_t,const uint8_t *,size_t);
 uint8_t *hp_copy(driver_id_t id,size_t size);
 const char *hp_installed_key(void);
+const char *hp_ram_key(void);

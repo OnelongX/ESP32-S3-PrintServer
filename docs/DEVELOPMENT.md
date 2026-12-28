@@ -1,15 +1,33 @@
 # 开发、测试和发布
 
-使用 ESP-IDF 5.5.3，esp32s3，espressif/mdns 1.16.1。保留仓库的 sdkconfig 和 dependencies.lock。激活 ESP-IDF 的 Python 环境后，在工程根目录执行以下命令。
+使用 Node.js 24、Python 3 和 ESP-IDF 6.1。目标为 esp32s3，使用组件管理器锁定的 mDNS、USB 和 cJSON。先激活 ESP-IDF 环境，再从项目根目录执行。
 
-```bash
-python package.py
+```sh
+npm --prefix web ci
+python -X utf8 package.py
 idf.py -DIDF_TARGET=esp32s3 build
 ```
 
-每次修改 main/index.html、panel.js、plugin.js 或 encode.js，必须先重新生成 main/web.gz。使用 ESP-IDF 组件管理器获取 mdns。源代码仓库不包含 HP 运行文件，开发板可在无打印机时启动设置页面。
+本机验证时复制原 sdkconfig 到 build/sdkconfig.idf6 并向 idf.py 传入该文件的绝对路径作为 SDKCONFIG，避免覆盖原 5.5.3 配置。切换 SDK 版本时使用独立构建目录。固件镜像在 build/OnePrintHP.bin。它是应用分区镜像，不能直接作为工厂合并镜像或签名升级包使用。
+
+每次修改 web/src、main/index.html、main/panel.js、plugin.js 或 encode.js 后重新执行 package.py 并构建固件。脚本将 Svelte 工作台连同 HP 控件打包为 main/web.gz。PDF 渲染器继续由设备上的 /pdf.mjs 和 /worker.mjs 按需提供。
+
+## 接口
+
+工作台通过 web/src/lib/device.svelte.ts 接收 HP 页面客户端的状态和任务事件。凭据与设备通信留在原客户端。浏览器按 A4 生成 2480 × 3508 预览栅格，调用 HP 编码器输出 4960 × 7016 的黑白打印数据。每页提交到 /print 后，必须在 /state 的 webResults 中找到本页票据才继续。系统原生打印仍走 IPP。
 
 ## 本机回归
+
+```sh
+npm --prefix web run check
+npm --prefix web test
+npm --prefix web run test:hp
+node tests/web.cjs
+node tests/panel.cjs
+python -X utf8 tests/regressions.py
+```
+
+浏览器测试使用本机 Edge，可通过 BROWSER_CHANNEL 选择其他已安装的 Chromium 通道。测试拦截所有请求，使用内存中的模拟设备。首页和手机预览保存在 web/test-results。C 语言测试需要安装 GCC 或兼容编译器。
 
 macOS 需 Command Line Tools、CUPS 的 ipptool 和样例、Python 3、Node 20 或以上。执行 `bash tests/check.sh`。可传本地 1020 插件文件路径测试提取，测试仅在回环地址 127.0.0.1:18632 启动模拟服务。
 
@@ -27,6 +45,10 @@ python tools/release.py --out ../dist --key /path/to/private.pem
 
 脚本默认按 Git 索引文件名从工作区读取源码。先核对新增文件已纳入索引，或用 --source-list 提供核准过的 NUL 分隔相对路径清单。生成后自动比对 OTA、工厂镜像、安装 ZIP 与源码 ZIP。请保留原签名密钥以支持已有设备升级。
 
-在 V2.4 自建发行时可用 `openssl ecparam -name prime256v1 -genkey -noout -out ../private.pem` 创建独立密钥，再用 `openssl ec -in ../private.pem -pubout -out main/release.pem` 导出公钥。私钥限持有人访问。换公钥后须先有线安装对应版本。不要提交私钥，不要在不受信任的 PR 里运行签名。
+本版升级包采用 OnePrint ESPSIGN1 格式，包含 140 字节的签名头和原始 ESP 应用镜像。版本、镜像大小、ESP 镜像末尾的 SHA-256 摘要和 P-256 签名必须匹配。签名公钥为 main/ota_public_key.inc。私钥应由发布者单独保管。在线更新只接受更新版本和 esp32-oneprinthp-n16r8 目标。手动上传允许同版本恢复，镜像工程名必须为 OnePrintHP。旧 PB23OTA1 包不兼容。
 
-网页 OTA 包由 128 字节头及 ESP 应用镜像组成。头部包含 PB23OTA1、小端长度、镜像 SHA-256、签名长度、最多 72 字节的 DER 格式 P-256 签名与填充。固件先验证签名，再流式写入备用槽并核对镜像摘要。固件羊只上传 factory 合并镜像，地址 0x0。为每个发行版保留对应源码标签、变更记录和校验值。不要上传开发板读回的 Flash。
+## 串口与云转换回归
+
+`npm --prefix web run test:hp` 会验证从 HP 本地发送切换到 CUPS 时必须确认本次任务，检查发送页数及文件名，并以模拟串口验证两种固件的配网流程。串口表单测试可运行 `gcc -Imain tests/setup.c main/wifi_setup_form.c -o build/setup-test` 后执行生成的程序。串口助手和指令说明见 [COM.md](COM.md)。
+
+云端匹配仅使用 OnePrint 的 register、poll、cups 和 cups/receipt 接口。设备端不接收远程打印或升级命令。生产联调需要有效的设备绑定、网络和已审核机型，不能用模拟结果代替实际出纸验收。

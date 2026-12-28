@@ -14,9 +14,9 @@ async function inflateLimited(data,max){
  return bytes.subarray(0,n);
 }
 async function extractDriver(file,model){
- if(!model||!model.file||!model.bytes)throw Error('请先选择需要准备驱动的打印机型号');
+ if(!model||!model.bytes)throw Error('请先选择需要准备驱动的打印机型号');
  const label=(model.brand||'')+' '+(model.model||''),max=model.bytes;
- if(!file||!file.size||file.size>2097152)throw Error('请选取 '+label+' 的官方插件或 .fw 文件');
+ if(!file||!file.size||file.size>2097152)throw Error('请选取 '+label+' 的启动固件文件');
  let data=new Uint8Array(await file.arrayBuffer());
  if(data[0]===31&&data[1]===139){
   let done=false;
@@ -36,6 +36,6 @@ async function extractDriver(file,model){
    try{const raw=await inflateLimited(data,max);if(raw.length===max)data=raw}catch(e){}
   }
  }
- if(data.length!==max)throw Error('文件不匹配，请选择 '+label+' 的官方插件或原始 .fw 文件');
+ if(data.length!==max)throw Error('文件不匹配，请选择 '+label+' 的启动固件文件');
  return data;
 }

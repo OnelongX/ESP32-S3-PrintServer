@@ -1,3 +1,5 @@
+> 这是旧版 PrintBridge 的历史资料。OnePrintHP 1.0.0 请使用[当前说明](../../README.md)与[串口助手](../../tools/setup.html)，不适用下文的旧密码、固件或分区操作。
+
 # 内测历史资料，仅供开发者参考
 
 # 把 HP LaserJet 1020 接到家里 Wi-Fi

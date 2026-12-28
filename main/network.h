@@ -1,55 +1,70 @@
+#include "cups.h"
 #include "esp_timer.h"
 #include "freertos/semphr.h"
 #include "esp_ota_ops.h"
 static volatile bool online,trying,linked;
+bool station_online(void){return online;}
 static volatile unsigned lost,dhcp_retries;
 static volatile unsigned reason,start_sec;
 static SemaphoreHandle_t config_lock;
 static unsigned seconds(void){return esp_timer_get_time()/1000000;}
-// Driver the user allowed us to fetch automatically after Wi-Fi comes up.
-// 0 none, 1 pending, 2 fetching, 3 done, 4 error. The pending key is kept in NVS
-// so a power loss between saving Wi-Fi and going online still finishes the job.
+// Rebuild the queue from the connected printer on every boot. A saved
+// model preference from older firmware must never trigger a download.
 static char auto_key[12]="",auto_msg[160]="";
 static uint8_t auto_state;
-static unsigned auto_generation,auto_fails;
-static bool auto_worker;
+static unsigned auto_generation,auto_fails,auto_usb;
+static bool auto_worker,prefetch;
 extern bool driver_fetch(driver_id_t,unsigned,char*,size_t);
-static bool auto_save(const char *key){
- nvs_handle_t h;
- if(nvs_open("printbridge",NVS_READWRITE,&h)!=ESP_OK)return false;
- esp_err_t err=*key?nvs_set_str(h,"auto",key):nvs_erase_key(h,"auto");
- if(err==ESP_ERR_NVS_NOT_FOUND&&!*key)err=ESP_OK;
- if(err==ESP_OK)err=nvs_commit(h);
- nvs_close(h);
- return err==ESP_OK;
+static const driver_entry_t *cold_printer(void){
+ usb_report_t p;get_report(&p);
+ const driver_entry_t *e=driver_lookup(driver_for(p.vendor,p.product));
+ return e&&e->needs_fw&&!hp_installed(e->id)&&firmware_target(e->id)?e:NULL;
 }
-// Caller holds config_lock. A later request supersedes any in-flight download.
+// config_lock serializes automatic scheduling, manual retry and cancellation.
 static bool auto_set(const char *key){
  const driver_entry_t *e=driver_from_key(key);
- if(key&&*key&&(!e||!e->needs_fw))return false;
- bool pending=e&&!hp_installed(e->id);
- if(pending&&!auto_worker)return false;
- if(!auto_save(pending?e->key:""))return false;
+ unsigned usb=e?firmware_target(e->id):0;
+ if(key&&*key&&(!e||!e->needs_fw||!usb||hp_installed(e->id)||!auto_worker))return false;
+ if(e&&!prefetch&&auto_usb==usb&&(auto_state==1||auto_state==2))return true;
+ prefetch=false;
  auto_generation++;auto_fails=0;auto_msg[0]=0;
- auto_state=pending?1:e?3:0;
+ if(e)auto_usb=usb;
+ auto_state=e?1:0;
  snprintf(auto_key,sizeof auto_key,"%s",e?e->key:"");
  return true;
 }
-static void auto_init(void){
- nvs_handle_t h;char key[12]={0};size_t n=sizeof key;
- if(nvs_open("printbridge",NVS_READONLY,&h)!=ESP_OK)return;
- bool ok=nvs_get_str(h,"auto",key,&n)==ESP_OK;
- nvs_close(h);
- if(!ok)return;
- const driver_entry_t *e=driver_from_key(key);
- if(e&&e->needs_fw&&!hp_installed(e->id)){
-  snprintf(auto_key,sizeof auto_key,"%s",e->key);auto_state=1;auto_generation++;
- }else if(!auto_save(""))ESP_LOGW("LAN","cannot clear saved download request");
+// Explicit preloads use the download worker and validated storage only.
+// No USB transfer is requested here. prepare() owns cold-start delivery.
+static bool preload_set(const driver_entry_t *e,const char *expected){
+ if(!auto_worker||!e||!e->needs_fw||hp_installed(e->id)||cold_printer()||
+    auto_state==1||auto_state==2)return false;
+ const char *current=hp_ram_only(e)?hp_ram_key():hp_installed_key();
+ if(strcmp(expected,*current?current:"empty"))return false;
+ auto_set(NULL);
+ prefetch=true;auto_state=1;
+ snprintf(auto_key,sizeof auto_key,"%s",e->key);
+ return true;
+}
+static void auto_sync(void){
+ const driver_entry_t *e=cold_printer();
+ if(prefetch){
+  if(!e)return;
+  if((auto_state==1||auto_state==2)&&!strcmp(e->key,auto_key))return;
+  auto_set(NULL);
+ }
+ if(e){
+  if(auto_usb!=firmware_target(e->id))auto_set(e->key);
+ }else if(auto_state&&auto_state!=3)auto_set(NULL);
 }
 bool driver_commit(unsigned generation,driver_id_t id,const uint8_t *buf,size_t n){
  xSemaphoreTake(config_lock,portMAX_DELAY);
  const driver_entry_t *requested=driver_from_key(auto_key);
- bool ok=auto_generation==generation&&auto_state==2&&requested&&requested->id==id&&hp_store(id,buf,n);
+ bool ok=auto_generation==generation&&auto_state==2&&requested&&requested->id==id;
+ if(ok&&prefetch){
+  const driver_entry_t *cold=cold_printer();
+  ok=!cold||cold==requested;
+ }else if(ok)ok=auto_usb&&auto_usb==firmware_target(id);
+ if(ok)ok=hp_store(id,buf,n);
  xSemaphoreGive(config_lock);
  return ok;
 }
@@ -57,8 +72,10 @@ static void auto_loop(void *arg){
  for(;;){
   const driver_entry_t *e=NULL;
   xSemaphoreTake(config_lock,portMAX_DELAY);
+  auto_sync();
   unsigned gen=auto_generation;
-  if(online&&auto_state==1&&(e=driver_from_key(auto_key)))auto_state=2;
+  if(online&&auto_state==1&&(e=driver_from_key(auto_key))&&(prefetch||firmware_target(e->id)==auto_usb))auto_state=2;
+  else e=NULL;
   xSemaphoreGive(config_lock);
   if(e){
    char msg[160]={0};
@@ -66,13 +83,8 @@ static void auto_loop(void *arg){
    xSemaphoreTake(config_lock,portMAX_DELAY);
    if(gen==auto_generation){
     snprintf(auto_msg,sizeof auto_msg,"%s",msg);
-    if(ok||(online&&++auto_fails>=3)){
-     auto_state=ok?3:4;
-     if(!auto_save("")){
-      auto_state=4;
-      snprintf(auto_msg,sizeof auto_msg,"清除待下载记录失败，请重新保存配网设置");
-     }
-    }else{auto_state=1;retry=true;}
+    if(ok||(online&&++auto_fails>=3))auto_state=ok?3:4;
+    else{auto_state=1;retry=true;}
    }
    xSemaphoreGive(config_lock);
    if(retry)vTaskDelay(pdMS_TO_TICKS(4000));
@@ -87,6 +99,7 @@ static void auto_report(cJSON *diag){
  cJSON_AddStringToObject(diag,"autoKey",auto_state?auto_key:"");
  cJSON_AddStringToObject(diag,"autoMsg",auto_state?auto_msg:"");
  cJSON_AddNumberToObject(diag,"autoGeneration",auto_generation);
+ cJSON_AddBoolToObject(diag,"prefetch",prefetch);
  xSemaphoreGive(config_lock);
 }
 static void event(void *ctx,esp_event_base_t base,int32_t id,void *p){
@@ -108,7 +121,7 @@ static void event(void *ctx,esp_event_base_t base,int32_t id,void *p){
 static wifi_config_t fallback;
 static bool trial;
 static volatile bool wifi_recovered;
-static unsigned trial_started;
+static volatile unsigned trial_started;
 static bool save_fallback(bool save){
  nvs_handle_t h;
  if(nvs_open("printbridge",NVS_READWRITE,&h)!=ESP_OK)return false;
@@ -173,18 +186,18 @@ static esp_err_t json_reply(httpd_req_t *r,cJSON *obj){
  httpd_resp_set_hdr(r,"Cache-Control","no-store");
  esp_err_t ret=httpd_resp_sendstr(r,body);free(body);return ret;
 }
-static esp_err_t list_networks(httpd_req_t *r){
- if(!xSemaphoreTake(config_lock,pdMS_TO_TICKS(500)))return httpd_resp_sendstr(r,"null");
+static cJSON *scan_networks(void){
+ if(!xSemaphoreTake(config_lock,pdMS_TO_TICKS(500)))return NULL;
  wifi_scan_config_t opts={.scan_type=WIFI_SCAN_TYPE_ACTIVE,.scan_time.active={.min=40,.max=110}};
  esp_err_t e=esp_wifi_scan_start(&opts,true);
- uint16_t n=40;
+ uint16_t n=24;
  wifi_ap_record_t *rows=calloc(n,sizeof(*rows));
  if(e==ESP_OK){
   if(rows)e=esp_wifi_scan_get_ap_records(&n,rows);
   else {esp_wifi_clear_ap_list();e=ESP_ERR_NO_MEM;}
  }
  xSemaphoreGive(config_lock);
- if(e!=ESP_OK){free(rows);return httpd_resp_sendstr(r,"null");}
+ if(e!=ESP_OK){free(rows);return NULL;}
  cJSON *res=cJSON_CreateArray();
  for(int i=0;i<n;i++){
   const char *name=(char*)rows[i].ssid;
@@ -196,10 +209,14 @@ static esp_err_t list_networks(httpd_req_t *r){
   cJSON_AddStringToObject(row,"ssid",name);
   cJSON_AddNumberToObject(row,"rssi",rows[i].rssi);
   int a=rows[i].authmode;
-  cJSON_AddBoolToObject(row,"supported",a==WIFI_AUTH_WPA2_PSK||a==WIFI_AUTH_WPA_WPA2_PSK||a==WIFI_AUTH_WPA2_WPA3_PSK||a==WIFI_AUTH_WPA3_PSK);
+  cJSON_AddBoolToObject(row,"secure",a!=WIFI_AUTH_OPEN);
+  cJSON_AddBoolToObject(row,"supported",a==WIFI_AUTH_OPEN||a==WIFI_AUTH_WPA2_PSK||a==WIFI_AUTH_WPA_WPA2_PSK||a==WIFI_AUTH_WPA2_WPA3_PSK||a==WIFI_AUTH_WPA3_PSK);
   cJSON_AddItemToArray(res,row);
  }
- free(rows);return json_reply(r,res);
+ free(rows);return res;
+}
+static esp_err_t list_networks(httpd_req_t *r){
+ cJSON *list=scan_networks();return list?json_reply(r,list):httpd_resp_sendstr(r,"null");
 }
 static esp_err_t report(httpd_req_t *r,bool hotspot){
  esp_netif_ip_info_t ip={0};
@@ -237,12 +254,15 @@ static esp_err_t report(httpd_req_t *r,bool hotspot){
   cJSON_AddStringToObject(row,"model",d->model);
   cJSON_AddStringToObject(row,"usb",d->usb);
   cJSON_AddBoolToObject(row,"download",d->needs_fw);
+  cJSON_AddBoolToObject(row,"localPrint",d->local_print);
   if(d->needs_fw){
    cJSON_AddStringToObject(row,"file",d->fw_name);
    cJSON_AddNumberToObject(row,"bytes",d->fw_bytes);
+   if(hp_ram_only(d))cJSON_AddBoolToObject(row,"ramOnly",true);
   }
   cJSON_AddItemToArray(drivers,row);
  }
+ cups_status(res);
  diagnostics(res,phase,reason);
  cJSON *diag=cJSON_GetObjectItem(res,"diagnostics");
  if(diag){

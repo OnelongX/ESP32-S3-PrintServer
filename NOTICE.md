@@ -10,3 +10,7 @@
 - [ESP-IDF v5.5.3](https://github.com/espressif/esp-idf/tree/v5.5.3) 与 [Espressif mDNS 1.16.1](https://components.espressif.com/components/espressif/mdns/versions/1.16.1) 通过构建系统引入。许可见 licenses 及各上游组件。
 - 参考 [SMe12435 的 HP1020 S3 项目](https://github.com/SMe12435/ESP32S3-HP1020-PrintServer)、[OpenPrinting/foo2zjs](https://github.com/OpenPrinting/foo2zjs) 的打印机初始化流程。
 - 项目不包含 HP 插件、打印机启动文件、个人配网信息及升级私钥。用户自行获取并遵守对应软件许可。品牌及商标归各自所有，本项目独立维护，未获得打印机厂商或系统打印平台认证。
+
+## OnePrintHP 工作台
+
+工作台、文件与文档处理、打印预览、OTA 校验逻辑、扫码打印协议和 Brother MFC-7470D 编码器取自本地 oneprint-main-integration 0.5.8 工作区并针对 HP 适配。OnePrint 的 MIT 许可见 web/LICENSE-OnePrint。Svelte 与 Lucide 的许可保存在 licenses 目录。

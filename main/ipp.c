@@ -34,7 +34,7 @@ static int now(void){return time(NULL)%1000000;}
 extern const char *printer_name(void);
 #define NAME printer_name()
 #else
-#define NAME "PrintBridge USB Printer"
+#define NAME "OnePrintHP USB Printer"
 #endif
 #define A4 "iso_a4_210x297mm"
 typedef uint8_t U;
@@ -196,7 +196,7 @@ static void attrs(Conn *c){
  S(0x45,"printer-uri-supported",c->uri);S(0x45,"printer-more-info",c->web);
  S(0x45,"printer-uuid",uuid);K("uri-authentication-supported","none");K("uri-security-supported","none");
  S(0x42,"printer-name",NAME);S(0x41,"printer-info",NAME);S(0x41,"printer-make-and-model",NAME);
- S(0x41,"printer-location","ESP32-S3 LAN");K("ipp-versions-supported","1.1");K("","2.0");
+ S(0x41,"printer-location","OnePrintHP LAN");K("ipp-versions-supported","1.1");K("","2.0");
  int ops[]={2,4,5,6,8,9,10,11};
  for(int i=0;i<8;i++)E(i?"":"operations-supported",ops[i]);
  S(0x47,"charset-configured","utf-8");S(0x47,"charset-supported","utf-8");
@@ -382,7 +382,7 @@ bool start_ipp(void){
  for(int i=0;i<2;i++)
   if(xTaskCreatePinnedToCore(worker,"ipp",8192,(void*)(intptr_t)fd,3,NULL,1)==pdPASS)workers++;
  if(!workers||mdns_init()!=ESP_OK)return false;
- mdns_hostname_set("hp1020-s3");mdns_instance_name_set(NAME);
+ mdns_hostname_set("oneprinthp-s3");mdns_instance_name_set(NAME);
  return true;
 }
 void advertise(bool enabled){
@@ -396,7 +396,7 @@ void advertise(bool enabled){
  if(!enabled)return;
  char product[64];snprintf(product,sizeof product,"(%s)",name);
  mdns_instance_name_set(name);
- mdns_txt_item_t txt[]={{"txtvers","1"},{"qtotal","1"},{"rp","ipp/print"},{"ty",name},{"product",product},{"pdl","image/urf,image/pwg-raster"},{"URF","W8,RS300,DM1,IS1,OB9"},{"Color","F"},{"Duplex","F"},{"UUID",uuid+9},{"note","ESP32-S3 LAN"}};
+ mdns_txt_item_t txt[]={{"txtvers","1"},{"qtotal","1"},{"rp","ipp/print"},{"ty",name},{"product",product},{"pdl","image/urf,image/pwg-raster"},{"URF","W8,RS300,DM1,IS1,OB9"},{"Color","F"},{"Duplex","F"},{"UUID",uuid+9},{"note","OnePrintHP LAN"}};
  if(mdns_service_add(name,"_ipp","_tcp",631,txt,sizeof txt/sizeof *txt)!=ESP_OK)return;
  visible=name;
  ESP_ERROR_CHECK_WITHOUT_ABORT(mdns_service_subtype_add_for_host(name,"_ipp","_tcp",NULL,"_universal"));

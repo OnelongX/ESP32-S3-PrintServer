@@ -43,7 +43,7 @@ def check_layout(data):
         found.append((name.rstrip(b'\0'),addr,size,t,s))
     prev=[(b'factory',0x10000,0x3f0000,0,0),(b'nvs',0x500000,0x6000,1,2),(b'phy_init',0x506000,0x1000,1,1)]
     v22=prev[:1]+[(b'hpdata',0x410000,0x20000,1,0x40)]+prev[1:]
-    if data[0x10050:0x1005c].split(b'\0')[0]!=b'hp1020lan' or found not in (prev,v22):
+    if data[0x10050:0x1005c].split(b'\0')[0]!=b'OnePrintHP' or found not in (prev,v22):
         raise SystemExit('分区或工程不匹配。仅迁移本项目 V2.1 / V2.2 的标准布局。')
 def verify():
     expected={}
@@ -58,7 +58,7 @@ def run(*args,log=False):
     if log:return subprocess.check_output(cmd,text=True)
     subprocess.run(cmd,check=True)
 if __name__=='__main__':
-    parser=argparse.ArgumentParser(description='PrintBridge USB 安装。需要 esptool 4.14.0。')
+    parser=argparse.ArgumentParser(description='OnePrintHP USB 安装。需要 esptool 4.14.0。')
     parser.add_argument('--port',required=True)
     parser.add_argument('--baud',type=int,default=460800)
     parser.add_argument('--mode',choices=['new','migrate'],required=True)
@@ -111,4 +111,4 @@ if __name__=='__main__':
         if driver_file:
             try: os.unlink(driver_file)
             except OSError: pass
-    print('写入完成。打开 tools/setup.html 读取热点和网页访问码。'+('已写入 HP 1020 启动文件。' if driver_file else ''))
+    print('写入完成。打开 tools/setup.html 通过 USB 串口配网，或连接开放热点 OnePrintHP-Setup。'+('已写入 HP 1020 启动文件。' if driver_file else ''))

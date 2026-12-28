@@ -9,6 +9,9 @@
 #include "esp_system.h"
 #include "esp_heap_caps.h"
 #include "identity.h"
+#include "drivers/remote/target.h"
+#include "drivers/remote/remote_print.h"
+extern bool remote_allowed(unsigned rev);
 #include <stdatomic.h>
 static portMUX_TYPE guard=portMUX_INITIALIZER_UNLOCKED;
 static usb_report_t device,shared;
@@ -25,7 +28,13 @@ const char *printer_name(void){
   case DRIVER_HP1020:return "HP LaserJet 1020 Plus";
   case DRIVER_HP1018:return "HP LaserJet 1018";
   case DRIVER_HP1022:return "HP LaserJet 1022";
-  default:return "PrintBridge USB Printer";
+  case DRIVER_HP1005:return "HP LaserJet 1005";
+  case DRIVER_HPP1005:return "HP LaserJet P1005";
+  case DRIVER_HPP1006:return "HP LaserJet P1006";
+  case DRIVER_HPP1007:return "HP LaserJet P1007";
+  case DRIVER_HPP1008:return "HP LaserJet P1008";
+  case DRIVER_HPP1505:return "HP LaserJet P1505";
+  default:return "OnePrintHP USB Printer";
  }
 }
 static usb_host_client_handle_t cl;
@@ -35,7 +44,14 @@ static int addr,iface,ep;
 static bool done,removed,claimed,pending;
 static QueueHandle_t queue;
 #include "esp_random.h"
-typedef struct { uint8_t *p; size_t n; unsigned ticket; } page_t;
+typedef struct { uint8_t *p; size_t n; unsigned ticket,generation,rev; bool mono; int64_t deadline; } page_t;
+static void release_page(page_t *pg){
+ if(pg->rev){
+  volatile uint8_t *b=pg->p;
+  for(size_t i=0;i<pg->n;i++)b[i]=0;
+ }
+ free(pg->p);
+}
 #define RECENT_WEB 8
 static atomic_int web_done[RECENT_WEB];
 static unsigned next_web;
@@ -45,13 +61,24 @@ static void web_finish(unsigned ticket,bool ok){
 int web_result(unsigned i){return i<RECENT_WEB?web_done[i]:0;}
 enum {OFF,START,READY,PRINT,FAIL,WRONG,SENT,NEED_DATA};
 static atomic_int state;
+static atomic_uint usb_epoch,cloud_epoch;
+// Only publish a download target after the USB owner has validated an
+// actual cold start. A reconnect changes the generation even on the same model.
+unsigned firmware_target(driver_id_t id){
+ unsigned gen=usb_epoch;
+ if(state!=NEED_DATA||id==DRIVER_NONE)return 0;
+ usb_report_t p;get_report(&p);
+ return driver_for(p.vendor,p.product)==id&&state==NEED_DATA&&gen==usb_epoch?gen:0;
+}
+unsigned cloud_generation(void){return state==WRONG?atomic_load(&cloud_epoch):0;}
+
 static atomic_int submitted;
 int status(void){ return state; }
 int jobs(void){return submitted;}
 static bool enqueue(uint8_t *p,size_t n,unsigned ticket){
  int prev=state;
  if((prev!=READY&&prev!=SENT)||!queue||!atomic_compare_exchange_strong(&state,&prev,PRINT))return false;
- page_t pg={p,n,ticket};
+ page_t pg={.p=p,.n=n,.ticket=ticket};
  if(xQueueSend(queue,&pg,0)!=pdTRUE){state=FAIL;return false;}
  return true;
 }
@@ -66,12 +93,27 @@ unsigned submit_web_page(uint8_t *p,size_t n){
  }while(repeat);
  return enqueue(p,n,ticket)?ticket:0;
 }
+// A nonzero revision pins a remote job to the original authorization.
+unsigned submit_cloud(uint8_t *p,size_t n,unsigned generation,unsigned rev,bool mono){
+ int prev=WRONG;
+ if(!generation||generation!=cloud_epoch||!queue||!atomic_compare_exchange_strong(&state,&prev,PRINT))return 0;
+ unsigned ticket;
+ bool repeat;
+ do{
+  ticket=esp_random()&0x7fffffff;
+  repeat=!ticket;
+  for(int i=0;i<RECENT_WEB;i++)if(abs(web_done[i])==(int)ticket)repeat=true;
+ }while(repeat);
+ page_t pg={p,n,ticket,generation,rev,mono,esp_timer_get_time()+90000000};
+ if(xQueueSend(queue,&pg,0)!=pdTRUE){state=FAIL;return 0;}
+ return ticket;
+}
 static void host(void *arg){
  for(;;){uint32_t ev=0;usb_host_lib_handle_events(portMAX_DELAY,&ev);}
 }
 static void client(const usb_host_client_event_msg_t *m,void *arg){
  if(m->event==USB_HOST_CLIENT_EVENT_NEW_DEV&&!dev)addr=m->new_dev.address;
- if(m->event==USB_HOST_CLIENT_EVENT_DEV_GONE && m->dev_gone.dev_hdl==dev)removed=true;
+ if(m->event==USB_HOST_CLIENT_EVENT_DEV_GONE && m->dev_gone.dev_hdl==dev){usb_epoch++;cloud_epoch=0;removed=true;}
 }
 static void complete(usb_transfer_t *t){pending=false;done=true;}
 static bool transfer(bool ctrl,int len){
@@ -91,6 +133,28 @@ static bool sendbytes(const uint8_t *p,size_t n){
  }
  return true;
 }
+static bool remote_stop(void *ctx){
+ page_t *pg=ctx;
+ return removed||pending||pg->generation!=cloud_epoch||!remote_allowed(pg->rev)||
+        esp_timer_get_time()>=pg->deadline;
+}
+static int remote_write(void *ctx,const uint8_t *p,size_t n){
+ while(n){
+  size_t k=n>4096?4096:n;
+  if(remote_stop(ctx)||!sendbytes(p,k))return -1;
+  n-=k;p+=k;
+ }
+ return 0;
+}
+static bool remote_send(page_t *pg){
+ if(remote_stop(pg)||pg->mono!=remote_mono(&device))return false;
+ if(!pg->mono)return remote_write(pg,pg->p,pg->n)==0&&!remote_stop(pg);
+ uint8_t *row=heap_caps_malloc(RP_WIDTH,MALLOC_CAP_SPIRAM);
+ printer_io_t io={.ctx=pg,.write=remote_write,.stopped=remote_stop};
+ bool ok=row&&rp_render(&brother_7470d_driver,&io,pg->p,pg->n,row,remote_stop)==0;
+ if(row){memset(row,0,RP_WIDTH);free(row);}
+ return ok&&!remote_stop(pg);
+}
 static int identify(void){
  memset(x->data_buffer,0,4096);
  usb_setup_packet_t *s=(void*)x->data_buffer;
@@ -103,6 +167,12 @@ static const char *fw_stage(driver_id_t d){
  switch(d){
   case DRIVER_HP1018:return "发送 HP LaserJet 1018 启动文件";
   case DRIVER_HP1020:return "发送 HP LaserJet 1020 启动文件";
+  case DRIVER_HP1005:return "发送 HP LaserJet 1005 启动文件";
+  case DRIVER_HPP1005:return "发送 HP LaserJet P1005 启动文件";
+  case DRIVER_HPP1006:return "发送 HP LaserJet P1006 启动文件";
+  case DRIVER_HPP1007:return "发送 HP LaserJet P1007 启动文件";
+  case DRIVER_HPP1008:return "发送 HP LaserJet P1008 启动文件";
+  case DRIVER_HPP1505:return "发送 HP LaserJet P1505 启动文件";
   default:return "发送打印机启动文件";
  }
 }
@@ -111,7 +181,10 @@ static int prepare(int id,driver_id_t d){
  const driver_entry_t *e=driver_lookup(d);
  if(!e){stage("未适配，仅识别，不发送打印数据");return WRONG;}
  if(e->needs_fw&&id==0){
-  if(!hp_installed(d)){stage("需要下载打印机官方驱动");return NEED_DATA;}
+  if(!hp_installed(d)){
+   stage("已自动匹配型号，等待官方驱动下载");
+   return NEED_DATA;
+  }
   stage(fw_stage(d));
   uint8_t *fw=hp_copy(d,e->fw_bytes);
   if(!fw){stage("启动文件已更换或内存不足");return hp_installed(d)?FAIL:NEED_DATA;}
@@ -123,9 +196,11 @@ static int prepare(int id,driver_id_t d){
   while(!removed&&esp_timer_get_time()<until)usb_host_client_handle_events(cl,100);
   if(removed||identify()!=1){stage("未检测到 FWVER，请检查供电后重新上电");return FAIL;}
  }
- stage("打印机就绪");return READY;
+  if(!e->local_print){stage("启动文件已准备，等待云端 CUPS 适配");return WRONG;}
+  stage("打印机就绪");return READY;
 }
 static int init_device(int a){
+ cloud_epoch=0;usb_epoch++;
  device=(usb_report_t){.iface=-1};stage("读取 USB 描述符");
  if(usb_host_device_open(cl,a,&dev)!=ESP_OK)return OFF;
  const usb_device_desc_t *d; const usb_config_desc_t *cfg;
@@ -153,8 +228,16 @@ static int init_device(int a){
  x->device_handle=dev;x->callback=complete;
  stage("读取 IEEE 1284 标识");
  int id=identify();
- if(!supported(&device)){stage("未适配，仅识别，不发送打印数据");return WRONG;}
- return prepare(id,driver_for(device.vendor,device.product));
+ if(!supported(&device)){
+  if(!removed&&!pending&&device.vendor&&device.product&&(device.proto==1||device.proto==2)){
+   cloud_epoch=usb_epoch;stage("无本地驱动，自动检查云端适配");
+  }else stage("当前 USB 接口不能使用云转换");
+ return WRONG;
+ }
+ driver_id_t driver=driver_for(device.vendor,device.product);
+ int result=prepare(id,driver);
+ if(result==WRONG&&!driver_lookup(driver)->local_print)cloud_epoch=usb_epoch;
+ return result;
 }
 static bool detach(void){
  // A transfer belongs to the host until its completion callback has run.
@@ -184,20 +267,25 @@ static void printer(void *arg){
   if(removed){
    state=OFF;
    page_t orphan;
-   if(xQueueReceive(queue,&orphan,0)){web_finish(orphan.ticket,false);free(orphan.p);}
+   if(xQueueReceive(queue,&orphan,0)){web_finish(orphan.ticket,false);release_page(&orphan);}
    if(!detach()){vTaskDelay(pdMS_TO_TICKS(30));continue;}
   }
   if(addr&&!dev){int a=addr;addr=0;state=START;state=init_device(a);}
   if(state==NEED_DATA&&!removed){
    driver_id_t d=driver_for(device.vendor,device.product);
    const driver_entry_t *e=driver_lookup(d);
-   if(e&&(!e->needs_fw||hp_installed(d))){state=START;state=prepare(identify(),d);}
+   if(e&&(!e->needs_fw||hp_installed(d))){
+    state=START;state=prepare(identify(),d);
+    if(state==WRONG&&!e->local_print)cloud_epoch=usb_epoch;
+   }
   }
   page_t pg;
   if(xQueueReceive(queue,&pg,0)){
-   bool ok=state==PRINT&&sendbytes(pg.p,pg.n);
-   free(pg.p);if(ok)submitted++;
-   stage(ok?"上一页已传至 USB":"USB 传输失败");state=ok?SENT:FAIL;web_finish(pg.ticket,ok);
+   bool local=local_encoder(&device);
+   bool target=pg.generation?(pg.generation==cloud_epoch&&!local):local;
+   bool ok=state==PRINT&&target&&!removed&&(pg.rev?remote_send(&pg):sendbytes(pg.p,pg.n));
+   release_page(&pg);if(ok)submitted++;
+   stage(ok?"上一页已传至 USB":"USB 传输失败");state=ok?(pg.generation?WRONG:SENT):FAIL;web_finish(pg.ticket,ok);
   }
  }
 }

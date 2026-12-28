@@ -1,7 +1,5 @@
-// One-click official driver fetch for the supported ZjStream models. The file
-// is downloaded by the device from HP's official plugin mirror (OpenPrinting);
-// it is never bundled with the firmware. Each model is verified against its own
-// length and SHA-256 because the runtime firmware differs between models.
+// Fixed model sources provide either an OpenPrinting plugin or a raw image.
+// Storage verifies the exact size and SHA-256 before replacing either cache.
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -104,6 +102,15 @@ static bool fetch_driver(const driver_entry_t *e,unsigned generation,char *msg,s
   snprintf(msg,cap,"%s %s 的官方驱动已保存，无需重复获取",e->brand,e->model);
   return true;
  }
+ if(!e->fw_name[0]){
+  fw=heap_caps_malloc(e->fw_bytes+1,MALLOC_CAP_SPIRAM);
+  if(!fw){snprintf(msg,cap,"内存不足，请稍后重试");goto out;}
+  int got=0,rc=fetch_url(e->url,fw,e->fw_bytes+1,&got);
+  if(rc||got!=(int)e->fw_bytes){snprintf(msg,cap,"固件下载失败，请稍后重试");goto out;}
+  extern bool driver_commit(unsigned,driver_id_t,const uint8_t *,size_t);
+  if(!driver_commit(generation,e->id,fw,e->fw_bytes)){snprintf(msg,cap,"固件校验未通过或写入失败，请重试");goto out;}
+  ok=true;snprintf(msg,cap,"%s 启动固件已校验%s，打印需云端 CUPS 适配",e->model,hp_ram_only(e)?"并缓存至本次关机":"并保存");goto out;
+ }
  if(!ensure_network_time()){
   snprintf(msg,cap,"时间同步失败，无法校验 HTTPS 证书；请稍后重试或连板子热点手动导入");
   goto out;
@@ -149,7 +156,7 @@ static bool fetch_driver(const driver_entry_t *e,unsigned generation,char *msg,s
   goto out;
  }
  ok=true;
- snprintf(msg,cap,"%s %s 官方驱动已从官方源获取并校验通过，已保存并启用",e->brand,e->model);
+ snprintf(msg,cap,"%s %s 启动固件已校验并保存，连接对应型号冷启动时自动发送。",e->brand,e->model);
 out:
  if(plug)heap_caps_free(plug);
  if(tar)heap_caps_free(tar);

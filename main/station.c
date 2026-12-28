@@ -15,8 +15,6 @@ extern int status(void),jobs(void);
 extern void start_printer(void);
 #define ASSET(x) extern const uint8_t x[] asm("_binary_"#x"_gz_start"), x##_end[] asm("_binary_"#x"_gz_end")
 ASSET(web); ASSET(pdf); ASSET(worker);
-extern const uint8_t coffee_start[] asm("_binary_bingo_wechat_jpg_start");
-extern const uint8_t coffee_end[] asm("_binary_bingo_wechat_jpg_end");
 static esp_netif_t *sta,*ap;
 static volatile bool portal_dns_ok;
 #include "network.h"
@@ -30,6 +28,7 @@ static bool from_ap(httpd_req_t *r){
  return is_ap_address(&local,l,info.ip.addr);
 }
 #include "portal.h"
+#include "setup.h"
 // Captive portal: resolve every A query to the softAP address and bounce any
 // other GET on the hotspot interface to the setup page. Phones and PCs that
 // join the hotspot then open the page automatically.
@@ -65,10 +64,10 @@ static void portal_start(void){
 static esp_err_t portal_redirect(httpd_req_t *r){
  if(from_ap(r)){
   httpd_resp_set_status(r,"302 Found");
-  httpd_resp_set_hdr(r,"Location","http://192.168.4.1/");
+  httpd_resp_set_hdr(r,"Location","http://192.168.4.1/setup");
   httpd_resp_set_hdr(r,"Cache-Control","no-store");
   httpd_resp_set_type(r,"text/html; charset=utf-8");
-  return httpd_resp_sendstr(r,"<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url=http://192.168.4.1/\"><a href=\"http://192.168.4.1/\">打开 ESP32-PrintBridge 配网页面</a>");
+  return httpd_resp_sendstr(r,"<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url=http://192.168.4.1/setup\"><a href=\"http://192.168.4.1/setup\">打开 OnePrintHP 配网页面</a>");
  }
  return httpd_resp_send_err(r,HTTPD_404_NOT_FOUND,"not found");
 }
@@ -77,12 +76,6 @@ static esp_err_t resp(httpd_req_t *r,const char *msg){
  return httpd_resp_sendstr(r,msg);
 }
 #include "update.h"
-// Serve the original JPEG only on demand, independently of the print canvas.
-static esp_err_t coffee_image(httpd_req_t *r){
- httpd_resp_set_type(r,"image/jpeg");
- httpd_resp_set_hdr(r,"Cache-Control","private, max-age=86400");
- return httpd_resp_send(r,(const char *)coffee_start,coffee_end-coffee_start);
-}
 static esp_err_t handler(httpd_req_t *r){
  if(r->method==HTTP_GET){
   const uint8_t *b=web,*e=web_end;
@@ -94,9 +87,7 @@ static esp_err_t handler(httpd_req_t *r){
   httpd_resp_set_type(r,b==web?"text/html; charset=utf-8":"text/javascript");
   return httpd_resp_send(r,(const char*)b,e-b);
  }
- char pass[24]={0};
- if(httpd_req_get_hdr_value_str(r,"X-Print-Key",pass,sizeof pass)!=ESP_OK||strcmp(pass,pin))
-  return httpd_resp_send_err(r,HTTPD_403_FORBIDDEN,"PIN");
+ if(!same_origin(r))return httpd_resp_send_err(r,HTTPD_403_FORBIDDEN,"origin");
  if(!strcmp(r->uri,"/update"))return update(r);
  if(!strcmp(r->uri,"/ota_online")){
   char url[256]={0},msg[200]={0};
@@ -127,7 +118,8 @@ static esp_err_t handler(httpd_req_t *r){
   return resp(r,canceled?"已取消待下载任务":"未能取消，请重试");
  }
  if(!strcmp(r->uri,"/driver")){
-  char key[16]={0},msg[180]={0};
+  char key[16]={0},msg[180]={0},prior[16]={0};
+  bool preload=httpd_req_get_hdr_value_str(r,"X-Print-Cache",prior,sizeof prior)==ESP_OK;
   bool ok=false;
   if(r->content_len>=sizeof key)return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"model");
   if(r->content_len>0){
@@ -137,18 +129,21 @@ static esp_err_t handler(httpd_req_t *r){
     if(got<=0)return ESP_FAIL;
     k+=got;
    }
+   if(memchr(key,0,k))return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"model");
    while(k>0&&(key[k-1]=='\n'||key[k-1]=='\r'||key[k-1]==' '))key[--k]=0;
   }
   const driver_entry_t *d=driver_from_key(key);
   unsigned generation=0;
-  if(!d)snprintf(msg,sizeof msg,"请先选择要下载驱动的打印机品牌和型号");
+  if(!d||!d->needs_fw)snprintf(msg,sizeof msg,"该型号不支持下载启动固件。");
+  else if(hp_installed(d->id)){ok=true;snprintf(msg,sizeof msg,"已缓存该型号的启动固件。");}
+  else if(!preload&&d!=cold_printer())snprintf(msg,sizeof msg,"请重新选择型号后预下载。");
   else if(d->needs_fw&&!online)snprintf(msg,sizeof msg,"开发板尚未接入可上网的 Wi-Fi，请先完成配网；或连板子热点后手动导入本地文件");
   else{
    xSemaphoreTake(config_lock,portMAX_DELAY);
-   ok=!d->needs_fw||auto_set(d->key);
-   if(ok&&d->needs_fw)generation=auto_generation;
+   ok=preload?preload_set(d,prior):auto_set(d->key);
+   if(ok)generation=auto_generation;
    xSemaphoreGive(config_lock);
-   snprintf(msg,sizeof msg,"%s",!ok?"无法保存下载任务":generation?"已加入下载队列":"该型号无需下载");
+   snprintf(msg,sizeof msg,"%s",ok?"已加入下载队列":"正在准备其他固件或缓存已变更，请刷新后重试。");
 
   }
   cJSON *o=cJSON_CreateObject();
@@ -164,11 +159,11 @@ static esp_err_t handler(httpd_req_t *r){
   return list_networks(r);
  }
  bool store=!strcmp(r->uri,"/runtime");
- const driver_entry_t *model=NULL;
+ const driver_entry_t *model=NULL;unsigned usb=0;
  if(store){
   char mk[16]={0};
   if(httpd_req_get_hdr_value_str(r,"X-Print-Model",mk,sizeof mk)==ESP_OK)model=driver_from_key(mk);
-  if(!from_ap(r)||!model||!model->needs_fw||r->content_len!=model->fw_bytes||hp_installed(model->id))
+  if(!from_ap(r)||!model||!(usb=firmware_target(model->id))||model!=cold_printer()||!model->needs_fw||r->content_len!=model->fw_bytes||hp_installed(model->id))
    return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"hotspot only / unknown model / invalid size / already stored");
  }
  bool cfg=!strcmp(r->uri,"/wifi");
@@ -184,27 +179,16 @@ static esp_err_t handler(httpd_req_t *r){
  data[n]=0;
  if(store){
   xSemaphoreTake(config_lock,portMAX_DELAY);
-  bool saved=auto_set(NULL)&&hp_store(model->id,data,n);
+  bool saved=usb==firmware_target(model->id)&&auto_set(NULL)&&hp_store(model->id,data,n);
   xSemaphoreGive(config_lock);free(data);
   char m[180]={0};
-  if(saved)snprintf(m,sizeof m,"%s %s 官方驱动校验通过并已保存",model->brand,model->model);
+  if(saved)snprintf(m,sizeof m,"%s %s 启动固件已校验%s",model->brand,model->model,hp_ram_only(model)?"并缓存至本次关机":"并保存");
   return resp(r,saved?m:"校验或写入失败，请检查所选型号的驱动文件");
  }
  if(cfg){
   cJSON *obj=cJSON_Parse((char*)data);free(data);
   const char *s=cJSON_GetStringValue(cJSON_GetObjectItem(obj,"s")),*p=cJSON_GetStringValue(cJSON_GetObjectItem(obj,"p"));
-  const char *ak=cJSON_GetStringValue(cJSON_GetObjectItem(obj,"auto"));
-  wifi_config_t c={0};
-  bool ok=s&&p&&strlen(s)>0&&strlen(s)<=32&&strlen(p)>=8&&strlen(p)<=63;
-  if(ok){
-   memcpy(c.sta.ssid,s,strlen(s));memcpy(c.sta.password,p,strlen(p));
-   c.sta.threshold.authmode=WIFI_AUTH_WPA2_PSK;
-   xSemaphoreTake(config_lock,portMAX_DELAY);
-   ok=change_wifi(&c);
-   bool consent_ok=!ok||auto_set(ak);
-   xSemaphoreGive(config_lock);
-   if(!consent_ok){cJSON_Delete(obj);return resp(r,"已提交网络配置，但未能更新自动下载设置，请重新保存");}
-  }
+  bool ok=apply_wifi(s,p);
   cJSON_Delete(obj);
   return resp(r,ok?"配置已保存，请等待局域网地址出现":"未能保存网络，请核对名称、密码长度及设备存储空间");
  }
@@ -227,33 +211,32 @@ void app_main(void){
  ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT,ESP_EVENT_ANY_ID,event,NULL));
  ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT,IP_EVENT_STA_GOT_IP,event,NULL));
  ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
- credentials();extern void hp_init(void);hp_init();
+ extern void hp_init(void);hp_init();
  recover_wifi_on_boot();
- auto_init();
  auto_worker=xTaskCreate(auto_loop,"auto",8192,NULL,2,NULL)==pdPASS;
  if(!auto_worker)ESP_LOGW("LAN","auto driver task failed");
- wifi_config_t a={.ap={.max_connection=4,.authmode=WIFI_AUTH_WPA2_PSK,.channel=6}};
- strcpy((char*)a.ap.ssid,apname);strcpy((char*)a.ap.password,hotkey);
+ wifi_config_t a={.ap={.max_connection=4,.authmode=WIFI_AUTH_OPEN,.channel=6}};
+ strcpy((char*)a.ap.ssid,apname);
  wifi_config_t old={0};esp_wifi_get_config(WIFI_IF_AP,&old);
- if(memcmp(old.ap.ssid,a.ap.ssid,sizeof a.ap.ssid)||memcmp(old.ap.password,a.ap.password,sizeof a.ap.password))
+ if(old.ap.authmode!=WIFI_AUTH_OPEN||memcmp(old.ap.ssid,a.ap.ssid,sizeof a.ap.ssid)||memcmp(old.ap.password,a.ap.password,sizeof a.ap.password))
   ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP,&a));
  ESP_ERROR_CHECK(esp_wifi_start());esp_wifi_set_ps(WIFI_PS_NONE);
  wifi_config_t s={0};esp_wifi_get_config(WIFI_IF_STA,&s);trying=s.sta.ssid[0]!=0;
  ESP_ERROR_CHECK(xTaskCreate(connect_loop,"join",4096,NULL,2,NULL)==pdPASS?ESP_OK:ESP_ERR_NO_MEM);
- httpd_config_t h=HTTPD_DEFAULT_CONFIG();h.stack_size=16384;h.max_uri_handlers=16;h.lru_purge_enable=true;h.recv_wait_timeout=15;h.uri_match_fn=httpd_uri_match_wildcard;
+ httpd_config_t h=HTTPD_DEFAULT_CONFIG();h.stack_size=16384;h.max_uri_handlers=26;h.lru_purge_enable=true;h.recv_wait_timeout=15;h.uri_match_fn=httpd_uri_match_wildcard;
  httpd_handle_t server;ESP_ERROR_CHECK(httpd_start(&server,&h));
  const char *urls[]={"/","/pdf.mjs","/worker.mjs","/wifi","/state","/print","/scan","/runtime","/update","/driver","/ota_online","/driver_cancel"};
  for(int i=0;i<sizeof urls/sizeof urls[0];i++){
   httpd_uri_t route={.uri=urls[i],.method=i<3?HTTP_GET:HTTP_POST,.handler=handler};
   ESP_ERROR_CHECK(httpd_register_uri_handler(server,&route));
  }
- httpd_uri_t coffee={.uri="/bingo-wechat.jpg",.method=HTTP_GET,.handler=coffee_image};
- ESP_ERROR_CHECK(httpd_register_uri_handler(server,&coffee));
+ start_setup(server);
+ cups_start(server);
  httpd_uri_t portal={.uri="/*",.method=HTTP_GET,.handler=portal_redirect};
  ESP_ERROR_CHECK(httpd_register_uri_handler(server,&portal));
  portal_start();
  for(int i=0;i<8;i++){
-  ESP_LOGI("LAN","PrintBridge HTTP ready, heap PSRAM %u, host starts in %ds",(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),8-i);
+  ESP_LOGI("LAN","OnePrintHP HTTP ready, heap PSRAM %u, host starts in %ds",(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),8-i);
   vTaskDelay(1000);
  }
  start_printer();

@@ -1,7 +1,6 @@
 #pragma once
 #include "esp_ota_ops.h"
 #include "esp_app_format.h"
-#include "mbedtls/sha256.h"
 #include <stdatomic.h>
 #include "ota_verify.h"
 
@@ -18,35 +17,35 @@ static bool exact(httpd_req_t *r,uint8_t *p,size_t n,int64_t deadline){
  return true;
 }
 static esp_err_t update(httpd_req_t *r){
- // Both AP and LAN requests reach here after X-Print-Key authentication.
+ // The same signed-image policy applies over the AP and LAN.
  // Source interface never substitutes for signature and image checks.
  const esp_partition_t *slot=esp_ota_get_next_update_partition(NULL);
- if(!slot||r->content_len<128+1024||r->content_len>128+slot->size)
+ if(!slot||r->content_len<OTA_SIGNED_PREFIX+1024||r->content_len>OTA_SIGNED_PREFIX+slot->size)
   return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"invalid OTA layout or size");
  if(!maintenance_begin())return resp(r,"打印或启动任务尚未完成，请稍后再试");
  bool success=false;esp_ota_handle_t handle=0;
- uint8_t header[128],hash[32],*buf=heap_caps_malloc(4096,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
- size_t left=r->content_len-128;
- mbedtls_sha256_context ctx;mbedtls_sha256_init(&ctx);
+ uint8_t header[OTA_SIGNED_PREFIX],*buf=heap_caps_malloc(4096,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+ size_t left=r->content_len-OTA_SIGNED_PREFIX;
+ psa_hash_operation_t ctx=PSA_HASH_OPERATION_INIT;
  const char *msg="签名或目标机型不符，保留当前版本";
  int64_t deadline=esp_timer_get_time()+180000000;
  if(!buf||!exact(r,header,sizeof header,deadline)||!authorized(header,left)||
-    !exact(r,buf,1024,deadline)||!image_target(buf))goto done;
+    !exact(r,buf,1024,deadline)||!image_target_ex(buf,header,true,NULL,0))goto done;
  msg="升级中断或校验失败，保留当前版本";
- if(mbedtls_sha256_starts(&ctx,0)||esp_ota_begin(slot,OTA_WITH_SEQUENTIAL_WRITES,&handle)!=ESP_OK)goto done;
+ if(psa_hash_setup(&ctx,PSA_ALG_SHA_256)!=PSA_SUCCESS||esp_ota_begin(slot,OTA_WITH_SEQUENTIAL_WRITES,&handle)!=ESP_OK)goto done;
  for(size_t n=1024;;){
-  if(mbedtls_sha256_update(&ctx,buf,n)||esp_ota_write(handle,buf,n)!=ESP_OK)goto done;
+  if(!ota_chunk(&ctx,buf,n,left,header)||esp_ota_write(handle,buf,n)!=ESP_OK)goto done;
   left-=n;if(!left)break;
   n=left>4096?4096:left;
   if(!exact(r,buf,n,deadline))goto done;
  }
- if(mbedtls_sha256_finish(&ctx,hash)||memcmp(hash,header+12,32))goto done;
+ if(!ota_digest_ok(&ctx,header))goto done;
  esp_err_t e=esp_ota_end(handle);handle=0;
- if(e!=ESP_OK||esp_ota_set_boot_partition(slot)!=ESP_OK)goto done;
+ if(e!=ESP_OK||!ota_slot_ok(slot,r->content_len-OTA_SIGNED_PREFIX,header)||esp_ota_set_boot_partition(slot)!=ESP_OK)goto done;
  success=true;msg="已校验，正在重启。请重新连接，刷新后核对版本和分区。";
 done:
  if(handle)esp_ota_abort(handle);
- free(buf);mbedtls_sha256_free(&ctx);
+ free(buf);psa_hash_abort(&ctx);
  if(!success)maintenance_end();
 
  httpd_resp_set_hdr(r,"Connection","close");

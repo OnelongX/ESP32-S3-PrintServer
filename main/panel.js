@@ -1,4 +1,4 @@
-let lastReport,lastState,driverList=[],driverMatch=null,dlTimer=null,consentModel=null;
+let lastReport,lastState,driverList=[],driverMatch=null,pickerSignature='',pickerMatchKey='',dlTimer=null;
 let otaExpected='',otaPrevious='',otaSlot='',otaDeadline=0;
 let otaTimer=null,otaActive=false,otaRebooting=false,otaTick=0,otaLast=0;
 
@@ -14,91 +14,60 @@ function renderQR(text){
 
 function needDownload(x){return !!x&&x.download!==false}
 
-function buildDrivers(list){
- const pick=$('driverPick'),sig=JSON.stringify(list);
- if(pick.dataset.sig===sig)return;
- pick.dataset.sig=sig;
- const old=pick.value;
- pick.replaceChildren(new Option('请选择打印机品牌和型号',''));
- const groups={};
- for(const x of list){
-  let g=groups[x.brand];
-  if(!g){g=document.createElement('optgroup');g.label=x.brand;pick.add(g);groups[x.brand]=g}
-  g.append(new Option(x.model,x.key));
- }
- if(old&&list.some(x=>x.key===old))pick.value=old;
+function chosenDriver(){
+ const key=$('driverPick').value;
+ return key?driverList.find(x=>x.key===key):driverMatch;
 }
 
-function chosenDriver(){
- if(driverMatch)return driverMatch;
- return driverList.find(x=>x.key===$('driverPick').value)||null;
-}
+$('driverPick').onchange=()=>{
+ $('result').textContent='';$('plugin').value='';
+ if(lastState)manualUI(lastState,driverUI(lastState));
+};
 
 function driverUI(v){
- const d=v.diagnostics,net=v.phase==='online'&&v.ip!=='0.0.0.0';
- const pick=$('driverPick'),det=$('detected');
+ const d=v.diagnostics,picker=$('driverPick');
  driverList=Array.isArray(v.drivers)?v.drivers:[];
- buildDrivers(driverList);
- const usb=(d.usb||'').toLowerCase();
- const connected=!!usb;
- driverMatch=connected&&d.driver?(driverList.find(x=>x.key===d.driver)||null):null;
- const chosen=chosenDriver();
- const hasDl=needDownload(chosen);
- const make=(d.manufacturer||'').trim(),mdl=(d.model||'').trim();
- const name1284=make&&mdl?(mdl.toLowerCase().startsWith(make.toLowerCase())?mdl:make+' '+mdl):(make||mdl);
- if(connected){
-  det.hidden=false;
-  if(driverMatch){
-   det.textContent=needDownload(driverMatch)?
-    '已识别到 USB 打印机：'+(name1284||driverMatch.model)+'，已自动匹配官方驱动。':
-    '已识别到 USB 打印机：'+(name1284||driverMatch.model)+'，该型号无需驱动文件。';
-  }else if(d.knownModel){
-   det.textContent='已识别到打印机：'+d.knownBrand+' '+d.knownModel+'（'+usb.toUpperCase()+'）· 打印协议 '+d.printLanguage+' · 适配状态：'+d.support+'。'+(name1284?'':'未读到 1284 标识，按 USB ID 识别。');
-  }else{
-   det.textContent='已识别到 USB 设备：'+(name1284?name1284+'（'+usb.toUpperCase()+'）':usb.toUpperCase())+'，未收录该机型。';
-  }
- }else{
-  det.hidden=true;det.textContent='';
+ driverMatch=d.usb&&d.driverMatch?driverList.find(x=>x.key===d.driver)||null:null;
+ const signature=JSON.stringify([driverList,driverMatch?.key]);
+ if(signature!==pickerSignature){
+  const previous=picker.value;
+  const label=driverMatch?'自动匹配 · '+driverMatch.model:'自动匹配 USB 打印机';
+  const sorted=[...driverList].sort((a,b)=>Number(b.download)-Number(a.download)||a.model.localeCompare(b.model));
+  picker.replaceChildren(new Option(label,''),...sorted.map(x=>new Option(x.model+(!x.download?' · 无需下载':x.localPrint===false?' · 云端 CUPS':''),x.key)));
+  // A newly detected USB printer must become the automatic selection. Keep a
+  // deliberate user choice while the same printer remains connected.
+  const matchChanged=(driverMatch?.key||'')!==pickerMatchKey;
+  picker.value=matchChanged?(driverMatch?.key||''):(driverList.some(x=>x.key===previous)?previous:'');
+  pickerMatchKey=driverMatch?.key||'';
+  pickerSignature=signature;
  }
- pick.hidden=!!driverMatch;
- const supportText=driverList.map(x=>x.brand+' '+x.model).join('、');
- let help='';
- if(driverMatch){
-  help=needDownload(driverMatch)?
-   '已自动识别为 '+driverMatch.brand+' '+driverMatch.model+'，将下载其官方驱动（约 117KB），校验通过后自动保存并启用；下载与使用需遵守厂商插件许可。':
-   '已自动识别为 '+driverMatch.brand+' '+driverMatch.model+'，该型号自带打印固件，无需下载驱动文件；打印机就绪后可直接打印。';
- }else{
-  if(connected){
-   if(d.knownModel)help='当前机型（'+d.knownBrand+' '+d.knownModel+'）适配状态：'+d.support+'，当前固件暂不能驱动它。目前固件可直接支持的型号：'+(supportText||'暂无')+'。'+(chosen?'':'如需为已支持型号提前准备驱动，可在上方手动选择。');
-   else help='当前连接的打印机未收录适配。目前固件可直接支持的型号：'+(supportText||'暂无')+'。'+(chosen?'':'可手动选择已支持的型号下载驱动。');
-  }
-  else if(!chosen)help='未检测到 USB 打印机，请选择你使用的打印机品牌和型号。';
-  if(chosen){
-   help+=needDownload(chosen)?
-    '将下载 '+chosen.brand+' '+chosen.model+' 的官方驱动（约 117KB），校验通过后自动保存并启用；下载与使用需遵守厂商插件许可。':
-    chosen.brand+' '+chosen.model+' 无需下载或上传驱动文件，连接打印机后可直接打印。';
-  }
- }
- if(!net&&(!chosen||hasDl))help+='开发板尚未连上可上网的 Wi-Fi，请先完成上方配网；或连板子热点 '+apname+' 打开 192.168.4.1 手动导入本地驱动文件。';
- $('autoHelp').textContent=help;
- const btn=$('autoDriver');
- btn.textContent=chosen&&!hasDl?'该型号无需下载驱动文件':'下载官方驱动并启用';
- btn.hidden=!!(driverMatch&&!needDownload(driverMatch));
- btn.disabled=!chosen||!hasDl||!net||busy;
- $('licHint').hidden=!!chosen&&!hasDl;
- const previousConsent=consentModel?.key;
- consentModel=(chosen&&hasDl&&d.installed!==chosen.key)?chosen:null;
- if(previousConsent!==consentModel?.key)$('autoConsent').checked=false;
- const wrap=$('autoWrap');
- if(wrap){
-  if(consentModel){
-   wrap.hidden=false;
-   $('autoConsentText').textContent='同意厂商插件许可，联网后自动获取 '+consentModel.brand+' '+consentModel.model+' 的官方驱动';
-  }else{
-   wrap.hidden=true;$('autoConsent').checked=false;
-  }
- }
- return {chosen,hasDl};
+ const chosen=chosenDriver(),hasDl=needDownload(chosen),matched=!!chosen&&chosen===driverMatch;
+ const cached=hasDl&&(chosen.key===d.installed||chosen.key===d.ramInstalled||(matched&&d.runtimeStored));
+ const cold=matched&&hasDl&&v.state===7&&!cached;
+ const pending=['pending','fetching'].includes(d.autoDriver);
+ const blocked=v.native_busy||[1,3].includes(v.state)||d.ota?.busy||v.cups?.busy;
+ const waiting=v.state===7&&!matched;
+ $('runtime').hidden=false;
+ picker.disabled=busy||!driverList.length;
+ $('autoDriver').hidden=!hasDl||pending;
+ $('autoDriver').disabled=!hasDl||cached||pending||busy||!!blocked||waiting||v.phase!=='online';
+ $('autoDriver').textContent=cached?'启动固件已就绪':cold?'下载启动固件':'预下载到打印桥';
+ $('cancelDriver').hidden=!pending;
+ const name=chosen?.model||'';
+ const help=!chosen?'连接 HP 打印机后自动匹配，也可以选择型号提前下载启动固件。':
+  !hasDl?name+' 无需下载启动固件。':
+  cached?name+' 已就绪，连接该型号并冷启动时自动发送。':
+  waiting?'请等当前打印机完成启动固件准备后再预下载。':
+  blocked?'设备正在启动、打印或更新，请稍后再试。':
+  v.phase!=='online'?'请先连接可上网的 Wi-Fi。':
+  cold?'已匹配 '+name+'，联网后自动下载并校验启动固件。':
+  '可预下载 '+name+' 的启动固件，仅在 USB 型号匹配且需要冷启动时发送。';
+ $('autoHelp').textContent=help+(chosen?.ramOnly?' 启动固件仅缓存在内存中，打印桥重启后按需重新获取。':'')+
+  (chosen?.localPrint===false?' 打印需要云端 CUPS 匹配成功。':'');
+ $('where').textContent=cold?(v.ap?'也可导入与当前打印机对应的启动固件。':'如需离线导入，请连接 '+apname+' 热点。'):'';
+ $('where').hidden=!cold;
+ $('licHint').hidden=!hasDl;
+ return {chosen,hasDl,cold};
 }
 
 function idCard(v){
@@ -111,16 +80,18 @@ function idCard(v){
  let text='已识别到打印机：'+name+'（'+usb.toUpperCase()+'）';
  if(d.printLanguage)text+='· 打印协议 '+d.printLanguage;
  if(d.knownModel)text+=' · 适配状态：'+d.support;
- else text+=' · 未收录该机型';
+ else if(!v.cups?.generation)text+=' · 未收录该机型';
  const m=driverList.find(x=>x.key===d.driver)||null;
- text+=d.driverMatch?(m&&!needDownload(m)?' · 无需驱动文件，可直接打印':d.runtimeStored?' · 官方驱动已保存，可打印':d.fwver?' · 打印机已启动，断电后需要启动文件':' · 需下载官方驱动后使用'):' · 当前固件暂不支持打印';
+ if(v.cups?.generation)text+=v.cups.ready?' · 云端 CUPS 可用':' · '+v.cups.message;
+ else if(m?.localPrint===false)text+=' · '+d.stage;
+ else text+=d.driverMatch?(m&&!needDownload(m)?' · 无需驱动文件，可直接打印':d.runtimeStored?' · 启动固件已保存，可打印':d.fwver?' · 打印机已启动，断电后需要启动文件':' · 需下载启动固件后使用'):' · 本地暂不支持打印';
  el.textContent=text;
- el.className=d.driverMatch?'yes':'wait';
+ el.className=v.cups?.ready||[2,6].includes(v.state)?'yes':'wait';
  el.hidden=false;
 }
 
 function manualUI(v,ui){
- const manual=!!(v.ap&&ui.chosen&&ui.hasDl);
+ const manual=!!(v.ap&&ui.cold);
  $('plugin').hidden=$('import1020').hidden=!manual;
  $('import1020').disabled=!manual||busy;
 }
@@ -132,7 +103,7 @@ function showDevice(v){
  const otaNet=v.phase==='online'&&v.ip!=='0.0.0.0';
  const updateBusy=busy||v.native_busy||[1,3].includes(v.state)||!!d.ota?.busy;
  $('otaCheck').disabled=!otaNet||updateBusy;
- $('otaHelp').textContent=otaNet?'从 GitHub Releases 获取最新签名固件，校验通过后自动重启。升级中请勿断电。':'请先在页面顶部连接可上网的家庭 Wi-Fi（板子热点本身不能联网）；离线时可在下方手动上传 .ota 文件。';
+ $('otaHelp').textContent=otaNet?'从 OnePrint 云端获取最新签名固件，校验通过后自动重启。升级中请勿断电。':'请先在设备设置中连接可上网的家庭 Wi-Fi（板子热点本身不能联网）；离线时可在下方手动上传 .espota 文件。';
  $('upgrade').disabled=updateBusy;
  $('stage').textContent=d.stage;
  $('device').textContent=d.knownModel?d.knownBrand+' '+d.knownModel:([d.manufacturer,d.model].filter(Boolean).join(' ')||'暂无型号');
@@ -143,39 +114,30 @@ function showDevice(v){
  $('support').textContent=d.support||'未收录';
  const ui=driverUI(v);
  idCard(v);
+
  const au=d.autoDriver||'';
- $('cancelDriver').hidden=!['pending','fetching'].includes(au);
+
  const ae=$('autoState');
  if(ae){
   if(au){
    const am=driverList.find(x=>x.key===d.autoKey);
    const an=am?am.brand+' '+am.model:(d.autoKey||'');
-   const at={pending:'已同意厂商插件许可：联网后自动获取 '+an+' 的官方驱动（等待网络）',fetching:'正在后台从官方源获取 '+an+' 的官方驱动…',done:'已自动获取并启用 '+an+' 的官方驱动',error:'自动获取驱动失败：'+(d.autoMsg||'请稍后重试')}[au]||'';
+   const at={pending:'等待下载 '+an+' 的启动固件',fetching:'正在后台获取 '+an+' 的启动固件…',done:'',error:ui.chosen?.key===d.autoKey?'下载失败：'+(d.autoMsg||'请稍后重试'):''}[au]||'';
    ae.hidden=!at;ae.textContent=at;ae.className=au==='error'?'badText':au==='done'?'okText':'hint';
   }else{ae.hidden=true;ae.textContent='';}
  }
  const m=driverList.find(x=>x.key===d.driver)||null;
  const noDl=!!(d.driverMatch&&m&&!needDownload(m));
- const stored=noDl?'该型号无需驱动文件':d.installed?('已存官方驱动 '+d.installed):'未存官方驱动';
+ const stored=noDl?'该型号无需驱动文件':[d.installed&&'已存启动固件 '+d.installed,d.ramInstalled&&'内存缓存 '+d.ramInstalled].filter(Boolean).join(' · ')||'未存启动固件';
  $('health').textContent='V'+d.version+' · '+d.reset+' · 已运行 '+d.uptime+' 秒\n内部可用最低 '+d.internalMinKB+' KB · 外部可用 '+d.psramKB+' KB\n'+
- (d.usb?(d.driverMatch?'驱动已匹配':'仅识别，当前固件暂不能驱动此型号'):'等待连接')+' · '+stored;
- $('runtime').hidden=noDl||!!(ui.chosen&&d.installed===ui.chosen.key);
+ (d.usb?(d.driverMatch?'驱动已匹配':v.cups?.ready?'云端已匹配':v.cups?.remoteRoute==='mono'?'已匹配扫码打印驱动':'没有本地驱动'):'等待连接')+' · '+stored;
  manualUI(v,ui);
- $('where').textContent=(v.ap?
-  '首次使用请先准备打印机官方驱动：选择品牌和型号后点击上方按钮联网获取，或在下方选择对应型号的官方插件（.plugin）校验后保存到开发板。':
-  '首次使用请先准备打印机官方驱动：选择品牌和型号后点击上方按钮自动获取，或连板子热点 '+apname+' 打开 192.168.4.1 手动导入。')+
-  'HP LaserJet 1022 / 1022n / 1022nw 无需下载驱动。';
 }
 
 $('cancelDriver').onclick=async()=>{
  if(busy)return;
- $('autoConsent').checked=false;
- try{$('note').textContent=await api('driver_cancel',null,null,10000);await state()}
- catch(e){$('note').textContent='未能确认取消，请重新检查驱动状态。'}
-};
-$('driverPick').onchange=()=>{
- $('result').textContent='';
- if(lastState)manualUI(lastState,driverUI(lastState));
+ try{$('result').textContent=await api('driver_cancel',null,null,10000);await state()}
+ catch(e){$('result').textContent='未能确认取消，请重新检查驱动状态。'}
 };
 
 $('export').onclick=()=>{
@@ -184,7 +146,7 @@ $('export').onclick=()=>{
  $('review').hidden=false;$('review').value=text;
  const a=document.createElement('a');
  a.href=URL.createObjectURL(new Blob([text],{type:'application/json'}));
- a.download='printbridge-diagnostics.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)
+ a.download='oneprinthp-diagnostics.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)
 };
 
 function openDownloadModal(chosen){
@@ -197,8 +159,8 @@ function openDownloadModal(chosen){
  $('dlIcon').textContent='';
  $('dlClose').hidden=true;
  $('dlNote').hidden=false;
- $('dlTitle').textContent='正在下载官方驱动';
- $('dlText').textContent='正在从官方源获取 '+chosen.brand+' '+chosen.model+' 的官方驱动，并校验文件完整性…';
+ $('dlTitle').textContent='正在下载启动固件';
+ $('dlText').textContent='正在获取 '+chosen.brand+' '+chosen.model+' 的启动固件，并校验文件完整性…';
 }
 function finishDownloadModal(ok,msg){
  $('dlSpin').hidden=true;
@@ -206,7 +168,7 @@ function finishDownloadModal(ok,msg){
  $('dlIcon').className='dlIcon '+(ok?'ok':'bad');
  $('dlIcon').textContent=ok?'✓':'✕';
  $('dlBox').className='dlBox '+(ok?'ok':'bad');
- $('dlTitle').textContent=ok?'官方驱动已就绪':'下载未完成';
+ $('dlTitle').textContent=ok?'启动固件已就绪':'下载未完成';
  $('dlText').textContent=msg;
  if(ok){
   $('dlNote').hidden=true;
@@ -229,7 +191,7 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape'){if(!$('dlMask').hid
 $('import1020').onclick=async()=>{
  if(busy)return;
  const chosen=chosenDriver();
- if(!chosen||!needDownload(chosen)){$('result').textContent='请先选择需要准备驱动的打印机品牌和型号';return}
+ if(!chosen||chosen!==driverMatch||!needDownload(chosen)||!lastState.ap||lastState.state!==7){$('result').textContent='请先连接需要启动文件的打印机';return}
  busy=true;controls();$('import1020').disabled=true;
  try{
   const b=await extractDriver($('plugin').files[0],chosen);
@@ -241,12 +203,17 @@ $('import1020').onclick=async()=>{
 $('autoDriver').onclick=async()=>{
  if(busy)return;
  const chosen=chosenDriver();
- if(!chosen||!needDownload(chosen))return;
+ if(!needDownload(chosen)||$('autoDriver').disabled)return;
+ const preload=chosen!==driverMatch||lastState.state!==7;
+ const slot=chosen.ramOnly?lastReport.ramInstalled:lastReport.installed;
+ const old=driverList.find(x=>x.key===slot);
+ if(preload&&old&&old.key!==chosen.key&&!confirm('预下载 '+chosen.model+' 将替换'+(chosen.ramOnly?'内存中':'打印桥上')+'的 '+old.model+' 启动固件。继续吗？'))return;
+ const headers=preload?{'X-Print-Cache':slot||'empty'}:null;
  openDownloadModal(chosen);
  busy=true;controls();$('autoDriver').disabled=true;
  let ok=false,msg='';
  try{
-  const raw=await api('driver',chosen.key,null,15000);
+  const raw=await api('driver',chosen.key,headers,15000);
   let res;try{res=JSON.parse(raw)}catch(e){res={ok:true,msg:raw}}
   ok=!!res.ok;msg=res.msg||raw;
   if(ok&&res.generation){
@@ -257,8 +224,8 @@ $('autoDriver').onclick=async()=>{
     const d=(await pollState(5000)).diagnostics;
     if(d.autoGeneration!==res.generation||d.autoKey!==chosen.key){msg='此下载任务已取消或被替换。';break}
     if(d.autoDriver==='done'||d.autoDriver==='error'){
-     ok=d.autoDriver==='done'&&d.installed===chosen.key;
-     msg=d.autoMsg||(ok?'官方驱动已保存。':'未能保存驱动。');break
+     ok=d.autoDriver==='done'&&[d.installed,d.ramInstalled].includes(chosen.key);
+     msg=d.autoMsg||(ok?'启动固件已保存。':'未能保存驱动。');break
     }
    }
   }
@@ -273,7 +240,7 @@ $('autoDriver').onclick=async()=>{
 $('upgrade').onclick=async()=>{
  const file=$('release').files[0],out=$('upgradeStatus');
  if(busy||polling||$('upgrade').disabled){out.textContent='正在读取状态、打印或升级，请稍后重试';return}
- if(!file||!file.name.toLowerCase().endsWith('.ota')||file.size<1152||file.size>0x3f0080){out.textContent='请选择签名 .ota 文件';return}
+ if(!file||!(/(?:\.espota|\.ota)$/i.test(String(file.name||'')))||file.size<1164||file.size>0x3f008c){out.textContent='请选择 OnePrint 签名 .espota 文件';return}
  if(!confirm('将校验并安装 '+file.name+'，成功后自动重启。继续吗？'))return;
  busy=true;controls();$('upgrade').disabled=true;out.textContent='正在写入备用分区，请保持供电…';
  try{out.textContent=await api('update',file,null,190000)}
@@ -364,8 +331,8 @@ function updateOtaModal(o){
 async function pollState(ms){
  const ctl=new AbortController(),t=setTimeout(()=>ctl.abort(),ms);
  try{
-  const r=await fetch('/state',{method:'POST',headers:{'X-Print-Key':key},signal:ctl.signal});
-  if(r.status===403)signOut();
+  const r=await fetch('/state',{method:'POST',signal:ctl.signal});
+
   if(!r.ok)throw Error('HTTP '+r.status);
   return JSON.parse(await r.text());
  }finally{clearTimeout(t)}
@@ -410,6 +377,7 @@ if($('otaCheck'))$('otaCheck').onclick=async()=>{
  const out=$('upgradeStatus');
  if(busy||polling){out.textContent='正在读取状态，请稍后重试';return}
  if(!lastState||lastState.phase!=='online'||lastState.ip==='0.0.0.0'){out.textContent='请先连接可上网的家庭 Wi-Fi（板子热点本身不能联网）；离线时可在下方手动上传 .ota。';return}
+ if(!confirm('检查更新后，如有新版会自动安装并重启打印桥。现在继续吗？'))return;
  const src=$('otaSrc').value.trim();
  try{localStorage.setItem('pbOtaSrc',src)}catch(e){}
  openOtaModal();

@@ -1,3 +1,4 @@
+// OnePrintHP 2026-12-29: integrated GPL encoder from whuib/ESP32-PrintBridge 9a22c91 (see NOTICE.md).
 /*
  *  Header file for the arithmetic encoder and decoder of
  *  the portable JBIG compression library
@@ -47,6 +48,10 @@ struct jbg_ardec_state {
 void arith_encode_init(struct jbg_arenc_state *s, int reuse_st);
 void arith_encode_flush(struct jbg_arenc_state *s);
 void arith_encode(struct jbg_arenc_state *s, int cx, int pix);
+void jbig_encode_line(struct jbg_arenc_state *s, const unsigned char *a_row,
+                      const unsigned char *b_row, int stride,
+                      int same_bit, int encode_pixels,
+                      unsigned char *buf, int *pos, int cap);
 void arith_decode_init(struct jbg_ardec_state *s, int reuse_st);
 int  arith_decode(struct jbg_ardec_state *s, int cx);
 

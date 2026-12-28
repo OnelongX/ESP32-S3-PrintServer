@@ -9,6 +9,7 @@
 #include "esp_system.h"
 #include "esp_heap_caps.h"
 #include "identity.h"
+#include "native_print.h"
 #include "drivers/remote/target.h"
 #include "drivers/remote/remote_print.h"
 extern bool remote_allowed(unsigned rev);
@@ -39,12 +40,13 @@ const char *printer_name(void){
 }
 static usb_host_client_handle_t cl;
 static usb_device_handle_t dev;
-static usb_transfer_t *x;
+static usb_transfer_t *x,*second;
+static bool second_pending;
 static int addr,iface,ep;
 static bool done,removed,claimed,pending;
 static QueueHandle_t queue;
 #include "esp_random.h"
-typedef struct { uint8_t *p; size_t n; unsigned ticket,generation,rev; bool mono; int64_t deadline; } page_t;
+typedef struct { uint8_t *p; size_t n; unsigned ticket,generation,rev; bool mono; int64_t deadline; bool cloud; } page_t;
 static void release_page(page_t *pg){
  if(pg->rev){
   volatile uint8_t *b=pg->p;
@@ -75,15 +77,76 @@ unsigned cloud_generation(void){return state==WRONG?atomic_load(&cloud_epoch):0;
 static atomic_int submitted;
 int status(void){ return state; }
 int jobs(void){return submitted;}
-static bool enqueue(uint8_t *p,size_t n,unsigned ticket){
+bool printer_hd(void){
+ usb_report_t report;get_report(&report);
+ return driver_for(report.vendor,report.product)==DRIVER_HP1020;
+}
+unsigned printer_generation(void){return usb_epoch;}
+
+// IPP reserves PRINT until the final acknowledgement. Only IPP uses ticket 0.
+// The producer increments outstanding before handing ownership to the USB task.
+static atomic_uint native_epoch,outstanding;
+static atomic_bool stopped;
+static int64_t transfer_us,blocked_us;
+static bool sent_any;
+bool native_begin(unsigned generation){
+ int prev=state;
+ if(!generation||generation!=usb_epoch||!queue||outstanding||
+    (prev!=READY&&prev!=SENT)||!atomic_compare_exchange_strong(&state,&prev,PRINT))return false;
+ if(generation!=usb_epoch){
+  int active=PRINT;atomic_compare_exchange_strong(&state,&active,prev);
+  return false;
+ }
+ transfer_us=blocked_us=0;sent_any=false;stopped=false;native_epoch=generation;
+ return true;
+}
+bool native_running(void){return !stopped&&native_epoch==usb_epoch&&state==PRINT;}
+void native_cancel(void){stopped=true;}
+bool native_submit(uint8_t *p,size_t n){
+ if(!native_running())return false;
+ page_t pg={.p=p,.n=n,.generation=native_epoch};
+ int64_t start=esp_timer_get_time();
+ outstanding++;
+ bool ok=xQueueSend(queue,&pg,pdMS_TO_TICKS(30000))==pdTRUE;
+ if(!ok){stopped=true;outstanding--;}
+ blocked_us+=esp_timer_get_time()-start;
+ return ok;
+}
+bool printer_wait_idle(void){
+ int64_t start=esp_timer_get_time();
+ while(outstanding){
+  if(esp_timer_get_time()-start>120000000){stopped=true;return false;}
+  vTaskDelay(1);
+ }
+ blocked_us+=esp_timer_get_time()-start;
+ return native_running();
+}
+bool native_end(int *usb_ms,int *wait_ms){
+ bool ok=printer_wait_idle();
+ if(outstanding){
+  int active=PRINT;
+  if(native_epoch==usb_epoch)atomic_compare_exchange_strong(&state,&active,FAIL);
+  return false;
+ }
+ *usb_ms=transfer_us/1000;*wait_ms=blocked_us/1000;
+ int active=PRINT;
+ if(native_epoch!=usb_epoch||!atomic_compare_exchange_strong(&state,&active,sent_any?SENT:READY))return false;
+ return ok;
+}
+
+static bool enqueue(uint8_t *p,size_t n,unsigned ticket,bool hd,unsigned gen){
+ if(!gen||gen!=usb_epoch||(hd&&!printer_hd()))return false;
  int prev=state;
  if((prev!=READY&&prev!=SENT)||!queue||!atomic_compare_exchange_strong(&state,&prev,PRINT))return false;
- page_t pg={.p=p,.n=n,.ticket=ticket};
+ if(gen!=usb_epoch){
+  int active=PRINT;atomic_compare_exchange_strong(&state,&active,prev);
+  return false;
+ }
+ page_t pg={.p=p,.n=n,.ticket=ticket,.generation=gen};
  if(xQueueSend(queue,&pg,0)!=pdTRUE){state=FAIL;return false;}
  return true;
 }
-bool submit(uint8_t *p,size_t n){return enqueue(p,n,0);}
-unsigned submit_web_page(uint8_t *p,size_t n){
+unsigned submit_web_page(uint8_t *p,size_t n,bool hd,unsigned gen){
  unsigned ticket;
  bool repeat;
  do{
@@ -91,7 +154,7 @@ unsigned submit_web_page(uint8_t *p,size_t n){
   repeat=ticket==0;
   for(int i=0;i<RECENT_WEB;i++)if(abs(web_done[i])==(int)ticket)repeat=true;
  }while(repeat);
- return enqueue(p,n,ticket)?ticket:0;
+ return enqueue(p,n,ticket,hd,gen)?ticket:0;
 }
 // A nonzero revision pins a remote job to the original authorization.
 unsigned submit_cloud(uint8_t *p,size_t n,unsigned generation,unsigned rev,bool mono){
@@ -104,7 +167,7 @@ unsigned submit_cloud(uint8_t *p,size_t n,unsigned generation,unsigned rev,bool 
   repeat=!ticket;
   for(int i=0;i<RECENT_WEB;i++)if(abs(web_done[i])==(int)ticket)repeat=true;
  }while(repeat);
- page_t pg={p,n,ticket,generation,rev,mono,esp_timer_get_time()+90000000};
+ page_t pg={p,n,ticket,generation,rev,mono,esp_timer_get_time()+90000000,true};
  if(xQueueSend(queue,&pg,0)!=pdTRUE){state=FAIL;return 0;}
  return ticket;
 }
@@ -115,7 +178,10 @@ static void client(const usb_host_client_event_msg_t *m,void *arg){
  if(m->event==USB_HOST_CLIENT_EVENT_NEW_DEV&&!dev)addr=m->new_dev.address;
  if(m->event==USB_HOST_CLIENT_EVENT_DEV_GONE && m->dev_gone.dev_hdl==dev){usb_epoch++;cloud_epoch=0;removed=true;}
 }
-static void complete(usb_transfer_t *t){pending=false;done=true;}
+static void complete(usb_transfer_t *t){
+ if(t==second)second_pending=false;
+ else {pending=false;done=true;}
+}
 static bool transfer(bool ctrl,int len){
  done=false;x->num_bytes=len;x->bEndpointAddress=ctrl?0:ep;
  esp_err_t e=ctrl?usb_host_transfer_submit_control(cl,x):usb_host_transfer_submit(x);
@@ -132,6 +198,46 @@ static bool sendbytes(const uint8_t *p,size_t n){
   n-=k;p+=k;
  }
  return true;
+}
+// Buffer ownership stays with the host until complete(), even after removal.
+// Start the second bulk OUT while the first is still in flight. Keep startup
+// firmware, remote printing and CUPS on their original synchronous paths.
+static bool send_page(const uint8_t *p,size_t n){
+ if(!second)return sendbytes(p,n);
+ usb_transfer_t *slots[]={x,second};
+ bool *inflight[]={&pending,&second_pending};
+ int64_t expiry[2]={0};
+ unsigned issued=0,finished=0;
+ while(n||finished<issued){
+  // A host event can finish both transfers. Check both before refilling.
+  while(n&&issued-finished<2&&(issued==finished||*inflight[finished%2])){
+   unsigned i=issued%2;
+   usb_transfer_t *t=slots[i];
+   int k=n>4096?4096:n;
+   memcpy(t->data_buffer,p,k);
+   t->num_bytes=k;t->bEndpointAddress=ep;
+   if(removed||usb_host_transfer_submit(t)!=ESP_OK)return false;
+   *inflight[i]=true;expiry[i]=esp_timer_get_time()+30000000;
+   p+=k;n-=k;issued++;
+  }
+  unsigned i=finished%2;
+  while(*inflight[i]&&!removed&&esp_timer_get_time()<expiry[i])usb_host_client_handle_events(cl,20);
+  usb_transfer_t *t=slots[i];
+  if(removed||*inflight[i]||t->status!=USB_TRANSFER_STATUS_COMPLETED||t->actual_num_bytes!=t->num_bytes)return false;
+  finished++;
+ }
+ return true;
+}
+static void native_consume(page_t *pg,bool target){
+ if(!target||removed||!native_running())stopped=true;
+ else {
+  int64_t start=esp_timer_get_time();
+  bool ok=send_page(pg->p,pg->n);
+  transfer_us+=esp_timer_get_time()-start;
+  if(ok){sent_any=true;submitted++;stage("上一页已传至 USB");}
+  else {stopped=true;state=FAIL;stage("USB 传输失败");}
+ }
+ release_page(pg);outstanding--;
 }
 static bool remote_stop(void *ctx){
  page_t *pg=ctx;
@@ -235,17 +341,21 @@ static int init_device(int a){
  return WRONG;
  }
  driver_id_t driver=driver_for(device.vendor,device.product);
+ if(local_encoder(&device)&&usb_host_transfer_alloc(4096,0,&second)==ESP_OK){
+  second->device_handle=dev;second->callback=complete;
+ }
  int result=prepare(id,driver);
  if(result==WRONG&&!driver_lookup(driver)->local_print)cloud_epoch=usb_epoch;
  return result;
 }
 static bool detach(void){
  // A transfer belongs to the host until its completion callback has run.
- if(pending)return false;
+ if(pending||second_pending)return false;
  if(claimed){
   if(usb_host_interface_release(cl,dev,iface)!=ESP_OK)return false;
   claimed=false;
  }
+ if(second){if(usb_host_transfer_free(second)!=ESP_OK)return false;second=NULL;}
  if(x){if(usb_host_transfer_free(x)!=ESP_OK)return false;x=NULL;}
  if(usb_host_device_close(cl,dev)!=ESP_OK)return false;
  dev=NULL;removed=false;ep=iface=0;device=(usb_report_t){.iface=-1};
@@ -267,7 +377,11 @@ static void printer(void *arg){
   if(removed){
    state=OFF;
    page_t orphan;
-   if(xQueueReceive(queue,&orphan,0)){web_finish(orphan.ticket,false);release_page(&orphan);}
+   while(xQueueReceive(queue,&orphan,0)){
+    release_page(&orphan);
+    if(orphan.ticket)web_finish(orphan.ticket,false);
+    else {stopped=true;outstanding--;}
+   }
    if(!detach()){vTaskDelay(pdMS_TO_TICKS(30));continue;}
   }
   if(addr&&!dev){int a=addr;addr=0;state=START;state=init_device(a);}
@@ -282,14 +396,20 @@ static void printer(void *arg){
   page_t pg;
   if(xQueueReceive(queue,&pg,0)){
    bool local=local_encoder(&device);
-   bool target=pg.generation?(pg.generation==cloud_epoch&&!local):local;
-   bool ok=state==PRINT&&target&&!removed&&(pg.rev?remote_send(&pg):sendbytes(pg.p,pg.n));
+   bool target=pg.cloud?(pg.generation==cloud_epoch&&!local):(pg.generation==usb_epoch&&local);
+   if(!pg.ticket){native_consume(&pg,target);continue;}
+   bool ok=state==PRINT&&target&&!removed&&
+           (pg.rev?remote_send(&pg):pg.cloud?sendbytes(pg.p,pg.n):send_page(pg.p,pg.n));
    release_page(&pg);if(ok)submitted++;
-   stage(ok?"上一页已传至 USB":"USB 传输失败");state=ok?(pg.generation?WRONG:SENT):FAIL;web_finish(pg.ticket,ok);
+   if(target){
+    stage(ok?"上一页已传至 USB":"USB 传输失败");
+    state=ok?(pg.cloud?WRONG:SENT):FAIL;
+   }
+   web_finish(pg.ticket,ok);
   }
  }
 }
 void start_printer(void){
- queue=xQueueCreate(1,sizeof(page_t));
+ queue=xQueueCreate(2,sizeof(page_t));
  if(!queue||xTaskCreate(printer,"printer",6144,NULL,3,NULL)!=pdPASS){state=FAIL;stage("打印队列或任务创建失败");}
 }

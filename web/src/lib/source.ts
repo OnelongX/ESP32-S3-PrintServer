@@ -30,7 +30,7 @@ export interface Source {
   dpi: number | null; // images
   // Draws a page rotated by rot, s pixels per point, its rotated top left at
   // (tx, ty) canvas pixels. PDF pages repaint the whole canvas white first.
-  draw(canvas: HTMLCanvasElement, page: number, rot: Rotation, s: number, tx: number, ty: number, print?: boolean): Promise<void>;
+  draw(canvas: HTMLCanvasElement, page: number, rot: Rotation, s: number, tx: number, ty: number, print?: boolean, stretchX?: number): Promise<void>;
   pin?(): void;
   unpin?(): void;
   close(): void;
@@ -66,14 +66,14 @@ async function openPdf(blob: Blob): Promise<Source> {
     kind: 'pdf',
     pages,
     dpi: null,
-    async draw(canvas, page, rot, s, tx, ty, print = false) {
+    async draw(canvas, page, rot, s, tx, ty, print = false, stretchX = 1) {
       const p = await doc.getPage(page + 1);
       const viewport = p.getViewport({ scale: s, rotation: (p.rotate + rot) % 360 });
       await p.render({
         canvas,
         canvasContext: canvas.getContext('2d')!,
         viewport,
-        transform: [1, 0, 0, 1, tx, ty],
+        transform: [stretchX, 0, 0, 1, tx, ty],
         intent: print ? 'print' : 'display',
         background: '#ffffff',
       }).promise;
@@ -135,10 +135,11 @@ async function openImage(blob: Blob, dpi: number | null): Promise<Source> {
     kind: 'image',
     pages: [size],
     dpi,
-    async draw(canvas, _page, rot, s, tx, ty) {
+    async draw(canvas, _page, rot, s, tx, ty, _print, stretchX = 1) {
       const ctx = canvas.getContext('2d')!;
       ctx.save();
-      ctx.setTransform(...contentMatrix(rot, size.w, size.h, { scale: s, x: tx, y: ty }, 1));
+      ctx.setTransform(stretchX, 0, 0, 1, 0, 0);
+      ctx.transform(...contentMatrix(rot, size.w, size.h, { scale: s, x: tx, y: ty }, 1));
       ctx.scale(ptPerPx, ptPerPx);
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
@@ -162,10 +163,10 @@ export function cachedSource(key: string, open: () => Promise<Source>): Promise<
       kind: raw.kind,
       pages: raw.pages,
       dpi: raw.dpi,
-      async draw(canvas, page, rot, s, tx, ty, print) {
+      async draw(canvas, page, rot, s, tx, ty, print, stretchX) {
         const release = hold();
         try {
-          await raw.draw(canvas, page, rot, s, tx, ty, print);
+          await raw.draw(canvas, page, rot, s, tx, ty, print, stretchX);
         } finally {
           release();
         }

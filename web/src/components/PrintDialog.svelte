@@ -27,6 +27,7 @@
     storePresets,
     upsertPreset,
     type PrintPreset,
+    type Quality,
   } from '../lib/print-presets';
   import { whiteCanvas, type Source } from '../lib/source';
   import { toast } from '../lib/ui.svelte';
@@ -40,6 +41,11 @@
   const paper = 'a4';
   const gray = true;
   import {conversionOffer, renderCupsPdf, sendCupsPdf, cupsMaxSheets} from '../lib/cups';
+  import { renderHpPage } from '../lib/hp-page';
+  let quality = $state<Quality>('auto');
+  const supportsHD = $derived(!!device.report?.hdCapable);
+  const localMode = $derived(quality==='auto' ? (supportsHD?'hd':'standard') : quality);
+  $effect(()=>{ if(!supportsHD && quality==='hd')quality='auto'; });
   let cloudDpi = $state<300|600>(300);
   const dpi = $derived(device.cloud ? cloudDpi : 600);
   let consent = $state(0);
@@ -166,8 +172,8 @@
       }
       return;
     }
-    const sheet = whiteCanvas(2480,3508);
-    const ctx = sheet.getContext('2d')!;
+    const mode = localMode;
+    const sheet = mode === 'fast' ? whiteCanvas(2480,3508) : null;
     const scale = 300 / 72;
     const placement = { fit, orientation };
     phase = 'send';
@@ -176,9 +182,11 @@
     try {
       await window.hpBridge.print({
         name: file.name, pages,
-        async draw(index) {
+        async draw(index,cancelled) {
           const ps = source.pages[index];
           const pl = place(ps.w,ps.h,paper,placement.fit,placement.orientation);
+          if(!sheet)return renderHpPage(source,index,pl,mode==='hd',cancelled);
+          const ctx = sheet.getContext('2d')!;
           ctx.setTransform(1,0,0,1,0,0);
           ctx.fillStyle = '#fff';
           ctx.fillRect(0,0,sheet.width,sheet.height);
@@ -199,7 +207,7 @@
       toast(displayError(e,'打印中断'),'error');
     } finally {
       source.unpin?.();
-      sheet.width = sheet.height = 1;
+      if(sheet)sheet.width = sheet.height = 1;
       phase = 'setup';
     }
   }
@@ -220,13 +228,15 @@
 
     fit = p.fit;
     orientation = p.orientation;
+    if(device.cloud)cloudDpi=p.dpi;
+    else quality=p.quality==='hd'&&!supportsHD?'auto':p.quality??'auto';
 
   }
 
   function savePreset() {
     const name = sanitizeName(presetDraft);
     if (!name) return;
-    presets = upsertPreset(presets, { name, paper, fit, orientation, gray, dpi });
+    presets = upsertPreset(presets, { name, paper, fit, orientation, gray, dpi, quality });
     storePresets(presets);
     presetName = name;
     presetDraft = '';
@@ -295,7 +305,7 @@
             <input class="input" placeholder="新预设名称" maxlength={MAX_NAME} bind:value={presetDraft} />
             <button class="btn" onclick={savePreset} disabled={!presetDraft.trim()}>保存当前设置</button>
           </div>
-          <span class="small muted">保存缩放和方向设置。份数仅用于本次打印。</span>
+          <span class="small muted">保存缩放、方向和打印质量。份数仅用于本次打印。</span>
         </div>
         <div class="field">
           <span class="label">份数</span>
@@ -334,7 +344,16 @@
             <label class="small"><input type="checkbox" checked={!!consent} onchange={e=>consent=e.currentTarget.checked?(device.cups?.generation||0):0}/> 同意将本次选中页面生成的 PDF 发往 OnePrint 云端转换（最多 8 页、2 MB）</label>
           </div>
         {:else}
-          <p class="small muted">HP 激光打印 · A4 黑白单面 · 600 dpi 输出</p>
+          <div class="field">
+            <span class="label">打印质量</span>
+            <select class="input" aria-label="打印质量" bind:value={quality}>
+              <option value="auto">自动 · {supportsHD?'高清':'标准'}</option>
+              <option value="fast">快速 · 300 dpi 渲染</option>
+              <option value="standard">标准 · 600 dpi</option>
+              {#if supportsHD}<option value="hd">高清 · 1200 × 600 dpi</option>{/if}
+            </select>
+            <span class="small muted">A4 黑白单面 · {localMode==='hd'?'高清适合小字和细线，处理时间较长':'600 × 600 dpi 输出'}</span>
+          </div>
         {/if}
       </fieldset>
     </div>

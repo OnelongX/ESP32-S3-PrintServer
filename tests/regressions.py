@@ -36,6 +36,103 @@ def part(name,a,b):
     s=(root/'main'/name).read_text(encoding='utf-8')
     start=s.index(a)
     return s[start:s.index(b,start)]
+def usb_pipeline(d):
+    # Use the real queue and bulk transfer loops against a deterministic host.
+    source=r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdbool.h>
+#include <stdatomic.h>
+#define pdTRUE 1
+#define pdMS_TO_TICKS(v) (v)
+#define ESP_OK 0
+#define USB_TRANSFER_STATUS_COMPLETED 0
+static int64_t clock_us;
+static int64_t esp_timer_get_time(void){return clock_us;}
+static int queue=1,cl,ep=1;
+static bool pending,second_pending,done,removed;
+static atomic_uint usb_epoch=1;
+enum {READY,SENT,PRINT,FAIL};
+static atomic_int submitted,state=READY;
+typedef struct { uint8_t data_buffer[4096];int status,num_bytes,actual_num_bytes,bEndpointAddress; } usb_transfer_t;
+static usb_transfer_t buffers[2],*x=buffers,*second=buffers+1;
+static void stage(const char *s){assert(s);}
+static bool printer_hd(void){return true;}
+static void vTaskDelay(int delay);
+""" + part('printer.c','typedef struct { uint8_t *p;', '#define RECENT_WEB') + r"""
+static page_t list[2];
+static int len,peak,queued,fault,bytes;
+static int xQueueSend(int q,page_t *pg,int ticks){
+ assert(q==1&&ticks>=0);
+ if(len==2)return 0;
+ list[len++]=*pg;return pdTRUE;
+}
+static int usb_host_transfer_submit(usb_transfer_t *t){
+ assert(t->bEndpointAddress==1);
+ assert(!(t==x?pending:second_pending));
+ for(int i=0;i<t->num_bytes;i++)assert(t->data_buffer[i]==(uint8_t)(bytes+i));
+ bytes+=t->num_bytes;
+ queued++;
+ if(queued>peak)peak=queued;
+ return ESP_OK;
+}
+""" + part('printer.c','static atomic_uint native_epoch','unsigned submit_web_page') + \
+    part('printer.c','static void complete','static bool transfer(') + r"""
+static bool sendbytes(const uint8_t *p,size_t n){assert(p&&n);bytes+=n;return true;}
+static void usb_host_client_handle_events(int who,int ticks){
+ assert(who==cl&&ticks>0);
+ clock_us+=1000;
+ if(fault==3){removed=true;usb_epoch++;return;}
+ usb_transfer_t *t=pending?x:second;
+ t->actual_num_bytes=t->num_bytes-(fault==1);
+ t->status=fault==2;
+ complete(t);queued--;
+ if(fault==4&&second_pending){second->status=1;complete(second);queued--;}
+}
+""" + part('printer.c','static bool send_page','static bool remote_stop') + r"""
+static void vTaskDelay(int delay){
+ assert(delay&&len);
+ page_t pg=list[0];list[0]=list[1];len--;
+ native_consume(&pg,pg.generation==usb_epoch);
+}
+static void push(int n){
+ uint8_t *p=malloc(n);
+ for(int i=0;i<n;i++)p[i]=(uint8_t)i;
+ assert(native_submit(p,n));
+}
+int main(void){
+ int tx,wait;
+ assert(!native_begin(2)&&native_begin(1));
+ assert(!native_begin(1)&&!enqueue(NULL,0,7,false,1));
+ push(8192);push(12289);
+ assert(outstanding==2&&state==PRINT);
+ assert(native_end(&tx,&wait)&&peak==2&&bytes==20481&&tx==6&&wait==6);
+ assert(submitted==2&&state==SENT&&!outstanding);
+ assert(native_begin(1));push(32);push(64);native_cancel();
+ assert(!native_end(&tx,&wait)&&submitted==2&&!len);
+ assert(native_begin(1));push(30);usb_epoch++;state=READY;
+ assert(!native_end(&tx,&wait)&&submitted==2&&state==READY);
+ assert(!enqueue(NULL,0,7,true,1));
+ second=NULL;
+ assert(native_begin(2));push(5000);
+ assert(native_end(&tx,&wait)&&submitted==3);
+ second=buffers+1;
+ for(fault=1;fault<=4;fault++){
+  pending=second_pending=removed=false;bytes=queued=0;state=READY;
+  assert(native_begin(usb_epoch));push(16384);push(10);
+  assert(!native_end(&tx,&wait)&&state==FAIL&&submitted==3&&!outstanding);
+  assert(bytes==8192);
+ }
+ return 0;
+}
+"""
+    exe=d/'usb_pipeline'
+    subprocess.run([shutil.which('cc') or 'gcc','-Wall','-Wextra','-Werror','-std=c11','-x','c','-','-o',str(exe)],input=source,text=True,check=True)
+    subprocess.run([str(exe)],check=True,timeout=10)
+    print('USB double buffering, short write, stall, disconnect, fallback and cancellation OK')
+
 def remote_protocol(d):
     # Run the firmware dispatcher with an in-memory transport and USB sink.
     code=r"""
@@ -245,4 +342,5 @@ with tempfile.TemporaryDirectory() as temp:
     if len(sys.argv)>1:installer(d,['ERASE','AGREE'],base+flash,pathlib.Path(sys.argv[1]).read_bytes())
     host(d)
     remote_protocol(d)
+    usb_pipeline(d)
     print('Offline install, opt-out, stale commits, warm/cold start and 200 model changes OK')

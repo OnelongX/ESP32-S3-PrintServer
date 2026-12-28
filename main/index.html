@@ -433,6 +433,8 @@ async function printPages(pages,single,job){
  if(busy||!pages.length)return;
  if(!printerReady()){say('打印机尚未就绪，请等状态显示“已就绪”后再打印。');return}
  if(!job&&!rendered){say('请先等待预览生成完成。');return}
+ const generation=lastState?.usbGeneration;
+ const headers=generation?{'X-Print-Generation':String(generation)}:null;
  busy=true;batch={i:0,total:pages.length,cancel:false,done:0,single:!!single,
   name:job?.name||doc&&$('file').files?.[0]?.name||printFiles[0]?.name||'测试页',time:Date.now()};
  notifyJob('正在打印');controls();
@@ -444,7 +446,7 @@ async function printPages(pages,single,job){
    let source=ctx;
    if(job){
     job.progress(batch.done,pages.length);
-    source=await job.draw(n-1);
+    source=await job.draw(n-1,()=>batch.cancel);
     if(batch.cancel)break;
    }else if(doc||printFiles.length){
     $('pg').value=n;
@@ -453,11 +455,14 @@ async function printPages(pages,single,job){
    }
    say(single?'正在转换当前页…':'正在转换第 '+(k+1)+' / '+pages.length+' 页…');
    // Snapshot before yielding. Never read the shared preview after a network await.
-   const data=raster(source);
+   const data=source?.bits
+    ?laser(source.bits,source.width,source.height,new Date().toISOString().replace(/\D/g,'').slice(0,14),source.bpp)
+    :raster(source);
+   if(data.size>6*1024*1024)throw Error('单页超过 6 MiB，请降低打印质量后重试');
    await sleep(0);
    if(batch.cancel)break;
    let res;
-   try{res=await api('print',data,null,120000)}
+   try{res=await api('print',data,headers,120000)}
    catch(e){outcome='待确认';say('第 '+n+' 页提交结果未知，请检查出纸情况，避免重复打印。已确认 '+batch.done+' 页。');return}
    const match=/^已提交 #(\d+)/.exec(res);
    if(!match){outcome='待确认';say('第 '+n+' 页未确认提交，已停止。'+res);return}

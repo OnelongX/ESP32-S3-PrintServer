@@ -8,6 +8,9 @@ type Diagnostics = {
 type Snapshot = {
   initialized: boolean; online: boolean; ready: boolean; printing: boolean; status: string;
   report: null | {
+    hdCapable?: boolean;
+    lastJob?: { pages:number; totalMs:number; lastDpi:number; lastBpp:number; bytes:number; dual:boolean };
+    net_ms:number; convert_ms:number; usb_ms:number;
     ip: string; ssid: string; state: number; jobs: number; native_busy: boolean;
     cups?: {generation:number;enabled:boolean;ready:boolean;busy:boolean;message:string;
       remotePrint?:boolean;remoteOnline?:boolean;remoteRoute?:'mono'|'cups'|''};
@@ -18,7 +21,7 @@ type Job = {time:number; name:string; total:number; done:number; status:string};
 export type PrintTask = {
   name: string;
   pages: number[];
-  draw(index: number): Promise<CanvasRenderingContext2D>;
+  draw(index: number, cancelled: () => boolean): Promise<CanvasRenderingContext2D | import("./hp-page").PackedPage | null>;
   progress(done: number, total: number): void;
   finish(status: string, message: string): void;
 };

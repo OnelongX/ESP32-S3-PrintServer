@@ -4,7 +4,9 @@
 
 import type { Fit, Orientation, PaperId } from './layout';
 
+export type Quality = 'auto' | 'fast' | 'standard' | 'hd';
 export interface PrintPreset {
+  quality?: Quality;
   name: string;
   paper: PaperId;
   fit: Fit;
@@ -60,6 +62,8 @@ export function parsePresets(json: string | null): PrintPreset[] {
       orientation: ORIENTATIONS.includes(o.orientation as Orientation)
         ? (o.orientation as Orientation)
         : 'auto',
+      ...(['auto','fast','standard','hd'].includes(String(o.quality)) && typeof o.quality === 'string'
+        ? {quality:o.quality as Quality} : {}),
       gray: o.gray === true,
       dpi: o.dpi === 300 ? 300 : 600,
     });

@@ -49,6 +49,15 @@
     <a href={manage ? '#/printer' : '#/printers'}>{manage ? '文件打印' : '打印机管理'}</a>
   </div>
   <p class="small muted">{device.online ? device.status : '正在重连'} · A4 黑白单面 · 本次开机已发送 {device.report?.jobs ?? 0} 页</p>
+  {#if device.report?.lastJob && manage}
+    {@const job = device.report.lastJob}
+    <div class="card card-pad actions">
+      <h3>上次系统打印 · {job.pages} 页</h3>
+      <p>{(job.totalMs/1000).toFixed(2)} 秒 · {job.dual?'双核':'单核'}编码 · {Math.ceil(job.bytes/1024)} KiB</p>
+      <p class="small muted">末页输入 {job.lastDpi} dpi · 输出 {job.lastBpp===2?'1200 × 600':'600 × 600'} dpi</p>
+      <p class="small muted">等待数据 {device.report.net_ms} ms · 转换 {device.report.convert_ms} ms · USB {device.report.usb_ms} ms（可与转换并行）</p>
+    </div>
+  {/if}
   {#if device.cups?.generation}
     <div class="card card-pad actions">
       <h3>云端适配与 CUPS 转换</h3>

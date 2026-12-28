@@ -16,4 +16,5 @@ node tests/web.cjs "$@"
 node tests/panel.cjs "$@"
 python3 tests/regressions.py "$@"
 bash tests/run.sh
+python3 tests/hd_ipp.py
 bash tests/large.sh

@@ -10,7 +10,9 @@
 #include "lwip/sockets.h"
 #include "esp_timer.h"
 #include "diagnostics.h"
-extern unsigned web_submit(uint8_t*,size_t);
+#include "native_print.h"
+#include "drivers/hp1020/web_page.h"
+extern unsigned web_submit(uint8_t*,size_t,bool,unsigned);
 extern int status(void),jobs(void);
 extern void start_printer(void);
 #define ASSET(x) extern const uint8_t x[] asm("_binary_"#x"_gz_start"), x##_end[] asm("_binary_"#x"_gz_end")
@@ -167,6 +169,13 @@ static esp_err_t handler(httpd_req_t *r){
    return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"hotspot only / unknown model / invalid size / already stored");
  }
  bool cfg=!strcmp(r->uri,"/wifi");
+ unsigned local_gen=printer_generation();
+ char expected[16]={0};
+ if(!cfg&&!store&&httpd_req_get_hdr_value_len(r,"X-Print-Generation")){
+  char current[16];snprintf(current,sizeof current,"%u",local_gen);
+  if(httpd_req_get_hdr_value_str(r,"X-Print-Generation",expected,sizeof expected)!=ESP_OK||
+     strcmp(current,expected))local_gen=0;
+ }
  size_t n=r->content_len;
  if(n<1||n>(cfg?512:6*1024*1024))return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"size");
  uint8_t *data=heap_caps_malloc(n+1,MALLOC_CAP_SPIRAM);
@@ -193,7 +202,14 @@ static esp_err_t handler(httpd_req_t *r){
   return resp(r,ok?"配置已保存，请等待局域网地址出现":"未能保存网络，请核对名称、密码长度及设备存储空间");
  }
  if(n>320&&!memcmp(data,"\033%-12345X@PJL JOB",17)&&!memcmp(data+n-9,"\033%-12345X",9)){
-  unsigned ticket=web_submit(data,n);
+  if(!local_gen||local_gen!=printer_generation()){
+   free(data);return resp(r,"USB 打印机已更换，请重新提交");
+  }
+  int bpp=web_page_bpp(data,n);
+  if(!bpp||(bpp==2&&!printer_hd())){
+   free(data);return resp(r,"页面格式或分辨率与打印机不匹配，请重新选择打印质量");
+  }
+  unsigned ticket=web_submit(data,n,bpp==2,local_gen);
   if(ticket){
    char receipt[96];snprintf(receipt,sizeof receipt,"已提交 #%u，请等候 USB 传输完成",ticket);
    return resp(r,receipt);
@@ -247,7 +263,8 @@ void app_main(void){
  confirm_start(live);
  for(;;){
   int mode=status();
-  if(live)advertise(mode==2||mode==3||mode==6);
+  usb_report_t current;get_report(&current);
+  if(live)advertise(local_encoder(&current)&&(mode==2||mode==3||mode==6));
   vTaskDelay(pdMS_TO_TICKS(1000));
  }
 }

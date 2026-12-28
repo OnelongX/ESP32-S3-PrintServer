@@ -2,6 +2,7 @@
 
 项目自有代码采用 GPL-2.0-or-later。请在分发对应二进制时同时提供相同版本的完整可构建源码、许可证和修改说明。第三方组件保留各自的版权及条款。
 
+- 2026-12-29 引入 [whuib/ESP32-PrintBridge 9a22c91](https://github.com/whuib/ESP32-PrintBridge/tree/9a22c913680f107a331efbe26c4af1bf1a18d7ba) 中 GPL-2.0-or-later 的 main/drivers/hp1020/{raster.c,jbig_ar.c,jbig_ar.h}，适配机型限制、作业统计、队列及错误处理。其余改动基于 OnePrintHP 1.0.0 实现。
 - [hp1020-macos-driver](https://github.com/UtkarshChandel/hp1020-macos-driver/tree/ab77b01db5ed3e9baf46e353fb8928ab1b518a08) 提供 ZjStream、JBIG 参考实现和测试数据。这里移植到 C 和浏览器 JS，适配 ESP32 分行处理。见 licenses/hp1020-macos-driver.txt。
 - [JBIG-KIT](https://www.cl.cam.ac.uk/~mgk25/jbigkit/) 算术编码，Markus Kuhn，保留原始文件头及 GPL 许可。参考样本见 tests/pattern.*。
 - [PDF.js 4.10.38](https://github.com/mozilla/pdf.js/tree/v4.10.38) 以 gzip 压缩的独立浏览器脚本提供，保留源文件版权头。Apache-2.0 见 licenses/PDFjs.txt。

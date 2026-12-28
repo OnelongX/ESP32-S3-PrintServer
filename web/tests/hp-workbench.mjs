@@ -10,6 +10,8 @@ assert.ok(readFileSync('../CMakeLists.txt','utf8').includes('set(PROJECT_VER "'+
 const origin = 'http://oneprinthp.test';
 const board = {
   ap:true, apname:'OnePrintHP-Setup', phase:'online',ip:'192.168.4.20',ssid:'Studio',
+  usbGeneration:3,hdCapable:true,lastJob:{pages:2,totalMs:6543,bytes:314572,lastDpi:1200,lastBpp:2,dual:true},
+  net_ms:500,convert_ms:5400,usb_ms:1000,
   jobs:0, state:2, webResults:[], drivers:[
     {key:'hp1018',brand:'HP',model:'LaserJet 1018',download:true},
     {key:'hp1020',brand:'HP',model:'LaserJet 1020',download:true},
@@ -70,6 +72,7 @@ await page.route('**/*',async route=>{
       return route.fulfill({json:{sent:true}});
     }
     if(u.pathname==='/print'){
+      assert.equal(r.headers()['x-print-generation'],String(board.usbGeneration));
       const bytes=r.postDataBuffer();
       uploads.push(bytes);
       const id=++board.jobs;
@@ -120,18 +123,33 @@ try{
   page.once('dialog',dialog=>dialog.dismiss());
   await page.click('#otaCheck');
   await go('printer');
+  await go('printers');
+  await page.getByText(/末页输入 1200 dpi/).waitFor();
+  await go('printer');
   const img=readFileSync('../assets/bingo-wechat.jpg');
   const pdf=await buildPdf([1,2].map(()=>({w:595,h:842,images:[{jpeg:img,px:1152,py:1152,x:32,y:40,w:112,h:112}]})));
   await page.locator('main input[type=file][hidden]').first().setInputFiles({
     name:'sample.pdf',mimeType:'application/pdf',buffer:Buffer.from(await pdf.arrayBuffer())});
   await page.waitForSelector('.preview canvas');
   await page.getByPlaceholder(/留空打印全部/).fill('2');
+  const quality=page.getByLabel('打印质量');
+  assert.equal(await quality.inputValue(),'auto');
+  assert.equal(await quality.locator('option').count(),4);
+  await quality.selectOption('hd');
+  await page.getByPlaceholder('新预设名称').fill('细字');
+  await page.getByRole('button',{name:'保存当前设置'}).click();
+  await quality.selectOption('fast');
+  await page.getByRole('button',{name:'应用',exact:true}).click();
+  assert.equal(await quality.inputValue(),'hd');
+  await quality.selectOption('auto');
   await page.getByLabel('增加份数').click();
   await page.locator('.modal footer .primary').click();
-  await page.waitForSelector('.modal',{state:'detached',timeout:20000});
+  await page.waitForSelector('.modal',{state:'detached',timeout:45000});
   assert.equal(uploads.length,2);
   for(const body of uploads) {
-    assert.ok(body.includes(Buffer.from('JZJZ')));
+    const record=body.indexOf('JZJZ')+4+52;
+    assert.deepEqual([60,72,84].map(k=>body.readUInt32BE(record+k)),[2,9536,6824]);
+    assert.ok(body.length>2000);
     assert.ok(body.includes(Buffer.from('@PJL EOJ')));
   }
   await page.getByLabel('关闭提示').first().click();
@@ -154,7 +172,7 @@ try{
     await go(path);
     assert.ok(await page.evaluate(()=>document.querySelector('main').scrollWidth<=innerWidth+1),path+' overflow');
   }
-  board.state=7;board.diagnostics.installed='';board.diagnostics.runtimeStored=false;
+  board.usbGeneration++;board.hdCapable=false;board.state=7;board.diagnostics.installed='';board.diagnostics.runtimeStored=false;
   await go('printers');
   await page.waitForSelector('#autoHelp');
   assert.equal(await page.locator('#driverPick').count(),1);
@@ -176,13 +194,27 @@ try{
   await page.locator('#idcard').filter({hasText:'无需驱动文件'}).waitFor();
   assert.equal(await page.locator('#runtime').isVisible(),true);
   assert.equal(await page.locator('#autoDriver').isHidden(),true);
+  await go('printer');
+  for(const mode of ['auto','fast']){
+    await page.locator('main input[type=file][hidden]').first().setInputFiles(photo);
+    await page.waitForSelector('.preview canvas');
+    assert.equal(await quality.locator('option').count(),3);
+    assert.equal(await quality.locator('option[value=hd]').count(),0);
+    assert.ok(await page.evaluate(()=>document.querySelector('.modal').scrollWidth<=innerWidth+1));
+    await quality.selectOption(mode);
+    await page.locator('.modal footer .primary').click();
+    await page.waitForSelector('.modal',{state:'detached',timeout:30000});
+    const body=uploads.at(-1),record=body.indexOf('JZJZ')+4+52;
+    assert.deepEqual([60,72,84].map(k=>body.readUInt32BE(record+k)),[1,4960,7016]);
+  }
+  await go('printers');
   board.state=5;board.diagnostics.driver='';board.diagnostics.knownModel='';
   board.diagnostics.usb='1234:FFFF';board.diagnostics.driverMatch=false;
   await page.locator('#idcard').filter({hasText:'暂不支持'}).waitFor();
   await go('printer');
   await page.click('details summary');
   assert.equal(await page.locator('#go').isDisabled(),true);
-  assert.equal(uploads.length,2);
+  assert.equal(uploads.length,4);
   board.cups={generation:1,ready:false,enabled:true,message:'正在检查云端适配'};
   await page.getByRole('button',{name:'本次开机暂停匹配'}).waitFor();
   assert.ok(await page.locator('#runtime').isHidden());
@@ -197,9 +229,9 @@ try{
   await page.getByRole('checkbox',{name:/同意将/}).check();
   assert.equal(converted.length,0);
   await confirm.click();
-  await page.waitForSelector('.modal',{state:'detached',timeout:20000});
+  await page.waitForSelector('.modal',{state:'detached',timeout:45000});
   assert.equal(converted.length,1);
-  assert.equal(uploads.length,2);
+  assert.equal(uploads.length,4);
   assert.equal(converted[0].subarray(0,5).toString(),'%PDF-');
   assert.ok(!converted[0].includes(Buffer.from('private-title')));
   assert.equal(converted[0].toString('latin1').match(/\/Type\s*\/Page\b/g).length,1);
@@ -219,11 +251,11 @@ try{
   await page.getByRole('button',{name:'关闭远程打印'}).click();
   await code.waitFor({state:'detached'});
   assert.equal(board.cups.remotePrint,false);
-  assert.equal(uploads.length,2);assert.equal(converted.length,1);
+  assert.equal(uploads.length,4);assert.equal(converted.length,1);
   await go('settings');
   assert.equal(await page.evaluate(()=>localStorage.getItem('pbKey')),null);
   assert.deepEqual(errors,[]);
-  console.log('HP workbench passed: direct access, routing, settings, PDF, 2 USB receipts, files, rotation, merge, mobile, 1018/1020/1022, unsupported USB, consent and CUPS PDF');
+  console.log('HP workbench passed: direct access, routing, settings, HD PDF, standard and fast images, 4 USB receipts, files, rotation, merge, mobile, 1018/1020/1022, unsupported USB, consent and CUPS PDF');
 } catch(e){
   console.error((await page.locator('body').innerText()).slice(-750),errors);
   await page.screenshot({path:'test-results/failure.png'});

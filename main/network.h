@@ -233,11 +233,22 @@ static esp_err_t report(httpd_req_t *r,bool hotspot){
   int result=web_result(i);
   if(result)cJSON_AddItemToArray(recent,cJSON_CreateNumber(result));
  }
- int t[4];extern void metrics(int *);metrics(t);
- cJSON_AddNumberToObject(res,"net_ms",t[0]);
- cJSON_AddNumberToObject(res,"convert_ms",t[1]);
- cJSON_AddNumberToObject(res,"usb_ms",t[2]);
- cJSON_AddBoolToObject(res,"native_busy",t[3]);
+ native_metrics_t t;
+ cJSON_AddBoolToObject(res,"native_busy",metrics(&t));
+ cJSON_AddNumberToObject(res,"usbGeneration",printer_generation());
+ cJSON_AddBoolToObject(res,"hdCapable",printer_hd());
+ cJSON_AddNumberToObject(res,"net_ms",t.net_ms);
+ cJSON_AddNumberToObject(res,"convert_ms",t.convert_ms);
+ cJSON_AddNumberToObject(res,"usb_ms",t.usb_ms);
+ if(t.pages){
+  cJSON *job=cJSON_AddObjectToObject(res,"lastJob");
+  cJSON_AddNumberToObject(job,"pages",t.pages);
+  cJSON_AddNumberToObject(job,"totalMs",t.total_ms);
+  cJSON_AddNumberToObject(job,"lastDpi",t.raster.dpi);
+  cJSON_AddNumberToObject(job,"lastBpp",t.raster.bpp);
+  cJSON_AddNumberToObject(job,"bytes",t.raster.bytes);
+  cJSON_AddBoolToObject(job,"dual",t.raster.dual);
+ }
  cJSON_AddBoolToObject(res,"ap",hotspot);
  cJSON_AddBoolToObject(res,"wifiRecovered",wifi_recovered);
  cJSON_AddStringToObject(res,"ip",addr);

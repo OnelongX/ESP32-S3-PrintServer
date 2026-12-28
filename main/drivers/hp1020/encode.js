@@ -1,6 +1,6 @@
 // GPL-2.0-or-later. JS port of UtkarshChandel/hp1020-macos-driver (jbig.rs, zjs.rs).
 // QM probability states from JBIG-KIT / T.82.
-function laser(bits,w,h,stamp){
+function laser(bits,w,h,stamp,bpp=1){
 const LSZ=[
     0x5a1d, 0x2586, 0x1114, 0x080b, 0x03d8, 0x01da, 0x00e5, 0x006f,
     0x0036, 0x001a, 0x000d, 0x0006, 0x0003, 0x0001, 0x5a7f, 0x3f25,
@@ -105,7 +105,7 @@ const NLPS=[
  }
  text(uel+'@PJL JOB\n@PJL SET JAMRECOVERY=OFF\n@PJL SET DENSITY=3\n@PJL SET ECONOMODE=OFF\n@PJL SET RET=MEDIUM\n@PJL INFO STATUS\n@PJL USTATUS DEVICE = ON\n@PJL USTATUS JOB = ON\n@PJL USTATUS PAGE = ON\n@PJL USTATUS TIMED = 30\n@PJL SET JOBATTR="JobAttr4='+stamp+'"\0'+uel+'JZJZ');
  rec(0,[1,0,2,1,0,0]);
- rec(2,[23,0,17,w,18,h,16,1,12,w,13,h,7,1,8,600,9,600,5,7,4,1,3,9,6,1]);
+ rec(2,[23,0,17,w/bpp,18,h,16,bpp,12,w,13,h,7,1,8,600,9,600,5,7,4,1,3,9,6,1]);
  rec(4,[],20);bytes([0,0,1,0,...word(cols),...word(h),...word(128),0,0,3,92]);
  for(let i=0;i<out.length;i+=65536){
    const part=out.slice(i,i+65536);

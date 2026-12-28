@@ -1,3 +1,4 @@
+// OnePrintHP 2026-12-29: integrated GPL encoder from whuib/ESP32-PrintBridge 9a22c91 (see NOTICE.md).
 /*
  *  Arithmetic encoder and decoder of the portable JBIG
  *  compression library
@@ -22,12 +23,14 @@
  *  You should have received a copy of the GNU General Public License
  *  along with this program; if not, write to the Free Software
  *  Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA.
- * 
+ *
  *  If you want to use this program under different license conditions,
  *  then contact the author for an arrangement.
  */
 
 #include <assert.h>
+#include <stdint.h>
+#include <string.h>
 #include "jbig_ar.h"
 
 /*
@@ -35,7 +38,7 @@
  *  given by ITU T.82 Table 24.
  */
 
-static short lsztab[113] = {
+static const uint16_t lsztab[113] = {
   0x5a1d, 0x2586, 0x1114, 0x080b, 0x03d8, 0x01da, 0x00e5, 0x006f,
   0x0036, 0x001a, 0x000d, 0x0006, 0x0003, 0x0001, 0x5a7f, 0x3f25,
   0x2cf2, 0x207c, 0x17b9, 0x1182, 0x0cef, 0x09a1, 0x072f, 0x055c,
@@ -53,7 +56,7 @@ static short lsztab[113] = {
   0x59eb
 };
 
-static unsigned char nmpstab[113] = {
+static const unsigned char nmpstab[113] = {
     1,   2,   3,   4,   5,   6,   7,   8,
     9,  10,  11,  12,  13,  13,  15,  16,
    17,  18,  19,  20,  21,  22,  23,  24,
@@ -75,7 +78,7 @@ static unsigned char nmpstab[113] = {
  * least significant 7 bits (mask 0x7f) of nlpstab[] contain NLPS value,
  * most significant bit (mask 0x80) contains SWTCH bit
  */
-static unsigned char nlpstab[113] = {
+static const unsigned char nlpstab[113] = {
   129,  14,  16,  18,  20,  23,  25,  28,
    30,  33,  35,   9,  10,  12, 143,  36,
    38,  39,  40,  42,  43,  45,  46,  48,
@@ -105,16 +108,14 @@ static unsigned char nlpstab[113] = {
 
 void arith_encode_init(struct jbg_arenc_state *s, int reuse_st)
 {
-  int i;
-  
   if (!reuse_st)
-    for (i = 0; i < 4096; s->st[i++] = 0) ;
+    memset(s->st, 0, sizeof(s->st));
   s->c = 0;
   s->a = 0x10000L;
   s->sc = 0;
   s->ct = 11;
   s->buffer = -1;    /* empty */
-  
+
   return;
 }
 
@@ -144,7 +145,7 @@ void arith_encode_flush(struct jbg_arenc_state *s)
 	s->byte_out(0x00, s->file);
   } else {
     if (s->buffer >= 0)
-      s->byte_out(s->buffer, s->file); 
+      s->byte_out(s->buffer, s->file);
     /* T.82 figure 30 says buffer+1 for the above line! Typo? */
     for (; s->sc; --s->sc) {
       s->byte_out(0xff, s->file);
@@ -167,7 +168,7 @@ void arith_encode_flush(struct jbg_arenc_state *s)
 }
 
 
-void arith_encode(struct jbg_arenc_state *s, int cx, int pix) 
+void arith_encode(struct jbg_arenc_state *s, int cx, int pix)
 {
   register unsigned lsz, ss;
   register unsigned char *st;
@@ -254,7 +255,7 @@ void arith_encode(struct jbg_arenc_state *s, int cx, int pix)
       s->ct = 8;
     }
   } while (s->a < 0x8000);
- 
+
   return;
 }
 
@@ -262,7 +263,7 @@ void arith_encode(struct jbg_arenc_state *s, int cx, int pix)
 void arith_decode_init(struct jbg_ardec_state *s, int reuse_st)
 {
   int i;
-  
+
   if (!reuse_st)
     for (i = 0; i < 4096; s->st[i++] = 0) ;
   s->c = 0;
@@ -295,7 +296,7 @@ void arith_decode_init(struct jbg_ardec_state *s, int reuse_st)
  *   decoded.
  *
  * s->pscd_ptr == s->pscd_end - 1:
- * 
+ *
  *   The decoder has used up all provided PSCD bytes except for the
  *   very last byte, because that has the value 0xff. The decoder can
  *   at this point not yet tell whether this 0xff belongs to a
@@ -338,7 +339,7 @@ int arith_decode(struct jbg_ardec_state *s, int cx)
       if (s->pscd_ptr >= s->pscd_end) {
 	return -1;  /* more bytes needed */
       }
-      if (*s->pscd_ptr == 0xff) 
+      if (*s->pscd_ptr == 0xff)
 	if (s->pscd_ptr + 1 >= s->pscd_end) {
 	  return -1; /* final 0xff byte not processed */
 	} else {
@@ -430,4 +431,194 @@ void encode_zero_run(struct jbg_arenc_state *s, unsigned n)
     arith_encode(s,0,0);
     --n;
   }
+}
+
+static inline void emit_byte_fast(unsigned char *buf, int *pos, int cap, int b)
+{
+  int p = *pos;
+  if (p < cap) buf[p++] = (unsigned char)b;
+  *pos = p;
+}
+
+static __attribute__((noinline, cold)) void arith_renorm_fast(
+    struct jbg_arenc_state *s, unsigned long a,
+    unsigned char *buf, int *pos, int cap)
+{
+  unsigned long c = s->c;
+  int ct = s->ct;
+  long sc = s->sc;
+  int buffer = s->buffer;
+  do {
+    a <<= 1;
+    c <<= 1;
+    --ct;
+    if (ct == 0) {
+      long temp = (long)(c >> 19);
+      if (temp & 0xffffff00L) {
+        if (buffer >= 0) {
+          ++buffer;
+          emit_byte_fast(buf, pos, cap, buffer);
+          if (buffer == MARKER_ESC)
+            emit_byte_fast(buf, pos, cap, MARKER_STUFF);
+        }
+        for (; sc; --sc)
+          emit_byte_fast(buf, pos, cap, 0x00);
+        buffer = (int)(temp & 0xff);
+      } else if (temp == 0xff) {
+        ++sc;
+      } else {
+        if (buffer >= 0)
+          emit_byte_fast(buf, pos, cap, buffer);
+        for (; sc; --sc) {
+          emit_byte_fast(buf, pos, cap, 0xff);
+          emit_byte_fast(buf, pos, cap, MARKER_STUFF);
+        }
+        buffer = (int)temp;
+      }
+      c &= 0x7ffffL;
+      ct = 8;
+    }
+  } while (a < 0x8000UL);
+  s->a = a;
+  s->c = c;
+  s->ct = ct;
+  s->sc = sc;
+  s->buffer = buffer;
+}
+
+static __attribute__((noinline, cold)) unsigned long arith_mps_slow(
+    struct jbg_arenc_state *s, unsigned char *stp, unsigned char stv,
+    unsigned long a, unsigned lsz,
+    unsigned char *buf, int *pos, int cap)
+{
+  if (a < lsz) {
+    s->c += a;
+    a = lsz;
+  }
+  *stp = (unsigned char)((stv & 0x80) | nmpstab[stv & 0x7f]);
+  arith_renorm_fast(s, a, buf, pos, cap);
+  return s->a;
+}
+
+static __attribute__((noinline, cold)) unsigned long arith_lps_slow(
+    struct jbg_arenc_state *s, unsigned char *stp, unsigned char stv,
+    unsigned long a, unsigned lsz,
+    unsigned char *buf, int *pos, int cap)
+{
+  a -= lsz;
+  if (a >= lsz) {
+    s->c += a;
+    a = lsz;
+  }
+  *stp = (unsigned char)((stv & 0x80) ^ nlpstab[stv & 0x7f]);
+  arith_renorm_fast(s, a, buf, pos, cap);
+  return s->a;
+}
+
+static inline unsigned long encode_zeros_fast(
+    struct jbg_arenc_state *s, unsigned long a, unsigned n,
+    unsigned char *buf, int *pos, int cap)
+{
+  unsigned char *st0 = s->st;
+  while (n) {
+    unsigned char stv = *st0;
+    unsigned lsz = (unsigned)lsztab[stv & 0x7f];
+    if (!(stv & 0x80)) {
+      unsigned room = (unsigned)(a - 0x8000UL);
+      if (n * lsz <= room)
+        return a - (unsigned long)n * lsz;
+      unsigned skip = room / lsz;
+      a -= (unsigned long)skip * lsz;
+      n -= skip;
+      a -= lsz;
+      a = arith_mps_slow(s, st0, stv, a, lsz, buf, pos, cap);
+    } else {
+      a = arith_lps_slow(s, st0, stv, a, lsz, buf, pos, cap);
+    }
+    --n;
+  }
+  return a;
+}
+
+// Lossless byte-exact 2-line JBIG row encoder with registerized QM state,
+// inline MPS fast path, direct output buffer writes, and 32-bit zero skipping.
+void jbig_encode_line(struct jbg_arenc_state *s, const unsigned char *a_row,
+                      const unsigned char *b_row, int stride,
+                      int same_bit, int encode_pixels,
+                      unsigned char *buf, int *pos, int cap)
+{
+  unsigned char *st = s->st;
+  unsigned long a = s->a;
+  {
+    unsigned char *stp = st + 405;
+    unsigned char stv = *stp;
+    unsigned lsz = (unsigned)lsztab[stv & 0x7f];
+    if (!(((same_bit << 7) ^ stv) & 0x80)) {
+      a -= lsz;
+      if (!(a & 0xffff8000UL))
+        a = arith_mps_slow(s, stp, stv, a, lsz, buf, pos, cap);
+    } else {
+      a = arith_lps_slow(s, stp, stv, a, lsz, buf, pos, cap);
+    }
+  }
+  if (!encode_pixels) {
+    s->a = a;
+    return;
+  }
+  unsigned zeros = 0;
+  uint32_t l = 0, u = (uint32_t)b_row[0] << 8;
+  for (int k = 0; k < stride; ) {
+    if (!(k & 3) && k + 4 <= stride && !(l & 0xf00u) && !(u & 0x7ff00u)) {
+      uint32_t aw, bw;
+      memcpy(&aw, a_row + k, 4);
+      memcpy(&bw, b_row + k, 4);
+      if ((aw | bw) == 0) {
+        if (k + 4 < stride) {
+          unsigned char nb = b_row[k + 4];
+          if (!(nb & 0xc0u)) {
+            zeros += 32;
+            l = 0;
+            u = (uint32_t)nb << 8;
+            k += 4;
+            continue;
+          }
+        } else {
+          zeros += 32;
+          k += 4;
+          break;
+        }
+      }
+    }
+    l |= a_row[k];
+    if (k + 1 < stride) u |= b_row[k + 1];
+    if (!(l & 0xfffu) && !(u & 0x7ffc0u)) {
+      zeros += 8;
+      l <<= 8;
+      u <<= 8;
+      k++;
+      continue;
+    }
+    if (zeros) {
+      a = encode_zeros_fast(s, a, zeros, buf, pos, cap);
+      zeros = 0;
+    }
+    for (int i = 0; i < 8; i++) {
+      l <<= 1;
+      u <<= 1;
+      unsigned cx = ((u >> 10) & 1008u) | ((l >> 9) & 15u);
+      unsigned char *stp = st + cx;
+      unsigned char stv = *stp;
+      unsigned lsz = lsztab[stv & 0x7fu];
+      if (__builtin_expect((((l >> 1) ^ stv) & 0x80u) == 0, 1)) {
+        a -= lsz;
+        if (__builtin_expect(a < 0x8000UL, 0))
+          a = arith_mps_slow(s, stp, stv, a, lsz, buf, pos, cap);
+      } else {
+        a = arith_lps_slow(s, stp, stv, a, lsz, buf, pos, cap);
+      }
+    }
+    k++;
+  }
+  if (zeros) a = encode_zeros_fast(s, a, zeros, buf, pos, cap);
+  s->a = a;
 }

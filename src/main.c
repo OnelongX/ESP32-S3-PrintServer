@@ -49,6 +49,11 @@
 #include "web_ota.h"
 #include "cloud_control.h"
 
+// PlatformIO can reuse an older sdkconfig.esp32s3 after defaults change.
+#if !defined(PRINTSERVER_QEMU_SELFTEST) && (!CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP || !CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC)
+#error "N16R8 needs Wi-Fi/lwIP and TLS allocations in PSRAM. Regenerate sdkconfig from sdkconfig.defaults."
+#endif
+
 static const char *TAG = "main";
 
 #define LONG_PRESS_MS 2000

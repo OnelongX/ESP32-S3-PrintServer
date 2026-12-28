@@ -1,5 +1,7 @@
 """Opt-in LAN checks for a named USB bridge. Read-only unless --scan is given."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from http.client import HTTPConnection, HTTPException
 import json
 from pathlib import Path
@@ -8,8 +10,9 @@ import struct
 import sys
 import time
 from urllib.parse import quote
+import zlib
 
-from n16r8_harness import require
+from n16r8_harness import ROOT, require
 
 
 def heap(log):
@@ -35,25 +38,108 @@ def jpeg(response):
     return size, width, height
 
 
-def request(host, path, method='GET'):
-    conn = HTTPConnection(host, timeout=90 if '.jpg' in path else 10)
+def state_event(response, allow_heartbeat=False):
+    for _ in range(5):
+        line = response.readline(8192)
+        require(line.endswith(b'\n'), '/events closed or truncated')
+        if allow_heartbeat and line.strip() == b': keep-alive':
+            return None
+        if line.strip() == b'event: state':
+            line = response.readline(8192)
+            require(line.startswith(b'data: ') and line.endswith(b'\n'), '/events missing state data')
+            return json.loads(line[6:])
+    raise ValueError('/events missing state event')
+
+
+def request(host, path, method='GET', timeout=10):
+    conn = HTTPConnection(host, timeout=90 if '.jpg' in path else timeout)
+    label = path.split('?')[0]
     try:
         conn.request(method, path, body=b'' if method == 'POST' else None, headers={'Connection': 'close'})
-        r = conn.getresponse()
-        require(r.status == (202 if method == 'POST' else 200), f'{path.split("?")[0]} HTTP {r.status}')
-        if path == '/events':
-            for _ in range(5):
-                if r.readline(8192).strip() == b'event: state':
-                    line = r.readline(8192)
-                    require(line.startswith(b'data: '), 'missing state data')
-                    return json.loads(line[6:])
-            raise ValueError('missing state event')
-        if '.jpg' in path:
-            return jpeg(r)
-        body = r.read(65536)
-        return body.decode().splitlines() if path == '/update/status' else json.loads(body)
+        with conn.getresponse() as r:
+            require(r.status == (202 if method == 'POST' else 200), f'{label} HTTP {r.status}')
+            if path == '/events':
+                return state_event(r)
+            if '.jpg' in path:
+                return jpeg(r)
+            size = r.length
+            body = r.read(65537)
+            require(len(body) <= 65536, f'{label} response too large')
+            require(size is None or size == len(body), f'{label} short body {len(body)}/{size}')
+            return body.decode().splitlines() if path == '/update/status' else json.loads(body)
+    except TimeoutError as exc:
+        raise ValueError(f'{label} timeout') from exc
     finally:
         conn.close()
+
+
+def asset(host, path, expected, timeout):
+    start = time.monotonic()
+    try:
+        with closing(HTTPConnection(host, timeout=timeout)) as conn:
+            conn.request('GET', path, headers={'Accept-Encoding': 'gzip', 'Connection': 'close'})
+            with conn.getresponse() as r:
+                require(r.status == 200, f'{path} HTTP {r.status}')
+                require(r.getheader('Content-Encoding') == 'gzip', f'{path} missing gzip')
+                size = r.length
+                require(size is not None and 0 < size <= len(expected) + 65536, f'{path} invalid Content-Length')
+                body = bytearray()
+                while len(body) < size:
+                    chunk = r.read1(32768)
+                    require(chunk, f'{path} short body {len(body)}/{size}')
+                    body.extend(chunk)
+                    require(time.monotonic() - start <= timeout, f'{path} download timeout')
+    except TimeoutError as exc:
+        raise ValueError(f'{path} timeout after {timeout}s') from exc
+    except (OSError, HTTPException) as exc:
+        raise ValueError(f'{path} transfer failed: {exc}') from exc
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        raw = decoder.decompress(body, len(expected) + 1)
+    except zlib.error as exc:
+        raise ValueError(f'{path} invalid gzip') from exc
+    require(decoder.eof and not decoder.unused_data and raw == expected, f'{path} mismatch with web/dist')
+    return f'{path} {size}B {round(1000 * (time.monotonic() - start))}ms'
+
+
+def workbench(host, model, dist=ROOT / 'web/dist', timeout=4):
+    """Hold an SSE connection while loading the same entry assets as a browser."""
+    html = (dist / 'index.html').read_bytes()
+    paths = sorted(set(re.findall(r'''(?:src|href)=["'](/assets/[\w.-]+\.(?:js|css))["']''',
+                                  html.decode('utf8'))))
+    require({Path(p).suffix for p in paths} == {'.js', '.css'}, 'missing JS or CSS in web/dist/index.html')
+    files = {p: (dist / p[1:]).read_bytes() for p in paths}
+
+    def verify(snapshot):
+        printer = snapshot['printer']
+        require(printer['connected'] and printer['model'] == model and isinstance(snapshot['scan'], dict),
+                'workbench device state mismatch')
+
+    health = request(host, '/api/settings/health', timeout=timeout)
+    # The idle hub sends a keep-alive every 15 seconds.
+    with closing(HTTPConnection(host, timeout=20)) as conn, ThreadPoolExecutor(max_workers=2) as pool:
+        conn.request('GET', '/events', headers={'Accept': 'text/event-stream'})
+        with conn.getresponse() as events:
+            require(events.status == 200 and events.headers.get_content_type() == 'text/event-stream',
+                    '/events unavailable')
+            verify(state_event(events))
+            for n in range(1, 4):
+                asset(host, '/', html, timeout)
+                downloads = [pool.submit(asset, host, p, data, timeout) for p, data in files.items()]
+                results = [f.result() for f in downloads]
+                verify(request(host, '/api/state', timeout=timeout))
+                current = request(host, '/api/settings/health', timeout=timeout)
+                require(current['uptime'] >= health['uptime'], 'uptime decreased during workbench check')
+                for key in ('settingsFailures', 'otaFailures'):
+                    require(current[key] == health[key], f'{key} changed during workbench check')
+                health = current
+                ram = health['internal']
+                print(f"round {n} uptime={health['uptime']} internal={ram['free']} largest={ram['largest']} "
+                      f"min={ram['minimum']} psram={health['psram']['free']}", *results)
+            followup = state_event(events, allow_heartbeat=True)
+            if followup is not None:
+                verify(followup)
+    print('PASS workbench: 3 concurrent loads, state, health and SSE')
 
 
 def ready(state, kept=None):
@@ -129,11 +215,15 @@ if __name__ == '__main__':
     parser.add_argument('--model', required=True)
     parser.add_argument('--job', type=int)
     parser.add_argument('--boot-log', type=Path)
-    parser.add_argument('--scan', action='store_true', help='operate 7470D scanner twice, consuming its new kept scan')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--scan', action='store_true', help='operate 7470D scanner twice, consuming its new kept scan')
+    mode.add_argument('--workbench', action='store_true', help='read-only concurrent page checks against web/dist')
     args = parser.parse_args()
     try:
         if args.boot_log:
             heap(args.boot_log.read_text('utf8', errors='replace'))
         check(lambda path, method='GET': request(args.host, path, method), args.version, args.model, args.job, args.scan)
+        if args.workbench:
+            workbench(args.host, args.model)
     except (ValueError, OSError, HTTPException, KeyError, TypeError) as e:
         sys.exit(f'FAIL hardware check: {e}')

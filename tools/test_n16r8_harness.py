@@ -1,11 +1,15 @@
 """No board required. Run the real scan worker startup code with fake ESP calls."""
+import gzip
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
+import json
 import os
 import re
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -97,7 +101,8 @@ class HardwareRules(unittest.TestCase):
     def test_defaults(self):
         defaults = (ROOT / 'sdkconfig.defaults').read_text('utf8')
         for key in ('SPIRAM_MODE_OCT', 'ESPTOOLPY_FLASHSIZE_16MB', 'SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY',
-                    'BOOTLOADER_APP_ROLLBACK_ENABLE', 'MBEDTLS_EXTERNAL_MEM_ALLOC', 'SPIRAM_MALLOC_ALWAYSINTERNAL'):
+                    'BOOTLOADER_APP_ROLLBACK_ENABLE', 'MBEDTLS_EXTERNAL_MEM_ALLOC', 'SPIRAM_MALLOC_ALWAYSINTERNAL',
+                    'SPIRAM_TRY_ALLOCATE_WIFI_LWIP'):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 config(defaults + f'\nCONFIG_{key}=0\n', defaults=True)
 
@@ -122,6 +127,95 @@ class HardwareRules(unittest.TestCase):
             bad[start+5] ^= 0x10
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
                 layout(bad)
+
+
+class WorkbenchTests(unittest.TestCase):
+    """Use loopback so preflight exercises real HTTP framing without a board."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dist = Path(tmp.name)
+        (self.dist / 'assets').mkdir()
+        (self.dist / 'index.html').write_bytes(
+            b'<script src="/assets/test.js"></script><link rel="stylesheet" href="/assets/test.css">')
+        (self.dist / 'assets/test.js').write_bytes(os.urandom(110000))
+        (self.dist / 'assets/test.css').write_bytes(b'body{color:black}')
+        self.fault = ''
+        self.loaded = threading.Event()
+        self.release = threading.Event()
+        self.pair = threading.Barrier(2, timeout=2)
+        self.requests = []
+        self.state = json.dumps(dict(printer=dict(connected=True, model='Fixture'), scan={})).encode()
+        case = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                path = self.path
+                case.requests.append(path)
+                self.send_response(200)
+                if path == '/events':
+                    self.send_header('Content-Type', 'text/event-stream')
+                    self.end_headers()
+                    self.wfile.write(b'retry: 2000\n\nevent: state\ndata: ' + case.state + b'\n\n')
+                    if case.fault != 'drop' and case.loaded.wait(4):
+                        self.wfile.write(b': keep-alive\n\n')
+                    return
+                if path == '/api/settings/health':
+                    uptime = 1 if case.fault == 'reset' and case.loaded.is_set() else 100
+                    failures = int(case.fault == 'worker' and case.loaded.is_set())
+                    data = json.dumps(dict(uptime=uptime, internal=dict(free=20000, largest=12000, minimum=2500),
+                                           psram=dict(free=7000000), settingsFailures=failures, otaFailures=0)).encode()
+                elif path == '/api/state':
+                    case.loaded.set()
+                    data = case.state
+                else:
+                    if path.startswith('/assets/'):
+                        case.pair.wait()  # Both downloads must actually overlap.
+                    raw = (case.dist / ('index.html' if path == '/' else path[1:])).read_bytes()
+                    if path.endswith('.css') and case.fault == 'wrong':
+                        raw = b'body{color:white}'
+                    data = gzip.compress(raw)
+                    self.send_header('Content-Encoding', 'gzip')
+                extra = int(path == '/api/state' and case.fault == 'partial-state')
+                self.send_header('Content-Length', str(len(data) + extra))
+                self.end_headers()
+                if path.endswith('.js') and case.fault == 'stall':
+                    case.release.wait(4)  # 200 and headers only, no body.
+                    return
+                self.wfile.write(data[:-1] if path.endswith('.js') and case.fault == 'short' else data)
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.host = f'127.0.0.1:{server.server_port}'
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,))
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(self.loaded.set)
+        self.addCleanup(self.release.set)
+
+    def run_check(self):
+        with patch('sys.stdout', new_callable=io.StringIO):
+            smoke.workbench(self.host, 'Fixture', self.dist, timeout=0.7)
+
+    def test_concurrent_assets_and_live_events(self):
+        self.run_check()
+        for path in ('/', '/assets/test.js', '/assets/test.css', '/api/state'):
+            self.assertEqual(self.requests.count(path), 3)
+        self.assertEqual(self.requests.count('/events'), 1)
+
+    def test_failures(self):
+        for fault, message in [('stall', 'test.js.*timeout'), ('short', 'test.js.*short'),
+                               ('wrong', 'test.css.*mismatch'), ('drop', 'events'), ('reset', 'uptime'),
+                               ('worker', 'settingsFailures'), ('partial-state', '/api/state.*short')]:
+            with self.subTest(fault=fault), self.assertRaisesRegex(ValueError, message):
+                self.fault = fault
+                self.loaded.clear()
+                self.run_check()
 
 
 if __name__ == '__main__':

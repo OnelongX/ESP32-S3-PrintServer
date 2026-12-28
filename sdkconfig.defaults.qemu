@@ -2,6 +2,9 @@
 # quad I/O read command, so direct flash reads (OTA image checks, core dump)
 # return garbage there with QIO
 CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+# The self-test runs a full raster dry run on app_main. Hardware uses a
+# dedicated 8 KiB print task instead.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 # QEMU has no PSRAM (SPIRAM_IGNORE_NOTFOUND), so mbedTLS must not allocate there.
 # CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC is not set
 CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC=y

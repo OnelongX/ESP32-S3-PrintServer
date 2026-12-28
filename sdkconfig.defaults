@@ -14,6 +14,9 @@ CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_USE_MALLOC=y
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=8192
+# Keep eligible Wi-Fi and lwIP buffers in PSRAM. Even one workbench asset
+# can fill a 16 KiB TCP send queue while USB and cloud tasks are running.
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y
 # boot without PSRAM rather than abort (e.g. under QEMU)
 CONFIG_SPIRAM_IGNORE_NOTFOUND=y

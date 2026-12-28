@@ -97,6 +97,26 @@ python tools/hardware_smoke.py --host 192.168.3.151 --version 0.5.5 --model "Bro
 
 真机打印需用手机重发有问题的页面并核对纸面两侧、朝向和下一页。桥接完成只说明数据处理和发送结束。USB/IP 另做真实客户端挂载和释放，其他型号按对应驱动核验实物。刷机、重启和发布需单独授权。在 WORKTREE.md 记录设备、版本、包、证据和未验收项目。
 
+### 工作台加载与内存回归
+
+离线检查使用本机回环 HTTP 服务和合成数据，无需接板。已有的 `preflight.ps1` 和 `run_tests.sh` 会通过 `test_n16r8_harness.py` 执行，也可以单独运行。
+
+```powershell
+python tools/test_n16r8_harness.py WorkbenchTests -v
+```
+
+离线用例要求两个资源下载实际重叠，检查 HTTP 200 后正文停滞、脚本截断、样式内容错误、状态 JSON 长度不符、SSE 断开、运行时间回退和设置任务失败计数增加。
+
+真机验收使用与设备固件同一次构建的 `web/dist`。把示例地址、版本和 USB 型号替换为实际值。此模式只发送 GET 请求，不能与 `--scan` 同用。
+
+```powershell
+python tools/hardware_smoke.py --host 192.168.1.38 --version 0.5.12 --model "HP DeskJet 2700 series" --workbench
+```
+
+完成基本设备核对后，保持一条 SSE 连接，连续三轮下载首页、并发下载首页引用的 JS 和 CSS，校验 gzip、长度和解压后的完整内容。每轮读取设备状态和健康信息，最后检查同一条 SSE 连接的后续状态或心跳。单个资源限时 4 秒，空闲设备的心跳间隔为 15 秒，等待超时为 20 秒。若提示内容不匹配，先核对本地构建版本。
+
+输出包含下载大小和耗时、设备运行时间、内部可用内存、最大连续块、开机以来的最低可用内存及剩余 PSRAM，内存单位为字节。最低值可能来自本轮之前的活动，仅供排查。本检查不验证浏览器渲染、实际出纸或扫描质量。
+
 ## preflight 的边界
 
 `tools/preflight.ps1` 默认包含上述硬件检查、主机样例、USB/IP、两种固件构建、托盘、Web 单测、类型检查和临时包验签。有可用的 QEMU 时还会执行模拟测试。

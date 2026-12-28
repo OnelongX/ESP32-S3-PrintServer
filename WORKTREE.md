@@ -1,5 +1,30 @@
 # USB/IP optimization worktree
 
+## COM7 workbench memory fix (local 0.5.12)
+
+- Reflashed the same normal PlatformIO application (SHA-256 `da78afb309c850900d13e23727a732feaf59fa429775d5e8af8c0837c61939ea`) on COM7 at 0x20000 after adding the harness. Flash verification passed, OTA slot 0 was valid and Wi-Fi settings persisted. HP DeskJet 2700 series was idle. Both boot-log and workbench checks passed at 23 s and 63–64 s uptime (six script downloads in 69–105 ms, internal minimum 6,059 bytes). Cloud remained unreachable. No print or scan. Windows preflight 6 passed, 4 failed (GCC and standalone IDF unavailable), 4 skipped (web e2e, full host, signing, QEMU). Separate Docker N16R8 10/10, USB/IP and Windows QEMU boot/web smoke passed. COM11 untouched.
+- Added a read-only `tools/hardware_smoke.py --workbench` check and loopback cases in the existing N16R8 suite. With HP DeskJet 2700 series attached, the final run passed three concurrent JS/CSS loads with SSE open. The 112,288-byte script took 106/157/94 ms. Internal free memory was 27,423 bytes after each round, with a 14,336-byte largest block and a 2,567-byte minimum since boot. No new flash, reboot, scan or print for this check. See [workbench checks](docs/harness-coverage.md#工作台加载与内存回归).
+- Reproduced HTTP 200 followed by a stalled 112,288-byte script, then timeouts on state and events. The cached PlatformIO config used internal TLS allocations. Rebuilding from the old defaults alone still reproduced the failure and internal memory fell to 275 bytes.
+- Enabled PSRAM-first Wi-Fi/lwIP allocations. This was the only effective config difference from the preceding hardware build. The N16R8 harness and hardware compile guard now reject stale network allocation settings. Back up and regenerate stale sdkconfig files before rebuilding. The QEMU-only main stack is 8 KiB for the synchronous test print.
+- Verified the active application at 0x20000 after writing, with NVS preserved. HP DeskJet 2700 series was connected. Five sequential and three concurrent page loads passed, including asset comparisons with web/dist, state and SSE. The browser showed the printer ready and scanner detected. Minimum internal memory reached 2,567 bytes during concurrency. The cloud status still reported unreachable. No physical printing or scanning.
+- QEMU 300/600 dpi CRCs ff7b1f0b/b10887b8 and web smoke passed. Windows preflight reported 6 passes, 4 failures and 4 skips (local GCC and standalone IDF unavailable). Docker passed all eight N16R8 tests, USB/IP tests and AirPrint self-test. Full host run stopped at the same 18 printer_fw_host failures as baseline. No OTA package or public release was produced.
+
+## Dell B1163 compatibility test build (0.5.12, based on a9d56e0)
+
+### Subsequent local COM7 verification
+
+- User authorized a configuration-preserving update. Used the local normal PlatformIO build of the Dell PJL change with stock PDF settings, not the Redmi trial. Verified the board layout, OTA selection, image integrity and reference preamble. Wrote only the active app at 0x20000 and verified the flash hash. No OTA package.
+- 0.5.12 booted and rejoined Wi-Fi. GET / returned 200 and /api/state reported the attached HP DeskJet 2700 printer and scanner idle. No paper or scan test. Dell hardware and Android acceptance remain pending.
+- Windows preflight reported 6 passes, 4 failures and 4 skips. Local GCC and the standalone IDF environment were unavailable. The separate Linux host and QEMU results below still apply.
+
+### Factory image and offline testing
+
+- Restored the B1163-dellPJL preamble, origin, page geometry and complete band sequence in the shared Dell profile. See [Dell checks](docs/dell-b1163.md).
+- Linux GCC with ASan/UBSan in a local Node 24 container, `python3 tools/test_dell_b1163.py -v` passed 5 tests including grayscale and RGB IPP/PWG loopback. PDF and octet-stream loopback, print diagnostics and async PDF tests passed. Samsung, generic SPL2 and HP 1136 baseline fixtures match byte for byte. Xerox matches Samsung.
+- `GUTENPRINT=1 AIRPRINT=1 bash tools/run_tests.sh` stopped at printer_fw_host, 18 failures in 2,387 checks. Rebuilt the same target from unmodified a9d56e0 and reproduced the same 18 failures. Later suite stages remain unchecked.
+- PlatformIO esp32s3 and qemu built successfully (QEMU retried separately with -j 4). Windows qemu-smoke.ps1 -SkipBuild -CheckWeb on the staged QEMU binaries reached IPP ready and passed the web check. Host and QEMU 300/600 dpi self-test CRCs matched. Full qemu_selftest.sh was not run.
+- Clean default-config ESP32-S3 factory test image, 16 MiB at address 0, SHA-256 `edff43b8918571362512cf6ed635ed75c7454df4d7d0871488c27e9c5dec7c95`. Partition table and 357 PJL bytes match the supplied 0.4.9 image. No signed OTA, release, device flash or physical Android/Dell acceptance.
+
 Isolated worktree for the USB/IP printer work, created 2026-12-10 because two
 sessions were building/flashing the same checkout and board.
 

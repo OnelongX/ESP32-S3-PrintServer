@@ -91,7 +91,7 @@ ipp_out_host: ipp_out_host.c ../components/airprint/ipp.c ../components/airprint
 pdf_host: pdf_host.c $(PDF_RENDER) $(JPEG_ENC) ../components/pdf/include/pdf.h ../components/pdf/pdf_internal.h
 	$(CC) $(CFLAGS) -I../components/pdf/include -I../components/pdf -I../components/scanner/include $(filter %.c,$^) -lm -o $@
 
-pdf_filters_host: pdf_filters_host.c $(PDF_RENDER) $(JPEG_ENC) ../components/pdf/include/pdf.h ../components/pdf/pdf_internal.h
+pdf_filters_host: pdf_filters_host.c $(PDF_RENDER) $(JPEG_ENC) ../components/pdf/include/pdf.h ../components/pdf/pdf_internal.h ../components/pdf/render.h
 	$(CC) $(CFLAGS) -I../components/pdf/include -I../components/pdf -I../components/scanner/include $(filter %.c,$^) -lm -o $@
 
 # PDF renderer: synthetic geometry with analytically known pixels, real

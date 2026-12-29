@@ -872,7 +872,7 @@ static int do_inline_image(pdf_render_t *r, cs_t *cs, int depth)
 {
     (void)depth;
     // collect the key/value pairs up to ID
-    char key[64];
+    char key[64] = {0};
     size_t klen = 0;
     int width = 0, height = 0, bpc = 8, comps = 1;
     bool has_bpc = false, mask = false, jpeg = false, reverse_decode = false;
@@ -882,7 +882,7 @@ static int do_inline_image(pdf_render_t *r, cs_t *cs, int depth)
         cs_skip_ws(cs);
         if (cs->pos >= cs->len)
             return PDF_OK;
-        if (cs->buf[cs->pos] == '/') {
+        if (!key[0] && cs->buf[cs->pos] == '/') {
             cs->pos++;
             size_t start = cs->pos;
             while (cs->pos < cs->len && !pdf_is_ws(cs->buf[cs->pos]) && !cs_is_delim(cs->buf[cs->pos]))
@@ -911,6 +911,7 @@ static int do_inline_image(pdf_render_t *r, cs_t *cs, int depth)
         size_t as = 0, ae = 0;
         if (!cs_next(cs, &kind, &num, &p, &len, &owned, &as, &ae)) {
             cs->pos++;
+            key[0] = 0;
             continue;
         }
         free(owned);
@@ -951,6 +952,7 @@ static int do_inline_image(pdf_render_t *r, cs_t *cs, int depth)
             if (ok0 && ok1 && k0 == TK_NUM && k1 == TK_NUM && d0 == 1.0 && d1 == 0.0)
                 reverse_decode = true;
         }
+        key[0] = 0;
     }
     if (mask) {
         comps = 1;
@@ -970,8 +972,13 @@ static int do_inline_image(pdf_render_t *r, cs_t *cs, int depth)
     if (end + 1 >= cs->len)
         end = cs->len;
     size_t data_len = end > data_start ? end - data_start : 0;
-    while (data_len && pdf_is_ws(cs->buf[data_start + data_len - 1]))
+    if (data_len && cs->buf[data_start + data_len - 1] == '\n') {
         data_len--;
+        if (data_len && cs->buf[data_start + data_len - 1] == '\r')
+            data_len--;
+    } else if (data_len && pdf_is_ws(cs->buf[data_start + data_len - 1])) {
+        data_len--;
+    }
     cs->pos = end + 2 <= cs->len ? end + 2 : cs->len;
 
     if (width <= 0 || height <= 0 || !data_len)

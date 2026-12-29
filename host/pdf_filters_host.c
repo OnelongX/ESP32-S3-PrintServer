@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "pdf_internal.h"
+#include "render.h"
 
 static int checks;
 static int failures;

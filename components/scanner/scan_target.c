@@ -902,6 +902,8 @@ static int net_scan_acquire_https(const scan_target_config_t *cfg, const char *p
 }
 #endif
 
+static bool self_ip_check(const char *host, char *err, size_t err_len);
+
 int net_scan_probe(const char *host, uint16_t port, const char *root, int timeout_ms,
                    char *model, size_t model_len, char *err, size_t err_len)
 {

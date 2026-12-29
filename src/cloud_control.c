@@ -553,6 +553,7 @@ static void diag_upload(const char *id) {
     }
     free(body);
 }
+#if !defined(PRINTSERVER_QEMU_SELFTEST) || defined(PRINTSERVER_QEMU_CLOUD_TEST)
 // Registration has no request signature. Only this call carries the legacy
 // enrollment credential so an upgrade can retain the old ID and history.
 static bool registration_reply(const char *data,size_t len,char id[65],int64_t *epoch){
@@ -642,6 +643,7 @@ static bool register_cloud(unsigned start_mode) {
     xSemaphoreGive(settings_lock);
     return ok;
 }
+#endif
 static bool exact(esp_http_client_handle_t h,void *buf,size_t n,int64_t deadline,unsigned bit) {
     size_t at=0;
     while(at<n&&enabled(bit)&&esp_timer_get_time()<deadline) {
@@ -885,6 +887,10 @@ static void command(char *s) {
         ota(id,arg,strtoul(size,NULL,10),ver);
     }
 }
+static bool is_idle_poll_reply(const char *s) {
+    return !strcmp(s,"none") || !strcmp(s,"cups-ready") || !strcmp(s,"cups-ready-ipp") ||
+           !strcmp(s,"cups-ready-mismatch") || !strcmp(s,"cups-ready-mismatch-ipp");
+}
 static void cloud_poll(void) {
     // Keep the last acknowledged state visible until this poll has a result.
     unsigned start_mode=atomic_load(&mode), link=LINK_LOCAL_ERROR;
@@ -968,7 +974,9 @@ static void cloud_poll(void) {
     diag=NULL;
     if(n<=0||n>=CAP||!enabled(0)||usb_generation!=usb_printer_generation())goto done;
     HEAP_DIAG_NOTE("poll before client");
-    bool want_long_poll=start_mode!=CLOUD_READY&&bound_id[0]&&time(NULL)>1735689600;
+    unsigned poll_now=(unsigned)(esp_timer_get_time()/1000000);
+    bool cups_live=atomic_load(&cups_ready_until)>poll_now||atomic_load(&system_until)>poll_now;
+    bool want_long_poll=start_mode!=CLOUD_READY&&bound_id[0]&&time(NULL)>1735689600&&!cups_live;
     esp_http_client_handle_t cli=client_sized_keepalive(HOST "/api/v1/control/poll",1024,want_long_poll?30000:4000,false);
     if(cli) {
         char response[400];
@@ -989,7 +997,7 @@ static void cloud_poll(void) {
             if(len>0&&len<sizeof response&&!esp_http_client_is_chunked_response(cli)&&status==200&&exact(cli,response,len,esp_timer_get_time()+5000000,0)&&esp_http_client_is_complete_data_received(cli)) {
                 response[len]=0;
                 ok=true;
-                atomic_store(&last_poll_held,want_long_poll&&(strcmp(response,"none")!=0||(esp_timer_get_time()-poll_started)>=1500000));
+                atomic_store(&last_poll_held,want_long_poll&&(!is_idle_poll_reply(response)||(esp_timer_get_time()-poll_started)>=1500000));
             }
         }
         if(!ok)atomic_store(&last_poll_held,false);
@@ -1002,25 +1010,27 @@ static void cloud_poll(void) {
         if(ok) {
             cloud_contact(LINK_OK);
             atomic_store(&online,true);
-            unsigned now=(unsigned)(esp_timer_get_time()/1000000);
-            bool system=!strcmp(response,drv?"cups-ready-mismatch-ipp":"cups-ready-ipp");
-            if((system||!strcmp(response,drv?"cups-ready-mismatch":"cups-ready")) &&
-               !atomic_load(&usbip_mode)&&i.raw_stream&&!i.ipp_usb&&usb_generation==usb_printer_generation()) {
-                if(cups_ready_until<=now||cups_generation!=usb_generation||cups_local_driver!=drv||memcmp(cups_identity,h,sizeof h)) {
-                    uint8_t nonce[16];
-                    esp_fill_random(nonce,sizeof nonce);
-                    cups_grant.until=0;
-                    hex(cups_ticket,nonce,sizeof nonce);
-                    memcpy(cups_identity,h,sizeof h);
-                }
-                cups_grant.supported=system;
-                if(!system)cups_grant.until=0;
-                system_until=(unsigned)cups_grant.until;
-                cups_generation=usb_generation;
-                cups_local_driver=drv;
-                cups_ready_until=now+65;
-                cups_mismatch_until=drv?now+65:0;
-            } else cups_ready_until=0;
+            if(!atomic_load(&cups_busy)) {
+                unsigned now=(unsigned)(esp_timer_get_time()/1000000);
+                bool system=!strcmp(response,drv?"cups-ready-mismatch-ipp":"cups-ready-ipp");
+                if((system||!strcmp(response,drv?"cups-ready-mismatch":"cups-ready")) &&
+                   !atomic_load(&usbip_mode)&&i.raw_stream&&!i.ipp_usb&&usb_generation==usb_printer_generation()) {
+                    if(cups_ready_until<=now||cups_generation!=usb_generation||cups_local_driver!=drv||memcmp(cups_identity,h,sizeof h)) {
+                        uint8_t nonce[16];
+                        esp_fill_random(nonce,sizeof nonce);
+                        cups_grant.until=0;
+                        hex(cups_ticket,nonce,sizeof nonce);
+                        memcpy(cups_identity,h,sizeof h);
+                    }
+                    cups_grant.supported=system;
+                    if(!system)cups_grant.until=0;
+                    system_until=(unsigned)cups_grant.until;
+                    cups_generation=usb_generation;
+                    cups_local_driver=drv;
+                    cups_ready_until=now+65;
+                    cups_mismatch_until=drv?now+65:0;
+                } else cups_ready_until=0;
+            }
         }
         xSemaphoreGive(settings_lock);
         if(ok)link=LINK_OK;
@@ -1042,7 +1052,7 @@ static void cloud_poll(void) {
             diag=NULL;
             free(body);
             body=NULL;
-            command(response);
+            if(!atomic_load(&cups_busy))command(response);
         }
     }
 done:
@@ -1724,9 +1734,25 @@ uint32_t cloud_system_route(airprint_http_t *h)
     return result;
 }
 
+static void wait_poll_idle(airprint_http_t *h,bool (*cancel)(void *),void *ctx)
+{
+    const int64_t deadline=esp_timer_get_time()+4500000;
+    while(!atomic_load(&cups_busy)&&esp_timer_get_time()<deadline) {
+        if((cancel&&cancel(ctx))||(h&&airprint_http_peer_closed(h)))break;
+        bool active=false;
+        if(xSemaphoreTake(settings_lock,pdMS_TO_TICKS(50))==pdTRUE) {
+            active=polling;
+            xSemaphoreGive(settings_lock);
+        }
+        if(!active)break;
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+
 bool cloud_system_print(airprint_http_t *h,uint32_t serial,const char *format,bool (*cancel)(void *),void *ctx)
 {
     if(!serial||serial==UINT32_MAX||!atomic_load(&started))return false;
+    wait_poll_idle(h,cancel,ctx);
     unsigned gen=usb_printer_generation();
     uint8_t offered[32];
     xSemaphoreTake(settings_lock,portMAX_DELAY);
@@ -1772,7 +1798,10 @@ bool cloud_cups_http(airprint_http_t *h,const char *method)
         uint8_t identity_at_offer[32];
         const printer_driver_t *local=NULL;
         bool ready=false, reserved=false;
-        if(atomic_load(&started)&&xSemaphoreTake(settings_lock,0)==pdTRUE) {
+        if(!read&&!adjust&&atomic_load(&started))wait_poll_idle(h,NULL,NULL);
+        bool locked=atomic_load(&started)&&xSemaphoreTake(settings_lock,pdMS_TO_TICKS(50))==pdTRUE;
+        if(locked) {
+            now=(unsigned)(esp_timer_get_time()/1000000);
             ready=cups_ready(gen);
             if(ready) {
                 local=cups_local_driver;
@@ -1800,6 +1829,11 @@ bool cloud_cups_http(airprint_http_t *h,const char *method)
             char json[200];
             if(ready)snprintf(json,sizeof json,"{\"ready\":true,\"reason\":\"%s\",\"ticket\":\"%s\",\"systemAvailable\":%s,\"systemRemaining\":%u}",local?"mismatch":"unmatched",lease,available?"true":"false",remaining);
             reply(h,"200 OK",ready?json:"{\"ready\":false}");
+            return true;
+        }
+        if(!locked) {
+            airprint_http_close_after_response(h);
+            reply(h,"503 Service Unavailable","{\"error\":\"converter_busy\"}");
             return true;
         }
         if(!ready) {

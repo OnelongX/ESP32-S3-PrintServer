@@ -1,7 +1,7 @@
 <script lang="ts">
   import SystemPrint from '../components/SystemPrint.svelte';
   import { onMount } from 'svelte';
-  import { cupsAvailable } from '../lib/cups';
+  import { conversionOffer, type ConversionOffer } from '../lib/cups';
   import PrinterQueues from '../components/PrinterQueues.svelte';
   import { displayError, jobName, jobUser, printerMessage, printerReason, supplyName, targetError } from '../lib/zh';
   import machine from '../printer.svg?inline';
@@ -39,6 +39,7 @@
   };
   let usb = $state<UsbStatus | null>(null);
   let cupsReady = $state(false);
+  let cupsOffer = $state<ConversionOffer>({ ready: false });
   const p = $derived(device.printer);
   const t = $derived(device.target);
   const active = $derived(p?.jobs.find((j) => j.id === p.active && (j.state === 'processing' || j.state === 'pending')));
@@ -108,16 +109,26 @@
         if (!res.ok) throw new Error();
         const value: UsbStatus = await res.json();
         if (!stopped) usb = value;
-        const ready = value.connected && await cupsAvailable(AbortSignal.timeout(2500)).catch(() => false);
-        if (!stopped) cupsReady = ready;
+        const offer: ConversionOffer = value.connected
+          ? await conversionOffer(AbortSignal.timeout(2500)).catch(() => ({ ready: false }))
+          : { ready: false };
+        if (!stopped) { cupsOffer = offer; cupsReady = offer.ready; }
       } catch {
         // Never keep displaying a match after losing the device connection.
-        if (!stopped) { usb = null; cupsReady = false; }
+        if (!stopped) { usb = null; cupsOffer = { ready: false }; cupsReady = false; }
       } finally { usbPending = false; }
     };
-    void pollFw();
-    void pollUsb();
-    const timer = setInterval(() => { void pollFw(); void pollUsb(); }, 2000);
+    let managePending = false;
+    const pollManage = async () => {
+      if (managePending) return;
+      managePending = true;
+      try {
+        await pollFw();
+        await pollUsb();
+      } finally { managePending = false; }
+    };
+    void pollManage();
+    const timer = setInterval(() => { void pollManage(); }, 2000);
     return () => { stopped = true; clearInterval(timer); };
   });
 
@@ -389,7 +400,7 @@
     </section>
   {/if}
 
-  {#if device.online && (!manage || cupsReady)}<SystemPrint />{/if}
+  {#if device.online && (!manage || cupsReady)}<SystemPrint externalOffer={manage ? cupsOffer : undefined} onOffer={(next) => { cupsOffer = next; cupsReady = next.ready; }} />{/if}
 
   {#if p && p.reasons.length}
     <section class="card card-pad alerts">

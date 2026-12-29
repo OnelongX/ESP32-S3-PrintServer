@@ -831,8 +831,7 @@ static bool web_http(airprint_http_t *h, const char *method, const char *path)
     // and every flash write must run on an internal stack. NVS-only reads are
     // safe on the PSRAM connection stack and must not compete for internal RAM.
     size_t plen = strcspn(path, "?#");
-    bool internal = (plen >= 15 && !memcmp(path, "/api/printer-fw", 15) && (plen == 15 || path[15] == '/')) ||
-                    (plen == 15 && !memcmp(path, "/api/cups-print", 15));
+    bool internal = plen >= 15 && !memcmp(path, "/api/printer-fw", 15) && (plen == 15 || path[15] == '/');
     if (!internal) {
         bool write = strcmp(method, "GET") != 0 && strcmp(method, "HEAD") != 0;
         internal = write && http_touches_flash(path);

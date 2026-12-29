@@ -2019,6 +2019,7 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
         j->opening = false;
         j->state = JOB_PROCESSING;
         j->processing = time(NULL);
+        j->processing_at = printer_uptime();
         pthread_mutex_unlock(&s_lock);
         if (cfg->job_state) cfg->job_state(cfg->ctx, true);
         bool sent = !c->web_listener && !j->sides &&

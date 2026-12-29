@@ -59,8 +59,9 @@ class BrandingTests(unittest.TestCase):
         expected = {
             "web/index.html": "<title>OnePrint · 打印工作台</title>",
             "web/src/App.svelte": "· OnePrint`",
-            "web/src/components/Sidebar.svelte": "<strong>OnePrint<small>",
-            "web/src/views/WorkbenchView.svelte": "OnePrint &nbsp;/&nbsp; ESP32-S3",
+            "web/src/components/Brand.svelte": "</svg>OnePrint",
+            "web/src/components/Sidebar.svelte": '<span class="grow">OnePrint<small>',
+            "web/src/views/WorkbenchView.svelte": "{device.online ? state.model : 'OnePrint'}",
             "web/public/usb-diagnostics.html": "<title>USB 诊断 · OnePrint</title>",
         }
         for path, text in expected.items():
@@ -70,7 +71,7 @@ class BrandingTests(unittest.TestCase):
     def test_setup_and_ota_page_branding(self):
         portal = source("src/wifi_portal.c")
         self.assertIn("<title>无线设置 · OnePrint</title>", portal)
-        self.assertIn("OnePrint<span class=chip>", portal)
+        self.assertIn("OnePrint 热点", portal)
         self.assertIn("<footer>OnePrint · 无线设置</footer>", portal)
         ota = source("src/ota_ui/ota.html")
         self.assertIn("<title>固件更新 · OnePrint</title>", ota)

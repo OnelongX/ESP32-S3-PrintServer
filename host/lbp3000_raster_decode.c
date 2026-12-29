@@ -8,7 +8,7 @@
 int main(int argc, char **argv)
 {
     // This adapter deliberately accepts only the A4 fixture dimensions.
-    enum { STRIDE = 592, ROWS = 6780, BAND = 70, MAX_INPUT = 128 * 1024 };
+    enum { STRIDE = 592, ROWS = 6776, BAND = 128, MAX_INPUT = 128 * 1024 };
     static unsigned char input[MAX_INPUT], raster[STRIDE * BAND];
     if (argc != 3)
         return 2;
@@ -37,7 +37,15 @@ int main(int argc, char **argv)
             break;
         }
     }
-    if (remaining)
+    // The port terminates the page with a separate empty LAST band.
+    if (!result && remaining == 4) {
+        size_t n = sizeof(raster);
+        unsigned eob = hiscoa_decompress_band(&pos, &remaining, raster, &n,
+                                             STRIDE, &hiscoa_default_params);
+        if (eob != HISCOA_EOB_LAST || n || remaining)
+            result = 1;
+    } else {
         result = 1;
+    }
     return fclose(out) ? 2 : result;
 }

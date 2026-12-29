@@ -1,8 +1,23 @@
 # Canon LBP3000 offline print verification
 
-Date: 2026-12-07 (Asia/Shanghai). No physical printer writes, resets or firmware updates.
+## 2026-12-29 verification after the CAPT port
 
-## Current status
+The workbench USB queue and the IPP retry after simulated failures produced identical two-page streams of 44,016 bytes (CRC32 `51081dc4`). Independent decoding with captdriver `175f8ff4464591feb67728c7752ac752c7b48d43` matched every pixel. The current A4 fixture uses 592 bytes per row, 6,776 rows, margins of 96 dots left and 120 dots top, 128-line bands and a separate empty LAST band.
+
+| Synthetic 600 dpi page | Decoded raster SHA-256 |
+| --- | --- |
+| 1 | `d39db14fd28c7c21ff612253cb56e8171d3bd4008b2e1bd52e518b417f09608e` |
+| 2 | `8ad190298519cd25e7bffc1d20a5c98da68490ce5556ca2349d7f63d04cc066e` |
+
+The 300 dpi fit job completed. Short XSTATUS replies triggered acknowledgements for data packets. A missing IDENT response stopped after 4 bytes, a short job ID after 28 bytes and a reservation rejection after one retry and 88 bytes. RAW 9100 still left the IDENT reply pending. Physical printer behavior and Windows driver interoperability remain unverified.
+
+Use the build command below with a fresh profile-specific sdkconfig, then run the decoder command in the independent decode section. The Windows test used Espressif QEMU 9.2.2 with 8 MiB quad PSRAM. Hardware continues to use octal PSRAM.
+
+## Historical results from 2026-12-07
+
+The observations below describe the earlier driver. The reproduction commands have been updated for the current profile.
+
+### Original scope
 
 The changes in this report are still offline-only. The USB/IP production path was hardened locally, but no board was flashed and no Windows guest or physical LBP3000 was used.
 
@@ -23,10 +38,10 @@ The optional comparison supplies the same five raster patterns at both A4 and Le
 
 ## Reproduce
 
-Use an isolated QEMU sdkconfig (copy the working regular QEMU sdkconfig, or let ESP-IDF create one from the defaults):
+Create a dedicated QEMU configuration from the three defaults files.
 
 ```sh
-idf.py -B build-qemu-lbp3000 -D 'SDKCONFIG=build-qemu-lbp3000/sdkconfig' -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.qemu' -D COMPONENTS=src -D PRINTSERVER_QEMU_SELFTEST=ON -D PRINTSERVER_QEMU_LBP3000=ON build
+idf.py -B build-qemu-lbp3000 -D "SDKCONFIG=$PWD/build-qemu-lbp3000/sdkconfig.capt-quad" -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.qemu;sdkconfig.defaults.qemu.lbp3000' -D IDF_TARGET=esp32s3 -D COMPONENTS=src -D PRINTSERVER_QEMU_SELFTEST=ON -D PRINTSERVER_QEMU_LBP3000=ON build
 python tools/qemu_bridge_smoke.py "$QEMU_EXE" --build build-qemu-lbp3000 --lbp3000
 ```
 

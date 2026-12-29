@@ -1935,7 +1935,7 @@ static void capt_mock_handle_pkt(capt_mock_t *m, uint16_t cmd, const uint8_t *pa
     } else if (cmd == 0xA3A2) { // CAPT_START_0
         capt_mock_push_reply(m, cmd, NULL, 0);
     } else if (cmd == 0xA2A0) { // CAPT_JOB_BEGIN
-        assert(plen == 8 && pay[2] == 0x1E);
+        assert(plen == 8 && memcmp(pay, (const uint8_t[8]){0}, 8) == 0);
         m->saw_job_begin = true;
         uint8_t r[4] = {0x00, 0x00, 0x42, 0x00}; // assigned job_id = 0x0042
         capt_mock_push_reply(m, cmd, r, sizeof(r));
@@ -1969,7 +1969,10 @@ static void capt_mock_handle_pkt(capt_mock_t *m, uint16_t cmd, const uint8_t *pa
         assert(plen >= 48);
         assert(rd_u16le(pay) == 0xD0A0 && rd_u16le(pay + 2) == 44);
         assert(pay[6] == m->expect_parm0 && pay[7] == m->expect_parm1 && pay[16] == m->expect_media);
-        assert(pay[8] == 0x02 && rd_u16le(pay + 30) == 592 && rd_u16le(pay + 32) == 6780);
+        assert(pay[8] == 0x02 && rd_u16le(pay + 30) == 592);
+        assert(rd_u16le(pay + 26) == (m->saw_lbp3000_setup ? 120 : 118));
+        assert(rd_u16le(pay + 28) == (m->saw_lbp3000_setup ? 96 : 118));
+        assert(rd_u16le(pay + 32) == (m->saw_lbp3000_setup ? 6776 : 6780));
         m->saw_parms = true;
     } else if (cmd == 0xC0A0) { // CAPT_PRINT_DATA
         assert(plen > 0);
@@ -2137,11 +2140,11 @@ static void test_capt_driver(void)
     assert(out_pos == (size_t)line_bytes * num_lines);
     assert(memcmp(decoded_bmp, expected_bmp, (size_t)line_bytes * num_lines) == 0);
 
-    // Also verify unidirectional / dry-run mode (io.read == NULL) finishes cleanly
+    // CAPT requires a back channel before writing even the first command.
     mem_buf_t dry_wire = {0};
     printer_io_t dry_io = {.write = mem_write, .ctx = &dry_wire};
-    assert(d->test_page(d, &dry_io, 600, "CAPT") == 0);
-    assert(dry_wire.len > 4096);
+    assert(d->test_page(d, &dry_io, 600, "CAPT") != 0);
+    assert(dry_wire.len == 0);
 
     // Exercise LBP3000, LBP3010 (CAPT v3), and LBP6000 (CAPT v3) protocol variants
     static const struct {

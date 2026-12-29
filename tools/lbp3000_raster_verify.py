@@ -6,9 +6,9 @@ import struct
 import subprocess
 import tempfile
 
-STRIDE, HEIGHT, MARGIN = 592, 6780, 118
-PAGE_PARAMS = (MARGIN, MARGIN, STRIDE, HEIGHT, 4961, 7016)
-HISCOA_PARAMS = bytes.fromhex('0104010100f90000')
+STRIDE, HEIGHT, LEFT, TOP = 592, 6776, 96, 120
+PAGE_PARAMS = (TOP, LEFT, STRIDE, HEIGHT, 4960, 7014)
+HISCOA_PARAMS = bytes.fromhex('0104010100f98000')
 
 
 def packets(data):
@@ -17,7 +17,8 @@ def packets(data):
         if len(data) - offset < 4:
             raise ValueError('short CAPT command header')
         cmd, size = struct.unpack_from('<HH', data, offset)
-        if not 4 <= size <= min(16384, len(data) - offset):
+        limit = 0xff00 + 4 if cmd == 0xc0a0 else 16384
+        if not 4 <= size <= min(limit, len(data) - offset):
             raise ValueError(f'invalid CAPT command length at offset {offset}')
         yield cmd, data[offset + 4:offset + size]
         offset += size
@@ -28,7 +29,7 @@ def verify_controls(capture):
     if len(capture) > 128 * 1024:
         raise ValueError('not a bounded LBP3000 fixture')
     expected = [
-        (0xa1a1, b''), (0xa3a2, b''), (0xa2a0, bytes.fromhex('00001e0000000000')),
+        (0xa1a1, b''), (0xa3a2, b''), (0xa2a0, bytes(8)),
         (0xe1a1, (1, 0)), (0xe0a6, b'\0\0'), (0xe0a3, b''), (0xe0a2, b''),
         (0xe0a4, b''), (0xe0a5, bytes.fromhex('eedbeaad') + bytes(12)),
     ]
@@ -92,9 +93,9 @@ def expected_pixels(left):
     # The input fixture is white except 320x140 black at y=246. The driver
     # removes the top/left device margin and emits MSB-first one-bit pixels.
     row = bytearray(STRIDE)
-    for x in range(left - MARGIN, left - MARGIN + 320):
+    for x in range(left - LEFT, left - LEFT + 320):
         row[x // 8] |= 0x80 >> (x % 8)
-    return bytes(STRIDE * (246 - MARGIN)) + bytes(row) * 140 + bytes(STRIDE * (HEIGHT - 246 + MARGIN - 140))
+    return bytes(STRIDE * (246 - TOP)) + bytes(row) * 140 + bytes(STRIDE * (HEIGHT - 246 + TOP - 140))
 
 
 def verify(capture, decoder):

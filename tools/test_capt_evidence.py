@@ -86,11 +86,14 @@ class CaptEvidenceTests(unittest.TestCase):
             for key in ("matching", "encoder_regression", "synthetic_transport"):
                 self.assertEqual(validation[key]["status"], "passed")
                 self.assertTrue(validation[key]["evidence"])
-            # The 2026-12-25 reference v2/v3 port replaced the LBP3000 encoder and
-            # the handshake, so the earlier partial reference and the QEMU smoke
-            # result no longer describe the shipped stream.
-            self.assertEqual(validation["independent_reference"]["status"], "not-established")
-            self.assertEqual(validation["firmware_emulator"]["status"], "not-tested")
+            if p["driver_id"] == "canon-capt-lbp3000":
+                self.assertEqual(validation["independent_reference"]["status"], "partial")
+                self.assertIn("Hi-SCoA", validation["independent_reference"]["evidence"])
+                self.assertEqual(validation["firmware_emulator"]["status"], "passed")
+                self.assertIn("51081dc4", validation["firmware_emulator"]["evidence"])
+            else:
+                self.assertEqual(validation["independent_reference"]["status"], "not-established")
+                self.assertEqual(validation["firmware_emulator"]["status"], "not-tested")
             self.assertEqual(validation["physical"]["status"], "not-tested")
 
     def test_conditions_do_not_overclaim_input_or_capabilities(self):

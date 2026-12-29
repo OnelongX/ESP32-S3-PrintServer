@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "recorded_date": "2026-12-25",
+  "recorded_date": "2026-12-29",
   "claims_physical_compatibility": false,
   "source_base_commit": "fa6730e",
   "source_state": "CAPT scope pinned by SHA256. The 2026-12-25 port of the reference oneprint/lite v2/v3 driver intentionally changed every validated success-path stream: a go-online/reserve/release handshake, reference status polling, 0xFF00 data chunks, the official LBP3000 band encoder with 128-line bands and an EOB band, and a new 300 dpi advertisement. host/capt_host FNV baselines and capt_sim goldens were re-pinned against the ported driver; no physical CAPT device was involved.",
@@ -123,12 +123,12 @@
           "evidence": "host/capt_host: A4/Letter, fragmentation, multiband/multipage, absent change flags, nonzero and zero-wrapping counters, delayed/stalled receive/decode/out/completion, bounded fault/allocator checks, ACK-only short-status mode, job release on failure, refused no-backchannel jobs; 128-line official bands with the EOB band, 65280-byte chunking on a noisy page, 300 dpi fit rendering, 88-byte XSTATUS whole and split, IDENT-only BCD lengths, rejected A2A0 reservation with one go-online retry"
         },
         "independent_reference": {
-          "status": "not-established",
-          "evidence": "No independent comparison exists for the shipped LBP3000 stream. The earlier evidence compared the pre-port Hi-SCoA band encoder against captdriver 175f8ff4464591feb67728c7752ac752c7b48d43 (673 exact, 27 differences limited to reference trailing padding) and cross-checked ReserveUnit error-bit handling against ValdikSS/captdriver 892f320c019974a5b737e000fcc2c8582264a131. canon-capt-lbp3000 no longer uses that encoder: it emits the reference official bit encoder, and the handshake adds a reserve retry and a go-online block. The retained fallback encoder is still used by the other three variants."
+          "status": "partial",
+          "evidence": "The captdriver 175f8ff4464591feb67728c7752ac752c7b48d43 Hi-SCoA decoder reproduced both 600 dpi A4 synthetic pages exactly, including the separate final EOB. This covers raster content only. See docs/lbp3000-offline-print.md for hashes and scope."
         },
         "firmware_emulator": {
-          "status": "not-tested",
-          "evidence": "The earlier tools/qemu_bridge_smoke.py --lbp3000 result predates this port, and its expectations (short XSTATUS and a rejected job reservation abort the job) no longer hold. It was not re-run."
+          "status": "passed",
+          "evidence": "tools/qemu_bridge_smoke.py --lbp3000 with 8 MiB emulated quad PSRAM. USB queue and recovered IPP job both emitted 44016 bytes, CRC32 51081dc4. Covered 300 dpi fit, short XSTATUS acknowledgements, absent IDENT, short job ID, reservation retry and RAW back-channel limitation."
         },
         "physical": {
           "status": "not-tested",

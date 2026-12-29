@@ -22,7 +22,9 @@ typedef struct {
 
 static void qemu_capt_begin(qemu_capt_peer_t *p, qemu_capt_fault_t fault)
 {
-    *p = (qemu_capt_peer_t){.fault = fault, .uninit = true, .decoded = 7, .printed = 7};
+    // With only short acknowledgements the driver numbers pages locally.
+    uint16_t base = fault == CAPT_PEER_SHORT_XSTATUS ? 0 : 7;
+    *p = (qemu_capt_peer_t){.fault = fault, .uninit = true, .decoded = base, .printed = base};
 }
 
 static void qemu_capt_put16(uint8_t *dst, uint16_t value)
@@ -66,17 +68,23 @@ static int qemu_capt_packet(qemu_capt_peer_t *p)
             goto invalid;
         p->page_open = true;
         p->raster_seen = false;
+        if (p->fault == CAPT_PEER_SHORT_XSTATUS)
+            break;
         return 0;
     case 0xc0a0:
         if (!p->page_open || p->total <= 4)
             goto invalid;
         p->raster_seen = true;
+        if (p->fault == CAPT_PEER_SHORT_XSTATUS)
+            break;
         return 0;
     case 0xc0a4:
         if (!p->page_open || !p->raster_seen || p->total != 4)
             goto invalid;
         p->page_open = false;
         ++p->decoded;
+        if (p->fault == CAPT_PEER_SHORT_XSTATUS)
+            break;
         return 0;
     case 0xe0a7:
         if (p->total != 6 || p->decoded == p->printed ||
@@ -127,7 +135,7 @@ static int qemu_capt_write(qemu_capt_peer_t *p, const uint8_t *buf, size_t len)
         if (++p->seen == 4) {
             p->cmd = p->prefix[0] | (p->prefix[1] << 8);
             p->total = p->prefix[2] | (p->prefix[3] << 8);
-            if (p->total < 4 || p->total > 16384) {
+            if (p->total < 4 || p->total > (p->cmd == 0xc0a0 ? 0xff00 + 4 : 16384)) {
                 ++p->errors;
                 return -1;
             }

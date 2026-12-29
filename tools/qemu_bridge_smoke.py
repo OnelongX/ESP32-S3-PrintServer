@@ -746,12 +746,13 @@ def check_lbp3000(raw, air, web, wait_for, output=None, decoder=None):
     assert http(web, 'POST', '/test/capt-capture', b'')[0] == 204
     code, job, d = submit(web, doc)
     assert code == 0 and (job['state'], job['pages'], job['bytes']) == ('completed', 2, len(doc)), job
-    assert d['result'] == 'complete' and d['driver_end_ok'] and d['bytes_out'] == 45032, d
+    assert d['result'] == 'complete' and d['driver_end_ok'] and d['bytes_out'] == 44016, d
+    marker = 'QEMU_JOB bytes=44016 crc32=51081dc4 ok=1'
     pattern = r'QEMU_CAPT ipp last=e0a9 setup=1 fired=2 ended=1 reads=[1-9]\d* pending=0 errors=0'
-    log = wait_for('QEMU_JOB bytes=45032 crc32=1132cb3a ok=1', 5)
+    log = wait_for(marker, 5)
     assert re.search(pattern, log), log[-3000:]
     good = re.findall(r'QEMU_JOB bytes=(\d+) crc32=([0-9a-f]+) ok=1', log)[-1]
-    assert good == (str(d['bytes_out']), '1132cb3a'), (good, d)
+    assert good == (str(d['bytes_out']), '51081dc4'), (good, d)
     print(f'PASS LBP3000 web USB queue: two 600 dpi pages, {good[0]} CAPT bytes, CRC {good[1]}')
 
     def extract_capture(text):
@@ -762,8 +763,9 @@ def check_lbp3000(raw, air, web, wait_for, output=None, decoder=None):
 
     capture = extract_capture(log)
     assert (len(capture), f'{zlib.crc32(capture):08x}') == (int(good[0]), good[1])
-    from lbp3000_raster_verify import verify_controls
+    from lbp3000_raster_verify import pages, verify_controls
     verify_controls(capture)
+    assert len(list(pages(capture))) == 2
     print('PASS LBP3000 control sequence, page numbers and printer job ID')
     if decoder:
         from lbp3000_raster_verify import verify
@@ -772,10 +774,11 @@ def check_lbp3000(raw, air, web, wait_for, output=None, decoder=None):
     if output:
         output.write_bytes(capture)
 
-
     code, job, d = submit(web, urf_page(8))
-    assert code == 0x0411 and job['state'] == 'aborted' and d['bytes_out'] == 0, (code, job)
-    print('PASS LBP3000 rejects 300 dpi before CAPT output')
+    assert code == 0 and (job['state'], job['pages'], d['dpi']) == ('completed', 1, 300), (code, job)
+    assert d['driver_end_ok'] and d['bytes_out'] > 0 and not d['write_failed'], d
+    wait_for('QEMU_CAPT ipp last=e0a9 setup=1 fired=1 ended=1', 5)
+    print('PASS LBP3000 accepts 300 dpi via fit rendering')
 
     assert http(web, 'POST', '/test/capt-no-ident', b'')[0] == 204
     code, job, d = submit(web, doc)
@@ -784,24 +787,32 @@ def check_lbp3000(raw, air, web, wait_for, output=None, decoder=None):
     wait_for('QEMU_CAPT ipp last=a1a1 setup=0 fired=0 ended=0 reads=1 pending=0 errors=0', 5)
     print('PASS LBP3000 no IDENT reply: aborted after four CAPT bytes, zero pages')
 
+    # Short XSTATUS (< 36 bytes) now switches the driver to ACK-only mode instead of aborting.
     assert http(web, 'POST', '/test/capt-short-xstatus', b'')[0] == 204
     code, job, d = submit(web, doc)
-    assert code == 0x0504 and job['state'] == 'aborted' and job['pages'] == 0, (code, job)
-    assert d['result'] == 'backend-finalize-error' and not d['driver_end_ok'], d
-    log = wait_for('QEMU_CAPT ipp last=a0a8', 5)
-    assert re.search(r'QEMU_CAPT ipp last=a0a8 setup=1 fired=0 ended=0 reads=[1-9]\d* pending=0 errors=0', log)
-    print('PASS LBP3000 short XSTATUS reply: aborted, no FIRE or end-of-job')
+    assert code == 0 and (job['state'], job['pages']) == ('completed', 2), (code, job)
+    assert d['driver_end_ok'] and d['bytes_out'] == 44376 and not d['write_failed'], d
+    wait_for('QEMU_CAPT ipp last=e0a9 setup=1 fired=2 ended=1 reads=243 pending=0 errors=0', 5)
+    print('PASS LBP3000 short XSTATUS reply: switched to ACK-only mode instead of aborting')
 
-    for endpoint, reads, warning in (
-            ('capt-short-job-id', 5, 'A2A0 reply missing job ID (2 payload bytes)'),
-            ('capt-reject-reserve', 6, 'A2A0 reservation rejected (status 0x80)')):
-        assert http(web, 'POST', f'/test/{endpoint}', b'')[0] == 204
-        code, job, d = submit(web, doc)
-        assert code == 0x0500 and job['state'] == 'aborted' and job['pages'] == 0, (code, job)
-        assert d['result'] == 'driver-error' and d['bytes_out'] == 24 and not d['write_failed'], d
-        log = wait_for(f'QEMU_CAPT ipp last=a2a0 setup=0 fired=0 ended=0 reads={reads} pending=0 errors=0', 5)
-        assert warning in log
-        print(f'PASS LBP3000 {warning}: aborted before job setup or raster')
+    # Short job ID (< 4 payload bytes) aborts immediately on the first A2A0 attempt.
+    assert http(web, 'POST', '/test/capt-short-job-id', b'')[0] == 204
+    code, job, d = submit(web, doc)
+    assert code == 0x0500 and job['state'] == 'aborted' and job['pages'] == 0, (code, job)
+    assert d['result'] == 'driver-error' and d['bytes_out'] == 28 and not d['write_failed'], d
+    log = wait_for('QEMU_CAPT ipp last=a2a0 setup=0 fired=0 ended=0 reads=7 pending=0 errors=0', 5)
+    assert 'A2A0 reply missing job ID (2 payload bytes)' in log
+    print('PASS LBP3000 A2A0 reply missing job ID (2 payload bytes): aborted before job setup or raster')
+
+    # Rejected A2A0 reservation (status 0x80) retries once after capt_go_online(j, false)
+    # before aborting, so reads and bytes_out exceed the pre-port single-attempt values.
+    assert http(web, 'POST', '/test/capt-reject-reserve', b'')[0] == 204
+    code, job, d = submit(web, doc)
+    assert code == 0x0500 and job['state'] == 'aborted' and job['pages'] == 0, (code, job)
+    assert d['result'] == 'driver-error' and d['bytes_out'] == 88 and not d['write_failed'], d
+    log = wait_for('QEMU_CAPT ipp last=a2a0 setup=0 fired=0 ended=0 reads=20 pending=0 errors=0', 5)
+    assert log.count('A2A0 reservation rejected (status 0x80)') == 2
+    print('PASS LBP3000 A2A0 reservation rejected (status 0x80): retried once then aborted')
 
     # A CAPT client starts with Identify and waits for the response. Do not send
     # a prebuilt USB byte stream: that would skip the missing back channel.
@@ -826,8 +837,8 @@ def check_lbp3000(raw, air, web, wait_for, output=None, decoder=None):
     assert http(web, 'POST', '/test/capt-capture', b'')[0] == 204
     code, job, d = submit(air, doc, '/ipp/print')
     assert code == 0 and job['state'] == 'completed' and job['pages'] == 2, (code, job)
-    log = wait_for('QEMU_JOB bytes=45032 crc32=1132cb3a ok=1', 5)
-    assert len(re.findall(pattern, log)) == 2 and log.count(f'QEMU_JOB bytes={good[0]} crc32={good[1]} ok=1') == 2
+    log = wait_for(marker, 5, occurrences=2)
+    assert len(re.findall(pattern, log)) == 3 and log.count(marker) == 2
     assert extract_capture(log) == capture
     print('PASS LBP3000 IPP after rejected jobs and RAW probe: identical CAPT bytes/CRC')
 
@@ -2685,7 +2696,9 @@ def main():
         if args.ota_rollback or args.cloud or args.brother_scan:
             nic += f',hostfwd=tcp:127.0.0.1:{debug}-{guest}:8080'
         with (dest / 'qemu.log').open('w+b') as err:
-            qemu = subprocess.Popen([args.qemu, '-nographic', '-machine', 'esp32s3', '-drive',
+            # The 128-line LBP3000 encoder requires the S3's external RAM.
+            memory = ['-m', '8M'] if args.lbp3000 else []
+            qemu = subprocess.Popen([args.qemu, '-nographic', '-machine', 'esp32s3', *memory, '-drive',
                                      f'file={flash},if=mtd,format=raw', '-nic', nic,
                                      '-serial', 'file:' + str(log), '-monitor', 'none'],
                                     stdin=subprocess.DEVNULL, stdout=err, stderr=err,

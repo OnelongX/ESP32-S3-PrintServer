@@ -61,6 +61,8 @@ static probe_state_t s_probe_state;
 static char s_probe_model[96];
 static char s_probe_err[96];
 
+static bool self_ip_check(const char *host, char *err, size_t err_len);
+
 static void set_err(char *err, size_t err_len, const char *msg)
 {
     if (err && err_len)

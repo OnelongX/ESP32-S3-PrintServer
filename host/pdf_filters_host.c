@@ -249,6 +249,21 @@ static void test_inline_image_bounds_and_bpc(void)
         doc = NULL;
     }
 
+    // The raw grayscale samples contain " EI " and end in CR before the LF separator.
+    const uint8_t cs_raw[] = "BI /W 5 /H 1 /BPC 8 /CS /G ID  EI \r\nEI";
+    const uint8_t expected[] = " EI \r";
+    n = build_content_pdf(pdf, sizeof(pdf), cs_raw, sizeof(cs_raw) - 1);
+    CHECK(pdf_open(&doc, pdf, (size_t)n, NULL) == PDF_OK);
+    if (doc) {
+        CHECK(pdf_render_build(doc, 0, 72, &r) == PDF_OK);
+        CHECK(r.nops == 1 && r.ops[0].img.width == 5 && r.ops[0].img.comps == 1 && r.mem == 5);
+        if (r.nops == 1 && r.ops[0].img.data && r.mem == 5)
+            CHECK(!memcmp(r.ops[0].img.data, expected, sizeof(expected) - 1));
+        pdf_render_free(&r);
+        pdf_close(doc);
+        doc = NULL;
+    }
+
     // 3. Oversized dimensions (65536x65536 that wrapped 32-bit size_t) must fail closed with PDF_ERR_FORMAT.
     const uint8_t cs_wrap[] = "BI /W 65536 /H 65536 /BPC 8 /CS /RGB ID \x11\x22\x33\nEI";
     n = build_content_pdf(pdf, sizeof(pdf), cs_wrap, sizeof(cs_wrap) - 1);

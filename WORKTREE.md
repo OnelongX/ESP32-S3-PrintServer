@@ -1,5 +1,11 @@
 # USB/IP optimization worktree
 
+## COM7 acceptance after updating to ab1fee6
+
+- Built OnePrint 0.5.12 with the local build fixes and PDF inline-image fix, after regenerating the PlatformIO configs. Normal image SHA-256 `f3f7f10c21e1aea5f002f211082f3bbcb61e21c1d1ad04efe929eff4f76f5640`. Backed up and verified the previous application, then wrote only the active app at 0x20000. Flash verification passed and the board rejoined its existing Wi-Fi. No signed package.
+- HP DeskJet 2700 series was detected and idle. The workbench harness passed twice at 42–43 s and 64 s uptime. All six JS/CSS downloads matched the local build, with JS taking 95–184 ms. State and SSE checks passed. Cloud reported online, registration approved and remote printing enabled. Actual paper output, scanning and a remote print job remain unverified.
+- Fresh QEMU startup, print self-test and HTTP state checks passed. The earlier full QEMU bridge run reproduced incomplete 300 dpi scan bodies on both the new and prior images. N16R8, USB/IP, JBIG1 and PDF tests passed. The full Linux host run stopped at 19 printer_fw_online failures, identical on unchanged ab1fee6. Windows preflight reported 6 passes, 4 failures and 4 skips with GCC and standalone IDF unavailable.
+
 ## COM7 workbench memory fix (local 0.5.12)
 
 - Reflashed the same normal PlatformIO application (SHA-256 `da78afb309c850900d13e23727a732feaf59fa429775d5e8af8c0837c61939ea`) on COM7 at 0x20000 after adding the harness. Flash verification passed, OTA slot 0 was valid and Wi-Fi settings persisted. HP DeskJet 2700 series was idle. Both boot-log and workbench checks passed at 23 s and 63–64 s uptime (six script downloads in 69–105 ms, internal minimum 6,059 bytes). Cloud remained unreachable. No print or scan. Windows preflight 6 passed, 4 failed (GCC and standalone IDF unavailable), 4 skipped (web e2e, full host, signing, QEMU). Separate Docker N16R8 10/10, USB/IP and Windows QEMU boot/web smoke passed. COM11 untouched.

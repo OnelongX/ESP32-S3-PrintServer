@@ -965,7 +965,7 @@ static void cloud_poll(void) {
                            last_receipt.download?"download":"install",(unsigned)last_receipt.received,(unsigned)last_receipt.total);
         n=extra>0?n-1+extra:CAP;
     }
-    const char *route=rp_route(drv,i.vid,i.pid,i.ipp_usb);
+    const char *route=printer_fw_ready_for_jobs()?rp_route(drv,i.vid,i.pid,i.ipp_usb):NULL;
     if(n>0&&n<CAP&&route&&atomic_load(&remote_enabled)&&!atomic_load(&usbip_mode)&&!printer_target_is_net()) {
         int extra=snprintf(body+n-1,CAP-n+1,",\"remotePrint\":\"%s\"}",route);
         n=extra>0?n-1+extra:CAP;
@@ -979,16 +979,21 @@ static void cloud_poll(void) {
     bool want_long_poll=start_mode!=CLOUD_READY&&bound_id[0]&&time(NULL)>1735689600&&!cups_live;
     esp_http_client_handle_t cli=client_sized_keepalive(HOST "/api/v1/control/poll",1024,want_long_poll?30000:4000,false);
     if(cli) {
-        char response[400];
+        char response[400], urf_caps[96]="";
         bool ok=false;
         int64_t poll_started=esp_timer_get_time();
         link=LINK_UNREACHABLE;
         esp_http_client_set_method(cli,HTTP_METHOD_POST);
+        bool local_remote=route&&!strcmp(route,"mono");
+        if(local_remote)rp_urf_caps(drv,urf_caps,sizeof urf_caps);
         bool hdr_ok=signed_json(cli,"poll",body,n)&&
            esp_http_client_set_header(cli,"X-OnePrint-System-Print","v1")==ESP_OK&&
            esp_http_client_set_header(cli,"X-OnePrint-CUPS-Capability","mismatch-v1")==ESP_OK&&
            (!want_long_poll||esp_http_client_set_header(cli,"X-OnePrint-Long-Poll","v1")==ESP_OK)&&
-           (!(route&&!strcmp(route,"mono"))||esp_http_client_set_header(cli,"X-OnePrint-Remote-Format",rp_has_600(drv)?"mono600-v1":"mono300z-v1")==ESP_OK);
+           (!local_remote||esp_http_client_set_header(cli,"X-OnePrint-Remote-Format",rp_has_600(drv)?"mono600-v1":"mono300z-v1")==ESP_OK)&&
+           (!local_remote||esp_http_client_set_header(cli,"X-OnePrint-Remote-Raster","urf-pwg-32k-v1")==ESP_OK)&&
+           (!local_remote||!urf_caps[0]||esp_http_client_set_header(cli,"X-OnePrint-Remote-URF",urf_caps)==ESP_OK)&&
+           (!local_remote||!rp_color_supported(drv)||esp_http_client_set_header(cli,"X-OnePrint-Remote-Color","srgb24-v1")==ESP_OK);
         if(hdr_ok&&esp_http_client_open(cli,n)==ESP_OK&&enabled(0)&&esp_http_client_write(cli,body,n)==n) {
             int64_t len=esp_http_client_fetch_headers(cli);
             int status=len>=0?esp_http_client_get_status_code(cli):0;
@@ -1233,10 +1238,12 @@ static const char *remote_state(void) {
     if(atomic_load(&usbip_mode)||printer_target_is_net())return "target";
     usb_printer_info_t i;
     if(!usb_printer_get_info(&i)||!i.vid)return "no_printer";
-    const char *route=rp_route(print_job_match_usb(&i),i.vid,i.pid,i.ipp_usb);
+    if(!printer_fw_ready_for_jobs())return "waiting_fw";
+    const printer_driver_t *drv=print_job_match_usb(&i);
+    const char *route=rp_route(drv,i.vid,i.pid,i.ipp_usb);
     if(!route)return "unsupported";
     if(atomic_load(&sync_print_consent))return "syncing";
-    return route;
+    return (!strcmp(route,"mono")&&rp_color_supported(drv))?"color":route;
 }
 static bool cloud_settings(airprint_http_t *h,const char *method,const char *csrf) {
     if(!strcmp(method,"GET")) {

@@ -585,6 +585,279 @@ static int rp_write(void *ctx, const uint8_t *p, size_t n)
     return (int)n;
 }
 
+// Compact FIPS 180-4 SHA-256 for host-side sha256-32k-v1 block-chain tests.
+typedef struct {
+    uint32_t s[8];
+    uint64_t bits;
+    uint8_t buf[64];
+    size_t len;
+} tsha256_t;
+
+static inline uint32_t tsha_rotr(uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); }
+
+static void tsha_block(tsha256_t *c, const uint8_t b[64])
+{
+    static const uint32_t k[64] = {
+        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u,
+    };
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++)
+        w[i] = ((uint32_t)b[i*4] << 24) | ((uint32_t)b[i*4+1] << 16) |
+               ((uint32_t)b[i*4+2] << 8) | b[i*4+3];
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = tsha_rotr(w[i-15], 7) ^ tsha_rotr(w[i-15], 18) ^ (w[i-15] >> 3);
+        uint32_t s1 = tsha_rotr(w[i-2], 17) ^ tsha_rotr(w[i-2], 19) ^ (w[i-2] >> 10);
+        w[i] = w[i-16] + s0 + w[i-7] + s1;
+    }
+    uint32_t a=c->s[0], bb=c->s[1], cc=c->s[2], d=c->s[3], e=c->s[4], f=c->s[5], g=c->s[6], h=c->s[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = tsha_rotr(e, 6) ^ tsha_rotr(e, 11) ^ tsha_rotr(e, 25);
+        uint32_t ch = (e & f) ^ (~e & g);
+        uint32_t t1 = h + S1 + ch + k[i] + w[i];
+        uint32_t S0 = tsha_rotr(a, 2) ^ tsha_rotr(a, 13) ^ tsha_rotr(a, 22);
+        uint32_t maj = (a & bb) ^ (a & cc) ^ (bb & cc);
+        uint32_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1; d = cc; cc = bb; bb = a; a = t1 + t2;
+    }
+    c->s[0]+=a; c->s[1]+=bb; c->s[2]+=cc; c->s[3]+=d;
+    c->s[4]+=e; c->s[5]+=f; c->s[6]+=g; c->s[7]+=h;
+}
+
+static void tsha_init(tsha256_t *c)
+{
+    static const uint32_t iv[8] = {
+        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u,
+    };
+    memcpy(c->s, iv, sizeof iv);
+    c->bits = 0;
+    c->len = 0;
+}
+
+static void tsha_update(tsha256_t *c, const uint8_t *p, size_t n)
+{
+    c->bits += (uint64_t)n * 8u;
+    while (n > 0) {
+        if (!c->len && n >= 64) { tsha_block(c, p); p += 64; n -= 64; continue; }
+        size_t take = 64 - c->len;
+        if (take > n) take = n;
+        memcpy(c->buf + c->len, p, take);
+        c->len += take; p += take; n -= take;
+        if (c->len == 64) { tsha_block(c, c->buf); c->len = 0; }
+    }
+}
+
+static void tsha_final(tsha256_t *c, uint8_t out[32])
+{
+    uint64_t bits = c->bits;
+    uint8_t pad = 0x80;
+    tsha_update(c, &pad, 1);
+    uint8_t z = 0;
+    while (c->len != 56) tsha_update(c, &z, 1);
+    uint8_t be[8];
+    for (int i = 0; i < 8; i++) be[i] = (uint8_t)(bits >> (56 - i * 8));
+    tsha_update(c, be, 8);
+    for (int i = 0; i < 8; i++) {
+        out[i*4]   = (uint8_t)(c->s[i] >> 24);
+        out[i*4+1] = (uint8_t)(c->s[i] >> 16);
+        out[i*4+2] = (uint8_t)(c->s[i] >> 8);
+        out[i*4+3] = (uint8_t)(c->s[i]);
+    }
+}
+
+static bool tsha_oneshot(const void *data, size_t len, uint8_t out[32])
+{
+    tsha256_t c;
+    tsha_init(&c);
+    tsha_update(&c, (const uint8_t *)data, len);
+    tsha_final(&c, out);
+    return true;
+}
+
+typedef struct {
+    const uint8_t *wire;
+    size_t wire_len, pos;
+    tsha256_t total;
+} tblock_src_t;
+
+static int tblock_read_wire(void *ctx, uint8_t *dst, size_t len)
+{
+    tblock_src_t *s = ctx;
+    size_t rem = s->wire_len - s->pos;
+    if (!rem) return 0;
+    if (len > rem) len = rem;
+    memcpy(dst, s->wire + s->pos, len);
+    s->pos += len;
+    return (int)len;
+}
+static bool tblock_complete(void *ctx) { tblock_src_t *s = ctx; return s->pos == s->wire_len; }
+static bool tblock_total_update(void *ctx, const uint8_t *data, size_t len)
+{
+    tsha_update(&((tblock_src_t *)ctx)->total, data, len);
+    return true;
+}
+static bool tblock_total_finish(void *ctx, uint8_t out[32])
+{
+    tsha_final(&((tblock_src_t *)ctx)->total, out);
+    return true;
+}
+
+static void check_remote_blocks(void)
+{
+    // Build a >70 KiB (3-block) 24-bit sRGB URF stream using literal pixel packets.
+    const int w = 600, h = 60, dpi = 300;
+    size_t cap = 128u * 1024u;
+    uint8_t *plain = malloc(cap);
+    uint8_t *spool = malloc(RP_BLOCK_WIRE_MAX);
+    if (!plain || !spool) { free(plain); free(spool); fail(NULL, "block test alloc"); return; }
+    size_t len = 0;
+    memcpy(plain, "UNIRAST\0\0\0\0\1", 12); len = 12;
+    uint8_t ph[32] = {0};
+    ph[0] = 24; ph[1] = 1; ph[3] = 4;
+    ph[14] = (w >> 8) & 255; ph[15] = w & 255;
+    ph[18] = (h >> 8) & 255; ph[19] = h & 255;
+    ph[22] = (dpi >> 8) & 255; ph[23] = dpi & 255;
+    memcpy(plain + len, ph, 32); len += 32;
+    for (int y = 0; y < h; y++) {
+        plain[len++] = 0; // rep = 0 (1 line)
+        int x = 0;
+        while (x < w) {
+            int cnt = w - x;
+            if (cnt > 128) cnt = 128;
+            plain[len++] = (uint8_t)(257 - cnt); // literal packet
+            for (int k = 0; k < cnt; k++) {
+                plain[len++] = (uint8_t)((x + k) & 255);
+                plain[len++] = (uint8_t)((y * 4) & 255);
+                plain[len++] = (uint8_t)(255 - ((x + k) & 255));
+            }
+            x += cnt;
+        }
+    }
+    if (len <= 2u * RP_BLOCK_DATA_MAX) {
+        free(plain); free(spool); fail(NULL, "block test payload < 3 blocks"); return;
+    }
+
+    // Build reverse-chained sha256-32k-v1 wire buffer.
+    size_t nblocks = (len + RP_BLOCK_DATA_MAX - 1u) / RP_BLOCK_DATA_MAX;
+    size_t wire_len = rp_framed_wire_size(len);
+    uint8_t *wire = malloc(wire_len);
+    if (!wire) { free(plain); free(spool); fail(NULL, "block wire alloc"); return; }
+    uint8_t link[32] = {0}, root[32], total_hash[32];
+    tsha_oneshot(plain, len, total_hash);
+    for (size_t i = nblocks; i-- > 0; ) {
+        size_t off = i * RP_BLOCK_DATA_MAX;
+        size_t cnt = len - off > RP_BLOCK_DATA_MAX ? RP_BLOCK_DATA_MAX : len - off;
+        uint8_t *blk = wire + i * (RP_BLOCK_DATA_MAX + 32u);
+        memcpy(blk, link, 32);
+        memcpy(blk + 32, plain + off, cnt);
+        tsha_oneshot(blk, cnt + 32u, link);
+    }
+    memcpy(root, link, 32);
+
+    const printer_driver_t *d = printer_driver_find("canon-mg2500");
+    // 1. Valid 3-block chain succeeds.
+    {
+        tblock_src_t src = {.wire = wire, .wire_len = wire_len};
+        tsha_init(&src.total);
+        rp_block_reader_t br = {
+            .ctx = &src, .read_wire = tblock_read_wire, .is_complete = tblock_complete,
+            .sha256 = tsha_oneshot, .total_update = tblock_total_update,
+            .total_finish = tblock_total_finish,
+        };
+        remote_test_t s = {0};
+        printer_io_t io = {.ctx = &s, .write = rp_write};
+        if (!rp_block_init(&br, spool, len, root, total_hash) ||
+            !rp_raster_magic_ok("color", spool + 32, br.cur_len) ||
+            rp_render_raster(d, &io, rp_block_read, &br, true, rp_stop) || s.sent < 100)
+            fail(d, "valid 3-block sha256-32k-v1 color URF");
+    }
+    // 2. Tampered Block 0 root hash fails rp_block_init.
+    {
+        uint8_t bad_root[32]; memcpy(bad_root, root, 32); bad_root[0] ^= 1;
+        tblock_src_t src = {.wire = wire, .wire_len = wire_len};
+        tsha_init(&src.total);
+        rp_block_reader_t br = {
+            .ctx = &src, .read_wire = tblock_read_wire, .is_complete = tblock_complete,
+            .sha256 = tsha_oneshot, .total_update = tblock_total_update,
+            .total_finish = tblock_total_finish,
+        };
+        if (rp_block_init(&br, spool, len, bad_root, total_hash))
+            fail(d, "tampered block 0 root must fail rp_block_init");
+    }
+    // 3. Tampered Block 1 payload fails rp_render_raster.
+    {
+        wire[(RP_BLOCK_DATA_MAX + 32u) + 40] ^= 0x55;
+        tblock_src_t src = {.wire = wire, .wire_len = wire_len};
+        tsha_init(&src.total);
+        rp_block_reader_t br = {
+            .ctx = &src, .read_wire = tblock_read_wire, .is_complete = tblock_complete,
+            .sha256 = tsha_oneshot, .total_update = tblock_total_update,
+            .total_finish = tblock_total_finish,
+        };
+        remote_test_t s = {0};
+        printer_io_t io = {.ctx = &s, .write = rp_write};
+        if (!rp_block_init(&br, spool, len, root, total_hash) ||
+            !rp_render_raster(d, &io, rp_block_read, &br, true, rp_stop))
+            fail(d, "tampered block 1 must fail rp_render_raster");
+        wire[(RP_BLOCK_DATA_MAX + 32u) + 40] ^= 0x55;
+    }
+    // 4. Wrong cumulative total SHA-256 fails rp_render_raster.
+    {
+        uint8_t bad_total[32]; memcpy(bad_total, total_hash, 32); bad_total[31] ^= 1;
+        tblock_src_t src = {.wire = wire, .wire_len = wire_len};
+        tsha_init(&src.total);
+        rp_block_reader_t br = {
+            .ctx = &src, .read_wire = tblock_read_wire, .is_complete = tblock_complete,
+            .sha256 = tsha_oneshot, .total_update = tblock_total_update,
+            .total_finish = tblock_total_finish,
+        };
+        remote_test_t s = {0};
+        printer_io_t io = {.ctx = &s, .write = rp_write};
+        if (!rp_block_init(&br, spool, len, root, bad_total) ||
+            !rp_render_raster(d, &io, rp_block_read, &br, true, rp_stop))
+            fail(d, "wrong cumulative total sha256 must fail");
+    }
+    // 5. Non-zero tail link in last block (re-chained to a valid root) must fail.
+    {
+        uint8_t link2[32] = {0};
+        link2[0] = 0x42; // non-zero tail link
+        uint8_t *wire2 = malloc(wire_len);
+        if (wire2) {
+            for (size_t i = nblocks; i-- > 0; ) {
+                size_t off = i * RP_BLOCK_DATA_MAX;
+                size_t cnt = len - off > RP_BLOCK_DATA_MAX ? RP_BLOCK_DATA_MAX : len - off;
+                uint8_t *blk = wire2 + i * (RP_BLOCK_DATA_MAX + 32u);
+                memcpy(blk, link2, 32);
+                memcpy(blk + 32, plain + off, cnt);
+                tsha_oneshot(blk, cnt + 32u, link2);
+            }
+            tblock_src_t src = {.wire = wire2, .wire_len = wire_len};
+            tsha_init(&src.total);
+            rp_block_reader_t br = {
+                .ctx = &src, .read_wire = tblock_read_wire, .is_complete = tblock_complete,
+                .sha256 = tsha_oneshot, .total_update = tblock_total_update,
+                .total_finish = tblock_total_finish,
+            };
+            remote_test_t s = {0};
+            printer_io_t io = {.ctx = &s, .write = rp_write};
+            if (!rp_block_init(&br, spool, len, link2, total_hash) ||
+                !rp_render_raster(d, &io, rp_block_read, &br, true, rp_stop))
+                fail(d, "non-zero tail link must fail");
+            free(wire2);
+        }
+    }
+    free(wire);
+    free(plain);
+    free(spool);
+}
+
 static void check_remote_print(void)
 {
     uint8_t row[RP_WIDTH], *bits = calloc(3, RP_PAGE);
@@ -632,6 +905,161 @@ static void check_remote_print(void)
     }
     free(opr);
     free(row600);
+
+    // Expanded driver support & color capability checks.
+    static const char *color_ids[] = {
+        "canon-mg2500", "canon-g3010-ivec", "epson-l1110-escpr", "hp-deskjet1110",
+        "hp-cp1025-color", "hp-deskjet-2700", "generic-ipp-pwg", "generic-ipp-usb", "oki-hiperc",
+    };
+    for (size_t i = 0; i < sizeof color_ids / sizeof color_ids[0]; i++) {
+        const printer_driver_t *d = printer_driver_find(color_ids[i]);
+        if (!d || !rp_supported(d) || !rp_color_supported(d))
+            fail(d, "expected remote color support");
+    }
+    static const char *mono_ids[] = {"brother-mfc7470d", "brother-mfc7360", "hp-m15w"};
+    for (size_t i = 0; i < sizeof mono_ids / sizeof mono_ids[0]; i++) {
+        const printer_driver_t *d = printer_driver_find(mono_ids[i]);
+        if (!d || !rp_supported(d) || rp_color_supported(d))
+            fail(d, "expected remote mono-only support");
+    }
+    static const char *excluded_ids[] = {
+        "generic-ps", "thermal-tspl", "aiyin-t300", "epson-lq630k",
+        "canon-capt-lbp3000", "samsung-m2070-ref", "generic-urf-ippusb",
+    };
+    for (size_t i = 0; i < sizeof excluded_ids / sizeof excluded_ids[0]; i++) {
+        const printer_driver_t *d = printer_driver_find(excluded_ids[i]);
+        if (!d || rp_supported(d))
+            fail(d, "driver must not be remote-supported");
+    }
+    {
+        const printer_driver_t *oki = printer_driver_find("oki-hiperc");
+        char urf_caps[160];
+        rp_urf_caps(oki, urf_caps, sizeof urf_caps);
+        if (!strstr(urf_caps, "SRGB24") || !strstr(urf_caps, "RS300") || strstr(urf_caps, "600"))
+            fail(oki, "oki-hiperc remote URF caps must cap at RS300");
+    }
+
+    // 300-dpi 1-bit rp_render 2x upscale onto 600-dpi-only driver (canon-g3010-ivec).
+    {
+        const printer_driver_t *g3010 = printer_driver_find("canon-g3010-ivec");
+        uint8_t *mono1 = calloc(1, RP_PAGE), row1[RP_WIDTH];
+        if (!mono1) { fail(g3010, "alloc mono1"); return; }
+        memset(mono1 + 310 * 100, 0xaa, 310 * 16);
+        remote_test_t s = {0};
+        printer_io_t io = {.ctx = &s, .write = rp_write};
+        if (rp_render(g3010, &io, mono1, RP_PAGE, row1, rp_stop) || s.sent < 100)
+            fail(g3010, "300->600 dpi upscale in rp_render");
+        free(mono1);
+    }
+
+    // Build a compact 2-page 300-dpi 24-bit sRGB URF stream.
+    uint8_t urf2[4096];
+    size_t urf2_len = 0;
+    memcpy(urf2, "UNIRAST\0\0\0\0\2", 12);
+    urf2_len = 12;
+    for (int pg = 0; pg < 2; pg++) {
+        uint8_t ph[32] = {0};
+        ph[0] = 24; ph[1] = 1; ph[3] = 4;
+        ph[14] = (2480 >> 8) & 255; ph[15] = 2480 & 255;
+        ph[18] = (3508 >> 8) & 255; ph[19] = 3508 & 255;
+        ph[22] = (300 >> 8) & 255;  ph[23] = 300 & 255;
+        memcpy(urf2 + urf2_len, ph, 32); urf2_len += 32;
+        // 32 colored stripe lines (rep=31): 128 pixels of (0xe0,0x30,0x20), rest white.
+        urf2[urf2_len++] = 31;
+        urf2[urf2_len++] = 127;
+        urf2[urf2_len++] = pg ? 0x20 : 0xe0;
+        urf2[urf2_len++] = 0x30;
+        urf2[urf2_len++] = pg ? 0xe0 : 0x20;
+        urf2[urf2_len++] = 128;
+        int rem_y = 3508 - 32;
+        while (rem_y > 0) {
+            int run = rem_y > 256 ? 256 : rem_y;
+            urf2[urf2_len++] = (uint8_t)(run - 1);
+            urf2[urf2_len++] = 128;
+            rem_y -= run;
+        }
+    }
+
+    // Build a 1-page 300-dpi 24-bit sRGB PWG Raster stream.
+    uint8_t pwg1[2048];
+    memset(pwg1, 0, sizeof pwg1);
+    memcpy(pwg1, "RaS2PwgRaster", 13);
+    size_t pwg1_len = 4 + 1796;
+    uint8_t *pwh = pwg1 + 4;
+    pwh[278] = (300 >> 8) & 255; pwh[279] = 300 & 255;
+    pwh[282] = (300 >> 8) & 255; pwh[283] = 300 & 255;
+    pwh[374] = (2480 >> 8) & 255; pwh[375] = 2480 & 255;
+    pwh[378] = (3508 >> 8) & 255; pwh[379] = 3508 & 255;
+    pwh[387] = 8; pwh[391] = 24;
+    uint32_t bpl = 2480u * 3u;
+    pwh[394] = (uint8_t)(bpl >> 8); pwh[395] = (uint8_t)(bpl & 255);
+    pwh[403] = 19; pwh[423] = 3;
+    pwg1[pwg1_len++] = 15;
+    pwg1[pwg1_len++] = 63; pwg1[pwg1_len++] = 0x10; pwg1[pwg1_len++] = 0x90; pwg1[pwg1_len++] = 0xd0;
+    pwg1[pwg1_len++] = 128;
+    for (int rem_y = 3508 - 16; rem_y > 0; ) {
+        int run = rem_y > 256 ? 256 : rem_y;
+        pwg1[pwg1_len++] = (uint8_t)(run - 1);
+        pwg1[pwg1_len++] = 128;
+        rem_y -= run;
+    }
+
+    static const char *raster_color_ids[] = {"canon-mg2500", "epson-l1110-escpr"};
+    for (size_t i = 0; i < sizeof raster_color_ids / sizeof raster_color_ids[0]; i++) {
+        const printer_driver_t *d = printer_driver_find(raster_color_ids[i]);
+        remote_test_t s = {0};
+        printer_io_t io = {.ctx = &s, .write = rp_write};
+        if (rp_render_raster_mem(d, &io, urf2, urf2_len, "color", rp_stop) || s.sent < 100)
+            fail(d, "remote 2-page color URF output");
+        s.sent = 0;
+        if (rp_render_raster_mem(d, &io, pwg1, pwg1_len, "pwg", rp_stop) || s.sent < 100)
+            fail(d, "remote color PWG output");
+    }
+
+    // hp-deskjet1110 advertises {600} dpi only: rejects 300-dpi URF, renders 600-dpi color URF/PWG.
+    {
+        const printer_driver_t *dj = printer_driver_find("hp-deskjet1110");
+        remote_test_t s = {0};
+        printer_io_t io = {.ctx = &s, .write = rp_write};
+        if (!rp_render_raster_mem(dj, &io, urf2, urf2_len, "color", rp_stop) || s.sent)
+            fail(dj, "600-dpi-only driver must reject 300-dpi URF");
+        uint8_t urf600[512];
+        size_t u6_len = 0;
+        memcpy(urf600, "UNIRAST\0\0\0\0\1", 12); u6_len = 12;
+        uint8_t ph6[32] = {0};
+        ph6[0] = 24; ph6[1] = 1; ph6[3] = 4;
+        ph6[14] = (4960 >> 8) & 255; ph6[15] = 4960 & 255;
+        ph6[18] = (7016 >> 8) & 255; ph6[19] = 7016 & 255;
+        ph6[22] = (600 >> 8) & 255;  ph6[23] = 600 & 255;
+        memcpy(urf600 + u6_len, ph6, 32); u6_len += 32;
+        urf600[u6_len++] = 15;
+        urf600[u6_len++] = 63; urf600[u6_len++] = 0xd0; urf600[u6_len++] = 0x20; urf600[u6_len++] = 0x40;
+        urf600[u6_len++] = 128;
+        for (int rem_y = 7016 - 16; rem_y > 0; ) {
+            int run = rem_y > 256 ? 256 : rem_y;
+            urf600[u6_len++] = (uint8_t)(run - 1);
+            urf600[u6_len++] = 128;
+            rem_y -= run;
+        }
+        s.sent = 0;
+        if (rp_render_raster_mem(dj, &io, urf600, u6_len, "color", rp_stop) || s.sent < 100)
+            fail(dj, "remote 600-dpi color URF output");
+    }
+
+    // 24-bit sRGB URF on monochrome driver: auto-grayscale on "urf", rejected on "color".
+    {
+        const printer_driver_t *mono = printer_driver_find("brother-mfc7470d");
+        remote_test_t s = {0};
+        printer_io_t io = {.ctx = &s, .write = rp_write};
+        if (rp_render_raster_mem(mono, &io, urf2, urf2_len, "urf", rp_stop) || s.sent < 100)
+            fail(mono, "remote 24-bit URF auto-grayscale");
+        s.sent = 0;
+        if (!rp_render_raster_mem(mono, &io, urf2, urf2_len, "color", rp_stop) || s.sent)
+            fail(mono, "mono driver must reject color-required job");
+    }
+
+    // Multi-block (>70 KiB, 3-block) sha256-32k-v1 streaming verification.
+    check_remote_blocks();
 }
 
 int main(void)

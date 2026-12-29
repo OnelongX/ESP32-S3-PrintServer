@@ -41,7 +41,7 @@ ml1915_qpdl_host: ml1915_qpdl_host.c ../components/printers/generic_spl2.c ../co
 
 # Every registered driver satisfies the struct invariants, and no bench
 # reference encoder (*-ref / *-jbig1) is reachable through automatic matching.
-drivers_host: drivers_host.c $(PRINTERS) $(JPEG_ENC) $(BJL) ../components/airprint/printer_driver.c ../src/remote_print.h
+drivers_host: drivers_host.c $(PRINTERS) $(JPEG_ENC) $(BJL) ../components/airprint/printer_driver.c ../components/airprint/raster.c ../src/remote_print.h
 	$(CC) $(CFLAGS) $(INC) $(filter %.c,$^) -lm -o $@
 
 shared_buf_host: shared_buf_host.c ../components/scanner/shared_buf.c ../components/scanner/include/shared_buf.h
@@ -163,7 +163,7 @@ brother_scan_host: brother_scan_host.c ../components/scanner/brother_scan.c ../c
 hp_usb_escl_host: hp_usb_escl_host.c ../components/scanner/hp_usb_escl.c ../components/scanner/include/hp_usb_escl.h
 	$(CC) $(CFLAGS) $(INC) $(filter %.c,$^) -o $@
 
-hp_usb_ipp_host: hp_usb_ipp_host.c ../src/remote_print.h ../components/printers/generic_ipp_pwg.c ../components/printers/generic_ipp_usb.c ../components/airprint/printer_driver.c ../src/usb_ipp.c
+hp_usb_ipp_host: hp_usb_ipp_host.c ../src/remote_print.h ../components/printers/generic_ipp_pwg.c ../components/printers/generic_ipp_usb.c ../components/airprint/printer_driver.c ../components/airprint/raster.c ../src/usb_ipp.c
 	$(CC) $(CFLAGS) $(INC) $(filter-out ../src/usb_ipp.c,$(filter %.c,$^)) -o $@
 
 wifi_setup_host: wifi_setup_host.c ../src/wifi_setup_form.c ../src/wifi_setup_form.h

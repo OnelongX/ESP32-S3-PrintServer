@@ -162,6 +162,48 @@ static void test_remote(void)
     usb_ipp_close();
     free(opr300);
     free(row600);
+
+    // 24-bit sRGB Color URF remote job on DeskJet 2700 -> spools 24-bit sRGB PWG Raster.
+    assert(rp_color_supported(d));
+    uint8_t curf[512];
+    size_t curf_len = 0;
+    memcpy(curf, "UNIRAST\0\0\0\0\1", 12); curf_len = 12;
+    uint8_t ph[32] = {0};
+    ph[0] = 24; ph[1] = 1; ph[3] = 4;
+    ph[14] = (RP_WIDTH >> 8) & 255;  ph[15] = RP_WIDTH & 255;
+    ph[18] = (RP_HEIGHT >> 8) & 255; ph[19] = RP_HEIGHT & 255;
+    ph[22] = (300 >> 8) & 255;       ph[23] = 300 & 255;
+    memcpy(curf + curf_len, ph, 32); curf_len += 32;
+    curf[curf_len++] = 15;
+    curf[curf_len++] = 63; curf[curf_len++] = 0xd0; curf[curf_len++] = 0x40; curf[curf_len++] = 0x20;
+    curf[curf_len++] = 128;
+    for (int rem_y = RP_HEIGHT - 16; rem_y > 0; ) {
+        int run = rem_y > 256 ? 256 : rem_y;
+        curf[curf_len++] = (uint8_t)(run - 1);
+        curf[curf_len++] = 128;
+        rem_y -= run;
+    }
+    stop = false; sent = ms = 0;
+    assert(!usb_ipp_open(0x03f0, 0x1853, 0, 0, false));
+    assert(!rp_render_raster_mem(d, &io, curf, curf_len, "color", stop_requested));
+    assert(!sent); // deferred commit until usb_ipp_sync()
+    reply = FIXED "\2\0\0\0\0\0\0\1\3";
+    left = sizeof(FIXED) - 1 + 9;
+    assert(!usb_ipp_sync() && sent && !left);
+    const uint8_t *cpage = find_bytes("RaS2PwgRaster");
+    assert(cpage && cpage + 4 + 1796 < packet + sent);
+    assert(be32(cpage + 4 + 276) == 300 && be32(cpage + 4 + 388) == 24 && be32(cpage + 4 + 400) == 19);
+    usb_ipp_close();
+
+    // Truncated or cancelled color URF must fail and send 0 bytes.
+    sent = 0;
+    assert(!usb_ipp_open(0x03f0, 0x1853, 0, 0, false));
+    assert(rp_render_raster_mem(d, &io, curf, curf_len - 4, "color", stop_requested) < 0 && !sent);
+    usb_ipp_close();
+    stop = true; sent = 0;
+    assert(!usb_ipp_open(0x03f0, 0x1853, 0, 0, false));
+    assert(rp_render_raster_mem(d, &io, curf, curf_len, "color", stop_requested) < 0 && !sent);
+    usb_ipp_close();
 }
 
 static void test_m30a_standard_ipp_usb(void)

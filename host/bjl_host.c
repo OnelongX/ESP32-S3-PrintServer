@@ -808,8 +808,8 @@ static int cmd_selftest(void)
             {0x03f0, 0xae2a, "MFG:Other;CMD:PCLXL;", "generic-pclxl"},
             {0x03f0, 0xae2a, "MFG:HP;MDL:Color LaserJet Pro M154a;CMD:PJL,PCLMS;", "generic-pclm"},
             {0x03f0, 0xae2a, "MFG:HP;CMD:Not PCLXL;", NULL},
-            {0x03f0, 0xae2a, "MFG:HP;MDL:Color LaserJet Pro M154ax;CMD:PCLXL;", "generic-pclxl"},
-            {0x1234, 0xae2a, "MFG:HP;MDL:Color LaserJet Pro M154a;CMD:PCLXL;", "generic-pclxl"},
+            {0x03f0, 0xae2a, "MFG:HP;MDL:Color LaserJet Pro M154ax;CMD:PCLXL;", "generic-pclxl-color"},
+            {0x1234, 0xae2a, "MFG:HP;MDL:Color LaserJet Pro M154a;CMD:PCLXL;", "generic-pclxl-color"},
             {0x0482, 0x0600, "MANUFACTURER:Kyocera;COMMAND SET:PCL 6,PostScript 3;MODEL:ECOSYS P2040dn;",
              "generic-pclxl"},
             {0x23ab, 0x0001, "MFG:Pantum;CMD:PJL,PCLXL,PCL5E;MDL:P2500W;", "generic-pclxl"},
@@ -842,7 +842,7 @@ static int cmd_selftest(void)
             // unmatched so the IPP-over-USB fallback can use URF/PWG.
             {0x03f0, 0xeb2a, "MFG:HP;MDL:HP Color Laser MFP 178 179;CMD:SPLC,URF,FWV,PIC,RDS,AMPV,PWGRaster,EXT,JPEG;", NULL},
             {0x04e8, 0x9991, "MFG:Samsung;CMD:SPLC,FWV;MDL:CLP-310;", NULL},
-            {0x03f0, 0xeb2a, "MFG:HP;MDL:HP Color Laser MFP 178 179;CMD:SPLC,PCLXL;", "generic-pclxl"},
+            {0x03f0, 0xeb2a, "MFG:HP;MDL:HP Color Laser MFP 178 179;CMD:SPLC,PCLXL;", "generic-pclxl-color"},
             {0x04e8, 0x3292, "MFG:Samsung;CMD:SPL,FWV;MDL:ML-1660;", "samsung-ml191x-252x"},
             {0x04e8, 0x3301, "MFG:Samsung;CMD:GDI;MDL:ML-2160;", "samsung-ml191x-252x"},
             // The wider QPDL v3 family shares the ML-191x / ML-252x encoder.

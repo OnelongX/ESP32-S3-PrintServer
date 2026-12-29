@@ -287,10 +287,24 @@ static void check_pclxl_duplex(void)
 
 typedef struct {
     big_sink_t tx;
-    uint8_t rx[128];
+    uint8_t rx[256];
     size_t off, len;
     int exchanges, mode;
 } ipp_fixture_t;
+
+static size_t ipp_put_attr(uint8_t *b, size_t n, uint8_t tag, const char *name, const char *val)
+{
+    size_t nl = strlen(name), vl = strlen(val);
+    b[n++] = tag;
+    b[n++] = (uint8_t)(nl >> 8);
+    b[n++] = (uint8_t)nl;
+    memcpy(b + n, name, nl);
+    n += nl;
+    b[n++] = (uint8_t)(vl >> 8);
+    b[n++] = (uint8_t)vl;
+    memcpy(b + n, val, vl);
+    return n + vl;
+}
 
 static int ipp_reply(void *ctx, const char *what)
 {
@@ -300,22 +314,25 @@ static int ipp_reply(void *ctx, const char *what)
     f->len = sizeof ok;
     f->off = 0;
     if (++f->exchanges == 1) {
-        const char *fmt = f->mode == 1 ? "image/urf" : f->mode == 2 ? "application/pdf" : "image/pwg-raster";
-        const char *name = "document-format-supported";
         size_t n = 8;
         f->rx[n++] = 4;
-        f->rx[n++] = 0x49;
-        f->rx[n++] = 0;
-        f->rx[n++] = (uint8_t)strlen(name);
-        memcpy(f->rx+n,name,strlen(name));
-        n += strlen(name);
-        f->rx[n++] = 0;
-        f->rx[n++] = (uint8_t)strlen(fmt);
-        memcpy(f->rx+n,fmt,strlen(fmt));
-        n += strlen(fmt);
-        f->rx[n++] = 3;
-        f->len = f->mode == 3 ? n-1 : n;
-        if (f->mode == 4) f->rx[7] = 2;
+        if (f->mode == 6) {
+            // HP LaserJet MFP M28-M31 / M30a: 300-dpi W8 monochrome URF + PWG.
+            n = ipp_put_attr(f->rx, n, 0x49, "document-format-supported", "application/PCLm");
+            n = ipp_put_attr(f->rx, n, 0x49, "", "image/urf");
+            n = ipp_put_attr(f->rx, n, 0x49, "", "image/pwg-raster");
+            n = ipp_put_attr(f->rx, n, 0x44, "urf-supported", "V1.4");
+            n = ipp_put_attr(f->rx, n, 0x44, "", "W8");
+            n = ipp_put_attr(f->rx, n, 0x44, "", "RS300");
+            f->rx[n++] = 3;
+            f->len = n;
+        } else {
+            const char *fmt = f->mode == 1 ? "image/urf" : f->mode == 2 ? "application/pdf" : "image/pwg-raster";
+            n = ipp_put_attr(f->rx, n, 0x49, "document-format-supported", fmt);
+            f->rx[n++] = 3;
+            f->len = f->mode == 3 ? n-1 : n;
+            if (f->mode == 4) f->rx[7] = 2;
+        }
     } else if (f->mode == 5) {
         f->rx[2] = 5;
         f->rx[3] = 7;
@@ -410,6 +427,28 @@ static void check_field_streams(void)
         fail(ipp,"G3030 IPP identity");
         return;
     }
+    if (!printer_hp_m28_m31_ipp(0x03f0, 0xbf2a,
+            "MFG:HP;CMD:PJL,PML,PWG_RASTER,URP;MDL:HP LaserJet MFP M28-M31;CLS:PRINTER;DES:HP LaserJet MFP M30a;CID:HPLJPCLMSMV1;",
+            "HP LaserJet MFP M28-M31") ||
+        !printer_hp_m28_m31_ipp(0x03f0, 0xbf2a,
+            "MFG:Hewlett-Packard;MDL:HP LaserJet MFP M30a;CMD:PJL,PML,PWG_RASTER,URP;", NULL) ||
+        !printer_hp_m28_m31_ipp(0x03f0, 0xbf2a,
+            "MFG:HP;MDL:HP LaserJet Pro MFP M28w;CMD:PJL,URF,PCLM;", NULL) ||
+        !printer_hp_m28_m31_ipp(0x03f0, 0xbf2a, "", "HP LaserJet MFP M30a") ||
+        printer_hp_m28_m31_ipp(0x03f0, 0x222a,
+            "MFG:HP;CMD:PJL,PML,PWG_RASTER,URP;MDL:HP LaserJet MFP M28-M31;", NULL) ||
+        printer_hp_m28_m31_ipp(0x04a9, 0xbf2a,
+            "MFG:HP;CMD:PJL,PML,PWG_RASTER,URP;MDL:HP LaserJet MFP M28-M31;", NULL) ||
+        printer_hp_m28_m31_ipp(0x03f0, 0xbf2a,
+            "MFG:Canon;CMD:PJL,PML,PWG_RASTER,URP;MDL:HP LaserJet MFP M28-M31;", NULL) ||
+        printer_hp_m28_m31_ipp(0x03f0, 0xbf2a,
+            "MFG:HP;CMD:PJL,PML,PWG_RASTER,URP;MDL:HP LaserJet 1020;", "HP LaserJet MFP M30a") ||
+        printer_hp_m28_m31_ipp(0x03f0, 0xbf2a,
+            "MFG:HP;CMD:PJL,PML,ACL;MDL:HP LaserJet MFP M28-M31;", "HP LaserJet MFP M30a") ||
+        printer_hp_m28_m31_ipp(0x03f0, 0xbf2a, "", "")) {
+        fail(ipp, "HP LaserJet MFP M28-M31 / M30a IPP identity");
+        return;
+    }
     for (int mode=0; mode<6; mode++) {
         ipp_fixture_t f = {.tx={.buf=pclxl_stream,.cap=sizeof pclxl_stream}, .mode=mode};
         printer_io_t io = {.ctx=&f,.write=big_write,.read=ipp_read,.sync=ipp_reply};
@@ -418,6 +457,29 @@ static void check_field_streams(void)
         if ((result == 0) != (mode < 2) || f.exchanges != ((mode<2 || mode==5) ? 2 : 1) ||
             (mode<2 && find_seq(f.tx.buf,f.tx.len,(const uint8_t *)magic,strlen(magic)) < 0))
             fail(ipp,"IPP capability/print exchange");
+    }
+    {
+        // 600-dpi RGB source page against M30a's RS300 + W8 capability reply:
+        // generic-ipp-usb must downscale to 300 dpi (2480 x 16 -> 1240 x 8) and 8-bit W8.
+        ipp_fixture_t f = {.tx={.buf=pclxl_stream,.cap=sizeof pclxl_stream}, .mode=6};
+        printer_io_t io = {.ctx=&f,.write=big_write,.read=ipp_read,.sync=ipp_reply};
+        uint8_t rgb_row[2480 * 3];
+        memset(rgb_row, 64, sizeof rgb_row);
+        void *job = ipp->job_begin(ipp, &io, 600, 0);
+        int rc = job ? ipp->page_begin(job, 2480, 16, 3) : -1;
+        for (int y = 0; y < 16 && !rc; y++)
+            rc = ipp->page_line(job, y, rgb_row);
+        if (!rc) rc = ipp->page_end(job);
+        if (!job || rc || ipp->job_end(job) || f.exchanges != 2) {
+            fail(ipp, "M30a 600->300 dpi RGB->W8 stream exchange");
+        } else {
+            int urf_at = find_seq(f.tx.buf, f.tx.len, (const uint8_t *)"UNIRAST\0\0\0\0\0", 12);
+            const uint8_t *ph = urf_at >= 0 && (size_t)urf_at + 44 <= f.tx.len ? f.tx.buf + urf_at + 12 : NULL;
+            if (!ph || ph[0] != 8 || ph[1] != 0 ||
+                (ph[14] * 256 + ph[15]) != 1240 || (ph[18] * 256 + ph[19]) != 8 ||
+                (ph[22] * 256 + ph[23]) != 300)
+                fail(ipp, "M30a UNIRAST W8 300-dpi page header");
+        }
     }
     static const struct { const char *id, *seq, *end; } cases[] = {
         {"aiyin-t300","BITMAP 0,288,148,32,0,","PRINT 1,1\r\n"},
@@ -462,6 +524,7 @@ static void check_field_matches(void)
         {0x04a9, 0x2774, "MFG:Canon;MDL:MF4700 Series;CMD:CPCA;", NULL, NULL},
         {0x04a9, 0x2774, "MFG:Canon;MDL:MF4700 Series;CMD:LIPSLX,CPCA2;", NULL, NULL},
         {0x04a9, 0x1105, "MFG:Canon;MDL:G3030 series;CMD:IVEC;", NULL, NULL},
+        {0x03f0, 0xbf2a, "MFG:HP;CMD:PJL,PML,PWG_RASTER,URP;MDL:HP LaserJet MFP M28-M31;CLS:PRINTER;DES:HP LaserJet MFP M30a;", "HP LaserJet MFP M28-M31", NULL},
         {0x353d, 0x121a, "MFG:AiYin ;MDL:T300;CMD:TSP;", NULL, "aiyin-t300"},
         {0x353d, 0x121a, "MFG:AiYin;MDL:T200;CMD:TSP;", NULL, NULL},
         {0x353d, 0x121a, "MFG:Other;MDL:T300;CMD:TSP;", NULL, NULL},
@@ -544,6 +607,31 @@ static void check_remote_print(void)
         if (!rp_render(d,&io,bits,RP_PAGE,row,rp_stop)) fail(d,"remote USB write failure");
     }
     free(bits);
+    // 600 dpi OPR1 PackBits stream check on 600-dpi local drivers.
+    uint8_t *row600 = malloc(RP600_WIDTH);
+    size_t blank_runs = ((size_t)RP600_ROW_BYTES * RP600_HEIGHT + 127) / 128;
+    uint8_t *opr = malloc(RP600_HDR_BYTES + blank_runs * 2);
+    if (!row600 || !opr) { free(row600); free(opr); fail(NULL, "remote 600 allocation"); return; }
+    memcpy(opr, "OPR1", 4);
+    opr[4] = RP600_WIDTH & 255; opr[5] = (RP600_WIDTH >> 8) & 255; opr[6] = 0; opr[7] = 0;
+    opr[8] = RP600_HEIGHT & 255; opr[9] = (RP600_HEIGHT >> 8) & 255; opr[10] = 0; opr[11] = 0;
+    opr[12] = 600 & 255; opr[13] = (600 >> 8) & 255; opr[14] = 1; opr[15] = 0;
+    size_t pos = RP600_HDR_BYTES, rem = (size_t)RP600_ROW_BYTES * RP600_HEIGHT;
+    while (rem > 0) {
+        size_t r = rem > 128 ? 128 : rem;
+        opr[pos++] = (uint8_t)(257 - r);
+        opr[pos++] = 0;
+        rem -= r;
+    }
+    for (int i = 0; i < 2; i++) {
+        const printer_driver_t *d = printer_driver_find(ids[i]);
+        remote_test_t s = {0};
+        printer_io_t io = {.ctx = &s, .write = rp_write};
+        if (!rp_has_600(d) || rp_render_mono600(d, &io, opr, pos, row600, rp_stop) || s.sent < 100)
+            fail(d, "remote 600 dpi PackBits output");
+    }
+    free(opr);
+    free(row600);
 }
 
 int main(void)

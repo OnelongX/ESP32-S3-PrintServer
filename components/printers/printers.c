@@ -1459,6 +1459,50 @@ bool printer_g3030_ipp(uint16_t vid, uint16_t pid, const char *device_id)
            !strcasecmp(cmd, "IVEC");
 }
 
+static bool is_ipp_raster_tok(const char *t, size_t len)
+{
+    return tok_eq(t, len, "PWG_RASTER") || tok_eq(t, len, "PWGRaster") ||
+           tok_eq(t, len, "PWG-Raster") || tok_eq(t, len, "URF") ||
+           tok_eq(t, len, "AppleRaster") || tok_eq(t, len, "IPP") ||
+           is_pclm_tok(t, len);
+}
+
+static bool hp_m28_m31_model(const char *name)
+{
+    name = without_prefix(without_prefix(name, "HP "), "Hewlett-Packard ");
+    name = without_prefix(without_prefix(name, "LaserJet Professional "), "LaserJet Pro ");
+    name = without_prefix(name, "LaserJet ");
+    name = without_prefix(name, "MFP ");
+    static const char *const models[] = {
+        "M28-M31", "M28/M31", "M28", "M29", "M30", "M31",
+        "M28a", "M28w", "M29a", "M29w", "M30a", "M30w", "M31w",
+    };
+    return same_model_list(name, models, sizeof(models) / sizeof(models[0]));
+}
+
+// HP LaserJet MFP M28-M31 family (including M30a, USB 03f0:bf2a) exposes
+// standard IPP-over-USB 7/1/4 and only accepts 300-dpi monochrome URF/PWG/PCLm
+// rasters, so it must negotiate capabilities via generic-ipp-usb rather than
+// sending unnegotiated 600-dpi sRGB PWG raster.
+bool printer_hp_m28_m31_ipp(uint16_t vid, uint16_t pid, const char *device_id, const char *usb_product)
+{
+    if (vid != 0x03f0 || pid != 0xbf2a)
+        return false;
+    char mfg[32], mdl[64], cmd[128];
+    if (!device_id_field(device_id, "MFG", "MANUFACTURER", mfg, sizeof mfg) ||
+        !device_id_field(device_id, "MDL", "MODEL", mdl, sizeof mdl) ||
+        !device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof cmd))
+        return false;
+    if (mfg[0] && strcasecmp(mfg, "HP") && strcasecmp(mfg, "Hewlett-Packard") &&
+        strcasecmp(mfg, "Hewlett Packard"))
+        return false;
+    const char *name = mdl[0] ? mdl : (usb_product ? usb_product : "");
+    if (!hp_m28_m31_model(name))
+        return false;
+    bool no_id = !device_id || !device_id[0];
+    return no_id ? !cmd[0] : cmd_has_token(cmd, is_ipp_raster_tok);
+}
+
 const printer_driver_t *printer_driver_match(uint16_t vid, uint16_t pid, const char *device_id)
 {
     return printer_driver_match_usb(vid, pid, device_id, NULL);

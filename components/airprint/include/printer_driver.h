@@ -110,6 +110,7 @@ const printer_driver_t *printer_driver_match(uint16_t vid, uint16_t pid, const c
 const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, const char *device_id,
                                                 const char *usb_product);
 bool printer_g3030_ipp(uint16_t vid, uint16_t pid, const char *device_id);
+bool printer_hp_m28_m31_ipp(uint16_t vid, uint16_t pid, const char *device_id, const char *usb_product);
 // True when the device's command set says it is a GDI (host-rendered) printer.
 bool printer_reports_gdi(const char *device_id);
 // How the chosen driver matched: "usb-id" (exact VID:PID), "device-id"

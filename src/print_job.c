@@ -57,7 +57,9 @@ const printer_driver_t *print_job_match_usb(const usb_printer_info_t *info)
         return printer_driver_find("generic-pcl5e");
 #endif
     const printer_driver_t *d = printer_driver_match_usb(info->vid, info->pid, info->device_id, info->product);
-    if (info->ipp_usb && !info->ipp_usb_vendor && printer_g3030_ipp(info->vid, info->pid, info->device_id))
+    if (info->ipp_usb && !info->ipp_usb_vendor &&
+        (printer_g3030_ipp(info->vid, info->pid, info->device_id) ||
+         printer_hp_m28_m31_ipp(info->vid, info->pid, info->device_id, info->product)))
         return printer_driver_find("generic-ipp-usb");
     if (info->ipp_usb)
         return d && d->usb_ipp ? d : printer_driver_find("generic-ipp-pwg");
@@ -149,6 +151,12 @@ void print_job_set_printer(const usb_printer_info_t *info)
         usb_diag_event(UD_SCAN_DRIVER, info->vid, info->pid);
         ESP_LOGI(TAG, "independent USB scan driver: %s", scan_model);
     }
+}
+
+void print_job_clear_printer(void)
+{
+    s_attached = NULL;
+    print_job_reset_sync();
 }
 
 int print_job_default_dpi(void)

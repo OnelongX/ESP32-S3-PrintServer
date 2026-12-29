@@ -49,7 +49,7 @@ static struct {
     char *reply;                 // USB_IPP_MAX_REPLY, allocated on first sync
     size_t reply_off, reply_len;
     char hdr[USB_IPP_HDR_MAX];   // request header copy
-    bool open, deskjet;
+    bool open, deskjet, wait_reply;
 } s;
 static atomic_bool s_cancel;
 
@@ -379,6 +379,7 @@ int usb_ipp_open(unsigned vid, unsigned pid, int bus, int address, bool standard
     spool_free();
     s.reply_off = s.reply_len = 0;
     s.deskjet = info.vid == 0x03f0 && info.pid == 0x1853;
+    s.wait_reply = s.deskjet || (info.vid == 0x03f0 && info.pid == 0xbf2a);
     s.open = true;
     return 0;
 }
@@ -521,9 +522,9 @@ int usb_ipp_sync(void)
             continue;
         }
         if (got < 0) break;
-        // The DeskJet can take several seconds to start a response after
-        // consuming a colour page. Keep the overall deadline and cancellation.
-        if ((used || !s.deskjet) && now_ms() - last >= USB_IPP_RESPONSE_IDLE_MS) break;
+        // HP DeskJet and LaserJet M28-M31 IPP-over-USB engines can take several
+        // seconds to start an HTTP response while waking or consuming a page.
+        if ((used || !s.wait_reply) && now_ms() - last >= USB_IPP_RESPONSE_IDLE_MS) break;
     }
     if (used < 12 || memcmp(head, "HTTP/", 5) != 0) {
         ESP_LOGW(TAG, "no HTTP response (%u bytes) after %lld ms", (unsigned)used,

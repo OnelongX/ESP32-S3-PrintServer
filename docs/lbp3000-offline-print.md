@@ -9,7 +9,13 @@ The workbench USB queue and the IPP retry after simulated failures produced iden
 | 1 | `d39db14fd28c7c21ff612253cb56e8171d3bd4008b2e1bd52e518b417f09608e` |
 | 2 | `8ad190298519cd25e7bffc1d20a5c98da68490ce5556ca2349d7f63d04cc066e` |
 
-The 300 dpi fit job completed. Short XSTATUS replies triggered acknowledgements for data packets. A missing IDENT response stopped after 4 bytes, a short job ID after 28 bytes and a reservation rejection after one retry and 88 bytes. RAW 9100 still left the IDENT reply pending. Physical printer behavior and Windows driver interoperability remain unverified.
+The 300 dpi fit job completed. Short XSTATUS replies triggered acknowledgements for data packets. A missing IDENT response stopped after 4 bytes, a short job ID after 28 bytes and a reservation rejection after one retry and 88 bytes.
+
+### RAW 9100 follow-up after the 0.5.13 release
+
+The released 0.5.13 left the IDENT reply pending. The subsequent source change forwards supported CAPT exchanges on recognized Canon devices with a printer-class protocol 2 bulk IN endpoint. The stream must begin with a four-byte query (`A1A0`, `A1A1`, `E0A0`, `A0A8` or `A0A1`). The relay follows declared frame boundaries, skips raster payloads and falls back to one-way forwarding on unknown commands. It waits for data acknowledgements only after a short extended status. Each response is limited to 512 bytes, with a 15-second USB read budget and a short disambiguation read for packed-decimal IDENT lengths.
+
+In QEMU the TCP client received a 14-byte IDENT before closing its write side. Two queries sent together returned the 6-byte basic and 42-byte extended replies in order. A synchronous client replayed the two-page synthetic CAPT stream and checked the job ID, both FIRE replies and JOB_END. No replies remained pending. The next IPP job retained the same CRC. The simulated backend exercises the firmware TCP session and bypasses physical USB. Windows port monitor behavior, Canon driver interoperability, hardware timing and paper output remain unverified.
 
 Use the build command below with a fresh profile-specific sdkconfig, then run the decoder command in the independent decode section. The Windows test used Espressif QEMU 9.2.2 with 8 MiB quad PSRAM. Hardware continues to use octal PSRAM.
 

@@ -345,6 +345,13 @@ static bool raw_ready(void)
     return true;
 }
 
+#ifdef PRINTSERVER_QEMU_LBP3000
+static int raw_reply(uint8_t *buf, size_t cap, uint32_t timeout_ms)
+{
+    return job_read(NULL, buf, cap, timeout_ms);
+}
+#endif
+
 static esp_err_t raw_write(const uint8_t *data, size_t len)
 {
     return job_write(NULL, data, len);
@@ -1232,7 +1239,12 @@ void app_main(void)
     airprint_start(&cfg);
     events_start();
     debug_server_start(NULL);
-    const raw9100_backend_t raw = {raw_begin, raw_ready, raw_write, raw_flush, raw_end};
+    const raw9100_backend_t raw = {
+        .begin = raw_begin, .ready = raw_ready, .write = raw_write, .flush = raw_flush, .end = raw_end,
+#ifdef PRINTSERVER_QEMU_LBP3000
+        .capt = raw_ready, .read_reply = raw_reply,
+#endif
+    };
     ESP_ERROR_CHECK(raw9100_start(&raw));
     vTaskDelay(pdMS_TO_TICKS(500));
     ESP_LOGI(TAG, "QEMU_SELFTEST ipp ready");

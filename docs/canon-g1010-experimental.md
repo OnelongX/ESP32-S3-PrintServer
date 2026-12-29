@@ -89,10 +89,10 @@ CMYK raster. This is host/mock coverage, not G1810 hardware acceptance.
 ## CAPT is a separate issue
 
 LBP3000 already maps to `canon-capt-lbp3000` (`04a9:266a`). The built-in
-CAPT backend uses bidirectional USB; the current TCP 9100 session forwards
-socket data to the backend without relaying USB replies back to the client.
-This is a transport limitation, **not a proven diagnosis** of a Windows CAPT
-unsupported-port message. No CAPT behavior is changed here. G1810/PrintHand
+CAPT backend uses bidirectional USB. The TCP 9100 session at the time of this
+experiment forwarded socket data without relaying USB replies to the client.
+See the [subsequent CAPT relay tests](lbp3000-offline-print.md). The cause of the
+Windows CAPT unsupported-port message remains unconfirmed. G1810/PrintHand
 success cannot validate LBP3000, and no LBP3000 hardware fix is claimed.
 
 ## Primary references

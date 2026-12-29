@@ -85,6 +85,8 @@ esp_err_t usb_printer_refresh_device_id(void);
 esp_err_t usb_printer_raw_job_begin_wait(uint32_t stall_ms);
 esp_err_t usb_printer_raw_job_begin_interruptible(uint32_t stall_ms, usb_job_stop_fn stop, void *ctx);
 bool usb_printer_job_ready(void);
+// Only valid while holding a RAW job, after any wait for a previous owner.
+bool usb_printer_raw_capt(void);
 // Buffered write; blocks while the printer is busy (it NAKs until it has room).
 // Fails if the device disappears or the job is cancelled.
 // Cold-boot firmware delivery only: true when the last bulk OUT failure can still

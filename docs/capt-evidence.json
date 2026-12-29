@@ -128,7 +128,7 @@
         },
         "firmware_emulator": {
           "status": "passed",
-          "evidence": "tools/qemu_bridge_smoke.py --lbp3000 with 8 MiB emulated quad PSRAM. USB queue and recovered IPP job both emitted 44016 bytes, CRC32 51081dc4. Covered 300 dpi fit, short XSTATUS acknowledgements, absent IDENT, short job ID, reservation retry and RAW back-channel limitation."
+          "evidence": "tools/qemu_bridge_smoke.py --lbp3000 with 8 MiB emulated quad PSRAM. USB queue, RAW replay and recovered IPP job each emitted 44016 bytes, CRC32 51081dc4. Covered 300 dpi fit, short XSTATUS acknowledgements, absent IDENT, short job ID, reservation retry, RAW split IDENT, pipelined status and two-page control replies."
         },
         "physical": {
           "status": "not-tested",

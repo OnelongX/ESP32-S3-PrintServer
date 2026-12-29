@@ -27,6 +27,7 @@ static raw9100_backend_t s_backend;
 typedef struct {
     int fd;
     bool owned;
+    TickType_t flushed;
 } client_t;
 
 static int socket_read(void *ctx, uint8_t *buf, size_t cap)
@@ -61,7 +62,41 @@ static int job_write(void *ctx, const uint8_t *data, size_t len)
 
 static int job_flush(void *ctx)
 {
-    return s_backend.flush() == ESP_OK ? 0 : -1;
+    if (s_backend.flush() != ESP_OK)
+        return -1;
+    ((client_t *)ctx)->flushed = xTaskGetTickCount();
+    return 0;
+}
+
+static bool job_capt(void *ctx)
+{
+    return s_backend.capt && s_backend.read_reply && s_backend.capt();
+}
+
+static int job_read_reply(void *ctx, uint8_t *buf, size_t cap, uint32_t timeout_ms)
+{
+    const client_t *client = ctx;
+    // One deadline for the entire reply, even if USB splits it into tiny pieces.
+    uint32_t elapsed = pdTICKS_TO_MS(xTaskGetTickCount() - client->flushed);
+    if (elapsed >= 15000)
+        return -1;
+    uint32_t left = 15000 - elapsed;
+    return s_backend.read_reply(buf, cap, timeout_ms < left ? timeout_ms : left);
+}
+
+static int socket_reply(void *ctx, const uint8_t *data, size_t len)
+{
+    const client_t *client = ctx;
+    while (len) {
+        int n = send(client->fd, data, len, 0);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return -1;
+        data += n;
+        len -= n;
+    }
+    return 0;
 }
 
 static void job_end(void *ctx, int abort_job)
@@ -80,10 +115,12 @@ static void usb_job_end(bool abort_job)
 
 static void serve(int fd)
 {
-    static const raw9100_io_t io = {socket_read, job_begin, job_write, job_flush, job_end};
+    static const raw9100_io_t io = {socket_read, job_begin, job_write, job_flush, job_end,
+                                    job_capt, job_read_reply, socket_reply};
     const struct timeval timeout = {.tv_sec = 1};
     raw9100_result_t result = RAW9100_READ_ERROR;
-    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0) {
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0 &&
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0) {
         client_t client = {.fd = fd};
         result = raw9100_session(&io, &client, s_buf, sizeof(s_buf));
     }
@@ -94,6 +131,7 @@ static void serve(int fd)
         const struct linger reset = {.l_onoff = 1, .l_linger = 0};
         setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset));
         ESP_LOGW(TAG, "job incomplete (%s)", result == RAW9100_UNAVAILABLE ? "USB unavailable/busy" :
+                 result == RAW9100_REPLY_ERROR ? "CAPT back channel failed" :
                  result == RAW9100_WRITE_ERROR ? "USB transfer failed" : "network timeout, disconnect or cancel");
     }
     close(fd);
@@ -184,6 +222,8 @@ esp_err_t raw9100_start(const raw9100_backend_t *backend)
         .write = usb_printer_write,
         .flush = usb_printer_flush,
         .end = usb_job_end,
+        .capt = usb_printer_raw_capt,
+        .read_reply = usb_printer_read,
     };
     if (xTaskCreate(listener, "raw9100", 4096, (void *)(intptr_t)fd, 4, NULL) != pdPASS) {
         close(fd);

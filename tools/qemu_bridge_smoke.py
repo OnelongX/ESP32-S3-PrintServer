@@ -814,24 +814,61 @@ def check_lbp3000(raw, air, web, wait_for, output=None, decoder=None):
     assert log.count('A2A0 reservation rejected (status 0x80)') == 2
     print('PASS LBP3000 A2A0 reservation rejected (status 0x80): retried once then aborted')
 
-    # A CAPT client starts with Identify and waits for the response. Do not send
-    # a prebuilt USB byte stream: that would skip the missing back channel.
+    # Wait for the split IDENT while TCP is still writable. Then pipeline two
+    # queries in the same send and half-close before reading their replies.
+    def receive(client, size):
+        data = bytearray()
+        while len(data) < size:
+            part = client.recv(size - len(data))
+            assert part, ('early EOF', len(data), size)
+            data.extend(part)
+        return bytes(data)
+
     ident = bytes.fromhex('a1 a1 04 00')
+    query = bytes.fromhex('a0 e0 04 00 a8 a0 04 00')
+    with socket.create_connection(('127.0.0.1', raw), timeout=10) as client:
+        client.sendall(ident[:1])
+        wait_for('QEMU_RAW begin', 5)
+        client.sendall(ident[1:])
+        assert receive(client, 14) == bytes.fromhex('a1 a1 0e 00') + bytes(10)
+        client.sendall(query)
+        client.shutdown(socket.SHUT_WR)
+        assert receive(client, 6) == bytes.fromhex('a0 e0 06 00 30 00')
+        extended = receive(client, 42)
+        assert extended[:6] == bytes.fromhex('a8 a0 2a 00 30 00')
+        assert all(extended[i:i+2] == b'\x07\0' for i in (18, 22, 24, 38))
+        assert client.recv(16) == b''
+    wait_for('QEMU_CAPT raw last=a0a8 setup=0 fired=0 ended=0 reads=5 pending=0 errors=0', 5)
+    wait_for(f'QEMU_RAW bytes=12 crc32={zlib.crc32(ident + query):08x} abort=0', 5)
+    print('PASS RAW 9100 split IDENT before EOF, basic and extended status after half-close')
+
+    assert http(web, 'POST', '/test/capt-no-ident', b'')[0] == 204
     with socket.create_connection(('127.0.0.1', raw), timeout=10) as client:
         client.sendall(ident)
-        wait_for('QEMU_RAW begin', 5)
-        client.settimeout(1)
         try:
-            reply = client.recv(16)
-        except TimeoutError:
+            assert client.recv(16) == b'', 'unexpected synthetic acknowledgement'
+        except ConnectionResetError:
             pass
-        else:
-            raise AssertionError(f'expected no RAW response before EOF, got {reply.hex()}')
+    wait_for(f'QEMU_RAW bytes=4 crc32={zlib.crc32(ident):08x} abort=1', 5)
+    print('PASS RAW 9100 missing IDENT aborts without a fake reply')
+
+    # Reuse the independently checked raster, acting as a synchronous CAPT client.
+    from lbp3000_raster_verify import packets
+    with socket.create_connection(('127.0.0.1', raw), timeout=10) as client:
+        for cmd, data in packets(capture):
+            client.sendall(struct.pack('<HH', cmd, len(data) + 4) + data)
+            if cmd in (0xd0a9, 0xc0a0, 0xc0a4):
+                continue
+            opcode, size = struct.unpack('<HH', receive(client, 4))
+            assert opcode == cmd and size == {0xa1a1: 14, 0xa2a0: 8, 0xa0a8: 42}.get(cmd, 6)
+            payload = receive(client, size - 4)
+            if cmd == 0xa2a0:
+                assert payload == bytes.fromhex('00 00 34 12')
         client.shutdown(socket.SHUT_WR)
-        assert client.recv(16) == b''
-    wait_for('QEMU_CAPT raw last=a1a1 setup=0 fired=0 ended=0 reads=0 pending=14 errors=0', 5)
-    wait_for(f'QEMU_RAW bytes=4 crc32={zlib.crc32(ident):08x} abort=0', 5)
-    print('PASS RAW 9100 exposes CAPT limitation: accepted IDENT, no reply despite 14 bytes pending')
+        assert client.recv(1) == b''
+    log = wait_for('QEMU_RAW bytes=44016 crc32=51081dc4 abort=0', 5)
+    assert re.search(pattern.replace('ipp', 'raw'), log)
+    print('PASS RAW 9100 two-page CAPT exchange, both FIRE commands and JOB_END acknowledged')
 
     # Verify a subsequent network IPP job recovers, with the same CAPT output.
     assert http(web, 'POST', '/test/capt-capture', b'')[0] == 204

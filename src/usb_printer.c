@@ -1612,6 +1612,11 @@ bool usb_printer_job_ready(void)
     return job_check() == ESP_OK;
 }
 
+bool usb_printer_raw_capt(void)
+{
+    return s_p.protocol == 2 && s_p.ep_in && s_p.in && is_capt_printer(&s_p.info);
+}
+
 static void log_stall(TickType_t since)
 {
     uint32_t secs = (xTaskGetTickCount() - since) / configTICK_RATE_HZ;

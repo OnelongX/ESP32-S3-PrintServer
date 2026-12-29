@@ -10,7 +10,7 @@ typedef struct {
 static bool remote_stop(void *ctx) {
     remote_transfer_t *t=ctx;
     return !atomic_load(&remote_enabled) || !enabled(0) || atomic_load(&usbip_mode) ||
-        printer_target_is_net() || usb_printer_generation()!=t->generation ||
+        !CLOUD_ALLOWS_TARGET() || cloud_target_generation()!=t->generation ||
         web_ota_busy() || management_restarting() || esp_timer_get_time()>=t->deadline;
 }
 
@@ -70,13 +70,13 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
     if(!id||!uuid(id)||!sha||!unhex(sha,expected,32)||!bytes||strlen(bytes)>7||
        strspn(bytes,"0123456789")!=strlen(bytes)||!generation||!type||!atomic_load(&remote_enabled))return;
     size_t n=strtoul(bytes,NULL,10);
-    remote_transfer_t t={.generation=usb_printer_generation(),.deadline=esp_timer_get_time()+75000000};
+    remote_transfer_t t={.generation=cloud_target_generation(),.deadline=esp_timer_get_time()+75000000};
     char gen[12];
     snprintf(gen,sizeof gen,"%u",t.generation);
     if(strcmp(gen,generation)||remote_stop(&t)||is_busy())return;
     usb_printer_info_t info;
-    if(!usb_printer_get_info(&info))return;
-    const printer_driver_t *drv=print_job_match_usb(&info);
+    const printer_driver_t *drv=NULL;
+    if(!cloud_printer_snapshot(&info,&drv))return;
     const char *route=rp_route(drv,info.vid,info.pid,info.ipp_usb);
     bool mono600=!strcmp(type,"mono600");
     bool local=mono600||!strcmp(type,"mono");
@@ -89,8 +89,8 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
     const char *status="failed";
     uint8_t *row=NULL,*payload=sbuf_acquire_sized(SBUF_PRINT,n,&cap);
     if(!payload||cap<n)goto cleanup;
-#ifdef PRINTSERVER_QEMU_CLOUD_TEST
-    if(local)row=malloc(row_bytes);
+#if defined(PRINTSERVER_QEMU_CLOUD_TEST) || defined(PRINTSERVER_NO_USB)
+    if(local)row=heap_caps_malloc_prefer(row_bytes,2,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT,MALLOC_CAP_DEFAULT);
 #else
     if(local)row=heap_caps_malloc(row_bytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
 #endif
@@ -102,7 +102,7 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
         if(usb_ipp_open(info.vid,info.pid,0,0,!info.ipp_usb_vendor)!=0)goto cleanup;
     } else if(cups_sink_begin(remote_stop,&t)!=ESP_OK)goto cleanup;
     owns=true;
-    if(remote_stop(&t)||print_job_usb_driver()!=drv)goto cleanup;
+    if(remote_stop(&t)||cloud_current_driver()!=drv)goto cleanup;
     if(!remote_request(id,"start",ack,2,&t)||memcmp(ack,"OK",2)||remote_stop(&t))goto cleanup;
     t.deadline=esp_timer_get_time()+120000000;
     if(local) {

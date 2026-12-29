@@ -1,0 +1,10 @@
+# ESP32-WROOM-32 (4 MB Flash, 0 PSRAM) dual-OTA partition table
+# Bootloader: 0x1000..0x8000 (28 KiB), Partition table: 0x8000..0x9000 (4 KiB)
+# Dual 1,984 KiB (0x1F0000) app slots keep signed wireless OTA + rollback on 4 MB modules.
+# Name,   Type, SubType,  Offset,   Size
+nvs,      data, nvs,      0x9000,   0x5000
+otadata,  data, ota,      0xe000,   0x2000
+ota_0,    app,  ota_0,    0x10000,  0x1F0000
+ota_1,    app,  ota_1,    0x200000, 0x1F0000
+phy_init, data, phy,      0x3F0000, 0x1000
+coredump, data, coredump, 0x3F1000, 0xF000

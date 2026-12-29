@@ -26,9 +26,13 @@ idf_component_register(
 
 target_compile_definitions(${COMPONENT_LIB} PUBLIC
     PB_REMOTE=1
-    # Uncomment for bare 512 KB internal-SRAM ESP32-S3 boards without Octal PSRAM:
-    # PB_REMOTE_NO_PSRAM=1
 )
+if(IDF_TARGET STREQUAL "esp32")
+    target_compile_definitions(${COMPONENT_LIB} PUBLIC
+        PB_REMOTE_NO_PSRAM=1
+        PRINTSERVER_NO_USB=1
+    )
+endif()
 
 target_compile_options(${COMPONENT_LIB} PRIVATE
     -Wno-format-truncation

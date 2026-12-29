@@ -23,9 +23,11 @@
 #include "esp_pthread.h"
 #include "esp_timer.h"
 #include "esp_system.h"
+#ifndef PRINTSERVER_NO_USB
 #include "brother_scan.h"
-#include "events.h"
 #include "fake_scanner.h"
+#endif
+#include "events.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -45,7 +47,9 @@
 #include "shared_buf.h"
 #include "status_led.h"
 #include "usb_ipp_transport.h"
+#ifndef PRINTSERVER_NO_USB
 #include "hp_usb_escl.h"
+#endif
 #include "usb_printer.h"
 #include "usbip_server.h"
 #include "usbip_wire.h"
@@ -55,7 +59,9 @@
 #include "wifi.h"
 
 static const char *TAG = "airprint_esp";
+#ifndef PRINTSERVER_NO_USB
 _Static_assert(PIXMA_READ_CHUNK == USB_SCAN_MAX_READ, "PIXMA image reads must fit one USB transfer");
+#endif
 
 #define IPP_PORT 631
 #define WEB_PORT 80             // the web UI for browsers (also on 631)
@@ -98,7 +104,9 @@ static uint8_t *s_cap;
 static size_t s_cap_size, s_cap_len;
 static bool s_cap_truncated;
 static volatile bool s_dev_scanning;
+#ifndef PRINTSERVER_NO_USB
 static fake_scanner_t s_fake_scanner;
+#endif
 static scan_config_t s_scan_cfg;
 static uint32_t s_dev_crc;
 static int64_t s_dev_t0;
@@ -837,7 +845,7 @@ static bool web_http(airprint_http_t *h, const char *method, const char *path)
         bool write = strcmp(method, "GET") != 0 && strcmp(method, "HEAD") != 0;
         internal = write && http_touches_flash(path);
     }
-    if (!internal)
+    if (!internal || !heap_caps_get_total_size(MALLOC_CAP_SPIRAM))
         return web_dispatch(h, method, path);
     esp_pthread_cfg_t cfg = esp_pthread_get_default_config();
     cfg.stack_alloc_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
@@ -885,6 +893,7 @@ static bool dev_http(void *ctx, airprint_http_t *h, const char *method, const ch
     return true;
 }
 
+#ifndef PRINTSERVER_NO_USB
 static bool dev_scan_available(void *ctx)
 {
     return true;
@@ -905,6 +914,7 @@ static void dev_scan_close(void *ctx)
                  s_fake_scanner.error);
     s_dev_scanning = false;
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // scanner
@@ -1027,10 +1037,14 @@ static int scan_acquire_jpeg(void *ctx, const pixma_params_t *params, bool gray,
 {
     (void)ctx;
     if (!atomic_load(&s_scan_is_net)) {
+#ifdef PRINTSERVER_NO_USB
+        return PIXMA_EIO;
+#else
         if (!usb_scanner_is_hp_escl()) return PIXMA_EIO;
         const pixma_io_t hp = {.read = scan_read, .write = scan_write, .sleep_ms = s_scan_cfg.io.sleep_ms,
                                .now_ms = scan_now_ms, .phase = phase, .ctx = phase_u, .unsynced = scan_unsynced};
         return hp_usb_escl_scan(&hp, params, gray, emit, emit_u, cancel);
+#endif
     }
     return net_scan_acquire_jpeg(params, gray, emit, emit_u, phase, phase_u, cancel);
 }
@@ -1038,6 +1052,11 @@ static int scan_acquire_jpeg(void *ctx, const pixma_params_t *params, bool gray,
 static int scan_acquire_rgb(const pixma_io_t *io, const pixma_params_t *params, pixma_line_fn line,
                             void *user, volatile bool *cancel)
 {
+#ifdef PRINTSERVER_NO_USB
+    (void)io; (void)params; (void)line; (void)user; (void)cancel;
+    (void)scan_read_interrupt; (void)scan_brother_session; (void)scan_now_ms; (void)scan_unsynced;
+    return PIXMA_EIO;
+#else
     if (usb_scanner_is_brother()) {
         const brother_scan_io_t br = {.bulk = *io, .session = scan_brother_session, .rejected = usb_diag_brother_rejected, .stalled = usb_diag_brother_wait};
         return brother_scan(&br, params, line, user, cancel);
@@ -1048,6 +1067,7 @@ static int scan_acquire_rgb(const pixma_io_t *io, const pixma_params_t *params, 
     pixma.now_ms = scan_now_ms;
     pixma.unsynced = scan_unsynced;
     return pixma_scan(&pixma, params, line, user, cancel);
+#endif
 }
 
 static void scan_sleep(void *ctx, int ms)
@@ -1066,6 +1086,20 @@ static bool http_handler(void *ctx, airprint_http_t *h, const char *method, cons
 static uint8_t *shared_buf_alloc(size_t want, size_t *got, void *ctx)
 {
     (void)ctx;
+    if (!heap_caps_get_total_size(MALLOC_CAP_SPIRAM)) {
+        // On PSRAM-less targets (ESP32-WROOM-32), allow bounded <= 36 KiB transient
+        // print/CUPS blocks only when >= 48 KiB contiguous internal RAM remains.
+        const size_t max_internal_sbuf = 36 * 1024;
+        const size_t min_internal_headroom = 48 * 1024;
+        size_t largest_int = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (want > 0 && want <= max_internal_sbuf && largest_int >= want + min_internal_headroom) {
+            uint8_t *ibuf = heap_caps_malloc(want, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+            *got = ibuf ? want : 0;
+            return ibuf;
+        }
+        *got = 0;
+        return NULL;
+    }
     size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
     size_t size = largest > PSRAM_RESERVE + SHARED_BUF_MIN ? largest - PSRAM_RESERVE : 0;
     // Keep room for TLS and the printer encoder. Never fall back to internal RAM.
@@ -1548,6 +1582,7 @@ esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_j
         s_cfg.job_close = dev_job_close;
         s_cfg.job_cancel = NULL;
         s_cfg.http_handler = dev_http;
+#ifndef PRINTSERVER_NO_USB
         if (fake_scanner_init(&s_fake_scanner, DEV_SCANNER_RATE) == 0) {
             s_scan_cfg.available = dev_scan_available;
             s_scan_cfg.open = dev_scan_open;
@@ -1560,6 +1595,7 @@ esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_j
             s_scan_cfg.escl_available = NULL;
             s_scan_cfg.io = fake_scanner_io(&s_fake_scanner);
         }
+#endif
     }
     scan_service_init(&s_scan_cfg);
     // live state for the web UI (GET /events)

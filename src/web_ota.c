@@ -38,12 +38,20 @@
 #define UPLOAD_LIMIT_US (300 * INT64_C(1000000))
 #define IMAGE_DESC_OFFSET (sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t))
 
-// The ESP32-S3 linker places this immediately after esp_app_desc_t. Require
-// the same hardware profile so QEMU images cannot be installed on a real board.
+// The linker places this immediately after esp_app_desc_t. Require the same
+// hardware profile so S3/QEMU/WROOM32 images cannot be cross-flashed via OTA.
 #ifdef PRINTSERVER_QEMU_SELFTEST
 #define IMAGE_PROFILE "ESPPRINT/QEMU/1"
+#define EXPECTED_CHIP_ID ESP_CHIP_ID_ESP32S3
+#define EXPECTED_BOARD_LABEL "ESP32-S3"
+#elif defined(CONFIG_IDF_TARGET_ESP32)
+#define IMAGE_PROFILE "ESPPRINT/WROOM32/1"
+#define EXPECTED_CHIP_ID ESP_CHIP_ID_ESP32
+#define EXPECTED_BOARD_LABEL "ESP32-WROOM-32"
 #else
 #define IMAGE_PROFILE "ESPPRINT/N16R8/1"
+#define EXPECTED_CHIP_ID ESP_CHIP_ID_ESP32S3
+#define EXPECTED_BOARD_LABEL "ESP32-S3"
 #endif
 static const char s_profile[] __attribute__((section(".rodata_custom_desc"), aligned(4))) = IMAGE_PROFILE;
 
@@ -177,7 +185,7 @@ static bool check_image(const uint8_t *p)
     const volatile char *running_profile = s_profile;  // Keep the descriptor in the binary.
     for (size_t i = 0; i < sizeof(s_profile); ++i)
         if (p[IMAGE_DESC_OFFSET + sizeof(desc) + i] != (uint8_t)running_profile[i]) return false;
-    return ih.magic == ESP_IMAGE_HEADER_MAGIC && ih.chip_id == ESP_CHIP_ID_ESP32S3 && ih.hash_appended &&
+    return ih.magic == ESP_IMAGE_HEADER_MAGIC && ih.chip_id == EXPECTED_CHIP_ID && ih.hash_appended &&
            desc.magic_word == ESP_APP_DESC_MAGIC_WORD &&
            !strncmp(desc.project_name, esp_app_get_description()->project_name, sizeof(desc.project_name));
 }
@@ -205,7 +213,7 @@ static const char *install(const esp_partition_t *part, size_t size, bool signed
     message = "上传超时或连接中断。";
     err = ESP_ERR_TIMEOUT;
     if (!reader(ctx, buf, UPLOAD_SLICE, deadline)) goto done;
-    message = "镜像不匹配。请选择本项目当前板型的 ESP32-S3 应用镜像，不要使用合并版或仿真版。";
+    message = "镜像不匹配。请选择本项目当前板型的 " EXPECTED_BOARD_LABEL " 应用镜像，不要使用合并版或仿真版。";
     err = ESP_ERR_OTA_VALIDATE_FAILED;
     if (!check_image(buf) || (signed_pkg && memcmp(auth+8,
             buf+IMAGE_DESC_OFFSET+offsetof(esp_app_desc_t,version),32))) goto done;
@@ -442,6 +450,9 @@ bool web_ota_http(airprint_http_t *h, const char *method, const char *path)
     }
     if (strcmp(path, "/update") && strcmp(path, "/update/signed"))
         return false;
+    // On PSRAM-less targets the caller connection stack is already in internal RAM.
+    if (!heap_caps_get_total_size(MALLOC_CAP_SPIRAM))
+        return web_ota_dispatch(h, method, path);
     esp_pthread_cfg_t cfg = esp_pthread_get_default_config();
     cfg.stack_alloc_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
     pthread_attr_t attr;

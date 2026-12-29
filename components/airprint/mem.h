@@ -11,8 +11,11 @@
 #define AP_HOT IRAM_ATTR
 // per-line working buffers: internal RAM (PSRAM is several times slower here)
 #define AP_MALLOC_FAST(n) heap_caps_malloc((n), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
-// sequentially written buffers: PSRAM when available
-#define AP_REALLOC_BULK(p, n) heap_caps_realloc((p), (n), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+// sequentially written buffers: PSRAM when available, internal heap otherwise
+#define AP_REALLOC_BULK(p, n)                                                                  \
+    (heap_caps_get_total_size(MALLOC_CAP_SPIRAM)                                               \
+         ? heap_caps_realloc((p), (n), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)                    \
+         : heap_caps_realloc((p), (n), MALLOC_CAP_DEFAULT))
 #define AP_MALLOC_BULK(n) heap_caps_malloc_prefer((n), 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_DEFAULT)
 #else
 #define AP_HOT

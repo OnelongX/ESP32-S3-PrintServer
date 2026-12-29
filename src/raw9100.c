@@ -11,6 +11,7 @@
 #include "lwip/sockets.h"
 #include "raw9100_session.h"
 #include "usb_printer.h"
+#include "printer_target.h"
 #include "usb_diag.h"
 #include "status_led.h"
 #include "access_control.h"
@@ -104,6 +105,27 @@ static void job_end(void *ctx, int abort_job)
     s_backend.end(abort_job != 0);
 }
 
+#ifdef PRINTSERVER_NO_USB
+static esp_err_t net_raw_begin(uint32_t stall_ms)
+{
+    (void)stall_ms;
+    return net_printer_configured() && net_printer_job_begin() == 0 ? ESP_OK : ESP_ERR_INVALID_STATE;
+}
+static bool net_raw_ready(void) { return net_printer_configured() && net_printer_job_active(); }
+static esp_err_t net_raw_write(const uint8_t *data, size_t len)
+{
+    return net_printer_write(data, len) == 0 ? ESP_OK : ESP_FAIL;
+}
+static esp_err_t net_raw_flush(void) { return net_printer_flush() == 0 ? ESP_OK : ESP_FAIL; }
+static void net_raw_end(bool abort_job)
+{
+    if (abort_job) {
+        status_led_report_error();
+        net_printer_cancel();
+    }
+    net_printer_job_end(abort_job);
+}
+#else
 static void usb_job_end(bool abort_job)
 {
     if (abort_job) {
@@ -112,6 +134,7 @@ static void usb_job_end(bool abort_job)
     }
     usb_printer_job_end(abort_job);
 }
+#endif
 
 static void serve(int fd)
 {
@@ -216,6 +239,17 @@ esp_err_t raw9100_start(const raw9100_backend_t *backend)
         ESP_LOGE(TAG, "listen on TCP %d failed (errno %d)", RAW_PORT, errno);
         return ESP_FAIL;
     }
+#ifdef PRINTSERVER_NO_USB
+    s_backend = backend ? *backend : (raw9100_backend_t){
+        .begin = net_raw_begin,
+        .ready = net_raw_ready,
+        .write = net_raw_write,
+        .flush = net_raw_flush,
+        .end = net_raw_end,
+        .capt = NULL,
+        .read_reply = NULL,
+    };
+#else
     s_backend = backend ? *backend : (raw9100_backend_t){
         .begin = usb_printer_raw_job_begin_wait,
         .ready = usb_printer_job_ready,
@@ -225,6 +259,7 @@ esp_err_t raw9100_start(const raw9100_backend_t *backend)
         .capt = usb_printer_raw_capt,
         .read_reply = usb_printer_read,
     };
+#endif
     if (xTaskCreate(listener, "raw9100", 4096, (void *)(intptr_t)fd, 4, NULL) != pdPASS) {
         close(fd);
         return ESP_ERR_NO_MEM;

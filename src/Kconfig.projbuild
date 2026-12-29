@@ -2,6 +2,7 @@ menu "Printer server"
 
     config PRINTER_DRIVER
         string "Printer driver"
+        default "generic-pcl5e" if IDF_TARGET_ESP32
         default "canon-mg2500"
         help
             The id of the printer model the firmware drives until a printer
@@ -11,7 +12,8 @@ menu "Printer server"
 
     # Print quality is a runtime setting shared by IPP, the web UI and test pages.
     config STATUS_LED_GPIO
-        int "WS2812 status LED GPIO"
+        int "Status LED GPIO (WS2812 on S3, monochrome GPIO on ESP32; -1 = none)"
+        default 2 if IDF_TARGET_ESP32
         default 48
 
     config STATUS_LED_BRIGHTNESS
@@ -25,18 +27,22 @@ menu "Printer server"
 
     config PRINT_BUTTON2_GPIO
         int "Second print button GPIO (same as BOOT, active low, -1 = none)"
+        default -1 if IDF_TARGET_ESP32
         default 4
 
     config USER_BUTTON_GPIO
         int "User button GPIO (no action assigned: on_user_button in main.c; active low, -1 = none)"
+        default -1 if IDF_TARGET_ESP32
         default 5
 
     config OLED_SDA_GPIO
         int "Status screen (I2C OLED) SDA GPIO"
+        default 21 if IDF_TARGET_ESP32
         default 42
 
     config OLED_SCL_GPIO
         int "Status screen (I2C OLED) SCL GPIO"
+        default 22 if IDF_TARGET_ESP32
         default 41
 
     choice OLED_CONTROLLER

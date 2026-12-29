@@ -76,7 +76,11 @@ void printer_target_defaults(printer_target_config_t *out)
         return;
     memset(out, 0, sizeof(*out));
     out->version = PRINTER_TARGET_VERSION;
+#ifdef PRINTSERVER_NO_USB
+    out->mode = PRINTER_TARGET_NET;
+#else
     out->mode = PRINTER_TARGET_USB;
+#endif
     out->port = PRINTER_TARGET_DEFAULT_PORT;
     snprintf(out->driver_id, sizeof(out->driver_id), "%s", PRINTER_TARGET_DEFAULT_DRIVER);
 }
@@ -172,6 +176,12 @@ bool printer_target_validate(const printer_target_config_t *cfg, bool allow_loop
         set_err(err, err_len, "invalid mode");
         return false;
     }
+#ifdef PRINTSERVER_NO_USB
+    if (cfg->mode == PRINTER_TARGET_USB) {
+        set_err(err, err_len, "USB mode not supported on this board");
+        return false;
+    }
+#endif
     if (!cfg->port) {
         set_err(err, err_len, "invalid port");
         return false;
@@ -257,7 +267,9 @@ const printer_driver_t *printer_target_driver(void)
 {
     ensure_init();
     pthread_mutex_lock(&s_cfg_lock);
-    const printer_driver_t *drv = s_cfg.mode == PRINTER_TARGET_NET ? printer_driver_find(s_cfg.driver_id) : NULL;
+    const printer_driver_t *drv = (s_cfg.mode == PRINTER_TARGET_NET && s_cfg.host[0])
+                                      ? printer_driver_find(s_cfg.driver_id)
+                                      : NULL;
     pthread_mutex_unlock(&s_cfg_lock);
     return drv;
 }

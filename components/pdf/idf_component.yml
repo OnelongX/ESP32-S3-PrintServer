@@ -1,5 +1,7 @@
 dependencies:
-  # Glyph outlines for the PDF text renderer (font.c). The component disables
-  # HarfBuzz, BZIP2, Brotli and PNG, so only TrueType/OpenType/Type1 programs
-  # embedded in a PDF are supported.
-  espressif/freetype: "^2.15.0"
+  # Glyph outlines for the PDF text renderer (font.c). Excluded on PSRAM-less
+  # esp32 (WROOM-32), where on-device PDF spooling is disabled.
+  espressif/freetype:
+    version: "^2.15.0"
+    rules:
+      - if: "target != esp32"

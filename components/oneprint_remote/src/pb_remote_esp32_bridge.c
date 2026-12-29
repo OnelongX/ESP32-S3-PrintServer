@@ -8,6 +8,7 @@
 #include "pb_remote_pal.h"
 #include "pb_scheduler.h"
 #include "print_job.h"
+#include "printer_target.h"
 #include "usb_printer.h"
 
 #include "esp_log.h"
@@ -96,6 +97,25 @@ static bool esp_probe_slot(void *ctx, unsigned slot,
     if (slot != 0 || !out || !drv_out) {
         return false;
     }
+#ifdef PRINTSERVER_NO_USB
+    const printer_driver_t *drv = net_printer_configured() ? printer_target_driver() : NULL;
+    printer_target_config_t tcfg;
+    printer_target_get(&tcfg);
+    if (!drv || !tcfg.host[0]) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    strlcpy(out->busid, "net-9100", sizeof(out->busid));
+    out->vid = 0xfffe;
+    out->pid = tcfg.port;
+    strlcpy(out->product, drv->make_model ? drv->make_model : tcfg.host, sizeof(out->product));
+    snprintf(out->device_id, sizeof(out->device_id), "MFG:%s;MDL:%s;CMD:RAW;",
+             drv->usb_mfg ? drv->usb_mfg : "Network", drv->usb_mdl ? drv->usb_mdl : tcfg.driver_id);
+    strlcpy(out->interface, "tcp/9100", sizeof(out->interface));
+    out->ipp_usb = false;
+    *drv_out = drv;
+    return true;
+#else
     usb_printer_info_t info = {0};
     if (!usb_printer_get_info(&info)) {
         return false;
@@ -116,6 +136,7 @@ static bool esp_probe_slot(void *ctx, unsigned slot,
 
     *drv_out = drv;
     return true;
+#endif
 }
 
 static int esp_slot_open(void *ctx, unsigned slot, const printer_driver_t *drv)
@@ -124,6 +145,9 @@ static int esp_slot_open(void *ctx, unsigned slot, const printer_driver_t *drv)
     if (slot != 0 || !drv) {
         return -1;
     }
+#ifdef PRINTSERVER_NO_USB
+    return net_printer_configured() && net_printer_job_begin() == 0 ? 0 : -1;
+#else
     // Wait in FIFO order behind active AirPrint, RAW 9100, scan, or USB/IP jobs.
     usb_printer_local_want(true);
     esp_err_t err = usb_printer_job_begin_wait(NULL, NULL);
@@ -134,6 +158,7 @@ static int esp_slot_open(void *ctx, unsigned slot, const printer_driver_t *drv)
     }
     print_job_reset_sync();
     return 0;
+#endif
 }
 
 static int esp_slot_write(void *ctx, unsigned slot, const uint8_t *data, size_t len)
@@ -145,7 +170,11 @@ static int esp_slot_write(void *ctx, unsigned slot, const uint8_t *data, size_t 
     if (len == 0) {
         return 0;
     }
+#ifdef PRINTSERVER_NO_USB
+    return net_printer_write(data, len) == 0 ? (int)len : -1;
+#else
     return usb_printer_write(data, len) == ESP_OK ? (int)len : -1;
+#endif
 }
 
 static int esp_slot_read(void *ctx, unsigned slot, uint8_t *buf, size_t cap, uint32_t timeout_ms)
@@ -154,7 +183,12 @@ static int esp_slot_read(void *ctx, unsigned slot, uint8_t *buf, size_t cap, uin
     if (slot != 0 || !buf || cap == 0) {
         return -1;
     }
+#ifdef PRINTSERVER_NO_USB
+    (void)timeout_ms;
+    return -1;
+#else
     return usb_printer_read(buf, cap, timeout_ms);
+#endif
 }
 
 static int esp_slot_sync(void *ctx, unsigned slot, const char *what)
@@ -163,10 +197,15 @@ static int esp_slot_sync(void *ctx, unsigned slot, const char *what)
     if (slot != 0) {
         return -1;
     }
+#ifdef PRINTSERVER_NO_USB
+    (void)what;
+    return net_printer_flush() == 0 ? 0 : -1;
+#else
     if (what && what[0]) {
         return print_job_sync(what);
     }
     return usb_printer_flush() == ESP_OK ? 0 : -1;
+#endif
 }
 
 static void esp_slot_close(void *ctx, unsigned slot, bool link_ok)
@@ -175,11 +214,20 @@ static void esp_slot_close(void *ctx, unsigned slot, bool link_ok)
     if (slot != 0) {
         return;
     }
+#ifdef PRINTSERVER_NO_USB
+    if (link_ok) {
+        (void)net_printer_flush();
+    } else {
+        net_printer_cancel();
+    }
+    net_printer_job_end(!link_ok);
+#else
     if (link_ok) {
         (void)usb_printer_flush();
     }
     // Issue USB Printer Class SOFT_RESET when a job aborts or is canceled mid-stream.
     usb_printer_job_end(!link_ok);
+#endif
 }
 
 static const pb_remote_ops_t s_esp_remote_ops = {

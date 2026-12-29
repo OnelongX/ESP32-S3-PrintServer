@@ -1,25 +1,31 @@
-// WS2812 driver on the RMT peripheral plus a small task that animates the
-// current state.
+// Status LED driver: WS2812 on RMT (ESP32-S3) or monochrome GPIO LED (ESP32-WROOM-32),
+// plus a small task that animates the current state.
 #include "status_led.h"
 
 #include <stdatomic.h>
 
+#include "sdkconfig.h"
+#if defined(CONFIG_IDF_TARGET_ESP32) || defined(PRINTSERVER_NO_USB)
+#define STATUS_LED_SIMPLE_GPIO 1
+#include "driver/gpio.h"
+#else
 #include "driver/rmt_encoder.h"
 #include "driver/rmt_tx.h"
 #include "esp_check.h"
+#endif
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs.h"
-#include "sdkconfig.h"
 
+#ifndef STATUS_LED_SIMPLE_GPIO
 static const char *TAG = "led";
-
 #define RMT_RES_HZ (10 * 1000 * 1000)   // 0.1 us per tick
-
 static rmt_channel_handle_t s_chan;
 static rmt_encoder_handle_t s_enc;
+#endif
+
 static _Atomic led_state_t s_state = LED_OFF;
 static atomic_bool s_identify;
 static atomic_uint s_last_error_s;
@@ -31,6 +37,14 @@ static TaskHandle_t s_task;
 
 static bool led_write(uint8_t r, uint8_t g, uint8_t b)
 {
+#ifdef STATUS_LED_SIMPLE_GPIO
+#if CONFIG_STATUS_LED_GPIO >= 0
+    gpio_set_level(CONFIG_STATUS_LED_GPIO, (r || g || b) ? 1 : 0);
+#else
+    (void)r; (void)g; (void)b;
+#endif
+    return true;
+#else
     // brightness cap applies to every colour
     const uint32_t pct = CONFIG_STATUS_LED_BRIGHTNESS;
     uint8_t grb[3] = {(uint8_t)(g * pct / 100), (uint8_t)(r * pct / 100), (uint8_t)(b * pct / 100)};
@@ -39,10 +53,12 @@ static bool led_write(uint8_t r, uint8_t g, uint8_t b)
         return false;
     // RMT owns the stack buffer until the transaction completes.
     return rmt_tx_wait_all_done(s_chan, -1) == ESP_OK;
+#endif
 }
 
 static void led_task(void *arg)
 {
+    (void)arg;
     bool phase = true;
     unsigned identify_phases = 0;
     led_state_t last = LED_OFF;
@@ -95,6 +111,24 @@ void status_led_load_preference(void)
 esp_err_t status_led_init(void)
 {
     status_led_load_preference();
+#ifdef STATUS_LED_SIMPLE_GPIO
+#if CONFIG_STATUS_LED_GPIO >= 0
+    gpio_config_t io = {
+        .pin_bit_mask = 1ULL << CONFIG_STATUS_LED_GPIO,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    esp_err_t err = gpio_config(&io);
+    if (err != ESP_OK)
+        return err;
+#endif
+    led_write(0, 0, 0);
+    if (xTaskCreate(led_task, "status_led", 2048, NULL, 3, &s_task) != pdPASS)
+        return ESP_ERR_NO_MEM;
+    return ESP_OK;
+#else
     rmt_tx_channel_config_t chan_cfg = {
         .gpio_num = CONFIG_STATUS_LED_GPIO,
         .clk_src = RMT_CLK_SRC_DEFAULT,
@@ -115,6 +149,7 @@ esp_err_t status_led_init(void)
     if (xTaskCreate(led_task, "status_led", 3072, NULL, 3, &s_task) != pdPASS)
         return ESP_ERR_NO_MEM;
     return ESP_OK;
+#endif
 }
 
 void status_led_identify(void)

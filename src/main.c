@@ -51,7 +51,8 @@
 #include "cloud_control.h"
 
 // PlatformIO can reuse an older sdkconfig.esp32s3 after defaults change.
-#if !defined(PRINTSERVER_QEMU_SELFTEST) && (!CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP || !CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC)
+#if defined(CONFIG_IDF_TARGET_ESP32S3) && !defined(PRINTSERVER_QEMU_SELFTEST) && \
+    (!CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP || !CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC)
 #error "N16R8 needs Wi-Fi/lwIP and TLS allocations in PSRAM. Regenerate sdkconfig from sdkconfig.defaults."
 #endif
 
@@ -494,7 +495,7 @@ void app_main(void)
     if (debug)
         debug_log_start(64 * 1024);
     else
-        log_capture_start(8 * 1024);
+        log_capture_start(heap_caps_get_total_size(MALLOC_CAP_SPIRAM) ? 8 * 1024 : 4 * 1024);
     ESP_ERROR_CHECK(status_led_init());
     status_led_set(LED_CONNECTING);
     oled_start(HOSTNAME);
@@ -511,7 +512,11 @@ void app_main(void)
     s_confirming = run && esp_ota_get_state_partition(run, &state) == ESP_OK && state == ESP_OTA_IMG_PENDING_VERIFY;
     ESP_ERROR_CHECK(xTaskCreate(led_state_task, "led_state", 3072, NULL, 2, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(xTaskCreate(button_task, "button", 3072, NULL, 5, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+#if CONFIG_PRINT_BUTTON2_GPIO >= 0
     ESP_LOGI(TAG, "ready: press BOOT (or GPIO%d) to scan, twice for a test page", CONFIG_PRINT_BUTTON2_GPIO);
+#else
+    ESP_LOGI(TAG, "ready: press BOOT to scan, twice for a test page");
+#endif
 
     // These startup tasks write otadata or NVS while flash cache is disabled, so pin their stacks to internal RAM.
     ESP_ERROR_CHECK(xTaskCreateWithCaps(ota_confirm_task, "ota_confirm", 3072, NULL, 2, NULL,

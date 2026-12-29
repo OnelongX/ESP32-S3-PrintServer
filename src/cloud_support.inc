@@ -1,7 +1,11 @@
 // Included by cloud_control.c. Only the existing internal-stack worker runs
 // TLS. A single bounded PSRAM slot is shared with the LAN settings handler.
 // All state transitions hold settings_lock. Never hold it over a WAN request.
+#ifdef PRINTSERVER_NO_USB
+#define SUPPORT_CAP 2560
+#else
 #define SUPPORT_CAP 8192
+#endif
 typedef struct {
     char id[33], data[SUPPORT_CAP];
     enum { SUPPORT_WAIT, SUPPORT_WORK, SUPPORT_DONE } phase;
@@ -17,7 +21,7 @@ static void support_clear(void) {
     support_slot=NULL;
 }
 static bool invite_allowed(void) {
-    return atomic_load(&remote_enabled)&&!atomic_load(&usbip_mode)&&!printer_target_is_net();
+    return atomic_load(&remote_enabled)&&!atomic_load(&usbip_mode)&&CLOUD_ALLOWS_TARGET();
 }
 static bool support_send(support_slot_t *s) {
     const char *path=s->invite?"invite":"feedback";
@@ -92,13 +96,14 @@ static void support_local(airprint_http_t *h,const char *v) {
         reply(h,"200 OK","{\"error\":\"busy\"}");return;
     }
     s=heap_caps_calloc(1,sizeof *s,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if(!s)s=calloc(1,sizeof *s);
     if(!s){reply(h,"503 Service Unavailable","{}");return;}
     uint8_t random[16];esp_fill_random(random,sizeof random);
     hex(s->id,random,sizeof random);
     s->expires=esp_timer_get_time()+25LL*1000000;
     s->invite=invite;
     if(invite)snprintf(s->data,sizeof s->data,"{\"op\":\"%s\",\"boot\":\"%s\",\"generation\":%u}",
-        v,boot_id,(unsigned)usb_printer_generation());
+        v,boot_id,(unsigned)cloud_target_generation());
     else strcpy(s->data,v+9);
     support_slot=s;
     char result[64];

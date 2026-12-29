@@ -1,8 +1,15 @@
-idf_component_register(SRCS "main.c" "log_capture.c" "cloud_control.c" "status_led.c" "usb_printer.c" "usb_ipp.c" "usb_job_gate.c" "usbip_server.c" "usbip_client.c" "usbip_printer.c" "usbip_wire.c" "usb_diag.c" "print_job.c" "printer_target_store.c" "printer_queues.c" "scan_target_store.c" "printer_fw_store.c" "printer_fw_policy.c" "printer_fw_format.c" "printer_fw_manifest.c" "printer_fw_online.c" "wifi.c" "wifi_ipv4.c" "access_control.c" "access_neighbor.c" "management.c" "admin_auth.c" "wifi_portal.c" "web_ota.c" "ota_signature.c" "wifi_setup_form.c" "setup_serial.c" "setup_adapter.c" "wifi_setup_store.c" "airprint_esp.c" "debug.c" "symtab.c" "oled.c" "qemu_selftest.c" "raw9100.c" "raw9100_session.c" "recovery.c" "pthread_diag.c" "heap_diag.c"
-                       INCLUDE_DIRS "."
-                       REQUIRES usb canon_bjl airprint printers logring scanner webui oled esp_driver_uart esp_driver_rmt esp_driver_gpio esp_driver_i2c esp_timer esp_wifi
-                                esp_netif esp_hw_support esp_eth nvs_flash mdns lwip
-                                esp_http_server esp_http_client app_update mbedtls espcoredump esp_partition bootloader_support)
+set(SRC_COMMON "main.c" "log_capture.c" "cloud_control.c" "status_led.c" "print_job.c" "printer_target_store.c" "printer_queues.c" "scan_target_store.c" "wifi.c" "wifi_ipv4.c" "access_control.c" "access_neighbor.c" "management.c" "admin_auth.c" "wifi_portal.c" "web_ota.c" "ota_signature.c" "wifi_setup_form.c" "setup_serial.c" "setup_adapter.c" "wifi_setup_store.c" "airprint_esp.c" "debug.c" "symtab.c" "oled.c" "qemu_selftest.c" "raw9100.c" "raw9100_session.c" "recovery.c" "pthread_diag.c" "heap_diag.c")
+set(REQ_COMMON canon_bjl airprint printers logring scanner webui oled esp_driver_uart esp_driver_gpio esp_driver_i2c esp_timer esp_wifi esp_netif esp_hw_support nvs_flash mdns lwip esp_http_server esp_http_client app_update mbedtls espcoredump esp_partition bootloader_support)
+
+if(IDF_TARGET STREQUAL "esp32")
+    idf_component_register(SRCS ${SRC_COMMON} "usb_stub.c"
+                           INCLUDE_DIRS "."
+                           REQUIRES ${REQ_COMMON})
+else()
+    idf_component_register(SRCS ${SRC_COMMON} "usb_printer.c" "usb_ipp.c" "usb_job_gate.c" "usbip_server.c" "usbip_client.c" "usbip_printer.c" "usbip_wire.c" "usb_diag.c" "printer_fw_store.c" "printer_fw_policy.c" "printer_fw_format.c" "printer_fw_manifest.c" "printer_fw_online.c"
+                           INCLUDE_DIRS "."
+                           REQUIRES usb esp_driver_rmt esp_eth ${REQ_COMMON})
+endif()
 
 # One HTTP document: OTA must keep working when the ESP32 cannot accept
 # a browser's parallel asset requests (or the Svelte bundle cannot load).

@@ -26,7 +26,11 @@
 #include "icon_png.h"
 #include "ipp.h"
 #include "mem.h"
+#ifndef AIRPRINT_NO_PDF
 #include "pdf.h"
+#else
+enum { PDF_OK = 0, PDF_ERR_MEMORY = -1, PDF_ERR_FORMAT = -2 };
+#endif
 #include "printer_driver.h"
 #include "raster.h"
 
@@ -43,8 +47,10 @@
 #define LOGW(fmt, ...) fprintf(stderr, "W airprint: " fmt "\n", ##__VA_ARGS__)
 #endif
 
-// iOS keeps several keep-alive connections open while it watches a job
+// iOS keeps several keep-alive connections open while it watches a job.
+// On PSRAM-less targets (520 KB SRAM), bound concurrent 16 KB connection stacks.
 #define MAX_CONNECTIONS 12
+#define MAX_CONNECTIONS_NO_PSRAM 5
 #ifdef ESP_PLATFORM
 #define CONN_STACK_SIZE (16 * 1024)     // IPP + raster + driver + USB/Wi-Fi calls share this stack
 #define LISTEN_STACK_SIZE (4 * 1024)
@@ -541,6 +547,7 @@ static void doc_reader_free(doc_reader_t *d)
     d->head_len = d->head_pos = d->head_cap = 0;
 }
 
+#ifndef AIRPRINT_NO_PDF
 // %PDF- anywhere in the sniffed window, like pdf_open itself.
 static bool head_is_pdf(const doc_reader_t *d)
 {
@@ -551,6 +558,7 @@ static bool head_is_pdf(const doc_reader_t *d)
             return true;
     return false;
 }
+#endif
 
 // Discards the rest of the request body. Clients only read the response once
 // they have sent the whole body; closing with unread data would reset the
@@ -1738,7 +1746,7 @@ static bool print_wait_stopped(void *arg)
 }
 
 // --- PDF: spool the document, then render it page by page -------------------
-
+#ifndef AIRPRINT_NO_PDF
 static int pdf_sink_page_begin(void *user, const pdf_page_raster_t *pg)
 {
     raster_page_t r = {.page = pg->page, .width = pg->width, .height = pg->height, .dpi = pg->dpi,
@@ -1997,6 +2005,7 @@ static int spool_document(doc_reader_t *rd, size_t limit, uint8_t **out, size_t 
     *out_len = len;
     return 0;
 }
+#endif // !AIRPRINT_NO_PDF
 
 static bool system_cancel(void *ctx)
 {
@@ -2040,6 +2049,7 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
     if (j->sides && !printer_driver_duplex(cfg->driver, cfg->printer_id))
         j->sides = 0;
 
+#ifndef AIRPRINT_NO_PDF
     if (pdf_enabled(cfg)) {
         if (!strcmp(j->format, "application/pdf")) {
             is_pdf = true;
@@ -2137,6 +2147,12 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
         pthread_mutex_unlock(&s_lock);
         return IPP_OK;
     }
+#else
+    (void)spool;
+    (void)spool_len;
+    (void)is_pdf;
+    (void)handoff;
+#endif
     return run_document(rd, cfg, NULL, 0, t_start, message);
 }
 
@@ -2221,6 +2237,7 @@ static int run_document(doc_reader_t rd, const airprint_config_t *cfg, uint8_t *
     p->cfg = cfg;
     p->drv = cfg->driver;
     int r;
+#ifndef AIRPRINT_NO_PDF
     if (is_pdf) {
         pdf_job_t pj = {.p = p, .data = spool, .len = spool_len, .max_memory = cfg->pdf_memory_bytes};
         render_pdf(&pj);
@@ -2229,7 +2246,11 @@ static int run_document(doc_reader_t rd, const airprint_config_t *cfg, uint8_t *
         pdf_stage = pj.stage;
         free(spool);
         spool = NULL;
-    } else {
+    } else
+#else
+    (void)spool_len;
+#endif
+    {
         raster_cb_t cb = {pipe_page_begin, pipe_line, pipe_page_end};
         r = raster_decode(doc_read, &rd, &cb, p);
     }
@@ -2352,7 +2373,12 @@ static int run_document(doc_reader_t rd, const airprint_config_t *cfg, uint8_t *
 
 static bool pdf_enabled(const airprint_config_t *cfg)
 {
+#ifdef AIRPRINT_NO_PDF
+    (void)cfg;
+    return false;
+#else
     return cfg && cfg->pdf_spool_bytes > 0 && !(cfg->system_active && cfg->system_active());
+#endif
 }
 
 // MIME media type names are case-insensitive. Canonicalize only supported
@@ -3779,9 +3805,9 @@ static void *listen_thread(void *arg)
 
     esp_pthread_cfg_t pcfg = esp_pthread_get_default_config();
     pcfg.stack_alloc_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
-#ifdef PRINTSERVER_QEMU_SELFTEST
-    // QEMU does not emulate the N16R8 octal PSRAM. Let the test HTTP
-    // listener accept requests with its available internal memory.
+#if defined(PRINTSERVER_QEMU_SELFTEST) || defined(PRINTSERVER_NO_USB)
+    // QEMU and PSRAM-less targets (ESP32-WROOM-32) do not have external PSRAM.
+    // Let the listener accept requests with available internal SRAM.
     if (!heap_caps_get_total_size(MALLOC_CAP_SPIRAM))
         pcfg.stack_alloc_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
 #endif
@@ -3802,6 +3828,11 @@ static void *listen_thread(void *arg)
     if (port == s_cfg->web_port)
         atomic_store(&s_web_listening, true);
     LOGI("%s server listening on port %d", port == s_cfg->port ? "IPP" : "web", port);
+#ifdef ESP_PLATFORM
+    const int max_conn = heap_caps_get_total_size(MALLOC_CAP_SPIRAM) ? MAX_CONNECTIONS : MAX_CONNECTIONS_NO_PSRAM;
+#else
+    const int max_conn = MAX_CONNECTIONS;
+#endif
     for (;;) {
         struct sockaddr_storage peer = {0};
         socklen_t peer_len = sizeof(peer);
@@ -3809,12 +3840,12 @@ static void *listen_thread(void *arg)
         if (fd < 0)
             continue;
         pthread_mutex_lock(&s_lock);
-        bool full = s_connections >= MAX_CONNECTIONS;
+        bool full = s_connections >= max_conn;
         if (!full)
             s_connections++;
         pthread_mutex_unlock(&s_lock);
         if (full)
-            LOGW("too many connections (%d), refusing one", MAX_CONNECTIONS);
+            LOGW("too many connections (%d), refusing one", max_conn);
         conn_t *c = full ? NULL : calloc(1, sizeof(*c));
         if (!c) {
             if (!full) {

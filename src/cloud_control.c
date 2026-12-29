@@ -68,6 +68,16 @@ _Static_assert(CLOUD_WORKER_STACK <= 20 * 1024, "cloud worker: an internal stack
 #ifndef OTA_HOST
 #define OTA_HOST HOST
 #endif
+#ifdef CONFIG_IDF_TARGET_ESP32
+#define OTA_BOARD_SLUG "esp32-wroom-32"
+#else
+#define OTA_BOARD_SLUG "esp32s3-n16r8"
+#endif
+#ifdef PRINTSERVER_NO_USB
+#define CLOUD_ALLOWS_TARGET() true
+#else
+#define CLOUD_ALLOWS_TARGET() (!printer_target_is_net())
+#endif
 #define PROFILE_SIZE 108
 #define CAP 16384
 // 0 = off; 8 = waiting for cloud approval; 1/3/5/7 = granted scopes.
@@ -406,6 +416,61 @@ const printer_driver_t *cloud_profile_driver(const usb_printer_info_t *i,const p
 static bool enabled(unsigned bit) {
     return (atomic_load(&mode)&(1|bit))==(1|bit);
 }
+
+static uint32_t cloud_target_generation(void)
+{
+#ifdef PRINTSERVER_NO_USB
+    printer_target_config_t cfg;
+    printer_target_get(&cfg);
+    if (cfg.mode != PRINTER_TARGET_NET || !cfg.host[0] || !cfg.port)
+        return 0;
+    uint32_t h = 2166136261u;
+    for (const char *p = cfg.host; *p; ++p) { h ^= (uint8_t)*p; h *= 16777619u; }
+    h ^= (uint32_t)cfg.port; h *= 16777619u;
+    for (const char *p = cfg.driver_id; *p; ++p) { h ^= (uint8_t)*p; h *= 16777619u; }
+    return (h & 0x7fffffffu) ? (h & 0x7fffffffu) : 1u;
+#else
+    return usb_printer_generation();
+#endif
+}
+
+static bool cloud_printer_snapshot(usb_printer_info_t *out, const printer_driver_t **drv_out)
+{
+    memset(out, 0, sizeof(*out));
+#ifdef PRINTSERVER_NO_USB
+    const printer_driver_t *drv = printer_target_driver();
+    printer_target_config_t cfg;
+    printer_target_get(&cfg);
+    if (!net_printer_configured() || !drv) {
+        if (drv_out) *drv_out = NULL;
+        return false;
+    }
+    out->vid = 0xfffe;
+    out->pid = cfg.port;
+    out->raw_stream = true;
+    out->ipp_usb = false;
+    snprintf(out->manufacturer, sizeof(out->manufacturer), "%s", drv->usb_mfg ? drv->usb_mfg : "Network");
+    snprintf(out->product, sizeof(out->product), "%s", drv->make_model ? drv->make_model : cfg.host);
+    snprintf(out->device_id, sizeof(out->device_id), "MFG:%s;MDL:%s;CMD:RAW;",
+             drv->usb_mfg && drv->usb_mfg[0] ? drv->usb_mfg : "Network",
+             drv->usb_mdl && drv->usb_mdl[0] ? drv->usb_mdl : cfg.driver_id);
+    if (drv_out) *drv_out = drv;
+    return true;
+#else
+    bool have = usb_printer_get_info(out);
+    if (drv_out) *drv_out = (have && out->vid) ? print_job_match_usb(out) : NULL;
+    return have;
+#endif
+}
+
+static const printer_driver_t *cloud_current_driver(void)
+{
+#ifdef PRINTSERVER_NO_USB
+    return net_printer_configured() ? printer_target_driver() : NULL;
+#else
+    return print_job_usb_driver();
+#endif
+}
 #include "cloud_identity.h"
 static void record_result(const char *id,const char *s,uint32_t received,uint32_t total,bool download) {
     snprintf(result_id,sizeof result_id,"%s",id);
@@ -517,7 +582,7 @@ static void diag_upload(const char *id) {
     usb_printer_info_t i= {
         0
     };
-    usb_printer_get_info(&i);
+    cloud_printer_snapshot(&i,NULL);
     char m[96]="",d[96]="",c[96]="",hx[65]="";
     uint8_t h[32]= {
         0
@@ -711,7 +776,7 @@ static void ota(const char *id,const char *hash,unsigned n,const char *ver) {
     memcpy(t.id,id,37);
     snprintf(t.version,sizeof t.version,"%s",ver);
     char url[180];
-    snprintf(url,sizeof url,OTA_HOST "/ota/v1/esp32s3-n16r8/%s.espota",hash);
+    snprintf(url,sizeof url,OTA_HOST "/ota/v1/" OTA_BOARD_SLUG "/%s.espota",hash);
     t.h=client_sized(url,4096);
     if(t.h)esp_http_client_set_timeout_ms(t.h,60000);
     if(!t.h){result(id,"failed");return;}
@@ -900,8 +965,9 @@ static void cloud_poll(void) {
     usb_printer_info_t i= {
         0
     };
-    const uint32_t usb_generation = usb_printer_generation();
-    usb_printer_get_info(&i);
+    const uint32_t usb_generation = cloud_target_generation();
+    const printer_driver_t *drv = NULL;
+    cloud_printer_snapshot(&i, &drv);
     char m[96],d[96],c[96],hx[65],em[256],ed[256],ec[256];
     uint8_t h[32]= {
         0
@@ -914,7 +980,6 @@ static void cloud_poll(void) {
     json_escape(ed,sizeof ed,d);
     json_escape(ec,sizeof ec,c);
     if(!c[0]&&has_command_field(i.device_id))strcpy(c,"?invalid");
-    const printer_driver_t *drv = i.vid ? print_job_match_usb(&i) : NULL;
     if(!atomic_load(&usbip_mode))check_driver(drv,h);
     char probe[100]="null";
     if(drv&&probe_cache.driver==drv&&!memcmp(h,probe_cache.identity,32))
@@ -960,13 +1025,13 @@ static void cloud_poll(void) {
         n=extra>0?n-1+extra:CAP;
     }
     const char *route=rp_route(drv,i.vid,i.pid,i.ipp_usb);
-    if(n>0&&n<CAP&&route&&atomic_load(&remote_enabled)&&!atomic_load(&usbip_mode)&&!printer_target_is_net()) {
+    if(n>0&&n<CAP&&route&&atomic_load(&remote_enabled)&&!atomic_load(&usbip_mode)&&CLOUD_ALLOWS_TARGET()) {
         int extra=snprintf(body+n-1,CAP-n+1,",\"remotePrint\":\"%s\"}",route);
         n=extra>0?n-1+extra:CAP;
     }
     free(diag);
     diag=NULL;
-    if(n<=0||n>=CAP||!enabled(0)||usb_generation!=usb_printer_generation())goto done;
+    if(n<=0||n>=CAP||!enabled(0)||usb_generation!=cloud_target_generation())goto done;
     HEAP_DIAG_NOTE("poll before client");
     bool want_long_poll=start_mode!=CLOUD_READY&&bound_id[0]&&time(NULL)>1735689600;
     esp_http_client_handle_t cli=client_sized_keepalive(HOST "/api/v1/control/poll",1024,want_long_poll?30000:4000,false);
@@ -1005,7 +1070,7 @@ static void cloud_poll(void) {
             unsigned now=(unsigned)(esp_timer_get_time()/1000000);
             bool system=!strcmp(response,drv?"cups-ready-mismatch-ipp":"cups-ready-ipp");
             if((system||!strcmp(response,drv?"cups-ready-mismatch":"cups-ready")) &&
-               !atomic_load(&usbip_mode)&&i.raw_stream&&!i.ipp_usb&&usb_generation==usb_printer_generation()) {
+               !atomic_load(&usbip_mode)&&i.raw_stream&&!i.ipp_usb&&usb_generation==cloud_target_generation()) {
                 if(cups_ready_until<=now||cups_generation!=usb_generation||cups_local_driver!=drv||memcmp(cups_identity,h,sizeof h)) {
                     uint8_t nonce[16];
                     esp_fill_random(nonce,sizeof nonce);
@@ -1178,7 +1243,9 @@ void cloud_start(bool (*busy)(void),bool (*enter)(void),void (*leave)(void)) {
     if(!factory_identity())ESP_LOGE("cloud","factory identity unavailable");
     for(int k=0;k<2;k++)if(!catalog_buf[k]) {
         catalog_buf[k]=heap_caps_malloc(PRINTER_CATALOG_MAX_SIZE,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+#ifdef PRINTSERVER_QEMU_CLOUD_TEST
         if(!catalog_buf[k])catalog_buf[k]=malloc(PRINTER_CATALOG_MAX_SIZE);
+#endif
     }
     catalog_load();
     atomic_store(&mode,config.mode);
@@ -1220,10 +1287,11 @@ static void reply(airprint_http_t *h,const char *status,const char *s) {
 }
 static const char *remote_state(void) {
     if(!atomic_load(&remote_enabled))return "off";
-    if(atomic_load(&usbip_mode)||printer_target_is_net())return "target";
+    if(atomic_load(&usbip_mode)||!CLOUD_ALLOWS_TARGET())return "target";
     usb_printer_info_t i;
-    if(!usb_printer_get_info(&i)||!i.vid)return "no_printer";
-    const char *route=rp_route(print_job_match_usb(&i),i.vid,i.pid,i.ipp_usb);
+    const printer_driver_t *drv=NULL;
+    if(!cloud_printer_snapshot(&i,&drv)||!i.vid)return "no_printer";
+    const char *route=rp_route(drv,i.vid,i.pid,i.ipp_usb);
     if(!route)return "unsupported";
     if(atomic_load(&sync_print_consent))return "syncing";
     return route;
@@ -1255,7 +1323,7 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
     }
     int64_t n=airprint_http_body_length(h);
     char small[224];
-    char *b=n>0&&n<sizeof small?small:n>0&&n<=2200?heap_caps_malloc(n+1,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT):NULL;
+    char *b=n>0&&n<sizeof small?small:n>0&&n<=2200?heap_caps_malloc_prefer(n+1,2,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT,MALLOC_CAP_DEFAULT):NULL;
     if(!b||airprint_http_read_body(h,b,n)!=n) {
         if(b&&b!=small)free(b);
         airprint_http_close_after_response(h);
@@ -1463,10 +1531,11 @@ bool cloud_http(airprint_http_t *h,const char *method,const char *path,const cha
 
 static bool cups_ready(unsigned generation)
 {
-    return atomic_load(&started) && enabled(0) && !atomic_load(&usbip_mode) && !printer_target_is_net() &&
+    usb_printer_info_t tmp;
+    return atomic_load(&started) && enabled(0) && !atomic_load(&usbip_mode) && CLOUD_ALLOWS_TARGET() &&
         atomic_load(&cups_ready_until) > (unsigned)(esp_timer_get_time()/1000000) &&
-        cups_generation == generation && generation == usb_printer_generation() &&
-        usb_printer_get_info(&(usb_printer_info_t){0}) && print_job_usb_driver()==cups_local_driver;
+        cups_generation == generation && generation == cloud_target_generation() &&
+        cloud_printer_snapshot(&tmp, NULL) && cloud_current_driver()==cups_local_driver;
 }
 
 typedef struct {
@@ -1484,8 +1553,8 @@ typedef struct {
 static bool cups_stopped(void *arg)
 {
     cups_job_t *job=arg;
-    return (job->cancel&&job->cancel(job->ctx))||!enabled(0)||atomic_load(&usbip_mode)||printer_target_is_net()||usb_printer_generation()!=job->generation||
-        print_job_usb_driver()!=job->local||
+    return (job->cancel&&job->cancel(job->ctx))||!enabled(0)||atomic_load(&usbip_mode)||!CLOUD_ALLOWS_TARGET()||cloud_target_generation()!=job->generation||
+        cloud_current_driver()!=job->local||
         web_ota_busy()||management_restarting()||esp_timer_get_time()>job->deadline||airprint_http_peer_closed(job->http);
 }
 
@@ -1531,6 +1600,25 @@ extern esp_err_t cups_sink_begin(usb_job_stop_fn stop,void *ctx);
 extern esp_err_t cups_sink_write(const uint8_t *data,size_t len);
 extern esp_err_t cups_sink_flush(void);
 extern void cups_sink_end(bool abort_job);
+#elif defined(PRINTSERVER_NO_USB)
+static esp_err_t cups_sink_begin(usb_job_stop_fn stop,void *ctx)
+{
+    if (stop && stop(ctx)) return ESP_ERR_INVALID_STATE;
+    return net_printer_configured() && net_printer_job_begin() == 0 ? ESP_OK : ESP_ERR_INVALID_STATE;
+}
+static esp_err_t cups_sink_write(const uint8_t *data,size_t len)
+{
+    return net_printer_write(data,len) == 0 ? ESP_OK : ESP_FAIL;
+}
+static esp_err_t cups_sink_flush(void)
+{
+    return net_printer_flush() == 0 ? ESP_OK : ESP_FAIL;
+}
+static void cups_sink_end(bool abort_job)
+{
+    if (abort_job) net_printer_cancel();
+    net_printer_job_end(abort_job);
+}
 #else
 static esp_err_t cups_sink_begin(usb_job_stop_fn stop,void *ctx)
 {
@@ -1553,7 +1641,7 @@ static const char *cups_send(airprint_http_t *h,unsigned generation,const printe
     usb_printer_info_t i;
     uint8_t ih[32];
     char m[96],d[96],cmd[96],printer[65],gen[12];
-    if(!usb_printer_get_info(&i)||i.ipp_usb||!i.raw_stream||!identity(&i,m,d,cmd,ih)||memcmp(ih,offered,32)||!bound_id[0])return "cloud_unavailable";
+    if(!cloud_printer_snapshot(&i,NULL)||i.ipp_usb||!i.raw_stream||!identity(&i,m,d,cmd,ih)||memcmp(ih,offered,32)||!bound_id[0])return "cloud_unavailable";
     hex(printer,ih,sizeof ih);
     snprintf(gen,sizeof gen,"%u",generation);
     request_stamp_t stamp;
@@ -1685,7 +1773,7 @@ static const char *cups_send(airprint_http_t *h,unsigned generation,const printe
         if(cups_sink_write(spool+at,count)!=ESP_OK)break;
         at+=count;
     }
-    *sent=at==(size_t)len&&!cups_stopped(&job)&&cups_sink_flush()==ESP_OK&&usb_printer_generation()==generation;
+    *sent=at==(size_t)len&&!cups_stopped(&job)&&cups_sink_flush()==ESP_OK&&cloud_target_generation()==generation;
 cleanup:
     if(!*sent)ESP_LOGW("cloud","CUPS job stopped at %s (%d), internal heap %u, largest %u",stage,
         c?esp_http_client_get_status_code(c):0,(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
@@ -1704,20 +1792,20 @@ cleanup:
 bool cloud_system_active(void)
 {
     unsigned now=(unsigned)(esp_timer_get_time()/1000000);
-    return system_until>now && cups_ready_until>now && grant_generation==usb_printer_generation() &&
-           enabled(0) && !atomic_load(&usbip_mode) && !printer_target_is_net();
+    return system_until>now && cups_ready_until>now && grant_generation==cloud_target_generation() &&
+           enabled(0) && !atomic_load(&usbip_mode) && CLOUD_ALLOWS_TARGET();
 }
 
 uint32_t cloud_system_route(airprint_http_t *h)
 {
-    if(!atomic_load(&started)||printer_target_is_net())return 0;
+    if(!atomic_load(&started)||!CLOUD_ALLOWS_TARGET())return 0;
     uint32_t result=0;
     xSemaphoreTake(settings_lock,portMAX_DELAY);
-    unsigned gen=usb_printer_generation();
+    unsigned gen=cloud_target_generation();
     if(cups_ready(gen))
         result=system_serial(&cups_grant,h,esp_timer_get_time()/1000000);
-    else if(!print_job_usb_driver() || (gen==cups_generation && cups_local_driver &&
-            cups_local_driver==print_job_usb_driver() && (atomic_load(&cups_busy)||
+    else if(!cloud_current_driver() || (gen==cups_generation && cups_local_driver &&
+            cups_local_driver==cloud_current_driver() && (atomic_load(&cups_busy)||
             (enabled(0)&&cups_mismatch_until>(unsigned)(esp_timer_get_time()/1000000)))))
         result=UINT32_MAX;
     xSemaphoreGive(settings_lock);
@@ -1727,7 +1815,7 @@ uint32_t cloud_system_route(airprint_http_t *h)
 bool cloud_system_print(airprint_http_t *h,uint32_t serial,const char *format,bool (*cancel)(void *),void *ctx)
 {
     if(!serial||serial==UINT32_MAX||!atomic_load(&started))return false;
-    unsigned gen=usb_printer_generation();
+    unsigned gen=cloud_target_generation();
     uint8_t offered[32];
     xSemaphoreTake(settings_lock,portMAX_DELAY);
     bool ok=cups_ready(gen)&&system_serial(&cups_grant,h,esp_timer_get_time()/1000000)==serial&&
@@ -1750,7 +1838,7 @@ bool cloud_system_print(airprint_http_t *h,uint32_t serial,const char *format,bo
 
 bool cloud_cups_http(airprint_http_t *h,const char *method)
 {
-    const unsigned gen=usb_printer_generation();
+    const unsigned gen=cloud_target_generation();
     if(!access_control_http(NULL,h,method,"/api/cups-print",true)) {
         airprint_http_close_after_response(h);
         reply(h,"403 Forbidden","{\"error\":\"denied\"}");

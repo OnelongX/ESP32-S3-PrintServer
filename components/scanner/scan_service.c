@@ -43,6 +43,29 @@
 // overflowed the worker stack on hardware. Never shrink this below 20 KB.
 _Static_assert(THREAD_STACK >= 20 * 1024, "scan worker stack must hold the kept scan path");
 
+#ifdef PRINTSERVER_NO_USB
+int pixma_scan(const pixma_io_t *io, const pixma_params_t *p, pixma_line_fn line, void *user,
+               volatile bool *cancel)
+{
+    (void)io; (void)p; (void)line; (void)user; (void)cancel;
+    return PIXMA_EIO;
+}
+
+const char *pixma_strerror(int err)
+{
+    switch (err) {
+    case PIXMA_OK: return "ok";
+    case PIXMA_ETIMEDOUT: return "scanner timed out";
+    case PIXMA_EPROTO: return "unexpected scanner response";
+    case PIXMA_EBUSY: return "scanner is busy";
+    case PIXMA_ECANCELED: return "scan canceled";
+    case PIXMA_ENOMEM: return "out of memory";
+    case PIXMA_EINVAL: return "invalid scan parameters";
+    default: return "scanner I/O error";
+    }
+}
+#endif
+
 #define QUALITY 85
 #define LAST_DPI 150            // kept scans without a dpi
 #define BUTTON_DPI 150          // the device's button: an A4 page at 150 dpi

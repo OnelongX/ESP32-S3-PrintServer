@@ -75,7 +75,7 @@ def source_rules():
         (ota, 'web_ota_http', 'INTERNAL', '8*1024'),
     ):
         body = re.sub(r'//[^\n]*|/\*.*?\*/', '', function(src, name), flags=re.S)
-        body = re.sub(r'#ifdef PRINTSERVER_QEMU_SELFTEST\b.*?#endif', '', body, flags=re.S)
+        body = re.sub(r'#if(?:def|\s+defined\()\s*PRINTSERVER_QEMU_SELFTEST\b.*?#endif', '', body, flags=re.S)
         body = re.sub(r'\s+', '', body)
         require(re.findall(r'stack_alloc_caps=([^;]+);', body) == [f'MALLOC_CAP_{cap}|MALLOC_CAP_8BIT'],
                 f'{name}: stack must use {cap}')

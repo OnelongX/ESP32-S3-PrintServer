@@ -66,7 +66,11 @@ static char s_uuid[40];
 static char s_hostname[64];
 static atomic_bool s_identity_ready;
 static SemaphoreHandle_t s_identity_lock;   // the announced model (airprint_esp_driver_changed)
-static char s_device_id[2][128];            // the current one and the one before (still being read)
+static char s_usb_mfg[2][48];
+static char s_usb_mdl[2][64];
+// Keep the current and previous identity alive for concurrent readers.
+static char s_make_model[2][sizeof s_usb_mfg[0] + sizeof s_usb_mdl[0]];
+static char s_device_id[2][sizeof s_make_model[0] + sizeof "MFG:;MDL:;CMD:URF,PWG;CLS:PRINTER;"];
 static int s_device_id_cur;
 static void (*s_on_job_state)(bool);
 static esp_timer_handle_t s_cancel_timer;
@@ -557,6 +561,21 @@ static void setup_page(airprint_http_t *h)
     char csrf[WIFI_SETUP_TOKEN_BYTES + 1], csrf_field[96];
     management_copy_csrf(csrf);
     snprintf(csrf_field, sizeof csrf_field, "<input type=hidden name=csrf value=%s>", csrf);
+    if (!wifi_setup_active()) {
+        const char *lan_parts[] = {
+            wifi_portal_page_head(), wifi_portal_page_shell(),
+            "<h1>切换无线网络</h1><p>设备当前已连接局域网。点击下方按钮将重启并开启 OnePrint 配网热点，连接热点后再选择新的 2.4 GHz Wi-Fi 并输入密码。</p>"
+            "<form action=/setup/connect method=post autocomplete=off>",
+            csrf_field,
+            "<input type=hidden name=enter value=1><button>重启进入配网模式</button></form>"
+            "<hr><a href=\"" WIFI_WORKBENCH_PATH "\">返回工作台</a>",
+            wifi_portal_page_foot()
+        };
+        setup_stream(h, lan_parts, sizeof lan_parts / sizeof lan_parts[0]);
+        wifi_setup_clear(csrf, sizeof csrf);
+        wifi_setup_clear(csrf_field, sizeof csrf_field);
+        return;
+    }
     const char *parts[] = {
         wifi_portal_page_head(), wifi_portal_page_shell(),
         "<h1>连接无线网络</h1><p>选择设备要加入的 2.4 GHz Wi-Fi。</p>"
@@ -707,6 +726,7 @@ static bool setup_http(airprint_http_t *h, const char *method, const char *path)
         raw[n] = 0;
         wifi_setup_credentials_t credentials = {0};
         char supplied_csrf[WIFI_SETUP_TOKEN_BYTES + 4] = {0};
+        bool enter_only = false;
         for (char *p = raw; p && *p;) {
             char *amp = strchr(p, '&');
             if (amp) *amp = 0;
@@ -719,6 +739,8 @@ static bool setup_http(airprint_http_t *h, const char *method, const char *path)
                     url_decode_field(eq + 1, credentials.password, sizeof credentials.password);
                 else if (!strcmp(p, "csrf") && eq[1])
                     url_decode_field(eq + 1, supplied_csrf, sizeof supplied_csrf);
+                else if (!strcmp(p, "enter") && eq[1])
+                    enter_only = !strcmp(eq + 1, "1");
             }
             p = amp ? amp + 1 : NULL;
         }
@@ -744,7 +766,7 @@ static bool setup_http(airprint_http_t *h, const char *method, const char *path)
             return true;
         }
         const char *msg;
-        if (ok && !active) {
+        if (!active && (enter_only || ok)) {
             // Normal mode requires the existing setup boot to start the provisioning loop.
             ok = airprint_enter_setup();
             msg = ok ? "<h1>正在进入配网模式</h1><p>请连接 OnePrint 热点，打开 <a href='http://" WIFI_SETUP_IP "/setup'>" WIFI_SETUP_IP "</a> 后重新选择 Wi-Fi。</p>"
@@ -1097,12 +1119,14 @@ static esp_err_t announce(const char *hostname)
     char adminurl[96];
     snprintf(adminurl, sizeof(adminurl), "http://%s.local/", hostname);
     if (has_printer && drv) {
-        char product[64], urf[64];
+        char product[sizeof s_usb_mdl[0] + 2], urf[64];
         const bool sys = cloud_system_active();
         const printer_driver_t *usb_drv = print_job_usb_driver();
         const bool color = sys ? (usb_drv ? usb_drv->color : true) : drv->color;
         int duplex = sys ? 0 : printer_driver_duplex(drv, s_cfg.printer_id);
-        snprintf(product, sizeof(product), "(%s)", drv->usb_mdl);
+        const char *mfg = s_usb_mfg[s_device_id_cur][0] ? s_usb_mfg[s_device_id_cur] : drv->usb_mfg;
+        const char *mdl = s_usb_mdl[s_device_id_cur][0] ? s_usb_mdl[s_device_id_cur] : drv->usb_mdl;
+        snprintf(product, sizeof(product), "(%s)", mdl);
         if (sys)
             snprintf(urf, sizeof(urf), "V1.4,CP1,W8%s,RS300-600,MT1,PQ3-4-5", color ? ",SRGB24" : "");
         else
@@ -1117,8 +1141,8 @@ static esp_err_t announce(const char *hostname)
             {"Binary", "T"},
             {"Transparent", "T"},
             {"air", "none"},
-            {"usb_MDL", drv->usb_mdl},
-            {"usb_MFG", drv->usb_mfg},
+            {"usb_MDL", mdl},
+            {"usb_MFG", mfg},
             {"PaperMax", "<legal-A4"},     // up to A4
             {"kind", "document"},
             {"Copies", "F"},
@@ -1192,26 +1216,100 @@ static esp_err_t start_mdns(const char *hostname)
 // What IPP, eSCL and mDNS say the printer is. Other tasks read these while
 // they change: each pointer is written whole, and the device id that was
 // replaced stays valid until the next change.
+static void sanitize_id_token(char *dst, size_t cap, const char *src, const char *fallback)
+{
+    size_t w = 0;
+    if (src) {
+        while (*src == ' ') src++;
+        for (const char *p = src; *p && w + 1 < cap; ++p) {
+            unsigned char c = (unsigned char)*p;
+            if (c >= 0x20 && c <= 0x7e && c != ';')
+                dst[w++] = (char)c;
+        }
+        while (w > 0 && dst[w - 1] == ' ')
+            w--;
+    }
+    if (!w && fallback) {
+        snprintf(dst, cap, "%s", fallback);
+        return;
+    }
+    dst[w] = 0;
+}
+
+static bool ieee1284_token(const char *id, const char *k1, const char *k2, char *dst, size_t cap)
+{
+    if (!id || !id[0]) return false;
+    const char *p = id;
+    while (*p) {
+        while (*p == ';' || *p == ' ') p++;
+        const char *colon = strchr(p, ':');
+        const char *semi = strchr(p, ';');
+        const char *end = semi ? semi : p + strlen(p);
+        if (colon && colon < end) {
+            size_t klen = (size_t)(colon - p);
+            if ((k1 && strlen(k1) == klen && !strncasecmp(p, k1, klen)) ||
+                (k2 && strlen(k2) == klen && !strncasecmp(p, k2, klen))) {
+                char tmp[64];
+                size_t vlen = (size_t)(end - (colon + 1));
+                if (vlen >= sizeof(tmp)) vlen = sizeof(tmp) - 1;
+                memcpy(tmp, colon + 1, vlen);
+                tmp[vlen] = 0;
+                sanitize_id_token(dst, cap, tmp, NULL);
+                if (dst[0]) return true;
+            }
+        }
+        p = semi ? semi + 1 : end;
+    }
+    return false;
+}
+
 static void set_identity(const printer_driver_t *drv)
 {
-    // Without an attached printer the configured default driver must not leak
-    // its model into IPP/eSCL/mDNS: present the product instead.
-    bool attached = usb_printer_connected();
+    // Without a matched driver, never leak CONFIG_PRINTER_DRIVER (canon-mg2500)
+    // into IPP/eSCL/mDNS/state: present the real USB IEEE-1284/descriptor
+    // identity when a USB printer is attached, or "OnePrint" when idle.
+    const printer_driver_t *active_drv = strcmp(MODE, "dev") == 0 ? drv : print_job_active_driver();
+    usb_printer_info_t info;
+    bool have_usb = !printer_target_is_net() && usb_printer_get_info(&info);
     int i = s_device_id_cur ^ 1;
-    if (attached)
-        snprintf(s_device_id[i], sizeof(s_device_id[i]), "MFG:%s;MDL:%s;CMD:URF,PWG;CLS:PRINTER;", drv->usb_mfg,
-                 drv->usb_mdl);
-    else
-        snprintf(s_device_id[i], sizeof(s_device_id[i]), "MFG:OnePrint;MDL:OnePrint;CMD:URF,PWG;CLS:PRINTER;");
+    bool usb_named = false;
+    if (have_usb) {
+        if (!ieee1284_token(info.device_id, "MFG", "MANUFACTURER", s_usb_mfg[i], sizeof(s_usb_mfg[i])))
+            sanitize_id_token(s_usb_mfg[i], sizeof(s_usb_mfg[i]), info.manufacturer,
+                              active_drv ? active_drv->usb_mfg : "USB");
+        if (!ieee1284_token(info.device_id, "MDL", "MODEL", s_usb_mdl[i], sizeof(s_usb_mdl[i])))
+            sanitize_id_token(s_usb_mdl[i], sizeof(s_usb_mdl[i]), info.product,
+                              active_drv ? NULL : "Printer");
+        if (s_usb_mdl[i][0]) {
+            size_t mlen = strlen(s_usb_mfg[i]);
+            bool hp_prefixed = !strcasecmp(s_usb_mfg[i], "Hewlett-Packard") && !strncasecmp(s_usb_mdl[i], "HP ", 3);
+            if (hp_prefixed || (mlen && !strncasecmp(s_usb_mdl[i], s_usb_mfg[i], mlen) &&
+                                (s_usb_mdl[i][mlen] == ' ' || s_usb_mdl[i][mlen] == 0)))
+                snprintf(s_make_model[i], sizeof(s_make_model[i]), "%s", s_usb_mdl[i]);
+            else
+                snprintf(s_make_model[i], sizeof(s_make_model[i]), "%s %s", s_usb_mfg[i], s_usb_mdl[i]);
+            usb_named = true;
+        }
+    }
+    if (!usb_named && active_drv) {
+        snprintf(s_usb_mfg[i], sizeof(s_usb_mfg[i]), "%s", active_drv->usb_mfg);
+        snprintf(s_usb_mdl[i], sizeof(s_usb_mdl[i]), "%s", active_drv->usb_mdl);
+        snprintf(s_make_model[i], sizeof(s_make_model[i]), "%s", active_drv->make_model);
+    } else if (!usb_named) {
+        snprintf(s_usb_mfg[i], sizeof(s_usb_mfg[i]), "OnePrint");
+        snprintf(s_usb_mdl[i], sizeof(s_usb_mdl[i]), "OnePrint");
+        snprintf(s_make_model[i], sizeof(s_make_model[i]), "OnePrint");
+    }
+    snprintf(s_device_id[i], sizeof(s_device_id[i]), "MFG:%s;MDL:%s;CMD:URF,PWG;CLS:PRINTER;", s_usb_mfg[i],
+             s_usb_mdl[i]);
     s_device_id_cur = i;
     s_cfg.device_id = s_device_id[i];
-    s_cfg.make_model = attached ? drv->make_model : "OnePrint";
+    s_cfg.make_model = s_make_model[i];
     s_cfg.driver = drv;
     // The attached printer's own IEEE 1284 ID: it tells whether the model has a duplexer.
     static char s_printer_id[sizeof(((usb_printer_info_t *)0)->device_id)];
-    usb_printer_info_t info;
     s_printer_id[0] = 0;
-    if (attached && usb_printer_get_info(&info))
+    if (have_usb)
         snprintf(s_printer_id, sizeof(s_printer_id), "%s", info.device_id);
     s_cfg.printer_id = s_printer_id[0] ? s_printer_id : NULL;
 }
@@ -1254,10 +1352,11 @@ void airprint_esp_driver_changed(void)
         return;     // startup will pick up any USB change before enabling announcements
     xSemaphoreTake(s_identity_lock, portMAX_DELAY);
     const printer_driver_t *drv = print_job_driver();
-    if (s_cfg.driver && drv != s_cfg.driver) {
-        ESP_LOGI(TAG, "printer model changed: %s -> %s", s_cfg.driver->make_model, drv->make_model);
-        set_identity(drv);
-    }
+    char prev_model[sizeof s_make_model[0]];
+    snprintf(prev_model, sizeof(prev_model), "%s", s_cfg.make_model ? s_cfg.make_model : "");
+    set_identity(drv);
+    if (prev_model[0] && strcmp(prev_model, s_cfg.make_model) != 0)
+        ESP_LOGI(TAG, "printer model changed: %s -> %s", prev_model, s_cfg.make_model);
     set_scan_identity();
     if (strcmp(MODE, "dev") != 0) {
         mdns_service_remove_all();
@@ -1266,6 +1365,7 @@ void airprint_esp_driver_changed(void)
             announce(s_hostname);
     }
     xSemaphoreGive(s_identity_lock);
+    events_poke();
 }
 
 static bool target_is_busy(void *ctx)

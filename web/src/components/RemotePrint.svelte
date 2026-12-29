@@ -25,7 +25,6 @@
     settings.registration==='revoked'?'设备授权已撤销，请联系管理员。':
     settings.registration==='pending'?'等待云管理员确认登记。':
     settings.online?'云端在线':linkNotes[settings.cloudLink||'']||'正在连接云端…');
-  const ota=$derived(!!((settings?.flags??0)&2));
   async function read(){
     if(reading||busy)return;
     const id=++revision;
@@ -44,7 +43,6 @@
   async function change(command:string){
     if(!settings||busy)return;
     if(command==='print-on'&&!confirm('允许云管理员和持有本设备固定二维码的人发送打印任务？重新开启后，原二维码仍可用。'))return;
-    if(command==='ota-on'&&!confirm('允许云管理员在设备空闲时下发经过签名验证的新版固件？'))return;
     busy=true;error='';revision++;reading=0;
     try{
       const token=localStorage.getItem('lanToken');
@@ -78,14 +76,8 @@
     {#if !settings.online && settings.deviceRef}
       <p class="muted small">设备编号 <code>{settings.deviceRef}</code></p>
     {/if}
-    {#if settings.autoManaged}
-      <div class="row wrap ota">
-        <span>云端升级授权 · {ota?'已允许':'未授权'}</span>
-        <button class="btn" disabled={busy || stale} onclick={()=>change(ota?'ota-off':'ota-on')}>{ota?'关闭升级授权':'允许云端升级'}</button>
-      </div>
-      <p class="muted small">仅允许安装已签名的新版固件。更改后，管理台会在设备下次上报时更新。</p>
-    {:else if !settings.enabled || ((settings.flags??0)&1)}
-      <button class="btn" disabled={stale} onclick={()=>advanced=!advanced}>{advanced?'收起授权设置':'管理云连接与升级授权'}</button>
+    {#if !settings.autoManaged && (!settings.enabled || ((settings.flags??0)&1))}
+      <button class="btn" disabled={stale} onclick={()=>advanced=!advanced}>{advanced?'收起授权设置':'管理云连接'}</button>
     {/if}
   {/if}
 </section>
@@ -96,7 +88,6 @@
 {/if}
 <style>
   code {overflow-wrap:anywhere}
-  .ota {border-top:1px solid var(--border);margin-top:16px;padding-top:16px}
   .stale-bar {margin-bottom:10px}
   .stale-bar p {margin:0}
   .stale-card .muted, .stale-card [role=status] {opacity:0.75}

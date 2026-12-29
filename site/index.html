@@ -64,6 +64,7 @@
           <li><svg aria-hidden="true" class="icon"><use href="#i-wifi"/></svg> 局域网运行</li>
           <li><svg aria-hidden="true" class="icon"><use href="#i-chip"/></svg> ESP32-S3</li>
           <li><svg aria-hidden="true" class="icon"><use href="#i-git"/></svg> MIT 开源</li>
+          <li><a class="text-link" href="/oneprinthp/">HP 版在线刷机 ↗</a></li>
         </ul>
       </div>
       <figure class="hero-art">
@@ -98,6 +99,7 @@
       </div>
       <div class="tool-body">
           <div data-pane="flash">
+            <p>HP 版请使用 <a class="tool-link" href="/oneprinthp/">OnePrintHP 在线刷机 ↗</a>，分区与标准版不同。</p>
             <h3>安装 OnePrint 固件</h3>
             <p>用数据线连接 <b>ESP32-S3-N16R8</b> 的 UART 口，关闭其他串口软件。</p>
             <div class="package-line">
@@ -157,6 +159,7 @@
           </div>
           <div data-pane="ota" hidden>
             <h3>无线更新，保留现有配置</h3><p>连接与设备相同的局域网，填写设备地址，进入更新页检查并安装固件。也可以先下载官方签名包，再在设备页面上传。</p>
+            <p><a class="tool-link" href="/oneprinthp/">下载 OnePrintHP 专用升级包 ↗</a></p>
             <div class="tool-line"><button id="ota-download" class="button button-outline">下载官方稳定版</button><span id="download-result" role="status"></span></div>
           </div>
           <div data-pane="debug" hidden>

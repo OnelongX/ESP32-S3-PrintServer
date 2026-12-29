@@ -11,7 +11,8 @@ static bool network_complete,chunked,conditional;
 static int status,reads,closed,manifest_status=200;
 static uint8_t saved;
 static bool sequence, unchanged;
-static unsigned manifests, artifacts, auth_headers;
+static unsigned manifests, artifacts, auth_headers, mirrors;
+static bool mirror_request;
 static char wire[PFW_WIRE_LIMIT];
 static char firmware[129143];
 static revision_t revisions[2];
@@ -22,7 +23,14 @@ static int64_t esp_timer_get_time(void){return ++now;}
 static int esp_crt_bundle_attach(void *unused){(void)unused;return ESP_OK;}
 static esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *c){
  CHECK(c->disable_auto_redirect && c->crt_bundle_attach==esp_crt_bundle_attach);
- CHECK(!strncmp(c->url,"https://oneprint.cloud/",23));config=*c;
+ config=*c;
+ // The existing unauthenticated HP fallback is a separate transport.
+ // Simulate an unavailable mirror so the original API error is preserved.
+ mirror_request=sequence && !strcmp(c->url,"http://oleg.wl500g.info/hplj/sihp1018.dl");
+ if(mirror_request) {
+  mirrors++;status=404;position=length=headers=0;return (void *)1;
+ }
+ CHECK(!strncmp(c->url,"https://api.oneprint.cloud/",sizeof("https://api.oneprint.cloud/")-1));
  if(sequence) {
   position=0;
   if(strstr(c->url,"/adapters/")) {
@@ -36,7 +44,7 @@ static esp_http_client_handle_t esp_http_client_init(const esp_http_client_confi
  }
  return (void *)1;
 }
-static esp_err_t esp_http_client_set_header(esp_http_client_handle_t h,const char*k,const char*v){(void)h;if(!strcmp(k,"Authorization")) {
+static esp_err_t esp_http_client_set_header(esp_http_client_handle_t h,const char*k,const char*v){(void)h;CHECK(!mirror_request);if(!strcmp(k,"Authorization")) {
   CHECK(!strcmp(v,"Bearer 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"));auth_headers++;
  } else { CHECK(!strcmp(k,"If-None-Match")&&!strcmp(v,"\"abc\""));conditional=true; }return ESP_OK;}
 static int esp_http_client_open(esp_http_client_handle_t h,int n){CHECK(h==(void*)1 && n==0);return ESP_OK;}
@@ -98,6 +106,7 @@ static void sequence_tests(const printer_fw_profile_t *p){
  manifest_status=404;
  err=printer_fw_download(p,data,progress,NULL);
  CHECK(err && strstr(err,"not authorized") && manifests==requests+1 && artifacts==1);
+ CHECK(mirrors==6 && auth_headers==manifests+artifacts);
  CHECK(printer_fw_auth_id(second,true) && strcmp(enrollment,second));
  CHECK(printer_fw_auth_id(enrollment,false) && !strcmp(enrollment,second));
 }

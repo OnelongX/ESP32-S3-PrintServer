@@ -7,6 +7,7 @@ param(
     [switch]$FromServer,
     [string]$Pem = (Join-Path $env:USERPROFILE '.oneprint\adapter.pem'),
     [string]$Server = 'https://oneprint.cloud',
+    [string]$CatalogToken = $env:CONTROL_CATALOG_TOKEN,
     [string]$Openssl = 'C:\Program Files\Git\usr\bin\openssl.exe',
     [switch]$SkipAnchorCheck
 )
@@ -15,8 +16,11 @@ $ErrorActionPreference = 'Stop'
 if (-not (Test-Path -LiteralPath $Pem)) { throw "private key not found: $Pem" }
 if (-not (Test-Path -LiteralPath $Openssl)) { throw "openssl not found: $Openssl" }
 
+$catalogHeaders = @{}
+if ($CatalogToken) { $catalogHeaders['Authorization'] = "Bearer $CatalogToken" }
+
 if ($FromServer) {
-    $Entry = @((Invoke-RestMethod -Uri "$Server/api/v1/control/catalog/rules" -TimeoutSec 30).rules | ForEach-Object {
+    $Entry = @((Invoke-RestMethod -Uri "$Server/api/v1/control/catalog/rules" -Headers $catalogHeaders -TimeoutSec 30).rules | ForEach-Object {
         '{0}:{1}:{2}:{3}:{4}:{5}' -f $_.vid.ToString('x4'), $_.pid.ToString('x4'), $_.driver, $_.mfg, $_.mdl, $_.cmd })
 }
 $items = @($Entry | ForEach-Object { $_ -split '[;,]' } | Where-Object { $_ })

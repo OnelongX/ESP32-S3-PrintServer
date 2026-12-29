@@ -498,7 +498,7 @@ static int rpipe_page_begin(void *user, const raster_page_t *pg)
     if (rpipe_stopped(p)) return 1;
     if (!printer_driver_has_dpi(d, pg->dpi)) return 2;
     if (!p->drv_job) {
-        int paper = printer_driver_paper_for(d, pg->height, pg->dpi);
+        int paper = printer_driver_paper_for(d, pg->width, pg->height, pg->dpi);
         p->io = (printer_io_t){
             .write = rpipe_write,
             .sync = R.ops.slot_sync ? rpipe_sync : NULL,

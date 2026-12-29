@@ -109,6 +109,7 @@ static void test_validation(void)
     cfg.host[62] = 0;
     // Also reject a full 64+ char truncated/oversized host candidate inside net_printer_probe
     assert(net_printer_probe("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 9100, 100, err, sizeof(err)) < 0);
+    assert(strcmp(err, "invalid host") == 0);
 
     char urf[64];
     const printer_driver_t *ps = printer_driver_find("generic-ps");
@@ -1583,32 +1584,34 @@ static void test_xqx_driver(void)
 {
     const printer_driver_t *d = printer_driver_find("hp-xqx");
     assert(d != NULL && !d->color && !d->scanner && d->usb_vid == 0x03f0 && d->usb_pid == 0x3d17);
+    assert(printer_driver_has_dpi(d, 300) && printer_driver_has_dpi(d, 600) && printer_driver_default_dpi(d) == 600);
 
     const int dpi = 600;
-    const int raw_w = 4961;
-    const int width = (raw_w + 127) & ~127; // 4992
+    const int video_x = 4784;
+    const int width = 4864;
+    const int height = 6848;
     mem_buf_t out = {0};
     printer_io_t io = {.write = mem_write, .ctx = &out};
     void *j = d->job_begin(d, &io, dpi, 0);
     assert(j != NULL);
 
-    // Identical page 1 pattern as ZjStream so decoded PBM matches byte-for-byte
-    assert(d->page_begin(j, raw_w, 220, 1) == 0);
-    uint8_t *row = malloc(raw_w);
+    // Page 1: clipped 4784-wide pattern
+    assert(d->page_begin(j, video_x, 220, 1) == 0);
+    uint8_t *row = malloc(4960);
     assert(row != NULL);
     for (int y = 0; y < 220; y++) {
         const uint8_t *px = NULL;
         if (y >= 10 && y < 30) {
-            memset(row, 0xff, raw_w);
+            memset(row, 0xff, video_x);
             memset(row + 100, 0x00, 400);
             px = row;
         } else if (y >= 120 && y <= 160) {
-            memset(row, 0xff, raw_w);
+            memset(row, 0xff, video_x);
             row[200 + (y - 120)] = 0x00;
             row[201 + (y - 120)] = 0x00;
             px = row;
         } else if (y >= 180 && y < 200) {
-            memset(row, 0xff, raw_w);
+            memset(row, 0xff, video_x);
             for (int x = 32; x < 160; x++)
                 row[x] = ((x + y) & 1) ? 0x00 : 0xff;
             px = row;
@@ -1617,11 +1620,25 @@ static void test_xqx_driver(void)
     }
     assert(d->page_end(j) == 0);
 
-    // Page 2: short blank page
-    assert(d->page_begin(j, raw_w, 16, 1) == 0);
-    for (int y = 0; y < 16; y++)
-        assert(d->page_line(j, y, NULL) == 0);
-    assert(d->page_end(j) == 0);
+    // A short noise band fits in one 64 KiB plane. The dense page must
+    // continue across planes without repeating the JBIG header.
+    const int noisy_rows[] = {48, 700};
+    for (int page = 0; page < 2; ++page) {
+        assert(d->page_begin(j, 4960, 7016, 1) == 0);
+        uint32_t lfsr = 0x13579bdfu;
+        for (int y = 0; y < 7016; y++) {
+            const uint8_t *px = NULL;
+            if (y >= 200 && y < 200 + noisy_rows[page]) {
+                for (int x = 0; x < 4960; x++) {
+                    lfsr = (lfsr >> 1) ^ (-(lfsr & 1u) & 0xd0000001u);
+                    row[x] = (uint8_t)(lfsr & 0xffu);
+                }
+                px = row;
+            }
+            assert(d->page_line(j, y, px) == 0);
+        }
+        assert(d->page_end(j) == 0);
+    }
     assert(d->job_end(j) == 0);
     free(row);
 
@@ -1633,10 +1650,13 @@ static void test_xqx_driver(void)
             break;
         }
     }
-    assert(xqx != NULL && has_bytes(&out, "@PJL JOB\n", 9) && has_bytes(&out, "@PJL EOJ\n", 9));
+    assert(xqx != NULL && has_bytes(&out, "@PJL JOB\n", 9) &&
+           has_bytes(&out, "@PJL INFO STATUS\n", 17) && has_bytes(&out, "@PJL EOJ\n", 9));
+    assert(!has_bytes(&out, "\n\x00\033%-12345X,XQX", 15));
 
     size_t pos = (size_t)(xqx - out.data);
-    mem_buf_t page1_jbg = {0};
+    mem_buf_t page1_jbg = {0}, page2_jbg = {0};
+    size_t dense_bytes = 0;
     bool saw_start_doc = false, saw_end_doc = false;
     int pages_started = 0, pages_ended = 0, planes = 0, cont_planes = 0;
 
@@ -1653,30 +1673,43 @@ static void test_xqx_driver(void)
         } else if (ctype == 3) { // XQX_START_PAGE
             assert(cval == 15 && pos + 15u * 12u <= out.len);
             assert(rd_u32be(out.data + pos) == 0x80000000u && rd_u32be(out.data + pos + 8) == 180u);
+            assert(rd_u32be(out.data + pos + 7 * 12 + 8) == (uint32_t)width);
+            assert(rd_u32be(out.data + pos + 8 * 12 + 8) == (uint32_t)height);
+            assert(rd_u32be(out.data + pos + 10 * 12 + 8) == (uint32_t)video_x);
+            assert(rd_u32be(out.data + pos + 11 * 12 + 8) == (uint32_t)height);
             pos += 15u * 12u;
             pages_started++;
         } else if (ctype == 5) { // XQX_START_PLANE
             assert(cval == 4);
             bool first_plane = (rd_u32be(out.data + pos + 8) == 64u);
+            assert(first_plane == (planes == pages_started - 1));
             if (first_plane) {
                 assert(pos + 64u <= out.len);
                 assert(rd_u32be(out.data + pos + 24) == 0x40000002u && rd_u32be(out.data + pos + 28) == 20u);
                 const uint8_t *bih = out.data + pos + 32;
-                assert(rd_u32be(bih + 4) == (uint32_t)width && rd_u32be(bih + 12) == 128u);
-                assert(bih[18] == 0x03 && bih[19] == 0x48);
+                assert(rd_u32be(bih + 4) == (uint32_t)width && rd_u32be(bih + 8) == (uint32_t)height);
+                assert(rd_u32be(bih + 12) == 128u && bih[16] == 0 && bih[17] == 0);
+                assert(bih[18] == 0x03 && bih[19] == 0x5c);
                 if (pages_started == 1)
                     mem_write(&page1_jbg, bih, 20);
+                else if (pages_started == 2)
+                    mem_write(&page2_jbg, bih, 20);
                 pos += 64u;
             } else {
                 assert(rd_u32be(out.data + pos + 8) == 48u && pos + 48u <= out.len);
                 pos += 48u;
                 cont_planes++;
+                assert(pages_started == 3 && dense_bytes == (size_t)cont_planes * 65536u);
             }
             planes++;
         } else if (ctype == 7) { // XQX_JBIG
-            assert(cval > 0 && pos + cval <= out.len);
+            assert(cval > 0 && cval <= 65536u && pos + cval <= out.len);
             if (pages_started == 1)
                 mem_write(&page1_jbg, out.data + pos, cval);
+            else if (pages_started == 2)
+                mem_write(&page2_jbg, out.data + pos, cval);
+            else if (pages_started == 3)
+                dense_bytes += cval;
             pos += cval;
         } else if (ctype == 6) { // XQX_END_PLANE
             assert(cval == 0);
@@ -1691,9 +1724,28 @@ static void test_xqx_driver(void)
             assert(0 && "unexpected XQX chunk type");
         }
     }
-    (void)cont_planes;
-    assert(saw_start_doc && saw_end_doc && pages_started == 2 && pages_ended == 2 && planes >= 2);
-    assert(has_bytes(&page1_jbg, "\xff\x02", 2));
+    assert(saw_start_doc && saw_end_doc && pages_started == 3 && pages_ended == 3);
+    // Page 2 has >8 KiB of JBIG1 data yet stays within a single 64 KiB XQX plane.
+    assert(page2_jbg.len > 8192u && page2_jbg.len <= 65556u);
+    assert(dense_bytes > 65536u && planes == 3 + cont_planes);
+    assert((size_t)cont_planes == (dense_bytes - 1) / 65536u);
+    assert(has_bytes(&page1_jbg, "\xff\x02", 2) && has_bytes(&page2_jbg, "\xff\x02", 2));
+
+    // Also verify 300 dpi input 2x-expands to native 600 dpi 4784/4864x6848 XQX.
+    mem_buf_t out300 = {0};
+    printer_io_t io300 = {.write = mem_write, .ctx = &out300};
+    void *j300 = d->job_begin(d, &io300, 300, 0);
+    assert(j300 != NULL && d->page_begin(j300, 2480, 3508, 1) == 0);
+    uint8_t *r300 = malloc(2480);
+    assert(r300 != NULL);
+    memset(r300, 0xff, 2480);
+    memset(r300 + 200, 0x00, 300);
+    for (int y = 0; y < 3508; y++)
+        assert(d->page_line(j300, y, (y >= 100 && y < 120) ? r300 : NULL) == 0);
+    assert(d->page_end(j300) == 0 && d->job_end(j300) == 0);
+    assert(out300.len > 500 && has_bytes(&out300, ",XQX", 4));
+    free(r300);
+    free(out300.data);
 
     const char *dump = getenv("XQX_DUMP_JBG");
     if (dump && dump[0]) {
@@ -1704,6 +1756,7 @@ static void test_xqx_driver(void)
     }
 
     free(page1_jbg.data);
+    free(page2_jbg.data);
     free(out.data);
     puts("PASS hp-xqx JBIG1 & XQX (,XQX) framing verification");
 }

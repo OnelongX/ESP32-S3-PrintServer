@@ -410,6 +410,33 @@ namespace OnePrintTray
             if (host.Length == 0) return false;
             try
             {
+                System.Net.HttpWebRequest req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create("http://" + host + "/api/usb-printer");
+                req.Timeout = 2500;
+                req.ReadWriteTimeout = 2500;
+                using (System.Net.WebResponse resp = req.GetResponse())
+                using (Stream s = resp.GetResponseStream())
+                using (StreamReader sr = new StreamReader(s, Encoding.UTF8))
+                {
+                    string json = sr.ReadToEnd();
+                    if (json.IndexOf("\"connected\":true", StringComparison.OrdinalIgnoreCase) < 0)
+                        return false;
+                    if (json.IndexOf("\"vid\":1193,", StringComparison.OrdinalIgnoreCase) < 0)
+                        return false;
+                    return json.IndexOf("\"pid\":5997,", StringComparison.OrdinalIgnoreCase) >= 0
+                        || json.IndexOf("\"driver\":\"canon-mg2500\"", StringComparison.OrdinalIgnoreCase) >= 0
+                        || json.IndexOf("MG25", StringComparison.OrdinalIgnoreCase) >= 0;
+                }
+            }
+            catch (System.Net.WebException wex)
+            {
+                System.Net.HttpWebResponse httpResp = wex.Response as System.Net.HttpWebResponse;
+                if (httpResp == null || httpResp.StatusCode != System.Net.HttpStatusCode.NotFound)
+                    return false;
+            }
+            catch { return false; }
+
+            try
+            {
                 System.Net.HttpWebRequest req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create("http://" + host + "/api/state");
                 req.Timeout = 2500;
                 req.ReadWriteTimeout = 2500;

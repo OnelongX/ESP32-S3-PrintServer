@@ -18,14 +18,13 @@
     rejected: '本次云请求未被接受，设备会自动重试。',
     local_error: '设备暂未能完成本次云同步，稍后自动重试。',
   };
-  let enableOta = $state(false);
   let enableProfile = $state(false);
   let code = $state('');
   let method = $state<'signed' | 'physical'>('signed');
   let request = $state('');
   let grant = $state('');
   let rotate = $state(false);
-  const permissions = $derived(1 | (enableOta ? 2 : 0) | (enableProfile ? 4 : 0));
+  const permissions = $derived(3 | (enableProfile ? 4 : 0));
   const scope = $derived(permissions | (rotate ? 8 : 0));
   const requestMatches = $derived(request.startsWith(`OPCLD001:${scope}:`));
   const canAuthorize = $derived(method === 'physical'
@@ -57,7 +56,6 @@
         const data = await response.json();
         if (!live || busy || startedAt !== revision) return;
         if (!available || autoManaged !== !!data.autoManaged) {
-          enableOta = !!(data.flags & 2);
           enableProfile = !!(data.flags & 4);
         }
         enabled = typeof data.enabled === 'boolean' ? data.enabled : !!(data.flags & 1);
@@ -161,7 +159,6 @@
       token = '';
       enabled = action !== 'off';
       flags = action === 'authorize' ? data.flags : 0;
-      enableOta = !!(flags & 2);
       enableProfile = !!(flags & 4);
       online = false;
       autoManaged = false;
@@ -217,7 +214,6 @@
       {/if}
     </div>
     {#if enabled && autoManaged}
-    <label><input type="checkbox" bind:checked={enableOta} disabled={busy} /> 允许安装经过签名的固件</label>
     <label><input type="checkbox" bind:checked={enableProfile} disabled={busy} /> 允许下发经过签名的打印机适配配置</label>
     <div><button class="btn" onclick={savePermissions} disabled={busy || !reachable || flags === permissions}>保存远程权限</button></div>
     {/if}
@@ -225,10 +221,7 @@
     <details open={!automatic} class="advanced">
     <summary>旧版手动授权与换发登记码</summary>
     <div class="cloud legacy">
-    <label>
-      <input type="checkbox" bind:checked={enableOta} disabled={busy} />
-      允许设备空闲时安装经过签名的指定固件
-    </label>
+    <p class="muted small">设备空闲时可由管理员下发签名固件。</p>
     <label>
       <input type="checkbox" bind:checked={enableProfile} disabled={busy} />
       允许下发经过签名且匹配设备身份的打印机适配配置

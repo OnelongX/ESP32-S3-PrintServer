@@ -363,6 +363,10 @@ int net_printer_probe(const char *host, uint16_t port, int timeout_ms, char *err
     printer_target_defaults(&check);
     check.mode = PRINTER_TARGET_NET;
     check.port = port;
+    if (host && strlen(host) >= sizeof(check.host)) {
+        set_err(err, err_len, "invalid host");
+        return -1;
+    }
     snprintf(check.host, sizeof(check.host), "%s", host ? host : "");
     if (!printer_target_validate(&check, s_hooks.allow_loopback, err, err_len))
         return -1;

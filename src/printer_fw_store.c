@@ -183,18 +183,34 @@ bool printer_fw_needs_upload(uint16_t vid, uint16_t pid, const char *device_id)
     return true;
 }
 
-// Compare complete descriptor strings. A PID or a model prefix is insufficient.
+// Compare complete descriptor strings, allowing Chinese-market "Professional"
+// branding between "LaserJet " and the exact model token (e.g. P1007 / P1008).
+static bool hp_model_matches(const char *reported, size_t len, const char *expected)
+{
+    if (!strncasecmp(reported, "HP ", 3) && len >= 3) {
+        reported += 3;
+        len -= 3;
+    }
+    if (!strncasecmp(expected, "HP ", 3))
+        expected += 3;
+    if (len >= 22 && !strncasecmp(reported, "LaserJet Professional ", 22) &&
+        !strncasecmp(expected, "LaserJet ", 9)) {
+        reported += 22;
+        len -= 22;
+        expected += 9;
+    }
+    if (len > 7 && !strncasecmp(reported + len - 7, " series", 7))
+        len -= 7;
+    return strlen(expected) == len && !strncasecmp(reported, expected, len);
+}
+
 static bool hp_descriptor_matches(const usb_printer_info_t *info)
 {
     const printer_fw_profile_t *profile=printer_fw_profile(info->vid,info->pid);
     if (!profile) return false;
     if (strcasecmp(info->manufacturer,"HP") && strcasecmp(info->manufacturer,"Hewlett-Packard"))
         return false;
-    const char *product=info->product;
-    if (!strncasecmp(product,"HP ",3)) product+=3;
-    const char *model=profile->model;
-    if (!strncasecmp(model,"HP ",3)) model+=3;
-    return !strcasecmp(product,model);
+    return hp_model_matches(info->product, strlen(info->product), profile->model);
 }
 
 // An empty ID is eligible only after a transport failure, never a bad reply.
@@ -205,8 +221,6 @@ static bool hp_cold_identity(const usb_printer_info_t *info)
     if (!profile) return false;
     if (!info->device_id[0])
         return info->id_transport_failed && info->raw_stream && hp_descriptor_matches(info);
-    const char *model=profile->model;
-    if (!strncasecmp(model,"HP ",3)) model+=3;
     bool hp=false, match=false;
     for (const char *s=info->device_id; *s;) {
         const char *end=strchr(s,';');
@@ -220,8 +234,9 @@ static bool hp_cold_identity(const usb_printer_info_t *info)
             hp=true;
         } else if (!strncasecmp(s,"MDL:",4)) {
             const char *v=s+4;
-            if (!strncasecmp(v,"HP ",3)) v+=3;
-            if (match || (size_t)(end-v)!=strlen(model) || strncasecmp(v,model,strlen(model))) return false;
+            size_t vlen=(size_t)(end-v);
+            while (vlen && (v[vlen-1]==' ' || v[vlen-1]=='\t')) --vlen;
+            if (match || !hp_model_matches(v, vlen, profile->model)) return false;
             match=true;
         }
         s=end+1;

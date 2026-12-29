@@ -91,11 +91,9 @@
 #define ESP_TASK_PRIORITY   5u
 
 // 4 KiB 16-byte aligned internal DMA sliding window for hardware AES-128-GCM:
-// Avoids passing 64 KiB PSRAM pointers directly to ESP32-S3 Crypto-DMA, eliminating
-// 64 KiB internal DMA bounce allocations while keeping hardware throughput (<1.5 ms/chunk).
+// Allocated on demand during active job decryption so idle builds pay 0 B of
+// permanent internal DMA SRAM (preserving the 15 KiB contiguous internal block budget).
 #define ESP_GCM_DMA_WIN     4096u
-DMA_ATTR static uint8_t s_gcm_dma_in[ESP_GCM_DMA_WIN];
-DMA_ATTR static uint8_t s_gcm_dma_out[ESP_GCM_DMA_WIN + 16u];
 
 struct pb_pal_key {
     uint8_t d[32];  // P-256 private scalar (fixed 32-byte big-endian)
@@ -514,6 +512,21 @@ bool pb_pal_aes128_gcm_decrypt(const uint8_t cek[16], const uint8_t nonce[12],
 
     esp_gcm_lock();
 
+#ifdef ESP_PLATFORM
+    uint8_t *dma_in = heap_caps_malloc(ESP_GCM_DMA_WIN, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    uint8_t *dma_out = heap_caps_malloc(ESP_GCM_DMA_WIN + 16u, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+#else
+    uint8_t *dma_in = malloc(ESP_GCM_DMA_WIN);
+    uint8_t *dma_out = malloc(ESP_GCM_DMA_WIN + 16u);
+#endif
+    if (!dma_in || !dma_out) {
+        pb_pal_free(dma_in);
+        pb_pal_free(dma_out);
+        esp_gcm_unlock();
+        pb_pal_zeroize(plain_out, ct_len);
+        return false;
+    }
+
     mbedtls_gcm_context gcm;
     mbedtls_gcm_init(&gcm);
     uint8_t calc_tag[16] = {0};
@@ -527,10 +540,10 @@ bool pb_pal_aes128_gcm_decrypt(const uint8_t cek[16], const uint8_t nonce[12],
     }
     for (size_t off = 0; ok && off < ct_len;) {
         size_t step = (ct_len - off > ESP_GCM_DMA_WIN) ? ESP_GCM_DMA_WIN : (ct_len - off);
-        memcpy(s_gcm_dma_in, ct + off, step);
+        memcpy(dma_in, ct + off, step);
         size_t out_len = 0;
-        if (mbedtls_gcm_update(&gcm, s_gcm_dma_in, step,
-                               s_gcm_dma_out, sizeof(s_gcm_dma_out), &out_len) != 0) {
+        if (mbedtls_gcm_update(&gcm, dma_in, step,
+                               dma_out, ESP_GCM_DMA_WIN + 16u, &out_len) != 0) {
             ok = false;
             break;
         }
@@ -539,17 +552,17 @@ bool pb_pal_aes128_gcm_decrypt(const uint8_t cek[16], const uint8_t nonce[12],
                 ok = false;
                 break;
             }
-            memcpy(plain_out + produced, s_gcm_dma_out, out_len);
+            memcpy(plain_out + produced, dma_out, out_len);
             produced += out_len;
         }
         off += step;
     }
     if (ok) {
         size_t fin_len = 0;
-        if (mbedtls_gcm_finish(&gcm, s_gcm_dma_out, 16u, &fin_len, calc_tag, 16u) == 0) {
+        if (mbedtls_gcm_finish(&gcm, dma_out, 16u, &fin_len, calc_tag, 16u) == 0) {
             if (fin_len > 0) {
                 if (produced + fin_len <= ct_len) {
-                    memcpy(plain_out + produced, s_gcm_dma_out, fin_len);
+                    memcpy(plain_out + produced, dma_out, fin_len);
                     produced += fin_len;
                 } else {
                     ok = false;
@@ -565,12 +578,12 @@ bool pb_pal_aes128_gcm_decrypt(const uint8_t cek[16], const uint8_t nonce[12],
     }
     for (size_t off = 0; ok && off < ct_len;) {
         size_t step = (ct_len - off > ESP_GCM_DMA_WIN) ? ESP_GCM_DMA_WIN : (ct_len - off);
-        memcpy(s_gcm_dma_in, ct + off, step);
-        if (mbedtls_gcm_update(&gcm, step, s_gcm_dma_in, s_gcm_dma_out) != 0) {
+        memcpy(dma_in, ct + off, step);
+        if (mbedtls_gcm_update(&gcm, step, dma_in, dma_out) != 0) {
             ok = false;
             break;
         }
-        memcpy(plain_out + off, s_gcm_dma_out, step);
+        memcpy(plain_out + off, dma_out, step);
         produced += step;
         off += step;
     }
@@ -586,10 +599,12 @@ bool pb_pal_aes128_gcm_decrypt(const uint8_t cek[16], const uint8_t nonce[12],
     if (diff != 0 || produced != ct_len)
         ok = false;
 
-    pb_pal_zeroize(s_gcm_dma_in, sizeof(s_gcm_dma_in));
-    pb_pal_zeroize(s_gcm_dma_out, sizeof(s_gcm_dma_out));
+    pb_pal_zeroize(dma_in, ESP_GCM_DMA_WIN);
+    pb_pal_zeroize(dma_out, ESP_GCM_DMA_WIN + 16u);
     pb_pal_zeroize(calc_tag, sizeof(calc_tag));
     mbedtls_gcm_free(&gcm);
+    pb_pal_free(dma_in);
+    pb_pal_free(dma_out);
     esp_gcm_unlock();
 
     if (!ok)

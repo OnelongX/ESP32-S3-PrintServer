@@ -38,6 +38,8 @@ bool print_job_printer_ready(void);
 // A printer was plugged in: picks its driver (printer_driver_match). True if
 // print_job_driver() changed.
 void print_job_set_printer(const usb_printer_info_t *info);
+// A printer was unplugged: clear the attached driver snapshot and handshake state.
+void print_job_clear_printer(void);
 // Clear any latched handshake state between jobs or printer swaps.
 void print_job_reset_sync(void);
 // A driver's handshake point (printer_io_t.sync): sends what is buffered and

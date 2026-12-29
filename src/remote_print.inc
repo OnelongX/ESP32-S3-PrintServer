@@ -4,6 +4,7 @@ typedef struct {
     unsigned generation;
     int64_t deadline;
     bool wrote, ipp;
+    esp_http_client_handle_t cli;
 } remote_transfer_t;
 
 static bool remote_stop(void *ctx) {
@@ -22,27 +23,46 @@ static int remote_write(void *ctx,const uint8_t *b,size_t n) {
     return cups_sink_write(b,n)==ESP_OK?0:-1;
 }
 
+static void remote_close_client(remote_transfer_t *t) {
+    if (t->cli) {
+        esp_http_client_cleanup(t->cli);
+        t->cli=NULL;
+    }
+}
+
 static bool remote_request(const char *id, const char *op, uint8_t *out, size_t len, remote_transfer_t *t) {
     char body[176];
     int n=snprintf(body,sizeof body,"{\"id\":\"%s\",\"op\":\"%s\",\"boot\":\"%s\",\"generation\":%u}",
                    id,op,boot_id,t->generation);
     if(n<1 || n>=sizeof body || !enabled(0)) return false;
-    esp_http_client_handle_t c=client(HOST "/api/v1/control/remote");
-    if(!c)return false;
-    esp_http_client_set_method(c,HTTP_METHOD_POST);
-    bool ok=signed_json(c,"remote",body,n)&&esp_http_client_open(c,n)==ESP_OK&&
-        esp_http_client_write(c,body,n)==n&&esp_http_client_fetch_headers(c)==(int64_t)len&&
-        esp_http_client_get_status_code(c)==200&&!esp_http_client_is_chunked_response(c);
-    for(size_t pos=0;ok && pos<len;) {
-        if(len>2 && remote_stop(t)) {ok=false;break;}
-        size_t count=len-pos>4096?4096:len-pos;
-        int got=esp_http_client_read(c,(char*)out+pos,count);
-        if(got<=0){ok=false;break;}
-        pos+=(size_t)got;
+    // Reuse a single keep-alive TLS session across fetch/start/receipt; retry once if stale.
+    for(int attempt=0; attempt<2; ++attempt) {
+        bool reused=t->cli!=NULL;
+        if(!t->cli) {
+            t->cli=client_sized_keepalive(HOST "/api/v1/control/remote",1024,4000,true);
+            if(!t->cli)return false;
+        }
+        esp_http_client_handle_t c=t->cli;
+        if(reused)esp_http_client_clear_response_buffer(c);
+        esp_http_client_set_method(c,HTTP_METHOD_POST);
+        bool sent=signed_json(c,"remote",body,n)&&esp_http_client_open(c,n)==ESP_OK&&
+            esp_http_client_write(c,body,n)==n;
+        bool ok=sent&&esp_http_client_fetch_headers(c)==(int64_t)len&&
+            esp_http_client_get_status_code(c)==200&&!esp_http_client_is_chunked_response(c);
+        for(size_t pos=0;ok && pos<len;) {
+            if(len>2 && remote_stop(t)) {ok=false;break;}
+            size_t count=len-pos>4096?4096:len-pos;
+            int got=esp_http_client_read(c,(char*)out+pos,count);
+            if(got<=0){ok=false;break;}
+            pos+=(size_t)got;
+        }
+        ok=ok&&esp_http_client_is_complete_data_received(c);
+        if(ok)return true;
+        remote_close_client(t);
+        // Never retry a non-idempotent "start" after bytes were already written.
+        if(!reused || (sent&&!strcmp(op,"start")) || (len>2 && remote_stop(t)))return false;
     }
-    ok=ok&&esp_http_client_is_complete_data_received(c);
-    esp_http_client_cleanup(c);
-    return ok;
+    return false;
 }
 
 static void remote_print(const char *id,const char *sha,const char *bytes,const char *generation,const char *type) {
@@ -58,23 +78,26 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
     if(!usb_printer_get_info(&info))return;
     const printer_driver_t *drv=print_job_match_usb(&info);
     const char *route=rp_route(drv,info.vid,info.pid,info.ipp_usb);
-    if(!route||strcmp(type,route))return;
+    bool mono600=!strcmp(type,"mono600");
+    bool local=mono600||!strcmp(type,"mono");
+    if(!route||(local?strcmp(route,"mono"):strcmp(type,route)))return;
     t.ipp=info.ipp_usb;
-    bool local=!strcmp(type,"mono");
-    if(local?(!rp_supported(drv)||!rp_valid_size(n)):
+    if(local?(!rp_supported(drv)||(mono600?(n<RP600_HDR_BYTES+1||n>RP600_MAX_BYTES):!rp_valid_size(n))):
         (strcmp(type,"cups")||drv||n<100||n>CUPS_RESULT_MAX))return;
-    size_t cap=0;
+    size_t cap=0,row_bytes=mono600?RP600_WIDTH:RP_WIDTH;
     bool owns=false,ok=false;
     const char *status="failed";
     uint8_t *row=NULL,*payload=sbuf_acquire_sized(SBUF_PRINT,n,&cap);
     if(!payload||cap<n)goto cleanup;
 #ifdef PRINTSERVER_QEMU_CLOUD_TEST
-    if(local)row=malloc(RP_WIDTH);
+    if(local)row=malloc(row_bytes);
 #else
-    if(local)row=heap_caps_malloc(RP_WIDTH,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if(local)row=heap_caps_malloc(row_bytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
 #endif
     if((local&&!row)||!remote_request(id,"fetch",payload,n,&t)||
        !digest(payload,n,actual)||memcmp(expected,actual,32)||remote_stop(&t))goto cleanup;
+    uint16_t pack_dpi=0;
+    if(mono600&&(!rp_mono_pack_parse(payload,n,NULL,NULL,&pack_dpi,NULL)||!printer_driver_has_dpi(drv,(int)pack_dpi)))goto cleanup;
     if(t.ipp) {
         if(usb_ipp_open(info.vid,info.pid,0,0,!info.ipp_usb_vendor)!=0)goto cleanup;
     } else if(cups_sink_begin(remote_stop,&t)!=ESP_OK)goto cleanup;
@@ -84,7 +107,7 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
     t.deadline=esp_timer_get_time()+120000000;
     if(local) {
         printer_io_t io={.ctx=&t,.write=remote_write};
-        ok=rp_render(drv,&io,payload,n,row,remote_stop)==0;
+        ok=(mono600?rp_render_mono600(drv,&io,payload,n,row,remote_stop):rp_render(drv,&io,payload,n,row,remote_stop))==0;
     } else {
         ok=true;
         for(size_t at=0;at<n;at+=4096) {
@@ -105,7 +128,8 @@ cleanup:
         else cups_sink_end(t.wrote&&!ok);
     }
     if(payload){erase(payload,cap);sbuf_release(SBUF_PRINT,0);}
-    if(row){erase(row,RP_WIDTH);free(row);}
+    if(row){erase(row,row_bytes);free(row);}
     // Lost acknowledgements become uncertain on the server, never a replay.
     if(!remote_request(id,status,ack,2,&t))ESP_LOGW("cloud","remote print receipt pending review");
+    remote_close_client(&t);
 }

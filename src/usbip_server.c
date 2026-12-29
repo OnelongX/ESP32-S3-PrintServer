@@ -104,6 +104,7 @@ static int s_proxy_fd = -1;
 static atomic_ulong s_proxy_bytes, s_proxy_urbs;
 static StreamBufferHandle_t s_proxy_sb;
 static atomic_bool s_proxy_active;
+static atomic_uint s_proxy_epoch;
 static TickType_t s_proxy_last_out;
 static usbip_eoj_t s_proxy_eoj; // worker-only: end of the current PJL job
 static uint8_t s_mps0, s_ifnum[USBIP_MAX_INTERFACES], s_alt[USBIP_MAX_INTERFACES];
@@ -694,9 +695,25 @@ static void proxy_worker(void *arg)
     // Keep this buffer out of the worker stack. The task is created with a
     // 4 KiB stack; a 4 KiB automatic frame overflows it on first entry.
     static uint8_t buf[4096];
+    unsigned seen_epoch = atomic_load(&s_proxy_epoch);
+    bool job_started = false;
+    bool discarding = false;
     for (;;) {
+        unsigned ep = atomic_load(&s_proxy_epoch);
+        if (ep != seen_epoch) {
+            seen_epoch = ep;
+            proxy_close();
+            usbip_eoj_reset(&s_proxy_eoj);
+            job_started = false;
+            discarding = false;
+        }
         size_t n = xStreamBufferReceive(s_proxy_sb, buf, sizeof(buf), pdMS_TO_TICKS(200));
         if (n) {
+            if (discarding) {
+                usbip_eoj_feed(&s_proxy_eoj, buf, n);
+                s_proxy_last_out = xTaskGetTickCount();
+                continue;
+            }
             size_t done = 0;
             while (done < n) {
                 if (!proxy_connect()) {
@@ -710,14 +727,38 @@ static void proxy_worker(void *arg)
                 int w = send(s_proxy_fd, buf + done, n - done, 0);
                 if (w <= 0) {
                     proxy_close();
+                    if (job_started && !s_proxy_eoj.seen) {
+                        // Never open a fresh 9100 job in the middle of an
+                        // already started binary print stream: drain the rest
+                        // of the broken job so headerless bytes cannot print
+                        // as pages of raw garbage.
+                        ESP_LOGW(TAG, "proxy 9100 closed mid-job; draining aborted stream");
+                        discarding = true;
+                        job_started = false;
+                        usbip_eoj_feed(&s_proxy_eoj, buf + done, n - done);
+                        s_proxy_last_out = xTaskGetTickCount();
+                        break;
+                    }
+                    job_started = false;
                     continue;
                 }
                 // Connecting resets the job parser. Feed only the bytes accepted
                 // by this socket, including the first write and any short writes.
+                job_started = true;
                 usbip_eoj_feed(&s_proxy_eoj, buf + done, (size_t)w);
                 done += (size_t)w;
             }
             if (done) s_proxy_last_out = xTaskGetTickCount();
+        } else if (discarding) {
+            TickType_t idle = xTaskGetTickCount() - s_proxy_last_out;
+            if (!atomic_load(&s_proxy_active) ||
+                (s_proxy_eoj.seen && idle >= pdMS_TO_TICKS(250)) ||
+                idle >= pdMS_TO_TICKS(2000)) {
+                ESP_LOGI(TAG, "proxy aborted stream drained");
+                discarding = false;
+                job_started = false;
+                usbip_eoj_reset(&s_proxy_eoj);
+            }
         } else if (s_proxy_fd >= 0) {
             TickType_t idle = xTaskGetTickCount() - s_proxy_last_out;
             // PCL/PJL jobs end with "@PJL EOJ"; PostScript ends with "%%EOF".
@@ -731,6 +772,7 @@ static void proxy_worker(void *arg)
                          s_proxy_eoj.seen ? (s_proxy_eoj.ps ? "PS EOF" : "PJL EOJ")
                                           : "idle timeout");
                 proxy_close();
+                job_started = false;
             }
         }
     }
@@ -760,6 +802,7 @@ static bool proxy_write(const uint8_t *data, size_t len)
 static void proxy_finish(void)
 {
     atomic_store(&s_proxy_active, false);
+    atomic_fetch_add(&s_proxy_epoch, 1);
 }
 
 // Expose only the printer-class interface, renumbered to 0. The printer may be
@@ -1023,7 +1066,7 @@ static bool proxy_request(session_t *s, const usbip_request_t *r)
         atomic_fetch_add(&s_proxy_bytes, r->length);
         atomic_fetch_add(&s_proxy_urbs, 1);
         ESP_LOGI(TAG, "proxy OUT ep=%u len=%u ok=%d", r->ep, (unsigned)r->length, ok);
-        if (!ok) proxy_close();
+        if (!ok) atomic_fetch_add(&s_proxy_epoch, 1);
         return reply(s, USBIP_RET_SUBMIT, r->seq, ok ? 0 : -UIP_EIO, ok ? r->length : 0, NULL);
     }
     // Bulk IN: forward reverse-channel bytes the local driver queued. An empty
@@ -1275,6 +1318,7 @@ static void serve(session_t *s)
             s->local_waiting = false;
             xStreamBufferReset(s_proxy_sb);
             s_proxy_last_out = xTaskGetTickCount();
+            atomic_fetch_add(&s_proxy_epoch, 1);
             atomic_store(&s_proxy_active, true);
             s->imported = true;
             while (read_exact(s, h, USBIP_HEADER, true, true)) {

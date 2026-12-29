@@ -1,4 +1,5 @@
 #include "cloud_control.h"
+#include "cloud_origin.h"
 #include "web_ota.h"
 #include "ota_signature.h"
 #include "catalog.h"
@@ -62,7 +63,7 @@ _Static_assert(CLOUD_WORKER_STACK <= 20 * 1024, "cloud worker: an internal stack
 // Slirp maps its virtual gateway to the harness's host loopback listener.
 #define HOST "http://192.168.4.2:18767"
 #else
-#define HOST "https://oneprint.cloud"
+#define HOST ONEPRINT_DEVICE_ORIGIN
 #endif
 #ifndef OTA_HOST
 #define OTA_HOST HOST
@@ -160,7 +161,14 @@ static void check_driver(const printer_driver_t *driver, const uint8_t id[32]) {
     }
     leave_gate();
 }
-typedef struct { char id[37], state[16]; } receipt_t;
+typedef struct { char id[37], state[16]; } old_receipt_t;
+typedef struct {
+    old_receipt_t base;
+    uint32_t received,total;
+    uint8_t download;
+} receipt_t;
+static receipt_t last_receipt;
+static bool simple_receipt;
 static bool uuid(const char *s);
 static const char *const safe_states[]= {
     "idle","pending","held","processing","completed","canceled","aborted","waiting","scanning","done","failed"
@@ -240,10 +248,16 @@ static bool has_bearer(const cloud_config_t *c) {
 static bool valid_mode(unsigned m) {
     return m==0||m==CLOUD_READY||((m&~(CLOUD_AUTO|7u))==0&&(m&1));
 }
+// Auto-enrolled devices support signed updates whenever cloud management
+// is enabled. Preserve explicit cloud-off and exact legacy signed grants.
+static unsigned managed_mode(unsigned m) {
+    return (m&CLOUD_AUTO)&&(m&1u) ? m|2u : m;
+}
 static void load_config(void) {
     config=(cloud_config_t){.mode=CLOUD_READY};
     if(load("config",&config,sizeof config)) {
         if(!valid_mode(config.mode)||((config.mode&1)&&!has_bearer(&config)))config.mode=0;
+        config.mode=managed_mode(config.mode);
         return;
     }
     // An absent legacy key means factory default, but an explicit legacy off
@@ -393,21 +407,27 @@ static bool enabled(unsigned bit) {
     return (atomic_load(&mode)&(1|bit))==(1|bit);
 }
 #include "cloud_identity.h"
-static void result(const char *id,const char *s) {
+static void record_result(const char *id,const char *s,uint32_t received,uint32_t total,bool download) {
     snprintf(result_id,sizeof result_id,"%s",id);
     snprintf(result_state,sizeof result_state,"%s",s);
-    receipt_t receipt={0};
-    memcpy(receipt.id,result_id,sizeof receipt.id);
-    memcpy(receipt.state,result_state,sizeof receipt.state);
-    // Pending OTA separately records the intended boot before slot selection.
-    // Profile and download-failure receipts also survive a power interruption.
-    if(!save("receipt",&receipt,sizeof receipt))ESP_LOGW("cloud", "receipt persistence failed");
+    last_receipt=(receipt_t){.received=received,.total=total,.download=download};
+    memcpy(last_receipt.base.id,result_id,sizeof result_id);
+    memcpy(last_receipt.base.state,result_state,sizeof result_state);
+    simple_receipt=false;
+    if(!save("receipt",&last_receipt,sizeof last_receipt))ESP_LOGW("cloud", "receipt persistence failed");
 }
-static esp_http_client_handle_t client_sized(const char *url,int buf) {
+static void result(const char *id,const char *s) {
+    record_result(id,s,0,0,false);
+}
+static atomic_bool last_poll_held;
+static esp_http_client_handle_t client_sized_keepalive(const char *url,int buf,int timeout_ms,bool keep_alive) {
     esp_http_client_config_t cfg= {
-        .url=url,.timeout_ms=4000,.buffer_size=buf,.buffer_size_tx=buf,.disable_auto_redirect=true,.crt_bundle_attach=esp_crt_bundle_attach
+        .url=url,.timeout_ms=timeout_ms,.buffer_size=buf,.buffer_size_tx=buf,.disable_auto_redirect=true,.keep_alive_enable=keep_alive,.crt_bundle_attach=esp_crt_bundle_attach
     };
     return esp_http_client_init(&cfg);
+}
+static esp_http_client_handle_t client_sized(const char *url,int buf) {
+    return client_sized_keepalive(url,buf,4000,false);
 }
 static esp_http_client_handle_t client(const char *url) { return client_sized(url,1024); }
 // The catalog is a signed `OPC1` blob: version, identity entries and an ECDSA
@@ -638,11 +658,12 @@ typedef struct {
     char id[37],version[32];
     size_t received;
     int64_t started, last_log;
-    bool consent_held;
+    bool consent_held, read_failed;
 } transfer_t;
 static bool ota_read(void *v,void *b,size_t n,int64_t deadline) {
     transfer_t *t=v;
     if(!exact(t->h,b,n,deadline,2)){
+        t->read_failed=true;
         int64_t ms=(esp_timer_get_time()-t->started)/1000;
         ESP_LOGW("cloud","ota read failed after %u bytes in %lld ms",(unsigned)t->received,(long long)ms);
         return false;
@@ -712,7 +733,7 @@ static void ota(const char *id,const char *hash,unsigned n,const char *ver) {
             0
         };
         save("pending",&empty,sizeof empty);
-        result(id,"failed");
+        record_result(id,"failed",(uint32_t)t.received,n,t.read_failed||!strcmp(err,"download"));
     }
     if(t.consent_held)xSemaphoreGive(settings_lock);
 }
@@ -910,16 +931,34 @@ static void cloud_poll(void) {
     if(!result_id[0]&&valid&&load("pending",&p,sizeof p)&&p.id[36]==0&&uuid(p.id)&&memchr(p.version,0,sizeof p.version)) {
         result(p.id,!strcmp(p.version,esp_app_get_description()->version)?"installed":"rolled_back");
     } else if(!result_id[0]) {
-        receipt_t receipt;
-        if(load("receipt",&receipt,sizeof receipt)&&receipt.id[36]==0&&uuid(receipt.id)&&memchr(receipt.state,0,sizeof receipt.state)&&
-           (!strcmp(receipt.state,"failed")||!strcmp(receipt.state,"applied")||!strcmp(receipt.state,"installed")||!strcmp(receipt.state,"rolled_back"))) {
-            memcpy(result_id,receipt.id,sizeof result_id);
-            memcpy(result_state,receipt.state,sizeof result_state);
+        receipt_t receipt={0};
+        bool found=load("receipt",&receipt,sizeof receipt);
+        if(!found){
+            receipt=(receipt_t){0};
+            found=load("receipt",&receipt.base,sizeof receipt.base);
+        }
+        const old_receipt_t *base=&receipt.base;
+        if(found&&base->id[36]==0&&uuid(base->id)&&memchr(base->state,0,sizeof base->state)&&
+           (!strcmp(base->state,"failed")||!strcmp(base->state,"applied")||!strcmp(base->state,"installed")||!strcmp(base->state,"rolled_back"))) {
+            memcpy(result_id,base->id,sizeof result_id);
+            memcpy(result_state,base->state,sizeof result_state);
+            last_receipt=receipt;
+            simple_receipt=false;
         }
     }
     char r[100]="null";
     if(result_id[0])snprintf(r,sizeof r,"{\"id\":\"%s\",\"state\":\"%s\"}",result_id,result_state);
     int n=snprintf(body,CAP,"{\"cupsFallback\":%s,\"version\":\"%s\",\"uptime\":%u,\"heap\":%u,\"rssi\":%d,\"otaValid\":%s,\"allowOta\":%s,\"allowProfile\":%s,\"printer\":{\"vid\":%u,\"pid\":%u,\"mfg\":\"%s\",\"mdl\":\"%s\",\"cmd\":\"%s\",\"driver\":\"%s\",\"identity\":\"%s\"}%s,\"print\":\"%s\",\"scan\":\"%s\",\"diagnostics\":%s,\"result\":%s,\"scanner\":%s,\"boot\":\"%s\",\"usbGeneration\":%u,\"catalog\":%u,\"probe\":%s}",atomic_load(&usbip_mode)?"false":"true",esp_app_get_description()->version,(unsigned)(esp_timer_get_time()/1000000),(unsigned)esp_get_free_heap_size(),wifi_rssi(),valid?"true":"false",enabled(2)?"true":"false",enabled(4)?"true":"false",i.vid,i.pid,em,ed,ec,drv?drv->id:"",hx,fw,state(a.job.state),state(scan.state),diag,r,print_job_usb_scan_model()?"true":"false",boot_id,(unsigned)usb_generation,(unsigned)catalog_version,probe);
+    // The signed result remains compatible with older servers. If the
+    // optional detail is rejected, the next poll carries the basic receipt.
+    bool detail=!simple_receipt&&result_id[0]&&!strcmp(result_state,"failed")&&
+        last_receipt.total>0&&last_receipt.total<=OTA_SIGNED_PREFIX+4*1024*1024&&
+        last_receipt.received<=last_receipt.total;
+    if(detail&&n>0&&n<CAP) {
+        int extra=snprintf(body+n-1,CAP-n+1,",\"otaFailure\":{\"reason\":\"%s\",\"received\":%u,\"total\":%u}}",
+                           last_receipt.download?"download":"install",(unsigned)last_receipt.received,(unsigned)last_receipt.total);
+        n=extra>0?n-1+extra:CAP;
+    }
     const char *route=rp_route(drv,i.vid,i.pid,i.ipp_usb);
     if(n>0&&n<CAP&&route&&atomic_load(&remote_enabled)&&!atomic_load(&usbip_mode)&&!printer_target_is_net()) {
         int extra=snprintf(body+n-1,CAP-n+1,",\"remotePrint\":\"%s\"}",route);
@@ -929,24 +968,31 @@ static void cloud_poll(void) {
     diag=NULL;
     if(n<=0||n>=CAP||!enabled(0)||usb_generation!=usb_printer_generation())goto done;
     HEAP_DIAG_NOTE("poll before client");
-    esp_http_client_handle_t cli=client(HOST "/api/v1/control/poll");
+    bool want_long_poll=start_mode!=CLOUD_READY&&bound_id[0]&&time(NULL)>1735689600;
+    esp_http_client_handle_t cli=client_sized_keepalive(HOST "/api/v1/control/poll",1024,want_long_poll?30000:4000,false);
     if(cli) {
         char response[400];
         bool ok=false;
+        int64_t poll_started=esp_timer_get_time();
         link=LINK_UNREACHABLE;
         esp_http_client_set_method(cli,HTTP_METHOD_POST);
-        if(signed_json(cli,"poll",body,n)&&
+        bool hdr_ok=signed_json(cli,"poll",body,n)&&
            esp_http_client_set_header(cli,"X-OnePrint-System-Print","v1")==ESP_OK&&
            esp_http_client_set_header(cli,"X-OnePrint-CUPS-Capability","mismatch-v1")==ESP_OK&&
-           esp_http_client_open(cli,n)==ESP_OK&&enabled(0)&&esp_http_client_write(cli,body,n)==n) {
+           (!want_long_poll||esp_http_client_set_header(cli,"X-OnePrint-Long-Poll","v1")==ESP_OK)&&
+           (!(route&&!strcmp(route,"mono"))||esp_http_client_set_header(cli,"X-OnePrint-Remote-Format",rp_has_600(drv)?"mono600-v1":"mono300z-v1")==ESP_OK);
+        if(hdr_ok&&esp_http_client_open(cli,n)==ESP_OK&&enabled(0)&&esp_http_client_write(cli,body,n)==n) {
             int64_t len=esp_http_client_fetch_headers(cli);
             int status=len>=0?esp_http_client_get_status_code(cli):0;
+            if(status==400&&detail)simple_receipt=true;
             if(status!=200)link=http_link(status);
             if(len>0&&len<sizeof response&&!esp_http_client_is_chunked_response(cli)&&status==200&&exact(cli,response,len,esp_timer_get_time()+5000000,0)&&esp_http_client_is_complete_data_received(cli)) {
                 response[len]=0;
                 ok=true;
+                atomic_store(&last_poll_held,want_long_poll&&(strcmp(response,"none")!=0||(esp_timer_get_time()-poll_started)>=1500000));
             }
         }
+        if(!ok)atomic_store(&last_poll_held,false);
         HEAP_DIAG_NOTE("poll after exchange");
         if(!ok)ESP_LOGW("cloud","poll link=%u status_errno=%d",(unsigned)link,esp_http_client_get_errno(cli));
         esp_http_client_cleanup(cli);
@@ -1081,7 +1127,7 @@ static void worker(void *arg) {
             if(hw<CLOUD_WORKER_STACK/4)ESP_LOGW("cloud","stack low: %u B left of %d",(unsigned)hw,CLOUD_WORKER_STACK);
             unsigned link=cloud_link;
             if(link==LINK_WAITING)wait_s=4;
-            else if(link==LINK_OK)wait_s=30;
+            else if(link==LINK_OK)wait_s=atomic_load(&last_poll_held)?3:30;
             else if(link==LINK_UNREACHABLE||link==LINK_REJECTED)
                 wait_s=wait_s<30?30:wait_s<150?wait_s*2:300;
             else wait_s=30;
@@ -1298,16 +1344,9 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
         if(!(m&CLOUD_AUTO)||(LAN_TOKEN[0]&&!airprint_token_matches(LAN_TOKEN,airprint_http_auth_token(h)))) {
             reply(h,"403 Forbidden","{}");return true;
         }
-        cloud_config_t next=config;
-        next.mode=!strcmp(v,"ota-on")?m|2u:m&~2u;
-        bool ok=next.mode==m||save("config",&next,sizeof next);
-        if(ok&&next.mode!=m) {
-            config.mode=next.mode;
-            atomic_store(&mode,next.mode);
-            atomic_store(&sync_print_consent,true);
-        }
-        erase(&next,sizeof next);
-        reply(h,ok?"200 OK":"500 Internal Server Error","{}");
+        // Cached clients may still submit the retired toggle.
+        if(!strcmp(v,"ota-off"))reply(h,"409 Conflict","{}");
+        else reply(h,"200 OK","{}");
         return true;
     }
     if(!strncmp(v,"permissions\n",12)) {
@@ -1319,7 +1358,7 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
             return true;
         }
         cloud_config_t next=config;
-        next.mode=CLOUD_AUTO|(p[0]-'0');
+        next.mode=managed_mode(CLOUD_AUTO|(p[0]-'0'));
         bool ok=save("config",&next,sizeof next);
         if(ok) {
             config.mode=next.mode;

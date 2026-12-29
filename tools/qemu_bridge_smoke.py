@@ -1810,13 +1810,14 @@ def test_cloud_auto(web, debug, log_text, folder, cups_fixture=None):
         assert len(data['devices'])==1 and data['devices'][0]['id']==ref
         assert data['devices'][0]['deviceMac']=='020000000001' and data['devices'][0]['signedDevice']==1
         assert not data['pending'] and data['devices'][0]['report']['allowOta'] and data['devices'][0]['report']['allowProfile']
-        assert post('ota-off')==200
-        assert local()['flags']==5
+        assert post('ota-off')==409
+        assert local()['flags']==7
         assert post('ota-on')==200
         assert local()['flags']==7
         assert post('permissions\n1')==200
-        data=wait(view,lambda d:not d['devices'][0]['report']['allowOta'])
-        assert not data['devices'][0]['report']['allowOta'] and not data['devices'][0]['report']['allowProfile']
+        data=wait(view,lambda d:not d['devices'][0]['report']['allowProfile'])
+        assert local()['flags']==3 and data['devices'][0]['report']['allowOta']
+        assert not data['devices'][0]['report']['allowProfile']
         assert post('permissions\n7')==200
         wait(view,lambda d:d['devices'][0]['report']['allowOta'] and d['devices'][0]['report']['allowProfile'])
         # A signed catalog published from the admin page is downloaded, adopted

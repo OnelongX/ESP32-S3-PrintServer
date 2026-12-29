@@ -238,6 +238,8 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
         ipp_str_attr(j, 0x49, "document-format", "image/pwg-raster") ||
         chunk_byte(j, 0x02) ||
         ipp_str_attr(j, 0x44, "media", d->papers[paper].pwg) ||
+        ((j->io.sides == 1 || j->io.sides == 2) &&
+         ipp_str_attr(j, 0x44, "sides", j->io.sides == 1 ? "two-sided-long-edge" : "two-sided-short-edge")) ||
         chunk_byte(j, 0x03) || chunk_append(j, "RaS2", 4)) {
         free(j->cur_row);
         free(j->prev_row);
@@ -258,11 +260,13 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
         return -1;
     }
     memcpy(hdr, "PwgRaster", 9);
+    put_be32(hdr + 272, j->io.sides ? 1u : 0u);
     put_be32(hdr + 276, (uint32_t)j->dpi);
     put_be32(hdr + 280, (uint32_t)j->dpi);
     put_be32(hdr + 340, 1);
     put_be32(hdr + 352, (uint32_t)paper_points[j->paper][0]);
     put_be32(hdr + 356, (uint32_t)paper_points[j->paper][1]);
+    put_be32(hdr + 368, j->io.sides == 2 ? 1u : 0u);
     put_be32(hdr + 372, (uint32_t)j->width);
     put_be32(hdr + 376, (uint32_t)j->height);
     put_be32(hdr + 384, 8);
@@ -465,6 +469,7 @@ const printer_driver_t generic_ipp_pwg_driver = {
     .make_model = "Generic IPP / PWG Raster Printer",
     .usb_mfg = "Generic",
     .usb_mdl = "IPP PWG Raster",
+    .duplex = DUPLEX_NORMAL,
     .color = true,
     .scanner = false,
     .resolutions = {150, 300, 600},

@@ -770,7 +770,7 @@ static const printer_driver_t *match_by_cmd(uint16_t vid, uint16_t pid, const ch
     // the printer stays unmatched (handled at the identity level as well).
     if (canon_mfg && cmd_has_token(cmd, is_capt_tok) && vid == 0x04a9 && is_color_capt_pid(pid)) {
         if (cmd_has_token(cmd, is_pclxl_tok))
-            return &generic_pclxl_driver;
+            return &generic_pclxl_color_driver;
         if (cmd_has_token(cmd, is_ps_tok))
             return &generic_ps_driver;
         if (cmd_has_token(cmd, is_pclm_tok))
@@ -1155,7 +1155,7 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
                 !cmd_has_standard_pdl(c_cmd))
                 return NULL;
             if (cmd_has_token(c_cmd, is_pclxl_tok))
-                return &generic_pclxl_driver;
+                return &generic_pclxl_color_driver;
             if (cmd_has_token(c_cmd, is_ps_tok))
                 return &generic_ps_driver;
             if (cmd_has_token(c_cmd, is_pclm_tok))
@@ -1406,6 +1406,11 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
         if ((vid == 0x04f9 && pid == 0x02fc) ||
             !strncasecmp(name, "DCP-J", 5) || !strncasecmp(name, "MFC-J", 5))
             return NULL;
+    }
+    if (d == &generic_pclxl_driver) {
+        const char *name = mdl[0] ? mdl : usb_product ? usb_product : "";
+        if (has_substr_ci(name, "color") || has_substr_ci(name, "colour"))
+            d = &generic_pclxl_color_driver;
     }
     if (d)
         return d;

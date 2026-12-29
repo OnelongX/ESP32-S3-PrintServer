@@ -21,8 +21,8 @@ static const printer_paper_t papers[] = {
 
 typedef struct {
     printer_io_t io;
-    bool open, failed;
-    int dpi, src_w, src_h, bpp, next_y;
+    bool open, failed, color;
+    int dpi, src_w, src_h, bpp, out_bpp, next_y;
     uint8_t buf[4096];
     size_t used;
     bool buffering, multipage, job_request, doc_mode;
@@ -109,6 +109,8 @@ static int start_request(urf_job_t *j, unsigned pages)
         ipp_attr(j,0x42,"requesting-user-name","ESP32") ||
         ipp_attr(j,0x42,"job-name","ESP32 Print Bridge") ||
         ipp_attr(j,0x49,"document-format","image/urf") || chunk_byte(j,0x02) ||
+        ((j->io.sides == 1 || j->io.sides == 2) &&
+         ipp_attr(j,0x44,"sides", j->io.sides == 1 ? "two-sided-long-edge" : "two-sided-short-edge")) ||
         chunk_byte(j,0x03) || chunk_append(j,doc_head,sizeof(doc_head))) return -1;
     return 0;
 }
@@ -116,9 +118,9 @@ static int start_request(urf_job_t *j, unsigned pages)
 static int write_page_header(urf_job_t *j)
 {
     uint8_t ph[32] = {0};
-    ph[0] = 8; // W8 grayscale bytes per pixel
-    ph[1] = 0; // grayscale color space
-    ph[2] = 0; // target: simplex
+    ph[0] = (uint8_t)(j->out_bpp * 8); // W8=8, SRGB24=24
+    ph[1] = j->out_bpp == 3 ? 1 : 0;   // sRGB=1, grayscale=0
+    ph[2] = (uint8_t)(j->io.sides == 1 ? 2 : j->io.sides == 2 ? 3 : 0); // 0=simplex, 2=long-edge, 3=short-edge
     ph[3] = 4; // quality
     be32(ph+4, 1); // roll-fed media
     be32(ph+8, 0); // media type
@@ -128,39 +130,75 @@ static int write_page_header(urf_job_t *j)
     return chunk_append(j, ph, sizeof(ph));
 }
 
-static uint8_t gray_at(const urf_job_t *j, const uint8_t *px, int x)
+static void pixel_at(const urf_job_t *j, const uint8_t *px, int x, uint8_t out[3])
 {
-    if (!px) return 0xff;
+    if (!px) {
+        out[0] = out[1] = out[2] = 0xff;
+        return;
+    }
     const uint8_t *p = px + (size_t)x * (size_t)j->bpp;
-    if (j->bpp == 1) return p[0];
-    return (uint8_t)((77u*p[0] + 150u*p[1] + 29u*p[2] + 128u) >> 8);
+    if (j->out_bpp == 3) {
+        out[0] = p[0];
+        out[1] = p[1];
+        out[2] = p[2];
+    } else if (j->bpp == 1) {
+        out[0] = p[0];
+    } else {
+        out[0] = (uint8_t)((77u*p[0] + 150u*p[1] + 29u*p[2] + 128u) >> 8);
+    }
+}
+static bool same_pixel(const urf_job_t *j, const uint8_t a[3], const uint8_t b[3])
+{
+    return j->out_bpp == 3 ? (a[0] == b[0] && a[1] == b[1] && a[2] == b[2]) : (a[0] == b[0]);
+}
+static bool white_pixel(const urf_job_t *j, const uint8_t a[3])
+{
+    return j->out_bpp == 3 ? (a[0] == 0xff && a[1] == 0xff && a[2] == 0xff) : (a[0] == 0xff);
 }
 static int encode_row(urf_job_t *j, const uint8_t *px)
 {
     if (chunk_byte(j, 0)) return -1; // one physical output row
     if (!px) return chunk_byte(j, 0x80);
+    const size_t b = (size_t)j->out_bpp;
     int last = j->src_w - 1;
-    while (last >= 0 && gray_at(j,px,last) == 0xff) last--;
+    uint8_t p[3], q[3], r[3];
+    while (last >= 0) {
+        pixel_at(j, px, last, p);
+        if (!white_pixel(j, p)) break;
+        last--;
+    }
     for (int x = 0; x <= last;) {
         int run = 1;
-        uint8_t g = gray_at(j,px,x);
-        while (x + run <= last && run < 128 && gray_at(j,px,x+run) == g) run++;
+        pixel_at(j, px, x, p);
+        while (x + run <= last && run < 128) {
+            pixel_at(j, px, x + run, q);
+            if (!same_pixel(j, p, q)) break;
+            run++;
+        }
         if (run >= 2 || x == last) {
-            if (chunk_byte(j,(uint8_t)(run-1)) || chunk_byte(j,g)) return -1;
+            if (chunk_byte(j, (uint8_t)(run - 1)) || chunk_append(j, p, b)) return -1;
             x += run;
             continue;
         }
         int start = x, lit = 0;
         while (x <= last && lit < 128) {
-            uint8_t a = gray_at(j,px,x);
-            if (x + 2 <= last && a == gray_at(j,px,x+1) && a == gray_at(j,px,x+2)) break;
+            pixel_at(j, px, x, p);
+            if (x + 2 <= last) {
+                pixel_at(j, px, x + 1, q);
+                pixel_at(j, px, x + 2, r);
+                if (same_pixel(j, p, q) && same_pixel(j, p, r)) break;
+            }
             x++; lit++;
         }
         if (lit == 1) {
-            if (chunk_byte(j,0) || chunk_byte(j,gray_at(j,px,start))) return -1;
+            pixel_at(j, px, start, p);
+            if (chunk_byte(j, 0) || chunk_append(j, p, b)) return -1;
         } else {
-            if (chunk_byte(j,(uint8_t)(257-lit))) return -1;
-            for (int k=start;k<start+lit;k++) if (chunk_byte(j,gray_at(j,px,k))) return -1;
+            if (chunk_byte(j, (uint8_t)(257 - lit))) return -1;
+            for (int k = start; k < start + lit; k++) {
+                pixel_at(j, px, k, p);
+                if (chunk_append(j, p, b)) return -1;
+            }
         }
     }
     return chunk_byte(j, 0x80); // trailing white fills to row width
@@ -171,7 +209,7 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     if (!io || !io->write || (dpi != 300 && dpi != 600) || paper < 0 || paper >= 2) return NULL;
     urf_job_t *j = calloc(1,sizeof(*j));
     if (!j) return NULL;
-    j->io = *io; j->dpi = dpi;
+    j->io = *io; j->dpi = dpi; j->color = d && d->color;
     // Assemble the complete HTTP request in memory. Cancel-Job can then drop
     // a partial page without leaving an unterminated chunk stream in the
     // IPP-USB printer's parser.
@@ -185,7 +223,7 @@ static int page_begin(void *job,int src_w,int src_h,int bpp)
     urf_job_t *j = job;
     if (!j || j->open || j->failed || src_w < 1 || src_w > 10000 || src_h < 1 || src_h > 20000 ||
         (bpp != 1 && bpp != 3)) return -1;
-    j->src_w=src_w; j->src_h=src_h; j->bpp=bpp; j->next_y=0;
+    j->src_w=src_w; j->src_h=src_h; j->bpp=bpp; j->out_bpp=(j->color && bpp==3)?3:1; j->next_y=0;
     j->buffering=true;
     if (j->multipage) {
         j->doc_pages++;
@@ -298,7 +336,7 @@ const printer_driver_t epson_l3110_urf_driver = {
     .id="epson-l3110-urf", .make_model="Epson EcoTank L3110 (URF IPP-USB)",
     .usb_mfg="Epson", .usb_mdl="L3110 Series",
     .usb_vid=0x04b8,.usb_pid=0x1142,
-    .color=false,.scanner=false,.usb_ipp=false,
+    .color=true,.scanner=false,.usb_ipp=false,
     .resolutions={300,600},.nresolutions=2,
     .papers=papers,.npapers=2,
     .margin_left=0,.margin_right=0,.margin_top=0,.margin_bottom=0,
@@ -309,7 +347,7 @@ const printer_driver_t epson_l3110_urf_driver = {
 const printer_driver_t epson_l3150_urf_driver = {
     .id="epson-l3150-urf", .make_model="Epson EcoTank L3150 (URF IPP-USB)",
     .usb_mfg="Epson", .usb_mdl="L3150 Series", .usb_vid=0x04b8,.usb_pid=0x1143,
-    .color=false,.scanner=false,.usb_ipp=false,.resolutions={300,600},.nresolutions=2,
+    .color=true,.scanner=false,.usb_ipp=false,.resolutions={300,600},.nresolutions=2,
     .papers=papers,.npapers=2,.margin_left=0,.margin_right=0,.margin_top=0,.margin_bottom=0,
     .job_begin=job_begin,.page_begin=page_begin,.page_line=page_line,
     .page_end=page_end,.job_end=job_end,.test_page=test_page,
@@ -317,7 +355,7 @@ const printer_driver_t epson_l3150_urf_driver = {
 const printer_driver_t epson_l3250_urf_driver = {
     .id="epson-l3250-urf", .make_model="Epson EcoTank L3250 (URF IPP-USB)",
     .usb_mfg="Epson", .usb_mdl="L3250 Series", .usb_vid=0x04b8,.usb_pid=0x118a,
-    .color=false,.scanner=false,.usb_ipp=false,.resolutions={300,600},.nresolutions=2,
+    .color=true,.scanner=false,.usb_ipp=false,.resolutions={300,600},.nresolutions=2,
     .papers=papers,.npapers=2,.margin_left=0,.margin_right=0,.margin_top=0,.margin_bottom=0,
     .job_begin=job_begin,.page_begin=page_begin,.page_line=page_line,
     .page_end=page_end,.job_end=job_end,.test_page=test_page,
@@ -325,7 +363,7 @@ const printer_driver_t epson_l3250_urf_driver = {
 const printer_driver_t epson_l4168_urf_driver = {
     .id="epson-l4168-urf", .make_model="Epson EcoTank L4168 (URF IPP-USB)",
     .usb_mfg="Epson", .usb_mdl="L4160 Series", .usb_vid=0x04b8,.usb_pid=0x1135,
-    .color=false,.scanner=false,.usb_ipp=false,.resolutions={300,600},.nresolutions=2,
+    .color=true,.duplex=DUPLEX_NORMAL,.scanner=false,.usb_ipp=false,.resolutions={300,600},.nresolutions=2,
     .papers=papers,.npapers=2,.margin_left=0,.margin_right=0,.margin_top=0,.margin_bottom=0,
     .job_begin=job_begin,.page_begin=page_begin,.page_line=page_line,
     .page_end=page_end,.job_end=job_end,.test_page=test_page,
@@ -333,7 +371,7 @@ const printer_driver_t epson_l4168_urf_driver = {
 const printer_driver_t epson_l4268_urf_driver = {
     .id="epson-l4268-urf", .make_model="Epson EcoTank L4268 (URF IPP-USB)",
     .usb_mfg="Epson", .usb_mdl="L4260 Series", .usb_vid=0x04b8,.usb_pid=0x118e,
-    .color=false,.scanner=false,.usb_ipp=false,.resolutions={300,600},.nresolutions=2,
+    .color=true,.duplex=DUPLEX_NORMAL,.scanner=false,.usb_ipp=false,.resolutions={300,600},.nresolutions=2,
     .papers=papers,.npapers=2,.margin_left=0,.margin_right=0,.margin_top=0,.margin_bottom=0,
     .job_begin=job_begin,.page_begin=page_begin,.page_line=page_line,
     .page_end=page_end,.job_end=job_end,.test_page=test_page,

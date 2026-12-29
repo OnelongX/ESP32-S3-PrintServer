@@ -135,8 +135,23 @@ int printer_driver_duplex(const printer_driver_t *d, const char *device_id)
         else if (digit && toupper((unsigned char)*m) == 'D')
             return d->duplex;
     }
-    if (d->usb_mfg && !strcasecmp(d->usb_mfg, "EPSON") &&
-        epson_inkjet_duplex(val, (size_t)(m - val)))
+    bool is_epson = d->usb_mfg && !strcasecmp(d->usb_mfg, "EPSON");
+    if (!is_epson) {
+        const char *g = device_id;
+        while (g && strncasecmp(g, "MFG:", 4) && strncasecmp(g, "MANUFACTURER:", 13)) {
+            const char *semi = strchr(g, ';');
+            g = semi ? semi + 1 : NULL;
+        }
+        if (g) {
+            const char *gv = strchr(g, ':') + 1;
+            while (*gv == ' ')
+                gv++;
+            if (!strncasecmp(gv, "EPSON", 5) &&
+                (gv[5] == '\0' || gv[5] == ';' || gv[5] == ' '))
+                is_epson = true;
+        }
+    }
+    if (is_epson && epson_inkjet_duplex(val, (size_t)(m - val)))
         return d->duplex;
     return DUPLEX_NONE;
 }

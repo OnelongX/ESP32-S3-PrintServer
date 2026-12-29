@@ -1,0 +1,123 @@
+# Generated from opc1_rules_from_ieee1284.txt (cross-checked against ESP32-S3 & R6830 printers.c)
+# Every driver-id verified against components/printers/*.c
+# Active (ready) OPC1 rules: 35/128 (unsigned body: 921 bytes, signed wire: 985 bytes)
+# Removed 6 firmware-overlapping/conflicting entries and 3 shared USB bridge VID:PIDs (commented below).
+# Note: Verify example VID:PIDs (especially Pantum 232b vs 0x2aef, Toshiba 08a6 vs 0x0930) against live telemetry before publishing.
+# Publish with:
+#   $entries = Get-Content docs\driver-rules\opc1_rules_clean_35.txt | Where-Object { $_ -and -not $_.StartsWith('#') }
+#   powershell -ExecutionPolicy Bypass -File tools\publish-catalog.ps1 -Version <NEXT_VER> -Entry $entries
+
+03f0:bf2a:generic-pclm:HP::
+03f0:5c2a:generic-pclm:HP::
+03f0:972a:generic-pclm:HP::
+03f0:802a:generic-pclxl:HP::
+03f0:c12a:generic-pclxl:HP::
+04a9:27e8:generic-pclxl:Canon::
+04b8:08a1:epson-escpr:EPSON::
+04b8:1192:epson-escpr:EPSON::
+04b8:112b:generic-pclxl:EPSON::
+04f9:0063:generic-pclxl:Brother::
+04f9:00d1:generic-pclxl:Brother::
+04f9:0033:generic-brlaser:Brother::
+04f9:0061:generic-brlaser:Brother::
+04e8:3321:generic-spl2:Samsung::
+04e8:331e:generic-pclxl:Samsung::
+0550:0161:generic-brlaser:::
+0550:0166:generic-brlaser:::
+0924:42da:generic-spl2:Xerox::
+0550:0180:generic-pclxl:::
+05ca:0460:generic-pclxl:RICOH::
+0482:06a1:generic-pclxl:Kyocera::
+132b:209a:generic-pclxl:KONICA MINOLTA::
+04dd:9091:generic-pclxl:SHARP::
+08a6:804c:generic-pclxl:TOSHIBA::
+06bc:0357:generic-pclxl:OKI::
+043d:021c:generic-pclxl:Lexmark::
+232b:1820:generic-pclxl:Pantum::
+232b:2850:generic-pclxl:Pantum::
+17ef:5641:generic-brlaser:Lenovo::
+17ef:5521:generic-brlaser:Lenovo::
+17ef:5528:generic-brlaser:Lenovo::
+0a5f:0100:thermal-zpl:Zebra::
+0a5f:0180:thermal-zpl:Zebra::
+1203:0140:thermal-tspl:TSC::
+1203:0274:thermal-tspl:TSC::
+
+# --- Commented out after printers.c cross-check (6 overlaps/conflicts + 3 shared USB bridges) ---
+# [OVERLAP/CONFLICT: firmware printers.c maps 04b8:1142 to epson-l3110-urf (not epson-escpr)] 04b8:1142:epson-escpr:EPSON::
+# [OVERLAP: E:\oneprint printers.c maps 04f9:0042 to brother_hl2240_driver (HL-2270DW)] 04f9:0042:generic-brlaser:Brother::
+# [OVERLAP: firmware brother_7360.c maps 04f9:024d to brother-mfc7360] 04f9:024d:generic-brlaser:Brother::
+# [OVERLAP: firmware printers.c maps 04e8:330f to samsung_qpdl3_driver (ML-2160)] 04e8:330f:generic-spl2:Samsung::
+# [OVERLAP: firmware printers.c maps 04e8:344f to samsung_qpdl3_driver (SCX-3400)] 04e8:344f:generic-spl2:Samsung::
+# [OVERLAP/STRICT: firmware printers.c maps 353d:121a to aiyin-t300 with strict MFG/MDL/CMD checks] 353d:121a:thermal-tspl:::
+# [BRIDGE: shared multi-brand USB bridge VID:PID (verify against live telemetry before enabling)] 0483:5743:thermal-tspl:::
+# [BRIDGE: shared multi-brand USB bridge VID:PID (verify against live telemetry before enabling)] 20d1:7007:thermal-tspl:::
+# [BRIDGE: shared multi-brand USB bridge VID:PID (verify against live telemetry before enabling)] 0471:0055:thermal-tspl:::
+
+# --- Candidates requiring hardware verification before uncommenting ---
+# [REVIEW hp-spl-samsung-oem: QPDL v3 / Samsung OEM (HP Laser 10x/13x/1136/1188); verify exact VID:PID against hp-qpdl3-jbig1 / samsung-m2070-ref] 03f0:e82a:hp-laser-mfp-1136-1188:HP::
+# [REVIEW hp-spl-samsung-oem: QPDL v3 / Samsung OEM (HP Laser 10x/13x/1136/1188); verify exact VID:PID against hp-qpdl3-jbig1 / samsung-m2070-ref] 03f0:f02a:hp-laser-mfp-1136-1188:HP::
+# [REVIEW hp-cp1025-zjs-color: Color ZjStream; verify ICM/plane alignment on target hardware] 03f0:112a:hp-cp1025-color:HP::
+# [REVIEW hp-cp1025-zjs-color: Color ZjStream; verify ICM/plane alignment on target hardware] 03f0:222a:hp-cp1025-color:HP::
+# [REVIEW hp-pcl3gui-lidil-inkjet: HP PCL3GUI inkjet; verify colour pen layout (DeskJet 1110 vs hp-deskjet-2700 / IPP-USB)] 03f0:df11:hp-deskjet1110:HP::
+# [REVIEW hp-pcl3gui-lidil-inkjet: HP PCL3GUI inkjet; verify colour pen layout (DeskJet 1110 vs hp-deskjet-2700 / IPP-USB)] 03f0:e111:hp-deskjet1110:HP::
+# [REVIEW hp-pcl3gui-lidil-inkjet: HP PCL3GUI inkjet; verify colour pen layout (DeskJet 1110 vs hp-deskjet-2700 / IPP-USB)] 03f0:1954:hp-deskjet1110:HP::
+# [REVIEW canon-capt-v1-v3: Canon mono CAPT; split exact PID between canon-capt-v1 / canon-capt-v3 / canon-capt-lbp6000 (do NOT mix Color CAPT)] 04a9:2676:canon-capt-v3:Canon::
+# [REVIEW canon-capt-v1-v3: Canon mono CAPT; split exact PID between canon-capt-v1 / canon-capt-v3 / canon-capt-lbp6000 (do NOT mix Color CAPT)] 04a9:266a:canon-capt-v3:Canon::
+# [REVIEW canon-capt-v1-v3: Canon mono CAPT; split exact PID between canon-capt-v1 / canon-capt-v3 / canon-capt-lbp6000 (do NOT mix Color CAPT)] 04a9:271a:canon-capt-v3:Canon::
+# [REVIEW canon-capt-v1-v3: Canon mono CAPT; split exact PID between canon-capt-v1 / canon-capt-v3 / canon-capt-lbp6000 (do NOT mix Color CAPT)] 04a9:26da:canon-capt-v3:Canon::
+# [REVIEW canon-carps-v1-legacy: Canon CARPS v1 legacy MFP; verify model framing on hardware] 04a9:2660:canon-carps:Canon::
+# [REVIEW canon-carps-v1-legacy: Canon CARPS v1 legacy MFP; verify model framing on hardware] 04a9:2684:canon-carps:Canon::
+# [REVIEW canon-ufrii-lt-carps2: Canon UFR II LT / LIPSLX; verify canon-lbp6030 vs canon-ufrii-jbig vs canon-ufrii-jbig600] 04a9:2759:canon-ufrii-jbig600:Canon::
+# [REVIEW canon-ufrii-lt-carps2: Canon UFR II LT / LIPSLX; verify canon-lbp6030 vs canon-ufrii-jbig vs canon-ufrii-jbig600] 04a9:2774:canon-ufrii-jbig600:Canon::
+# [REVIEW canon-ufrii-lt-carps2: Canon UFR II LT / LIPSLX; verify canon-lbp6030 vs canon-ufrii-jbig vs canon-ufrii-jbig600] 04a9:2795:canon-ufrii-jbig600:Canon::
+# [REVIEW canon-pixma-inkjet: Canon PIXMA inkjet; split G-series IVEC vs MG/TS BJRaster (canon-g3010-ivec vs canon-mg2500)] 04a9:1105:canon-g3010-ivec:Canon::
+# [REVIEW canon-pixma-inkjet: Canon PIXMA inkjet; split G-series IVEC vs MG/TS BJRaster (canon-g3010-ivec vs canon-mg2500)] 04a9:183b:canon-g3010-ivec:Canon::
+# [REVIEW canon-pixma-inkjet: Canon PIXMA inkjet; split G-series IVEC vs MG/TS BJRaster (canon-g3010-ivec vs canon-mg2500)] 04a9:176d:canon-g3010-ivec:Canon::
+# [REVIEW epson-escpr2-gen2-inkjet: Epson ESC/P-R2 / EcoTank; verify model-specific epson-l4168-urf vs epson-l4268-urf vs generic-urf-ippusb] 04b8:1135:epson-l4168-urf:EPSON::
+# [REVIEW epson-escpr2-gen2-inkjet: Epson ESC/P-R2 / EcoTank; verify model-specific epson-l4168-urf vs epson-l4268-urf vs generic-urf-ippusb] 04b8:118a:epson-l4168-urf:EPSON::
+# [REVIEW epson-lq-escpk-24pin: 24-pin dot-matrix ESC/P-K; verify GBK font / panel emulation against LQ-630K] 04b8:0005:epson-lq630k:EPSON::
+# [REVIEW epson-lq-escpk-24pin: 24-pin dot-matrix ESC/P-K; verify GBK font / panel emulation against LQ-630K] 04b8:0047:epson-lq630k:EPSON::
+# [REVIEW epson-tm-escpos-thermal: ESC/POS thermal receipt; confirm 80mm (thermal-escpos-80) vs 58mm (thermal-escpos-58)] 04b8:0202:thermal-escpos-80:EPSON::
+# [REVIEW epson-tm-escpos-thermal: ESC/POS thermal receipt; confirm 80mm (thermal-escpos-80) vs 58mm (thermal-escpos-58)] 04b8:0e15:thermal-escpos-80:EPSON::
+# [REVIEW epson-tm-escpos-thermal: ESC/POS thermal receipt; confirm 80mm (thermal-escpos-80) vs 58mm (thermal-escpos-58)] 04b8:0e28:thermal-escpos-80:EPSON::
+# [REVIEW samsung-splc-qpdl-color: Colour SPL-C; select exact QPDL colour version (1/2/5/620)] 04e8:3457:samsung-qpdl-color5:Samsung::
+# [REVIEW samsung-splc-qpdl-color: Colour SPL-C; select exact QPDL colour version (1/2/5/620)] 04e8:3468:samsung-qpdl-color5:Samsung::
+# [REVIEW fujixerox-hbpl2-desktop: Fuji Xerox / Xerox HBPL v2; verify mono (xerox-hbpl2) vs color (xerox-hbpl2-color) & HBPL1] 0550:0100:xerox-hbpl2:::
+# [REVIEW fujixerox-hbpl2-desktop: Fuji Xerox / Xerox HBPL v2; verify mono (xerox-hbpl2) vs color (xerox-hbpl2-color) & HBPL1] 0550:0128:xerox-hbpl2:::
+# [REVIEW ricoh-ddst-v1-desktop: Ricoh DDST v1 desktop laser; verify @PJL SET DOTCOUNT / SP-series compatibility on hardware] 05ca:042c:ricoh-ddst:RICOH::
+# [REVIEW ricoh-ddst-v1-desktop: Ricoh DDST v1 desktop laser; verify @PJL SET DOTCOUNT / SP-series compatibility on hardware] 05ca:0448:ricoh-ddst:RICOH::
+# [REVIEW kyocera-kpsl-gdi-entry: Kyocera KPSL JBIG host-based GDI; verify paper/margin alignment on hardware] 0482:0492:kyocera-kpsl:Kyocera::
+# [REVIEW kyocera-kpsl-gdi-entry: Kyocera KPSL JBIG host-based GDI; verify paper/margin alignment on hardware] 0482:0495:kyocera-kpsl:Kyocera::
+# [REVIEW konicaminolta-magicolor-lavaflow: Konica Minolta magicolor LAVAFLOW; verify color/mono geometry on hardware] 132b:2089:km-lavaflow:KONICA MINOLTA::
+# [REVIEW oki-hiperc-color-led: OKI Hi-PER C color LED; verify tray/margin profile on hardware] 06bc:01fb:oki-hiperc:OKI::
+# [REVIEW oki-hiperc-color-led: OKI Hi-PER C color LED; verify tray/margin profile on hardware] 06bc:01c7:oki-hiperc:OKI::
+# [REVIEW pantum-entry-gdi: Pantum entry proprietary raster; verify pantum-pl header compatibility per PID] 232b:0811:pantum-pl:Pantum::
+# [REVIEW pantum-entry-gdi: Pantum entry proprietary raster; verify pantum-pl header compatibility per PID] 232b:0814:pantum-pl:Pantum::
+# [REVIEW pantum-entry-gdi: Pantum entry proprietary raster; verify pantum-pl header compatibility per PID] 232b:1613:pantum-pl:Pantum::
+# [REVIEW lenovo-image-z26-lingxiang: Lenovo Image Z26 / Wi-Fi series; verify IPP-over-USB 7/1/4 vs proprietary USB raster] 17ef:5710:generic-urf-ippusb:Lenovo::
+# [REVIEW huawei-pixlab-bisheng: Huawei PixLab / BiSheng; verify IPP-over-USB 7/1/4 interface vs Huawei CV81 USB wrapper] 12d1:10b6:generic-urf-ippusb:HUAWEI::
+# [REVIEW xiaomi-mijia-iot-printers: Xiaomi/Mijia IoT printers; primarily 2.4GHz Wi-Fi AirPrint/Mopria] 2717:5041:generic-urf-ippusb:Xiaomi::
+# [REVIEW deli-inkjet-d511w: Deli D511W/L512W inkjet; verify uncertified AirPrint/Mopria behavior] 3151:5110:generic-urf-ippusb:Deli::
+# [REVIEW thermal-receipt-escpos-domestic: Domestic ESC/POS receipt printer; confirm 80mm (thermal-escpos-80) vs 58mm (thermal-escpos-58) & shared USB bridge VID:PID] 0483:5720:thermal-escpos-80:::
+# [REVIEW thermal-receipt-escpos-domestic: Domestic ESC/POS receipt printer; confirm 80mm (thermal-escpos-80) vs 58mm (thermal-escpos-58) & shared USB bridge VID:PID] 1fc9:2016:thermal-escpos-80:::
+# [REVIEW thermal-receipt-escpos-domestic: Domestic ESC/POS receipt printer; confirm 80mm (thermal-escpos-80) vs 58mm (thermal-escpos-58) & shared USB bridge VID:PID] 0fe6:811e:thermal-escpos-80:::
+
+# --- Blocked / handled natively in firmware or via USB/IP (:3240) / Raw (:9100) ---
+# [BLOCKED hp-zjstream-coldboot] Cold-boot HP ZjStream (.dl RAM firmware): requires reviewed firmware upload policy in printers.c
+# [BLOCKED hp-xqx-hostbased] HP XQX/SmartInstall host-based PIDs: requires reviewed usb_modeswitch / cold-boot .dl firmware policy
+# [BLOCKED brother-dcpt-inkjet] Brother DCP-T/MFC-T inkjet: brlaser is mono laser only; Wi-Fi models use AirPrint/IPP, USB-only models use Windows USB/IP
+# [BLOCKED samsung-spl1-legacy] Samsung SPL1 (SmartGDI) legacy models: not supported by splix/generic-spl2; use Windows USB/IP
+# [BLOCKED ricoh-lhpl-sp150] Ricoh SP 150 LHPL (64B XOR framing): verify whether firmware ricoh-ddst covers LHPL before enabling
+# [BLOCKED ricoh-binary-gdi-sp210su] Ricoh Binary GDI (SP 210SU/212SU): distinct from PJL DDST v1; requires separate C encoder or USB/IP
+# [BLOCKED konicaminolta-pagepro-min12xxw] Konica Minolta PagePro 12xxW GDI: no built-in C encoder in firmware; use USB/IP or Linux CUPS
+# [BLOCKED konicaminolta-bizhub-entry-gdi] Entry bizhub base GDI (without optional PCL card): no built-in C encoder; use USB/IP
+# [BLOCKED sharp-ar-splc-gdi] Sharp AR entry SPLC GDI (without optional PCL kit): no built-in C encoder; use USB/IP
+# [BLOCKED toshiba-estudio-entry-gdi] Toshiba e-STUDIO entry GDI (without e-BRIDGE): no built-in C encoder; use USB/IP
+# [BLOCKED oki-sidm-24pin-dotmatrix] OKI 24-pin SIDM: route via TCP 9100 Raw passthrough or USB/IP
+# [BLOCKED lenovo-ricoh-lhpl-oem] Lenovo Ricoh-OEM LHPL (LJ2268/M7268/M100D): requires LHPL C encoder (distinct from DDST v1)
+# [BLOCKED deli-laser-m2000-p2000] Deli P2000/M2000 USB proprietary raster: no built-in C encoder (DW/DNW wireless uses AirPrint)
+# [BLOCKED hprt-mt800-portable-a4] HPRT MT800/FT800 A4 proprietary thermal raster (not TSPL); use USB/IP or vendor Linux driver
+# [BLOCKED chinese-24pin-dascom-jolimark-start-deli] Domestic 24-pin dot-matrix (ESC/P-K / OKI 5530SC): use TCP 9100 Raw passthrough or USB/IP
+# [BLOCKED generic-driverless-ipp-everywhere] Generic USB class 07/01/04 fallback (no fixed VID:PID); handled natively by firmware generic-urf-ippusb / generic-ipp-usb
+# [BLOCKED generic-standard-pcl6-ps3] Generic PCL6/PS3 CMD fallback (no fixed VID:PID); handled natively by firmware printers.c auto-match

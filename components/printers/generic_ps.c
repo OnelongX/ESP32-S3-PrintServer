@@ -142,9 +142,13 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
     int w = paper_points[j->paper][0], h = paper_points[j->paper][1];
     const char *cs = bpp == 3 ? "/DeviceRGB" : "/DeviceGray";
     const char *dec = bpp == 3 ? "[0 1 0 1 0 1]" : "[0 1]";
-    char head[700];
+    const char *duplex_cmd =
+        j->io.sides == 1 ? "/Duplex true /Tumble false"
+        : j->io.sides == 2 ? "/Duplex true /Tumble true"
+                           : "/Duplex false";
+    char head[720];
     int n = snprintf(head, sizeof(head),
-                     "%%%%Page: %d %d\n<< /PageSize [%d %d] /Duplex false >> setpagedevice\n"
+                     "%%%%Page: %d %d\n<< /PageSize [%d %d] %s >> setpagedevice\n"
                      "gsave\n%d %d translate\n%d %d scale\n%s setcolorspace\n"
                      "6 dict begin\n"
                      "{ /hx currentfile /ASCIIHexDecode filter def\n"
@@ -153,7 +157,7 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
                      "     /ImageMatrix [%d 0 0 -%d 0 %d] /DataSource rl >> image\n"
                      "  rl closefile hx flushfile\n"
                      "} exec\n",
-                     j->pages + 1, j->pages + 1, w, h, MARGIN_PT, MARGIN_PT, w - 2 * MARGIN_PT, h - 2 * MARGIN_PT, cs,
+                     j->pages + 1, j->pages + 1, w, h, duplex_cmd, MARGIN_PT, MARGIN_PT, w - 2 * MARGIN_PT, h - 2 * MARGIN_PT, cs,
                      j->width, j->height, dec, j->width, j->height, j->height);
     if (n < 0 || (size_t)n >= sizeof(head) || append(j, head, (size_t)n))
         return -1;
@@ -268,6 +272,7 @@ const printer_driver_t generic_ps_driver = {
     .make_model = "Generic PostScript Printer",
     .usb_mfg = "Generic",
     .usb_mdl = "PostScript Printer",
+    .duplex = DUPLEX_NORMAL,
     .color = true,
     .scanner = false,
     .resolutions = {150, 300, 600},

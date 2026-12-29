@@ -52,6 +52,10 @@ const printer_driver_t *print_job_driver(void)
 
 const printer_driver_t *print_job_match_usb(const usb_printer_info_t *info)
 {
+#ifdef PRINTSERVER_QEMU_CLOUD_TEST
+    if (info->vid == 0x04a9 && info->pid == 0x183b && usb_printer_qemu_cups_mismatch())
+        return printer_driver_find("generic-pcl5e");
+#endif
     const printer_driver_t *d = printer_driver_match_usb(info->vid, info->pid, info->device_id, info->product);
     if (info->ipp_usb && !info->ipp_usb_vendor && printer_g3030_ipp(info->vid, info->pid, info->device_id))
         return printer_driver_find("generic-ipp-usb");

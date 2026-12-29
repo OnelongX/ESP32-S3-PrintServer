@@ -90,9 +90,11 @@ try {
       ctx.putImageData(pixels,0,0);
     }};
     try{
-      await renderCupsPdf(noisy,{...o,pages:[0]},()=>{},new AbortController().signal);
+      const large=await renderCupsPdf(noisy,{...o,pages:[0],copies:1},()=>{},new AbortController().signal);
+      if(large.size<=2*1024*1024||large.size>30*1024*1024)throw Error('unexpected large PDF size');
+      await renderCupsPdf(noisy,{...o,pages:[0,0,0,0,0,0,0,0],copies:1},()=>{},new AbortController().signal);
       throw Error('oversize accepted');
-    }catch(e){if(!e.message.includes('2 MB'))throw e;}
+    }catch(e){if(!e.message.includes('30 MiB'))throw e;}
     original.close();
     return stats;
   },documentFixture());

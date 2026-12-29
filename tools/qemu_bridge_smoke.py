@@ -103,6 +103,8 @@ def ipp_request(op, doc=None, path="/ipp/print", job_id=None, doc_format="image/
         fields.append(field(0x42, b'job-name', job_name))
     if job_id is not None:
         fields.append(field(0x21, b'job-id', struct.pack('!I', job_id)))
+    if op == 6:
+        fields.append(field(0x22, b'last-document', bytes([1])))
     if doc is not None:
         fields.append(field(0x49, b'document-format', doc_format.encode('ascii')))
     return struct.pack('!BBHI', 1, 1, op, 42) + b'\x01' + b''.join(fields) + b'\x03' + (doc or b'')
@@ -1665,6 +1667,80 @@ createServer((req,res)=>{{
             server.wait(timeout=10)
 
 
+def test_cloud_driver(web, air, log_text, folder, fixture):
+    # Signed automatic registration, a multi-record response and simulated USB.
+    out = fixture.read_bytes()
+    if len(out)<=32768:
+        # Force multiple records even when the compressed A4 test page fits
+        # one. This transport-only fixture is never sent to physical USB.
+        fixture=folder/'multiblock.prn'
+        out=out[:2048]+bytes(range(256))*256+out[2048:]
+        fixture.write_bytes(out)
+    marker = f'QEMU_RAW bytes={len(out)} crc32={zlib.crc32(out):08x} abort=0'
+    path, host = '/api/cups-print', 'qemu-bridge.local'
+    with local_cloud(folder, fixture) as (token, _):
+        def submit(ticket):
+            return http(web, 'POST', path, b'%PDF-1.7\n'+bytes(range(256))*40,
+                        'application/x-oneprint-cups-pdf', host,
+                        extra_headers={'X-OnePrint-Cups-Ticket':ticket} if ticket else None)
+
+        def offer(reason):
+            deadline=time.monotonic()+50
+            while time.monotonic()<deadline:
+                code,_,data=http(web,'GET',path,host=host)
+                if code==200 and json.loads(data).get('reason')==reason:
+                    return json.loads(data)['ticket']
+                time.sleep(.3)
+            raise AssertionError(('missing offer',reason,data))
+
+        assert http(web,'POST','/test/cups-canon')[0]==204
+        ticket=offer('unmatched')
+        def arm(on, key):
+            code,_,body=http(web,'POST',path,b'', 'application/x-oneprint-system-'+('on' if on else 'off'),host,
+                extra_headers={'X-OnePrint-Cups-Ticket':key})
+            return code,json.loads(body)
+        assert arm(True,'0'*32)[0]==409
+        code,grant=arm(True,ticket)
+        assert code==200 and grant['systemAvailable'] and grant['systemRemaining']>290,(code,grant)
+        assert arm(False,ticket)[1]['systemRemaining']==0
+        assert ipp(air,2,urf_page(8))[0]>=0x400
+        assert arm(True,ticket)[0]==200
+        code,reply=ipp(air,2,urf_page(8))
+        assert code==0 and log_text().count(marker)==1,(code,reply[:300],log_text()[-1200:])
+        assert arm(True,ticket)[0]==409
+        assert ipp(air,2,urf_page(8))[0]>=0x400
+        ticket=offer('unmatched')
+        assert arm(True,ticket)[0]==200
+        code,reply=ipp(air,5)
+        key=b'job-id\x00\x04'
+        assert code==0 and key in reply
+        job=struct.unpack_from('!I',reply,reply.index(key)+len(key))[0]
+        ph=bytearray(1796)
+        for offset,value in [(276,300),(280,300),(372,2480),(376,3508),(384,8),(388,8),(392,2480),(400,18),(420,1)]:
+            struct.pack_into('!I',ph,offset,value)
+        pwg=b'RaS2'+ph+urf_page(8)[44:]
+        packet=ipp_request(6,pwg,job_id=job,doc_format='image/pwg-raster')
+        # Python streams an iterable as HTTP chunks, without Content-Length.
+        status,_,reply=http(air,'POST','/ipp/print',[packet[:90],packet[90:175],packet[175:]],'application/ipp')
+        assert status==200 and len(reply)>8
+        code=struct.unpack_from('!H',reply,2)[0]
+        assert code==0 and log_text().count(marker)==2,(code,reply[:250],log_text()[-850:])
+        ticket=offer('unmatched')
+        status,_,body=submit(ticket)
+        assert status==200 and json.loads(body)['sent'], (status,body)
+        assert log_text().count(marker)==3
+        assert http(web,'POST','/test/cups-mismatch')[0]==204
+        new=offer('mismatch')
+        assert new!=ticket and submit(ticket)[0]==409 and submit(None)[0]==409
+        status,_,body=submit(new)
+        assert status==200 and json.loads(body)['sent'],(status,body)
+        assert log_text().count(marker)==4 and submit(new)[0]==409
+        assert json.loads(http(web,'GET','/api/usb-printer',host=host)[2])['driver']=='generic-pcl5e'
+        result=http(CLOUD_PORT,'GET','/api/v1/control/admin/cups',extra_headers={'Authorization':'Bearer '+token})
+        assert [j['state'] for j in json.loads(result[2])['jobs']]==['usb_sent']*4
+        print('PASS system print grant, revoke, replay, signed URF/PWG Create-Job & Send-Document, signed CUPS blocks, unmatched and mismatch, one-use tickets, USB CRC and receipts')
+
+
 def test_cloud_auto(web, debug, log_text, folder, cups_fixture=None):
     path = '/api/settings/cloud'
     # Emulate an older server's pending response before switching to the
@@ -2545,6 +2621,7 @@ def main():
     parser.add_argument('--cloud', action='store_true', help='exercise the dedicated local cloud build')
     parser.add_argument('--cloud-cups-fixture', type=Path, help='exercise fallback using prior CUPS-generated Canon bytes (requires --cloud)')
     parser.add_argument('--lan-admin', action='store_true', help='exercise private setup and LAN admin (QEMU admin fixture)')
+    parser.add_argument('--cloud-driver', action='store_true', help='signed interactive cloud driver fixture')
     parser.add_argument('--cloud-auto', action='store_true', help='exercise automatic discovery and one-step admin approval')
     parser.add_argument('--cloud-rollback', action='store_true', help='exercise early reboot instead of confirming cloud OTA')
     parser.add_argument('--mac-acl', action='store_true', help='exercise a directly reachable MAC on OpenEth')
@@ -2574,6 +2651,8 @@ def main():
         parser.error('--lan-admin requires --cloud and the admin QEMU fixture')
     if args.cloud and (not args.provisioning or args.mac_acl or args.access != 'off' or args.check_timeout):
         parser.error('--cloud requires plain --provisioning with the dedicated cloud build')
+    if args.cloud_driver and (not args.cloud_cups_fixture or args.cloud_auto):
+        parser.error('--cloud-driver needs --cloud-cups-fixture without --cloud-auto')
     if args.cloud_cups_fixture and (not args.cloud or args.cloud_rollback or not args.cloud_cups_fixture.is_file()):
         parser.error('--cloud-cups-fixture requires --cloud, an existing capture and no --cloud-rollback')
     if args.cloud_auto and (not args.cloud or args.cloud_rollback):
@@ -2646,7 +2725,9 @@ def main():
                     check_print_quality(web, air, 300, 600)
                     return
                 check_web_connection_timeouts(web, air)
-                if args.cloud_auto:
+                if args.cloud_driver:
+                    test_cloud_driver(web, air, log_text, dest, args.cloud_cups_fixture)
+                elif args.cloud_auto:
                     test_cloud_auto(web, debug, log_text, dest, args.cloud_cups_fixture)
                 elif args.cloud_cups_fixture:
                     wait_for('QEMU_CLOUD loopback fixture enabled', 2)

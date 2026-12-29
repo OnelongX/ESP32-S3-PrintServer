@@ -400,7 +400,7 @@
         {#if cups}
           <label class="field small">
             <span><input type="checkbox" bind:checked={cupsConsent} /> 允许本次作业的页面通过加密连接在服务器临时转换</span>
-            <span class="muted">{mismatch ? '检测到本地驱动错配。' : '本地未匹配，已找到在线驱动。'}仅发送所选页面，不上传原文件或文件名。仅支持 A4。</span>
+            <span class="muted">{mismatch ? '本地驱动不匹配或已确认打印异常。' : '本地未匹配，已找到在线驱动。'}仅发送所选页面，不上传原文件或文件名。仅支持 A4。</span>
           </label>
         {/if}
         <div class="field">
@@ -476,7 +476,7 @@
             <button class:on={cupsDpi === 300} aria-pressed={cupsDpi === 300} onclick={() => (cupsDpi = 300)}>高清 · 300 dpi</button>
             <button class:on={cupsDpi === 600} aria-pressed={cupsDpi === 600} onclick={() => (cupsDpi = 600)}>小字 · 600 dpi</button>
           </div>
-          <span class="small muted">仅控制上传页面的精度，实际输出取决于驱动。限 2 MB，照片建议选 300 dpi。</span>
+          <span class="small muted">仅控制上传页面的精度，实际输出取决于驱动。限 30 MiB，照片建议选 300 dpi。</span>
         </div>
         {:else}
         <div class="field">

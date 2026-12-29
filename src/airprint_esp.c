@@ -1,4 +1,5 @@
 #include "airprint_esp.h"
+#include "cloud_control.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -119,6 +120,7 @@ static void get_status(void *ctx, airprint_status_t *st)
     }
     usb_status(ctx, st);
     if (print_job_usb_driver() != s_cfg.driver) st->connected = false;
+    if (cloud_system_active() && !usb_scanner_needs_reconnect()) st->connected = true;
 }
 
 static void usb_status(void *ctx, airprint_status_t *st)
@@ -1090,15 +1092,21 @@ static esp_err_t announce(const char *hostname)
 {
     esp_err_t err = ESP_OK;
     const printer_driver_t *drv = s_cfg.driver;
-    bool has_printer = (strcmp(MODE, "dev") == 0) || (print_job_active_driver() != NULL);
+    bool has_printer = (strcmp(MODE, "dev") == 0) || cloud_system_active() || (print_job_active_driver() != NULL);
     bool scan = scan_available(NULL) && (strcmp(MODE, "dev") == 0 || scan_escl_available(NULL));
     char adminurl[96];
     snprintf(adminurl, sizeof(adminurl), "http://%s.local/", hostname);
     if (has_printer && drv) {
         char product[64], urf[64];
-        int duplex = printer_driver_duplex(drv, s_cfg.printer_id);
+        const bool sys = cloud_system_active();
+        const printer_driver_t *usb_drv = print_job_usb_driver();
+        const bool color = sys ? (usb_drv ? usb_drv->color : true) : drv->color;
+        int duplex = sys ? 0 : printer_driver_duplex(drv, s_cfg.printer_id);
         snprintf(product, sizeof(product), "(%s)", drv->usb_mdl);
-        printer_driver_urf(drv, duplex, urf, sizeof(urf));
+        if (sys)
+            snprintf(urf, sizeof(urf), "V1.4,CP1,W8%s,RS300-600,MT1,PQ3-4-5", color ? ",SRGB24" : "");
+        else
+            printer_driver_urf(drv, duplex, urf, sizeof(urf));
         // Bonjour Printing / AirPrint TXT record.
         // espressif/mdns prepends each item onto its internal TXT linked list,
         // so list items in reverse wire order to emit txtvers=1 first (RFC 6763 6.5).
@@ -1115,10 +1123,10 @@ static esp_err_t announce(const char *hostname)
             {"kind", "document"},
             {"Copies", "F"},
             {"Duplex", duplex ? "T" : "F"},
-            {"Color", drv->color ? "T" : "F"},
+            {"Color", color ? "T" : "F"},
             {"UUID", s_uuid},
             {"URF", urf},
-            {"pdl", s_cfg.pdf_spool_bytes ? AIRPRINT_PDL_PDF : AIRPRINT_PDL},
+            {"pdl", s_cfg.pdf_spool_bytes && !sys ? AIRPRINT_PDL_PDF : AIRPRINT_PDL},
             {"priority", "50"},
             {"adminurl", adminurl},
             {"note", ""},
@@ -1254,7 +1262,7 @@ void airprint_esp_driver_changed(void)
     if (strcmp(MODE, "dev") != 0) {
         mdns_service_remove_all();
         announce_usbip();
-        if (print_job_active_driver() || scan_available(NULL))
+        if (print_job_active_driver() || cloud_system_active() || scan_available(NULL))
             announce(s_hostname);
     }
     xSemaphoreGive(s_identity_lock);
@@ -1387,6 +1395,9 @@ esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_j
         .port = IPP_PORT,
         .web_port = WEB_PORT,
         .get_status = get_status,
+        .system_active = cloud_system_active,
+        .system_route = cloud_system_route,
+        .system_print = cloud_system_print,
         .job_open = job_open,
         .job_wait_open = default_wait_open,
         .job_write = job_write,
@@ -1481,7 +1492,7 @@ esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_j
         set_identity(print_job_driver());
     set_scan_identity();
     s_identity_ready = true;
-    if (strcmp(MODE, "dev") == 0 || print_job_active_driver() || scan_available(NULL)) {
+    if (strcmp(MODE, "dev") == 0 || print_job_active_driver() || cloud_system_active() || scan_available(NULL)) {
         err = announce(hostname);
         if (err == ESP_OK && sta_netif)
             err = mdns_netif_action(sta_netif, MDNS_EVENT_ANNOUNCE_IP4);

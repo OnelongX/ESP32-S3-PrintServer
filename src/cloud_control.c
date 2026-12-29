@@ -100,9 +100,16 @@ static atomic_bool started;
 static atomic_bool online;
 static atomic_bool cups_busy, remote_enabled, sync_print_consent;
 static atomic_bool usbip_mode;
-static atomic_uint cups_generation;
+// Lease fields protected by settings_lock, invalidation may be asynchronous.
+#include "system_print.h"
+static system_grant_t cups_grant;
+static atomic_uint system_until,grant_generation;
+static unsigned cups_generation, cups_mismatch_until;
+static const printer_driver_t *cups_local_driver;
+static char cups_ticket[33];
+static uint8_t cups_identity[32];
 static atomic_uint cups_ready_until;
-#define CUPS_UPLOAD_MAX (2 * 1024 * 1024)
+#define CUPS_UPLOAD_MAX SYSTEM_MAX
 #define CUPS_RESULT_MAX (4 * 1024 * 1024)
 static TaskHandle_t worker_handle;
 static SemaphoreHandle_t settings_lock;
@@ -859,7 +866,6 @@ static void command(char *s) {
 }
 static void cloud_poll(void) {
     // Keep the last acknowledged state visible until this poll has a result.
-    atomic_store(&cups_ready_until,0);
     unsigned start_mode=atomic_load(&mode), link=LINK_LOCAL_ERROR;
     if(!(start_mode&1))return;
     if(!bound_id[0])goto contact;
@@ -929,7 +935,10 @@ static void cloud_poll(void) {
         bool ok=false;
         link=LINK_UNREACHABLE;
         esp_http_client_set_method(cli,HTTP_METHOD_POST);
-        if(signed_json(cli,"poll",body,n)&&esp_http_client_open(cli,n)==ESP_OK&&enabled(0)&&esp_http_client_write(cli,body,n)==n) {
+        if(signed_json(cli,"poll",body,n)&&
+           esp_http_client_set_header(cli,"X-OnePrint-System-Print","v1")==ESP_OK&&
+           esp_http_client_set_header(cli,"X-OnePrint-CUPS-Capability","mismatch-v1")==ESP_OK&&
+           esp_http_client_open(cli,n)==ESP_OK&&enabled(0)&&esp_http_client_write(cli,body,n)==n) {
             int64_t len=esp_http_client_fetch_headers(cli);
             int status=len>=0?esp_http_client_get_status_code(cli):0;
             if(status!=200)link=http_link(status);
@@ -947,10 +956,25 @@ static void cloud_poll(void) {
         if(ok) {
             cloud_contact(LINK_OK);
             atomic_store(&online,true);
-            if(!strcmp(response,"cups-ready")&&usb_generation==usb_printer_generation()) {
-                atomic_store(&cups_generation,usb_generation);
-                atomic_store(&cups_ready_until,(unsigned)(esp_timer_get_time()/1000000)+65);
-            }
+            unsigned now=(unsigned)(esp_timer_get_time()/1000000);
+            bool system=!strcmp(response,drv?"cups-ready-mismatch-ipp":"cups-ready-ipp");
+            if((system||!strcmp(response,drv?"cups-ready-mismatch":"cups-ready")) &&
+               !atomic_load(&usbip_mode)&&i.raw_stream&&!i.ipp_usb&&usb_generation==usb_printer_generation()) {
+                if(cups_ready_until<=now||cups_generation!=usb_generation||cups_local_driver!=drv||memcmp(cups_identity,h,sizeof h)) {
+                    uint8_t nonce[16];
+                    esp_fill_random(nonce,sizeof nonce);
+                    cups_grant.until=0;
+                    hex(cups_ticket,nonce,sizeof nonce);
+                    memcpy(cups_identity,h,sizeof h);
+                }
+                cups_grant.supported=system;
+                if(!system)cups_grant.until=0;
+                system_until=(unsigned)cups_grant.until;
+                cups_generation=usb_generation;
+                cups_local_driver=drv;
+                cups_ready_until=now+65;
+                cups_mismatch_until=drv?now+65:0;
+            } else cups_ready_until=0;
         }
         xSemaphoreGive(settings_lock);
         if(ok)link=LINK_OK;
@@ -983,6 +1007,7 @@ contact:
         xSemaphoreTake(settings_lock,portMAX_DELAY);
         if(atomic_load(&mode)==start_mode) {
             atomic_store(&online,false);
+            atomic_store(&cups_ready_until,0);
             cloud_contact(link);
         }
         xSemaphoreGive(settings_lock);
@@ -1078,6 +1103,14 @@ static void worker(void *arg) {
                 if(!atomic_load(&online))atomic_store(&sync_print_consent,false);
                 break;
             }
+#ifndef PRINTSERVER_QEMU_SELFTEST
+            static bool announced;
+            bool active=cloud_system_active();
+            if(active!=announced&&!atomic_load(&cups_busy)&&!airprint_jobs_pending()){
+                announced=active;
+                airprint_esp_driver_changed();
+            }
+#endif
             support_step();
             vTaskDelay(pdMS_TO_TICKS(500));
         }
@@ -1393,21 +1426,27 @@ static bool cups_ready(unsigned generation)
 {
     return atomic_load(&started) && enabled(0) && !atomic_load(&usbip_mode) && !printer_target_is_net() &&
         atomic_load(&cups_ready_until) > (unsigned)(esp_timer_get_time()/1000000) &&
-        atomic_load(&cups_generation) == generation && generation == usb_printer_generation() &&
-        usb_printer_get_info(&(usb_printer_info_t){0}) && !print_job_usb_driver();
+        cups_generation == generation && generation == usb_printer_generation() &&
+        usb_printer_get_info(&(usb_printer_info_t){0}) && print_job_usb_driver()==cups_local_driver;
 }
 
 typedef struct {
     airprint_http_t *http;
     unsigned generation;
     int64_t deadline;
-    char id[37], digest[65];
+    const printer_driver_t *local;
+    bool (*cancel)(void *);
+    void *ctx;
+    char id[37], digest[65], root[65];
+    size_t output;
+    bool invalid;
 } cups_job_t;
 
 static bool cups_stopped(void *arg)
 {
     cups_job_t *job=arg;
-    return !enabled(0)||printer_target_is_net()||usb_printer_generation()!=job->generation||
+    return (job->cancel&&job->cancel(job->ctx))||!enabled(0)||atomic_load(&usbip_mode)||printer_target_is_net()||usb_printer_generation()!=job->generation||
+        print_job_usb_driver()!=job->local||
         web_ota_busy()||management_restarting()||esp_timer_get_time()>job->deadline||airprint_http_peer_closed(job->http);
 }
 
@@ -1415,8 +1454,21 @@ static esp_err_t cups_header(esp_http_client_event_t *e)
 {
     if(e->event_id!=HTTP_EVENT_ON_HEADER)return ESP_OK;
     cups_job_t *j=e->user_data;
-    if(!strcasecmp(e->header_key,"X-Job-ID")&&strlen(e->header_value)==36) memcpy(j->id,e->header_value,37);
-    if(!strcasecmp(e->header_key,"X-Output-SHA256")&&strlen(e->header_value)==64) memcpy(j->digest,e->header_value,65);
+    const char *v=e->header_value;
+    if(!strcasecmp(e->header_key,"X-OnePrint-Output-Length")) {
+        if(j->output||!*v||*v=='0'||strlen(v)>7||strspn(v,"0123456789")!=strlen(v))j->invalid=true;
+        else j->output=strtoul(v,NULL,10);
+    } else {
+        char *field=NULL;
+        size_t size=64;
+        if(!strcasecmp(e->header_key,"X-Job-ID")) {field=j->id;size=36;}
+        if(!strcasecmp(e->header_key,"X-Output-SHA256"))field=j->digest;
+        if(!strcasecmp(e->header_key,"X-OnePrint-Block-Root"))field=j->root;
+        if(field) {
+            if(*field||strlen(v)!=size)j->invalid=true;
+            else memcpy(field,v,size+1);
+        }
+    }
     return ESP_OK;
 }
 
@@ -1452,18 +1504,24 @@ static esp_err_t cups_sink_begin(usb_job_stop_fn stop,void *ctx)
 
 #include "remote_print.inc"
 
-static const char *cups_send(airprint_http_t *h,unsigned generation,int64_t n,bool *sent)
+static const char *cups_send(airprint_http_t *h,unsigned generation,const printer_driver_t *local,
+                             const uint8_t offered[32],int64_t n,bool *sent,
+                             const char *raster,bool (*cancel)(void *),void *ctx)
 {
+    const bool chunked=n<0;
+    if(n>SYSTEM_MAX || (chunked&&!raster) || (!chunked&&raster&&n<44))return "invalid_raster";
+    system_input_t input={.http=h,.format=raster,.length=n};
     usb_printer_info_t i;
     uint8_t ih[32];
     char m[96],d[96],cmd[96],printer[65],gen[12];
-    if(!usb_printer_get_info(&i)||i.ipp_usb||!identity(&i,m,d,cmd,ih)||!bound_id[0])return "cloud_unavailable";
+    if(!usb_printer_get_info(&i)||i.ipp_usb||!i.raw_stream||!identity(&i,m,d,cmd,ih)||memcmp(ih,offered,32)||!bound_id[0])return "cloud_unavailable";
     hex(printer,ih,sizeof ih);
     snprintf(gen,sizeof gen,"%u",generation);
     request_stamp_t stamp;
     psa_hash_operation_t upload=PSA_HASH_OPERATION_INIT;
     uint8_t body_sha[32],signature[64];size_t sha_size=0;
-    cups_job_t job={.http=h,.generation=generation,.deadline=esp_timer_get_time()+75000000};
+    const int64_t upload_max_deadline=esp_timer_get_time()+240000000;
+    cups_job_t job={.cancel=cancel,.ctx=ctx,.local=local,.http=h,.generation=generation,.deadline=esp_timer_get_time()+45000000};
     const esp_http_client_config_t config={.url=HOST "/api/v1/control/cups",.timeout_ms=55000,.buffer_size=1024,.buffer_size_tx=1024,
         .disable_auto_redirect=true,.crt_bundle_attach=esp_crt_bundle_attach,.event_handler=cups_header,.user_data=&job};
     esp_http_client_handle_t c=esp_http_client_init(&config);
@@ -1474,46 +1532,99 @@ static const char *cups_send(airprint_http_t *h,unsigned generation,int64_t n,bo
     stage="connect";
     esp_http_client_set_method(c,HTTP_METHOD_POST);
     esp_http_client_set_timeout_ms(c,8000);
-    if(!device_headers(c,&stamp,SIGNED_PDF)||
+    if(!device_headers(c,&stamp,raster?SIGNED_RASTER:SIGNED_PDF)||
        psa_hash_setup(&upload,PSA_ALG_SHA_256)!=PSA_SUCCESS||
        esp_http_client_set_header(c,"X-Device-Signature","suffix-v1")!=ESP_OK||
+       (local&&esp_http_client_set_header(c,"X-OnePrint-Local-Driver",local->id)!=ESP_OK)||
+       esp_http_client_set_header(c,"X-OnePrint-Blocks","sha256-32k-v1")!=ESP_OK||
+       esp_http_client_set_header(c,"X-OnePrint-CUPS-Capability","mismatch-v1")!=ESP_OK||
        esp_http_client_set_header(c,"X-Printer-Identity",printer)!=ESP_OK||
        esp_http_client_set_header(c,"X-USB-Generation",gen)!=ESP_OK||
-       esp_http_client_set_header(c,"X-Device-Boot",boot_id)!=ESP_OK||esp_http_client_open(c,(int)n+64)!=ESP_OK)goto cleanup;
+       esp_http_client_set_header(c,"X-Device-Boot",boot_id)!=ESP_OK||esp_http_client_open(c,chunked?-1:(int)n+64)!=ESP_OK)goto cleanup;
     stage="upload";
-    for(int64_t left=n;left>0;) {
+    while(!input.eof) {
         if(cups_stopped(&job)){stage="upload stopped";goto cleanup;}
-        int got=airprint_http_read_some(h,block,left>4096?4096:(size_t)left);
-        if(got<=0){stage="short upload";goto cleanup;}
+        int got=system_read(&input,block,4096);
+        if(got<0){stage="invalid upload";goto cleanup;}
+        if(!got)break;
         if(psa_hash_update(&upload,block,got)!=PSA_SUCCESS)goto cleanup;
-        if(esp_http_client_write(c,(const char*)block,got)!=got){stage="cloud write";goto cleanup;}
-        left-=got;
+        if((chunked&&esp_http_client_chunk_write_begin(c,got))||
+           esp_http_client_write(c,(const char*)block,got)!=got||
+           (chunked&&esp_http_client_chunk_write_end(c,false))){stage="cloud write";goto cleanup;}
+        int64_t next_dl=esp_timer_get_time()+45000000;
+        job.deadline=next_dl<upload_max_deadline?next_dl:upload_max_deadline;
     }
-    stage="sign PDF";
+    free(block);
+    block=NULL;
+    stage="sign upload";
+    stamp.raster=raster!=NULL;
+    stamp.local_driver=local?local->id:NULL;
     if(cups_stopped(&job)||psa_hash_finish(&upload,body_sha,sizeof body_sha,&sha_size)!=PSA_SUCCESS||sha_size!=32||
        !sign_request(&stamp,"cups",body_sha,printer,gen,signature)||
-       esp_http_client_write(c,(const char*)signature,64)!=64)goto cleanup;
+       (chunked&&esp_http_client_chunk_write_begin(c,64))||
+       esp_http_client_write(c,(const char*)signature,64)!=64||
+       (chunked&&esp_http_client_chunk_write_end(c,true)))goto cleanup;
     stage="response";
+    job.deadline=esp_timer_get_time()+65000000;
     esp_http_client_set_timeout_ms(c,55000);
     int64_t len=esp_http_client_fetch_headers(c);
     if(esp_http_client_get_status_code(c)==503) {error="converter_busy";goto cleanup;}
-    if(len<100||len>CUPS_RESULT_MAX||esp_http_client_is_chunked_response(c)||esp_http_client_get_status_code(c)!=200||!uuid(job.id))goto cleanup;
+    const bool framed=job.output||job.root[0];
+    const size_t bytes=framed?job.output:(size_t)len;
+    if(job.invalid||bytes<100||bytes>CUPS_RESULT_MAX||len!=(int64_t)(bytes+(framed?32*((bytes+32767)/32768):0))||
+       esp_http_client_is_chunked_response(c)||esp_http_client_get_status_code(c)!=200||!uuid(job.id))goto cleanup;
     stage="digest header";
     uint8_t want[32],actual[32];
     if(!unhex(job.digest,want,sizeof want)||cups_stopped(&job))goto cleanup;
-    // Wait behind active print/scan work before reserving the shared buffer.
-    // No USB write happens until the entire response validates.
+    // Legacy servers use whole-job integrity. New servers authenticate each
+    // record against the TLS-pinned chain before any of its bytes reach USB.
+    uint8_t next[32];
+    if(framed&&!unhex(job.root,next,sizeof next))goto cleanup;
     job.deadline=esp_timer_get_time()+95000000;
     error="usb_busy";
-    if(cups_stopped(&job)||print_job_usb_driver()||
+    if(cups_stopped(&job)||
        cups_sink_begin(cups_stopped,&job)!=ESP_OK)goto cleanup;
     owns_usb=true;
-    stage="download";
+    stage="reserve result buffer";
     size_t cap;
-    spool=sbuf_acquire_sized(SBUF_PRINT,(size_t)len,&cap);
-    if(!spool||len>cap)goto cleanup;
+    size_t need=framed?(bytes>32768?32768:bytes)+32:bytes;
+    spool=sbuf_acquire_sized(SBUF_PRINT,need,&cap);
+    if(!spool||need>cap)goto cleanup;
     error="conversion_failed";
     esp_http_client_set_timeout_ms(c,8000);
+    if(framed) {
+        job.deadline=esp_timer_get_time()+125000000;
+        stage="start output digest";
+        if(psa_hash_setup(&upload,PSA_ALG_SHA_256)!=PSA_SUCCESS)goto cleanup;
+        for(size_t left=bytes;left;) {
+            size_t count=left>32768?32768:left;
+            for(size_t at=0;at<count+32;) {
+                stage="receive stopped";
+                if(cups_stopped(&job))goto cleanup;
+                stage="receive block";
+                size_t take=count+32-at;
+                int got=esp_http_client_read(c,(char*)spool+at,take>4096?4096:take);
+                if(got<=0)goto cleanup;
+                at+=got;
+            }
+            stage="verify block";
+            if(!digest(spool,count+32,actual)||memcmp(actual,next,32)||
+               psa_hash_update(&upload,spool+32,count)!=PSA_SUCCESS)goto cleanup;
+            memcpy(next,spool,32);
+            if(count==left&&(!esp_http_client_is_complete_data_received(c)||memcmp(next,(uint8_t[32]){0},32)||
+               psa_hash_finish(&upload,actual,32,&sha_size)!=PSA_SUCCESS||sha_size!=32||memcmp(actual,want,32)))goto cleanup;
+            stage="write USB block";
+            for(size_t at=0;at<count;at+=4096) {
+                if(cups_stopped(&job))goto cleanup;
+                wrote_usb=true;
+                error="usb_unconfirmed";
+                if(cups_sink_write(spool+32+at,count-at>4096?4096:count-at)!=ESP_OK)goto cleanup;
+            }
+            left-=count;
+        }
+        *sent=!cups_stopped(&job)&&cups_sink_flush()==ESP_OK&&!cups_stopped(&job);
+        goto cleanup;
+    }
     job.deadline=esp_timer_get_time()+35000000;
     for(size_t at=0;at<(size_t)len;) {
         if(cups_stopped(&job))goto cleanup;
@@ -1529,7 +1640,7 @@ static const char *cups_send(airprint_http_t *h,unsigned generation,int64_t n,bo
     stage="USB";
     job.deadline=esp_timer_get_time()+90000000;
     size_t at=0;
-    while(at<(size_t)len&&!cups_stopped(&job)&&!print_job_usb_driver()) {
+    while(at<(size_t)len&&!cups_stopped(&job)) {
         size_t count=(size_t)len-at;if(count>4096)count=4096;
         wrote_usb=true;
         if(cups_sink_write(spool+at,count)!=ESP_OK)break;
@@ -1537,7 +1648,9 @@ static const char *cups_send(airprint_http_t *h,unsigned generation,int64_t n,bo
     }
     *sent=at==(size_t)len&&!cups_stopped(&job)&&cups_sink_flush()==ESP_OK&&usb_printer_generation()==generation;
 cleanup:
-    if(!*sent)ESP_LOGW("cloud","CUPS job stopped at %s (%d)",stage,c?esp_http_client_get_status_code(c):0);
+    if(!*sent)ESP_LOGW("cloud","CUPS job stopped at %s (%d), internal heap %u, largest %u",stage,
+        c?esp_http_client_get_status_code(c):0,(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+        (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     if(c)esp_http_client_cleanup(c);
     if(spool){erase(spool,cap);sbuf_release(SBUF_PRINT,0);}
     if(owns_usb)cups_sink_end(wrote_usb&&!*sent);
@@ -1545,6 +1658,55 @@ cleanup:
     psa_hash_abort(&upload);
     cups_receipt(job.id,*sent);
     return error;
+}
+
+// Only the discovery path uses this lock-free hint. The upload always
+// revalidates the grant, peer and USB identity under settings_lock.
+bool cloud_system_active(void)
+{
+    unsigned now=(unsigned)(esp_timer_get_time()/1000000);
+    return system_until>now && cups_ready_until>now && grant_generation==usb_printer_generation() &&
+           enabled(0) && !atomic_load(&usbip_mode) && !printer_target_is_net();
+}
+
+uint32_t cloud_system_route(airprint_http_t *h)
+{
+    if(!atomic_load(&started)||printer_target_is_net())return 0;
+    uint32_t result=0;
+    xSemaphoreTake(settings_lock,portMAX_DELAY);
+    unsigned gen=usb_printer_generation();
+    if(cups_ready(gen))
+        result=system_serial(&cups_grant,h,esp_timer_get_time()/1000000);
+    else if(!print_job_usb_driver() || (gen==cups_generation && cups_local_driver &&
+            cups_local_driver==print_job_usb_driver() && (atomic_load(&cups_busy)||
+            (enabled(0)&&cups_mismatch_until>(unsigned)(esp_timer_get_time()/1000000)))))
+        result=UINT32_MAX;
+    xSemaphoreGive(settings_lock);
+    return result;
+}
+
+bool cloud_system_print(airprint_http_t *h,uint32_t serial,const char *format,bool (*cancel)(void *),void *ctx)
+{
+    if(!serial||serial==UINT32_MAX||!atomic_load(&started))return false;
+    unsigned gen=usb_printer_generation();
+    uint8_t offered[32];
+    xSemaphoreTake(settings_lock,portMAX_DELAY);
+    bool ok=cups_ready(gen)&&system_serial(&cups_grant,h,esp_timer_get_time()/1000000)==serial&&
+        !polling&&!atomic_exchange(&cups_busy,true);
+    const printer_driver_t *local=cups_local_driver;
+    if(ok){
+        memcpy(offered,cups_identity,sizeof offered);
+        cups_grant.until=0;
+        system_until=0;
+        cups_ready_until=0;
+    }
+    xSemaphoreGive(settings_lock);
+    if(!ok)return false;
+    bool sent=false;
+    cups_send(h,gen,local,offered,airprint_http_body_length(h),&sent,format,cancel,ctx);
+    atomic_store(&cups_busy,false);
+    atomic_store(&sync_print_consent,true);
+    return sent;
 }
 
 bool cloud_cups_http(airprint_http_t *h,const char *method)
@@ -1556,39 +1718,71 @@ bool cloud_cups_http(airprint_http_t *h,const char *method)
     } else if(!airprint_token_matches(LAN_TOKEN,airprint_http_auth_token(h))) {
         airprint_http_close_after_response(h);
         reply(h,"401 Unauthorized","{\"error\":\"denied\"}");
-    } else if(!strcmp(method,"GET")) {
-        airprint_http_close_after_response(h);
-        reply(h,"200 OK",cups_ready(gen)?"{\"ready\":true}":"{\"ready\":false}");
-    } else if(strcmp(method,"POST")) {
+    } else if(strcmp(method,"GET")&&strcmp(method,"POST")) {
         airprint_http_close_after_response(h);
         reply(h,"405 Method Not Allowed","{}");
-    } else if(!cups_ready(gen)) {
-        airprint_http_close_after_response(h);
-        reply(h,"409 Conflict","{\"error\":\"no_reviewed_driver\"}");
     } else {
+        const bool read=!strcmp(method,"GET");
+        const char *ticket=airprint_http_cups_ticket(h);
+        const char *type=airprint_http_content_type(h);
+        bool on=!read&&!strcmp(type,SYSTEM_ON);
+        bool adjust=on||(!read&&!strcmp(type,SYSTEM_OFF));
+        unsigned now=(unsigned)(esp_timer_get_time()/1000000), remaining=0;
+        bool available=false;
+        char lease[sizeof cups_ticket]="";
+        uint8_t identity_at_offer[32];
+        const printer_driver_t *local=NULL;
+        bool ready=false, reserved=false;
+        if(atomic_load(&started)&&xSemaphoreTake(settings_lock,0)==pdTRUE) {
+            ready=cups_ready(gen);
+            if(ready) {
+                local=cups_local_driver;
+                memcpy(lease,cups_ticket,sizeof lease);
+                memcpy(identity_at_offer,cups_identity,sizeof identity_at_offer);
+                if(!read&&((adjust||local||ticket[0])&&strcmp(ticket,lease)))ready=false;
+                if(adjust&&ready){
+                    ready=airprint_http_body_length(h)==0&&system_set(&cups_grant,h,now,on);
+                    grant_generation=gen;
+                    system_until=(unsigned)cups_grant.until;
+                }
+                available=system_available(&cups_grant,h,now);
+                if(available&&cups_grant.until>now)remaining=(unsigned)(cups_grant.until-now);
+                if(!read&&!adjust&&ready&&!polling&&!atomic_exchange(&cups_busy,true)) {
+                    cups_grant.until=0;
+                    system_until=0;
+                    reserved=true;
+                    cups_ready_until=0;
+                }
+            }
+            xSemaphoreGive(settings_lock);
+        }
+        if(read||(adjust&&ready)) {
+            airprint_http_close_after_response(h);
+            char json[200];
+            if(ready)snprintf(json,sizeof json,"{\"ready\":true,\"reason\":\"%s\",\"ticket\":\"%s\",\"systemAvailable\":%s,\"systemRemaining\":%u}",local?"mismatch":"unmatched",lease,available?"true":"false",remaining);
+            reply(h,"200 OK",ready?json:"{\"ready\":false}");
+            return true;
+        }
+        if(!ready) {
+            airprint_http_close_after_response(h);
+            reply(h,"409 Conflict","{\"error\":\"no_reviewed_driver\"}");
+            return true;
+        }
+        if(!reserved) {
+            airprint_http_close_after_response(h);
+            reply(h,"503 Service Unavailable","{\"error\":\"converter_busy\"}");
+            return true;
+        }
         int64_t n=airprint_http_body_length(h);
         if(strcmp(airprint_http_content_type(h),"application/x-oneprint-cups-pdf")||n<8||n>CUPS_UPLOAD_MAX) {
+            atomic_store(&cups_busy,false);
             airprint_http_close_after_response(h);
             reply(h,"400 Bad Request","{\"error\":\"invalid_pdf\"}");
         } else {
-            bool reserved=false;
-            if(xSemaphoreTake(settings_lock,0)==pdTRUE) {
-                reserved=cups_ready(gen)&&!atomic_exchange(&cups_busy,true);
-                xSemaphoreGive(settings_lock);
-            }
-            if(!reserved) {
-                airprint_http_close_after_response(h);
-                reply(h,"503 Service Unavailable","{\"error\":\"converter_busy\"}");
-                return true;
-            }
-            static bool warned_no_token;
-            if(!LAN_TOKEN[0]&&!warned_no_token) {
-                warned_no_token=true;
-                ESP_LOGW("cloud", "CUPS/cloud print accepted without a LAN token; set LAN_TOKEN or an ACL on shared LANs");
-            }
             bool sent=false;
-            const char *error=cups_send(h,gen,n,&sent);
+            const char *error=cups_send(h,gen,local,identity_at_offer,n,&sent,NULL,NULL,NULL);
             atomic_store(&cups_busy,false);
+            atomic_store(&sync_print_consent,true);
             char json[64];
             snprintf(json,sizeof json,"{\"error\":\"%s\"}",error);
             airprint_http_close_after_response(h);

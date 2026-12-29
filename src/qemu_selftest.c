@@ -71,9 +71,8 @@
 // network during the 600 dpi print test). Streams wrap it many times; a kept
 // scan does not fit and must fail cleanly.
 #ifdef PRINTSERVER_QEMU_CLOUD_TEST
-// Cloud tests also hold two catalog buffers and a signing worker. Leave
-// space for IPP on PSRAM-less QEMU. The A4 CUPS fixture fits in 16 KiB.
-#define SCAN_BUF_SIZE (16 * 1024)
+// Exactly one authenticated CUPS record, smaller than the multi-block fixture.
+#define SCAN_BUF_SIZE (32 * 1024 + 32)
 #else
 #define SCAN_BUF_SIZE (48 * 1024)
 #endif
@@ -566,9 +565,10 @@ static bool http_handler(void *ctx, airprint_http_t *h, const char *method, cons
     }
 #endif
 #ifdef PRINTSERVER_QEMU_CLOUD_TEST
-    if (!strcmp(method,"POST") && (!strcmp(path,"/test/cups-canon")||!strcmp(path,"/test/cups-samsung"))) {
+    if (!strcmp(method,"POST") && (!strcmp(path,"/test/cups-canon")||!strcmp(path,"/test/cups-samsung")||!strcmp(path,"/test/cups-mismatch"))) {
         usb_diag_event(UD_DETACH,0,0);
-        usb_printer_qemu_cups_fixture(!strcmp(path,"/test/cups-canon"));
+        usb_printer_qemu_cups_fixture(!strcmp(path,"/test/cups-canon")?QEMU_CUPS_CANON:
+            !strcmp(path,"/test/cups-mismatch")?QEMU_CUPS_MISMATCH:QEMU_CUPS_SAMSUNG);
         usb_printer_info_t info;
         if(usb_printer_get_info(&info))print_job_set_printer(&info);
         airprint_http_send(h,"204 No Content","text/plain","",0);
@@ -1177,6 +1177,11 @@ void app_main(void)
         .port = 631,
         .web_port = 80,
         .get_status = get_status,
+#ifdef PRINTSERVER_QEMU_CLOUD_TEST
+        .system_active = cloud_system_active,
+        .system_route = cloud_system_route,
+        .system_print = cloud_system_print,
+#endif
         .job_open = job_open,
         .job_wait_open = job_wait_open,
         .job_write = job_write,

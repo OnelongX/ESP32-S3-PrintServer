@@ -58,6 +58,11 @@ typedef struct {
 
     // platform hooks; all optional except job_write
     void (*get_status)(void *ctx, airprint_status_t *st);
+    // 0 selects local printing, UINT32_MAX rejects, otherwise a one-use grant.
+    uint32_t (*system_route)(airprint_http_t *h);
+    bool (*system_print)(airprint_http_t *h, uint32_t serial, const char *format,
+                         bool (*cancel)(void *), void *job);
+    bool (*system_active)(void);
     int (*job_open)(void *ctx);                 // claim the printer, 0 = ok
     int (*job_write)(void *ctx, const uint8_t *data, size_t len);  // < 0 aborts
     int (*job_sync)(void *ctx, const char *what);   // flush, then optionally wait for a named reply
@@ -128,6 +133,7 @@ bool airprint_http_local_sockaddr(airprint_http_t *h, struct sockaddr_storage *o
 const char *airprint_http_host(airprint_http_t *h);
 // The request's If-None-Match header ("" if none).
 const char *airprint_http_if_none_match(airprint_http_t *h);
+const char *airprint_http_cups_ticket(airprint_http_t *h);
 // The request's token from X-Print-Token or Authorization: Bearer ("" if none).
 const char *airprint_http_auth_token(airprint_http_t *h);
 const char *airprint_http_admin_session(airprint_http_t *h);

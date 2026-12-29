@@ -3,12 +3,13 @@
 #pragma once
 #include "esp_mac.h"
 
+#define SIGNED_RASTER "application/vnd.oneprint.signed-raster"
 #define SIGNED_PDF "application/vnd.oneprint.signed-pdf"
 static char bound_id[65];
 static int64_t server_offset;
 static char factory_mac[13];
 typedef struct { uint8_t owner[32], secret[32]; } signing_record_t;
-typedef struct { char stamp[16],nonce[33]; } request_stamp_t;
+typedef struct { char stamp[16],nonce[33]; const char *local_driver; bool raster; } request_stamp_t;
 
 static bool factory_identity(void) {
     uint8_t mac[6];
@@ -81,6 +82,8 @@ static bool registration_body(char out[192]) {
 }
 
 static bool device_headers(esp_http_client_handle_t c,request_stamp_t *s,const char *type) {
+    s->local_driver=NULL;
+    s->raster=false;
     if(!bound_id[0]||!server_offset)return false;
     uint8_t random[16];
     esp_fill_random(random,sizeof random);
@@ -93,14 +96,14 @@ static bool device_headers(esp_http_client_handle_t c,request_stamp_t *s,const c
 }
 
 // Keep empty header positions. Firmware never supplies LAN, remote or patch
-// headers. A signed PDF appends the raw signature after its final byte.
+// headers. A signed PDF or raster appends the raw signature after its final byte.
 static bool sign_request(const request_stamp_t *s,const char *path,const uint8_t hash[32],
                          const char *printer,const char *gen,uint8_t sig[64]) {
     char sha[65],text[512];
     hex(sha,hash,32);
-    int n=snprintf(text,sizeof text,"OnePrint-Device-v1\n%s\n%s\n%s\n%s\nPOST\n/api/v1/control/%s\n%s\n%s\n%s\n%s\n\n\n\n%s",
-        bound_id,factory_mac,s->stamp,s->nonce,path,printer?SIGNED_PDF:"application/json",
-        printer?printer:"",printer?boot_id:"",gen?gen:"",sha);
+    int n=snprintf(text,sizeof text,"OnePrint-Device-v1\n%s\n%s\n%s\n%s\nPOST\n/api/v1/control/%s\n%s\n%s\n%s\n%s\n\n\n\n%s%s%s",
+        bound_id,factory_mac,s->stamp,s->nonce,path,printer?(s->raster?SIGNED_RASTER:SIGNED_PDF):"application/json",
+        printer?printer:"",printer?boot_id:"",gen?gen:"",s->local_driver?s->local_driver:"",s->local_driver?"\n":"",sha);
     uint8_t message[32];
     psa_key_id_t key;
     if(n<1||(size_t)n>=sizeof text||!digest(text,n,message)||!open_signer(&key,false))return false;

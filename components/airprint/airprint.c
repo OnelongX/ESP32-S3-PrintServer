@@ -88,6 +88,7 @@ enum {
 typedef struct {
     int id;
     uint32_t queue;
+    uint32_t system_serial;
     bool opening, closing, waiting_usb;
     bool reply_pending, reply_failed;
     size_t buffered;             // accepted PDF bytes held until job_finish
@@ -306,7 +307,7 @@ struct airprint_http {
     char host[96];
     char origin[112];
     char if_none_match[48];
-    char auth_token[64];
+    char auth_token[64], cups_ticket[33];
     char admin_session[65];
     struct sockaddr_storage peer;
     socklen_t peer_len;
@@ -666,6 +667,11 @@ const char *airprint_http_if_none_match(airprint_http_t *c)
     return c->if_none_match;
 }
 
+const char *airprint_http_cups_ticket(airprint_http_t *c)
+{
+    return c->cups_ticket;
+}
+
 const char *airprint_http_auth_token(airprint_http_t *c)
 {
     return c->auth_token;
@@ -970,10 +976,39 @@ static bool explicit_uri_matches(const ipp_attr_t *attr, uint32_t queue, uint32_
 
 static bool pdf_enabled(const airprint_config_t *cfg);
 
+static const printer_paper_t s_system_papers[] = {
+    {"A4", "iso_a4_210x297mm", 21000, 29700},
+};
+
+static const printer_driver_t *effective_driver(const airprint_config_t *cfg, uint32_t queue,
+                                                printer_driver_t *scratch)
+{
+    const printer_driver_t *drv = cfg ? cfg->driver : NULL;
+    if (!drv || queue || !cfg->system_active || !cfg->system_active())
+        return drv;
+    *scratch = *drv;
+    scratch->papers = s_system_papers;
+    scratch->npapers = 1;
+    scratch->resolutions[0] = 300;
+    scratch->resolutions[1] = 600;
+    scratch->nresolutions = 2;
+    scratch->duplex = DUPLEX_NONE;
+    scratch->margin_left = 0;
+    scratch->margin_right = 0;
+    scratch->margin_top = 0;
+    scratch->margin_bottom = 0;
+    if (cfg->make_model && drv->make_model && strcmp(cfg->make_model, drv->make_model) != 0)
+        scratch->color = true;
+    return scratch;
+}
+
 static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f,
                               const airprint_config_t *cfg, uint32_t queue)
 {
-    const printer_driver_t *drv = cfg->driver;
+    printer_driver_t sys_drv;
+    const printer_driver_t *drv = effective_driver(cfg, queue, &sys_drv);
+    const bool system = !queue && cfg->system_active && cfg->system_active();
+    const char *printer_id = system ? NULL : cfg->printer_id;
     const char *papers[MAX_PAPERS + 1];
     airprint_status_t st;
     get_status_for(cfg, &st);
@@ -1255,7 +1290,7 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f,
         resolutions(o, drv, "pwg-raster-document-resolution-supported");
     if (W("pwg-raster-document-sheet-back"))
         ipp_out_str(o, IPP_TAG_KEYWORD, "pwg-raster-document-sheet-back",
-                    printer_driver_duplex(drv, cfg->printer_id) == DUPLEX_ROTATED ? "rotated" : "normal");
+                    printer_driver_duplex(drv, printer_id) == DUPLEX_ROTATED ? "rotated" : "normal");
     if (W("pwg-raster-document-type-supported"))
         ipp_out_strs(o, IPP_TAG_KEYWORD, "pwg-raster-document-type-supported",
                      drv->color ? (const char *[]){"sgray_8", "srgb_8", NULL} : (const char *[]){"sgray_8", NULL});
@@ -1266,7 +1301,7 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f,
         ipp_out_str(o, IPP_TAG_KEYWORD, "sides-default", "one-sided");
     if (W("sides-supported"))
         ipp_out_strs(o, IPP_TAG_KEYWORD, "sides-supported",
-                     printer_driver_duplex(drv, cfg->printer_id) ? SIDES : (const char *[]){"one-sided", NULL});
+                     !system && printer_driver_duplex(drv, printer_id) ? SIDES : (const char *[]){"one-sided", NULL});
     if (W("uri-authentication-supported"))
         ipp_out_str(o, IPP_TAG_KEYWORD, "uri-authentication-supported", "none");
     if (W("uri-security-supported"))
@@ -1274,7 +1309,7 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f,
     if (W("urf-supported")) {
         // comma separated list -> 1setOf keyword
         char urf[64];
-        printer_driver_urf(drv, printer_driver_duplex(drv, cfg->printer_id), urf, sizeof(urf));
+        printer_driver_urf(drv, system ? 0 : printer_driver_duplex(drv, printer_id), urf, sizeof(urf));
         char *save = NULL;
         int i = 0;
         for (char *t = strtok_r(urf, ",", &save); t; t = strtok_r(NULL, ",", &save), i++)
@@ -1963,10 +1998,40 @@ static int spool_document(doc_reader_t *rd, size_t limit, uint8_t **out, size_t 
     return 0;
 }
 
+static bool system_cancel(void *ctx)
+{
+    return ((job_t *)ctx)->cancel;
+}
+
 // Prints the document in the request body. Returns an IPP status.
 static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, const char **message,
-                          job_t **handoff)
+                          job_t **handoff, ipp_request_t **request)
 {
+    // A Create-Job cannot acquire a new grant at Send-Document. A stale,
+    // replaced or foreign grant must never fall back to a local encoder.
+    if (j->system_serial) {
+        // No IPP fields are needed during a cloud transfer. Release the
+        // attribute table before allocating TLS and spool buffers.
+        ipp_request_free(*request);
+        free(*request);
+        *request = NULL;
+        pthread_mutex_lock(&s_lock);
+        j->opening = false;
+        j->state = JOB_PROCESSING;
+        j->processing = time(NULL);
+        pthread_mutex_unlock(&s_lock);
+        if (cfg->job_state) cfg->job_state(cfg->ctx, true);
+        bool sent = !c->web_listener && !j->sides &&
+                    cfg->system_print && cfg->system_print(c, j->system_serial, j->format, system_cancel, j);
+        if (cfg->job_state) cfg->job_state(cfg->ctx, false);
+        pthread_mutex_lock(&s_lock);
+        bool canceled = !sent && j->cancel;
+        if (!sent && !canceled) j->reason = "document-unprintable-error";
+        job_finish(j, sent ? JOB_COMPLETED : canceled ? JOB_CANCELED : JOB_ABORTED);
+        pthread_mutex_unlock(&s_lock);
+        if (!sent) airprint_http_close_after_response(c);
+        return sent || canceled ? IPP_OK : IPP_NOT_POSSIBLE;
+    }
     int64_t t_start = now_us();
     doc_reader_t rd = {.c = c, .job = j};
     uint8_t *spool = NULL;
@@ -2287,7 +2352,7 @@ static int run_document(doc_reader_t rd, const airprint_config_t *cfg, uint8_t *
 
 static bool pdf_enabled(const airprint_config_t *cfg)
 {
-    return cfg && cfg->pdf_spool_bytes > 0;
+    return cfg && cfg->pdf_spool_bytes > 0 && !(cfg->system_active && cfg->system_active());
 }
 
 // MIME media type names are case-insensitive. Canonicalize only supported
@@ -2462,7 +2527,10 @@ static void echo_unsupported(ipp_out_t *unsup, const ipp_request_t *req, int beg
 
 static int check_job_template(const ipp_request_t *req, const airprint_config_t *cfg, ipp_out_t *unsup)
 {
-    const printer_driver_t *d = cfg->driver;
+    printer_driver_t sys_drv;
+    const bool system = cfg && cfg->system_active && cfg->system_active();
+    const printer_driver_t *d = effective_driver(cfg, 0, &sys_drv);
+    const char *printer_id = system ? NULL : (cfg ? cfg->printer_id : NULL);
     if (!d) return IPP_OK;      // no capabilities to check against; the job cannot print either
     int status = IPP_OK;
     for (int i = 0; i < req->nattrs; i++) {
@@ -2483,7 +2551,7 @@ static int check_job_template(const ipp_request_t *req, const airprint_config_t 
         } else {
             for (int j = i; j < req->nattrs; j++) {
                 if (j > i && (req->attrs[j].name_len || req->attrs[j].group != IPP_TAG_JOB)) break;
-                if (!template_value_supported(d, cfg->printer_id, name, &req->attrs[j])) ok = false;
+                if (!template_value_supported(d, printer_id, name, &req->attrs[j])) ok = false;
                 end = j;
             }
         }
@@ -2917,6 +2985,8 @@ static void handle_ipp(conn_t *c)
         return;
     }
 
+    const uint16_t operation = req->op;
+    const uint32_t request_id = req->request_id;
     // RFC 8011 4.1.x: request-id != 0, charset and language first, printer-uri present
     if (status == 0) {
         const ipp_attr_t *a0 = req->nattrs > 0 ? &req->attrs[0] : NULL;
@@ -2996,6 +3066,12 @@ static void handle_ipp(conn_t *c)
             status = check_job_request(req, &unsup, cfg, &message);
             if (status)
                 break;
+            uint32_t grant = !queue && !c->web_listener && cfg->system_route ? cfg->system_route(c) : 0;
+            if (grant == UINT32_MAX) {
+                status = IPP_NOT_ACCEPTING_JOBS;
+                message = "Authorize system printing in OnePrint";
+                break;
+            }
             get_status_for(cfg, &st);
             if (!st.connected) {
                 status = IPP_NOT_ACCEPTING_JOBS;
@@ -3018,12 +3094,13 @@ static void handle_ipp(conn_t *c)
             j->render_dpi = requested_dpi(cfg->driver, ipp_find(req, IPP_TAG_JOB, "printer-resolution"));
             if (!j->render_dpi)
                 j->render_dpi = printer_driver_default_dpi(cfg->driver);
+            j->system_serial = grant;
             j->opening = req->op == IPP_OP_PRINT_JOB;
             if (j->opening) s_print_pending = true;
             snprintf(j->format, sizeof(j->format), "%s", fmt[0] ? fmt : "application/octet-stream");
             pthread_mutex_unlock(&s_lock);
             if (req->op == IPP_OP_PRINT_JOB)
-                status = print_document(c, j, cfg, &message, &handoff);
+                status = print_document(c, j, cfg, &message, &handoff, &req);
             pthread_mutex_lock(&s_lock);
             ipp_out_group(&body, IPP_TAG_JOB);
             add_job_attrs(&body, c, j, NULL);
@@ -3054,7 +3131,7 @@ static void handle_ipp(conn_t *c)
             }
             pthread_mutex_unlock(&s_lock);
             if (status == IPP_OK)
-                status = print_document(c, j, cfg, &message, &handoff);
+                status = print_document(c, j, cfg, &message, &handoff, &req);
             if (j) {
                 pthread_mutex_lock(&s_lock);
                 ipp_out_group(&body, IPP_TAG_JOB);
@@ -3095,7 +3172,7 @@ static void handle_ipp(conn_t *c)
                 if (j->state == JOB_PENDING) {
                     if (!j->opening) job_finish(j, JOB_CANCELED);
                     else pthread_cond_broadcast(&s_ready);
-                } else if (cfg->job_cancel) {
+                } else if (!j->system_serial && cfg->job_cancel) {
                     cfg->job_cancel(cfg->ctx);
                 }
                 LOGI("job %d: cancel requested", j->id);
@@ -3199,7 +3276,7 @@ static void handle_ipp(conn_t *c)
         ipp_out_free(&unsup);
         ipp_out_free(&op_extra);
         ipp_out_free(&body);
-        ipp_request_free(req);
+        if (req) ipp_request_free(req);
         free(req);
         send_http(c, "413 Payload Too Large", "text/plain", "document too large", 19);
         return;
@@ -3207,7 +3284,7 @@ static void handle_ipp(conn_t *c)
 
 respond:
     // response: operation group (+ unsupported group) + results
-    ipp_out_header(&out, major, minor, (uint16_t)status, req->request_id);
+    ipp_out_header(&out, major, minor, (uint16_t)status, request_id);
     ipp_out_group(&out, IPP_TAG_OPERATION);
     ipp_out_str(&out, IPP_TAG_CHARSET, "attributes-charset", "utf-8");
     ipp_out_str(&out, IPP_TAG_LANGUAGE, "attributes-natural-language", "en");
@@ -3237,13 +3314,13 @@ respond:
         pthread_cond_broadcast(&s_ready);
         pthread_mutex_unlock(&s_lock);
     }
-    if (req->op != IPP_OP_GET_PRINTER_ATTRIBUTES && req->op != IPP_OP_GET_JOB_ATTRIBUTES)
-        LOGI("IPP op 0x%04x -> status 0x%04x", req->op, status);
+    if (operation != IPP_OP_GET_PRINTER_ATTRIBUTES && operation != IPP_OP_GET_JOB_ATTRIBUTES)
+        LOGI("IPP op 0x%04x -> status 0x%04x", operation, status);
     ipp_out_free(&out);
     ipp_out_free(&unsup);
     ipp_out_free(&op_extra);
     ipp_out_free(&body);
-    ipp_request_free(req);
+    if (req) ipp_request_free(req);
     free(req);
 }
 
@@ -3509,7 +3586,7 @@ static void *conn_thread(void *arg)
         c->host[0] = 0;
         c->origin[0] = 0;
         c->if_none_match[0] = 0;
-        c->auth_token[0] = 0;
+        c->auth_token[0] = c->cups_ticket[0] = 0;
         c->admin_session[0] = 0;
         bool cookie_seen = false, host_seen = false;
         c->content_type[0] = 0;
@@ -3578,6 +3655,9 @@ static void *conn_thread(void *arg)
                 if (hl == -2) break;
             } else if (!strcasecmp(line, "If-None-Match")) {
                 snprintf(c->if_none_match, sizeof(c->if_none_match), "%s", v);
+            } else if (!strcasecmp(line, "X-OnePrint-Cups-Ticket")) {
+                if (c->cups_ticket[0] || strlen(v) != 32 || strspn(v, "0123456789abcdef") != 32) { hl = -2; break; }
+                memcpy(c->cups_ticket, v, 33);
             } else if (!strcasecmp(line, "X-Print-Token")) {
                 if (strlen(v) < sizeof(c->auth_token))
                     snprintf(c->auth_token, sizeof(c->auth_token), "%s", v);

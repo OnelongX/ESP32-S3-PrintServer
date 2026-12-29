@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SystemPrint from '../components/SystemPrint.svelte';
   import { onMount } from 'svelte';
   import { cupsAvailable } from '../lib/cups';
   import PrinterQueues from '../components/PrinterQueues.svelte';
@@ -107,7 +108,7 @@
         if (!res.ok) throw new Error();
         const value: UsbStatus = await res.json();
         if (!stopped) usb = value;
-        const ready = value.connected && !value.driver && await cupsAvailable(AbortSignal.timeout(2500)).catch(() => false);
+        const ready = value.connected && await cupsAvailable(AbortSignal.timeout(2500)).catch(() => false);
         if (!stopped) cupsReady = ready;
       } catch {
         // Never keep displaying a match after losing the device connection.
@@ -368,12 +369,14 @@
       <div class="row wrap">
         <h2 class="grow">USB 自动识别</h2>
         <span class="pill {usb.connected ? usb.driver || cupsReady ? 'ok' : 'warn' : ''}">
-          {usb.connected ? usb.driver ? '已匹配本地驱动' : cupsReady ? '可打印' : '已连接 · 未匹配驱动' : '等待连接'}
+          {usb.connected ? cupsReady ? '可在线转换' : usb.driver ? '已匹配本地驱动' : '已连接 · 未匹配驱动' : '等待连接'}
         </span>
       </div>
       {#if usb.connected}
         <p>{usb.model || 'USB 打印机'} · {usb.vid.toString(16).padStart(4, '0')}:{usb.pid.toString(16).padStart(4, '0')}</p>
-        {#if usb.driver}
+        {#if usb.driver && cupsReady}
+          <p class="muted small">本地驱动异常，可在文件打印时选择在线转换。扫描：{usb.scan ? '可用' : '未匹配扫描驱动'}。</p>
+        {:else if usb.driver}
           <p class="muted small">打印：{driverLabel(usb.driver)} · 扫描：{usb.scan ? '可用' : '未匹配扫描驱动'}</p>
         {:else if cupsReady}
           <p class="muted small">请在文件打印中选择要打印的页面。扫描：{usb.scan ? '可用' : '未匹配扫描驱动'}。</p>
@@ -385,6 +388,8 @@
       {/if}
     </section>
   {/if}
+
+  {#if device.online && (!manage || cupsReady)}<SystemPrint />{/if}
 
   {#if p && p.reasons.length}
     <section class="card card-pad alerts">

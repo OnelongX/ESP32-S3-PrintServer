@@ -3,7 +3,7 @@ import { PAPERS, paperPixels, place } from './layout';
 import { canvasBlob, whiteCanvas, type Source } from './source';
 import type { PrintOptions, Progress } from './print';
 
-const limit = 2 * 1024 * 1024;
+const limit = 30 * 1024 * 1024;
 export const cupsMaxSheets = 8;
 const url = '/api/cups-print';
 function tokenHeaders(): Record<string, string> {
@@ -14,14 +14,27 @@ function tokenHeaders(): Record<string, string> {
   return {};
 }
 
-export type ConversionOffer = {ready:boolean; ticket?:string; reason?:string};
+export type ConversionOffer = {ready:boolean; ticket?:string; reason?:string; systemAvailable?:boolean; systemRemaining?:number};
 export async function conversionOffer(signal: AbortSignal): Promise<ConversionOffer> {
   const r = await fetch(url, { signal, cache: 'no-store', headers: tokenHeaders() });
   if (!r.ok) return {ready:false};
   const data = await r.json();
   if (data.ready !== true) return {ready:false};
   if (data.ticket !== undefined && !/^[a-f0-9]{32}$/i.test(data.ticket)) throw new Error('转换凭据无效');
-  return {ready:true,ticket:data.ticket,reason:data.reason};
+  return {ready:true,ticket:data.ticket,reason:data.reason,
+    systemAvailable:data.systemAvailable === true,
+    systemRemaining:Number.isInteger(data.systemRemaining) && data.systemRemaining > 0 ? Math.min(300,data.systemRemaining) : 0};
+}
+
+export async function setSystemPrint(ticket: string, on: boolean, signal: AbortSignal): Promise<ConversionOffer> {
+  const r = await fetch(url, { method: 'POST', signal, cache: 'no-store', body: '',
+    headers: { ...tokenHeaders(), 'X-OnePrint-Cups-Ticket': ticket, 'Content-Type': 'application/x-oneprint-system-' + (on ? 'on' : 'off') } });
+  if (!r.ok) throw new Error('无法更新系统打印授权');
+  const data = await r.json();
+  if (data.ready !== true || data.ticket !== ticket || data.systemAvailable !== true ||
+      !Number.isInteger(data.systemRemaining) || (on ? data.systemRemaining <= 0 : data.systemRemaining !== 0))
+    throw new Error('系统打印授权已失效');
+  return data;
 }
 
 export async function cupsAvailable(signal: AbortSignal): Promise<boolean> {
@@ -72,7 +85,7 @@ export async function renderCupsPdf(src: Source, o: PrintOptions, progress: Prog
   const rows = 512;
   const canvas = whiteCanvas(w, rows);
   const ctx = canvas.getContext('2d', {willReadFrequently:true})!;
-  const tooLarge = () => new Error(o.dpi === 600 ? '在线转换超过 2 MB，请改用 300 dpi 或减少页数。' : '在线转换超过 2 MB，请减少页数或缩小图片。');
+  const tooLarge = () => new Error(o.dpi === 600 ? '在线转换超过 30 MiB，请改用 300 dpi 或减少页数。' : '在线转换超过 30 MiB，请减少页数或缩小图片。');
   let bytes = 0;
   const pages: PdfPage[] = [];
   src.pin?.();
@@ -118,7 +131,7 @@ const errors: Record<string, string> = {
   denied: '此设备没有打印权限。',
   no_reviewed_driver: '当前打印机没有可用的在线驱动，或连接已发生变化。',
   converter_busy: '转换服务正在处理其他作业，请稍后再试。',
-  invalid_pdf: '在线转换文件无效或超过 2 MB。',
+  invalid_pdf: '在线转换文件无效或超过 30 MiB。',
   usb_busy: '设备正在扫描或打印，请稍后再试。',
   usb_unconfirmed: '无法确认 USB 发送结果，请先检查打印机是否出纸，避免重复打印。',
   cloud_unavailable: '在线转换暂不可用。',

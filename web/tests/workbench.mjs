@@ -183,6 +183,13 @@ try {
       }
       if (path===cupsPath) {
         const ticket=req.headers()['x-oneprint-cups-ticket'];
+        const type=req.headers()['content-type'];
+        if(type?.startsWith('application/x-oneprint-system-')){
+          assert.equal(ticket,cupsOffer.ticket);
+          assert.equal(req.postDataBuffer()?.length ?? 0,0);
+          cupsOffer.systemRemaining=type.endsWith('-on')?300:0;
+          return route.fulfill({json:cupsOffer});
+        }
         cupsTickets.push(ticket);
         assert.equal(ticket,cupsOffer.ticket);
         assert.equal(req.headers()['content-type'],'application/x-oneprint-cups-pdf');
@@ -589,8 +596,14 @@ try {
       await printers.getByRole('button',{name:'保存打印机'}).click();
       await printers.getByText('二楼前台',{exact:true}).waitFor();
       // An available USB conversion must never intercept an explicit network job.
+      cupsOffer={...offer('a'.repeat(32)),systemAvailable:true,systemRemaining:0};
       await goto('printer');
-      cupsOffer=offer('a'.repeat(32));
+      const grant=main.getByRole('button',{name:'授权下一次系统打印'});
+      await grant.click();
+      await main.getByText(/授权剩余约 5 分钟/).waitFor();
+      await main.getByRole('button',{name:'撤销授权'}).click();
+      await grant.waitFor();
+      assert.equal(cupsOffer.systemRemaining,0);
       // Network job remains usable when the default USB target is unavailable.
       await push({...initial,printer:{...initial.printer,connected:false,state:'stopped'}});
       assert.equal(await main.getByRole('button',{name:'上传并打印'}).isEnabled(),true);
@@ -609,7 +622,7 @@ try {
       const onlinePrint=page.getByRole('dialog',{name:'打印：仅打印.png'});
       const send=onlinePrint.getByRole('button',{name:/^(在线转换并打印|打印)$/});
       const consent=onlinePrint.getByRole('checkbox',{name:/允许本次作业/});
-      await onlinePrint.getByText(/检测到本地驱动错配/).waitFor();
+      await onlinePrint.getByText(/本地驱动不匹配或已确认打印异常/).waitFor();
       await onlinePrint.locator('canvas.sheet').waitFor();
       assert.equal(await send.isDisabled(),true);
       await onlinePrint.getByLabel('目标打印机').selectOption('1');

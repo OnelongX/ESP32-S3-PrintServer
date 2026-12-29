@@ -107,9 +107,14 @@ if ((& git -C $root rev-parse --is-inside-work-tree 2>$null) -eq 'true') {
 # a readable failure before spending a minute in the compiler.
 # ---------------------------------------------------------------------------
 $hardware = Join-Path $PSScriptRoot 'n16r8_harness.py'
+$wroom32 = Join-Path $PSScriptRoot 'wroom32_harness.py'
 Run 'N16R8 defaults and worker policies' {
     & (Find-IdfPython) $hardware
     if ($LASTEXITCODE) { throw 'N16R8 source checks failed' }
+}
+Run 'WROOM-32 4MB partition, Kconfig and zero-USB contracts' {
+    & (Find-IdfPython) $wroom32
+    if ($LASTEXITCODE) { throw 'WROOM-32 source checks failed' }
 }
 Run 'static resource budgets' {
     $usb = Read-Utf8 (Join-Path $root 'src/usb_printer.c')
@@ -211,6 +216,7 @@ if (-not $SkipHost) {
 # ---------------------------------------------------------------------------
 $normalBin = Join-Path $root 'build/usb_host_probe.bin'
 $usbipBin = Join-Path $root 'build-usbip/usb_host_probe.bin'
+$wroomBin = Join-Path $root 'build-wroom32/usb_host_probe.bin'
 if (-not $SkipBuild) {
     Run 'firmware build (normal)' {
         & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build-n16r8.ps1')
@@ -226,6 +232,14 @@ if (-not $SkipBuild) {
         & (Find-IdfPython) $hardware --build (Split-Path $usbipBin) --variant usbip
         if ($LASTEXITCODE) { throw 'dedicated USB/IP hardware profile failed' }
         $v = Bin-Version $usbipBin
+        Write-Host "  version $v"
+    }
+    Run 'firmware build (ESP32-WROOM-32 4MB)' {
+        & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build-wroom32.ps1')
+        if ($LASTEXITCODE -ne 0) { throw "WROOM-32 build exited $LASTEXITCODE" }
+        & (Find-IdfPython) $wroom32 --build (Split-Path $wroomBin)
+        if ($LASTEXITCODE) { throw 'WROOM-32 hardware profile failed' }
+        $v = Bin-Version $wroomBin
         Write-Host "  version $v"
     }
 } else { Skip 'firmware builds' 'skipped by flag' }
@@ -288,21 +302,29 @@ if ($HostFull) {
 } else { Skip 'host full tests' 'opt-in (-HostFull)' }
 
 if (-not $SkipSign -and !$script:failed) {
-    # Never delete or replace an existing release (both images share a version).
-    foreach ($variant in 'normal','usbip') {
+    # Never delete or replace an existing release (images share a version).
+    foreach ($variant in 'normal','usbip','wroom32') {
         Run "OTA sign + verify ($variant)" {
-            $bin = if ($variant -eq 'normal') { $normalBin } else { $usbipBin }
+            $bin = if ($variant -eq 'normal') { $normalBin } elseif ($variant -eq 'usbip') { $usbipBin } else { $wroomBin }
             $ver = Bin-Version $bin
             $python = Find-IdfPython
             $dir = Join-Path (Split-Path $bin) 'preflight'
             New-Item -ItemType Directory -Force -Path $dir | Out-Null
             $out = Join-Path $dir ("OnePrint-$variant-" + [guid]::NewGuid().ToString('N') + '.espota')
             try {
-                & $python $hardware --build (Split-Path $bin) --variant $variant
+                if ($variant -eq 'wroom32') {
+                    & $python $wroom32 --build (Split-Path $bin)
+                } else {
+                    & $python $hardware --build (Split-Path $bin) --variant $variant
+                }
                 if ($LASTEXITCODE) { throw 'refusing to sign an invalid hardware profile' }
                 & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'ota-release.ps1') -Image $bin -Out $out -Python $python
                 if ($LASTEXITCODE -or !(Test-Path -LiteralPath $out)) { throw 'OTA sign failed' }
-                & $python $hardware --build (Split-Path $bin) --variant $variant --package $out
+                if ($variant -eq 'wroom32') {
+                    & $python $wroom32 --build (Split-Path $bin) --package $out
+                } else {
+                    & $python $hardware --build (Split-Path $bin) --variant $variant --package $out
+                }
                 if ($LASTEXITCODE) { throw 'signed payload or profile mismatch' }
                 Write-Host "  verified $variant $ver, temporary package only"
             } finally {

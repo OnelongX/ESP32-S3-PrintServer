@@ -13,7 +13,7 @@
   import CircleStop from '@lucide/svelte/icons/circle-stop';
   import CircleAlert from '@lucide/svelte/icons/circle-alert';
   import PlugZap from '@lucide/svelte/icons/plug-zap';
-  import { device, type Supply } from '../lib/device.svelte';
+  import { device, hasUsbHost, type Supply } from '../lib/device.svelte';
   import { cancelJob, identifyPrinter, statusOk, statusText } from '../lib/ipp';
   import { formatSize, isSupported, prepareFile, saveFile } from '../lib/files.svelte';
   import {
@@ -41,11 +41,12 @@
   let cupsReady = $state(false);
   const p = $derived(device.printer);
   const t = $derived(device.target);
+  const usbSupported = $derived(hasUsbHost(device));
   const active = $derived(p?.jobs.find((j) => j.id === p.active && (j.state === 'processing' || j.state === 'pending')));
   let input: HTMLInputElement;
 
   let drivers = $state<TargetDriver[]>(DEFAULT_TARGET_DRIVERS);
-  let formMode = $state<'usb' | 'net'>('usb');
+  let formMode = $state<'usb' | 'net'>(hasUsbHost(device) ? 'usb' : 'net');
   let formHost = $state('');
   let formPort = $state(9100);
   let formDriver = $state('generic-pcl5e');
@@ -79,9 +80,10 @@
           driver: cfg.driver,
           probe: cfg.probe,
           error: cfg.error,
+          ...(typeof cfg.usb_supported === 'boolean' ? { usb_supported: cfg.usb_supported } : {}),
         };
         if (!dirty) {
-          formMode = cfg.mode;
+          formMode = cfg.usb_supported === false ? 'net' : cfg.mode;
           formHost = cfg.host;
           formPort = cfg.port || 9100;
           formDriver = cfg.driver || 'generic-pcl5e';
@@ -90,7 +92,7 @@
       .catch(() => {});
     let stopped = false;
     const pollFw = async () => {
-      if (fwBusy || fwReadPending) return;
+      if (!hasUsbHost(device) || fwBusy || fwReadPending) return;
       fwReadPending = true;
       const revision = fwRevision;
       try {
@@ -101,7 +103,7 @@
     };
     let usbPending = false;
     const pollUsb = async () => {
-      if (usbPending) return;
+      if (!hasUsbHost(device) || usbPending) return;
       usbPending = true;
       try {
         const res = await fetch('/api/usb-printer', { cache: 'no-store', signal: AbortSignal.timeout(2500) });
@@ -122,8 +124,9 @@
   });
 
   $effect(() => {
+    if (!usbSupported && formMode === 'usb') formMode = 'net';
     if (t && !dirty) {
-      formMode = t.mode;
+      formMode = !usbSupported ? 'net' : t.mode;
       formHost = t.host;
       formPort = t.port || 9100;
       formDriver = t.driver || 'generic-pcl5e';
@@ -364,7 +367,7 @@
     </div>
   </section>
 
-  {#if manage && usb && device.online && t?.mode !== 'net'}
+  {#if manage && usbSupported && usb && device.online && t?.mode !== 'net'}
     <section class="card card-pad">
       <div class="row wrap">
         <h2 class="grow">USB 自动识别</h2>
@@ -454,10 +457,12 @@
         </span>
       {/if}
     </div>
-    <div class="seg target-seg" role="group" aria-label="默认打印机连接方式">
-      <button type="button" class:on={formMode === 'usb'} onclick={() => pickMode('usb')}>USB 直连（默认）</button>
-      <button type="button" class:on={formMode === 'net'} onclick={() => pickMode('net')}>网络打印机（TCP 9100）</button>
-    </div>
+    {#if usbSupported}
+      <div class="seg target-seg" role="group" aria-label="默认打印机连接方式">
+        <button type="button" class:on={formMode === 'usb'} onclick={() => pickMode('usb')}>USB 直连（默认）</button>
+        <button type="button" class:on={formMode === 'net'} onclick={() => pickMode('net')}>网络打印机（TCP 9100）</button>
+      </div>
+    {/if}
 
     {#if formMode === 'net'}
       <div class="target-fields">
@@ -500,7 +505,9 @@
         </button>
       </div>
       <p class="muted small">
-        适用于自带网口或老 Wi-Fi、监听 RAW 9100 端口的打印机；开启后即可通过 iPhone AirPrint、Android 系统打印或本工作台无线打印（网络打印与 USB 扫描 / 网络扫描互不冲突，可同时使用）。
+        {usbSupported
+          ? '适用于自带网口或老 Wi-Fi、监听 RAW 9100 端口的打印机；开启后即可通过 iPhone AirPrint、Android 系统打印或本工作台无线打印（网络打印与 USB 扫描 / 网络扫描互不冲突，可同时使用）。'
+          : '适用于自带网口或老 Wi-Fi、监听 RAW 9100 端口的打印机；保存后即可通过 iPhone AirPrint、Android 系统打印或本工作台无线打印。'}
       </p>
     {:else}
       <p class="muted small">默认自动识别插入开发板 USB OTG 接口的打印机与扫描仪；无需任何额外配置。</p>
@@ -518,7 +525,7 @@
     {/if}
   </section>
 
-  {#if hp1020Attached}
+  {#if usbSupported && hp1020Attached}
     <section class="card card-pad tips" aria-labelledby="windows-raw-setup">
       <h2 id="windows-raw-setup">Windows 打印设置（RAW 9100）</h2>
       <p class="small">当前 USB 打印机：<strong>HP LaserJet 1020</strong>。9100 只透传电脑生成的打印数据，不使用网页打印的内置编码器。</p>
@@ -532,7 +539,7 @@
     </section>
   {/if}
 
-  {#if fwStatus && (fwDetectedPid || !fwAttached || fwStatus.stored)}
+  {#if usbSupported && fwStatus && (fwDetectedPid || !fwAttached || fwStatus.stored)}
     <section class="card card-pad target">
       <div class="row wrap">
         <h2 class="grow">冷启动打印机固件槽（已核验的 HP LaserJet 型号）</h2>

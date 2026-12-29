@@ -69,6 +69,7 @@ export interface PrinterTargetState {
   driver: string;
   probe: 'idle' | 'ok' | 'failed';
   error: string;
+  usb_supported?: boolean;
 }
 
 export interface ScanTargetState {
@@ -79,6 +80,15 @@ export interface ScanTargetState {
   probe: 'idle' | 'ok' | 'failed';
   model: string;
   error: string;
+  usb_supported?: boolean;
+}
+
+export function hasUsbHost(d: {
+  usbip?: UsbIpStatus | null;
+  target?: PrinterTargetState | null;
+  scan_target?: ScanTargetState | null;
+}): boolean {
+  return d.usbip?.supported !== false && d.target?.usb_supported !== false && d.scan_target?.usb_supported !== false;
 }
 
 export interface AccessControlState {

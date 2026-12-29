@@ -11,7 +11,7 @@
   import Trash2 from '@lucide/svelte/icons/trash-2';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
   import PlugZap from '@lucide/svelte/icons/plug-zap';
-  import { device } from '../lib/device.svelte';
+  import { device, hasUsbHost } from '../lib/device.svelte';
   import {
     fetchScanTargetConfig,
     saveScanTargetConfig,
@@ -52,7 +52,8 @@
   let batch = $state<StoredFile[]>([]);
   let merging = $state(false);
 
-  let formMode = $state<'usb' | 'net'>('usb');
+  const usbSupported = $derived(hasUsbHost(device));
+  let formMode = $state<'usb' | 'net'>(hasUsbHost(device) ? 'usb' : 'net');
   let formHost = $state('');
   let formPort = $state(80);
   let formRoot = $state('/eSCL');
@@ -66,7 +67,7 @@
       .then((cfg) => {
         device.scan_target = cfg;
         if (!dirty) {
-          formMode = cfg.mode;
+          formMode = cfg.usb_supported === false ? 'net' : cfg.mode;
           formHost = cfg.host;
           formPort = cfg.port || 80;
           formRoot = cfg.root || '/eSCL';
@@ -76,9 +77,10 @@
   });
 
   $effect(() => {
+    if (!usbSupported && formMode === 'usb') formMode = 'net';
     const stTgt = device.scan_target;
     if (stTgt && !dirty) {
-      formMode = stTgt.mode;
+      formMode = !usbSupported ? 'net' : stTgt.mode;
       formHost = stTgt.host;
       formPort = stTgt.port || 80;
       formRoot = stTgt.root || '/eSCL';
@@ -95,7 +97,7 @@
 
   const st = $derived(device.scan);
   const stTgt = $derived(device.scan_target);
-  const scanMode = $derived<'usb' | 'net'>(stTgt?.mode ?? 'usb');
+  const scanMode = $derived<'usb' | 'net'>(!usbSupported ? 'net' : (stTgt?.mode ?? 'usb'));
   const hpEscl = $derived(scanMode === 'usb' && !!st?.hpEscl);
   const scanDpi = $derived(hpEscl && dpi === 150 ? 300 : dpi);
   const printMode = $derived<'usb' | 'net'>(device.target?.mode ?? 'usb');
@@ -439,10 +441,12 @@
         </span>
       {/if}
     </div>
-    <div class="seg target-seg" role="group" aria-label="扫描仪连接方式">
-      <button type="button" class:on={formMode === 'usb'} onclick={() => pickScanMode('usb')}>USB 扫描（默认）</button>
-      <button type="button" class:on={formMode === 'net'} onclick={() => pickScanMode('net')}>网络扫描（eSCL / AirScan）</button>
-    </div>
+    {#if usbSupported}
+      <div class="seg target-seg" role="group" aria-label="扫描仪连接方式">
+        <button type="button" class:on={formMode === 'usb'} onclick={() => pickScanMode('usb')}>USB 扫描（默认）</button>
+        <button type="button" class:on={formMode === 'net'} onclick={() => pickScanMode('net')}>网络扫描（eSCL / AirScan）</button>
+      </div>
+    {/if}
 
     {#if formMode === 'net'}
       <div class="target-fields">

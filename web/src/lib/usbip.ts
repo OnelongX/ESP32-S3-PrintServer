@@ -12,13 +12,14 @@ export type UsbIpError = (typeof errors)[number];
 export type UsbIpDenial = 'none' | 'subnet' | 'allowlist';
 export type UsbIpStatus = {
   state: UsbIpState; listening: boolean; port: number; busid: string;
+  supported?: boolean;
   enabled?: boolean; automatic?: boolean;
   discovery?: boolean; lastError?: UsbIpError; lastDenied?: UsbIpDenial;
 };
 
 export function parseUsbIpStatus(value: unknown): UsbIpStatus | null {
   if (!value || typeof value !== 'object') return null;
-  const { state, listening, port, busid, discovery, lastError, lastDenied, enabled, automatic } = value as Partial<UsbIpStatus>;
+  const { state, listening, port, busid, supported, discovery, lastError, lastDenied, enabled, automatic } = value as Partial<UsbIpStatus>;
   if (state === undefined || !states.includes(state) ||
       typeof listening !== 'boolean' ||
       listening !== (state !== 'disabled' && state !== 'start_failed') ||
@@ -26,6 +27,7 @@ export function parseUsbIpStatus(value: unknown): UsbIpStatus | null {
       typeof busid !== 'string' || !/^\d{1,3}-\d{1,3}$/.test(busid)) return null;
   // Optional diagnostics must not hide usable status from older/newer firmware.
   const status: UsbIpStatus = { state, listening, port, busid };
+  if (typeof supported === 'boolean') status.supported = supported;
   if (typeof enabled === 'boolean') status.enabled = enabled;
   if (typeof automatic === 'boolean') status.automatic = automatic;
   if (typeof discovery === 'boolean') status.discovery = discovery && listening;

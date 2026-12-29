@@ -240,6 +240,56 @@ def check_usb_stub():
                 "#pragma once\n#include <stdint.h>\ntypedef uint32_t TickType_t;\ntypedef int portMUX_TYPE;\n",
                 encoding="utf8",
             )
+            if os.name == "nt":
+                (tmp_dir / "sys").mkdir(exist_ok=True)
+                (tmp_dir / "sys/socket.h").write_text(
+                    "#pragma once\ntypedef int socklen_t;\nstruct sockaddr { unsigned short sa_family; };\n",
+                    encoding="utf8",
+                )
+            runner = tmp_dir / "test_stub.c"
+            runner.write_text(
+                '#include <assert.h>\n'
+                '#include <stdio.h>\n'
+                '#include <stdlib.h>\n'
+                '#include <string.h>\n'
+                '#include "usb_printer.h"\n'
+                '#include "usbip_server.h"\n'
+                '#include "usb_diag.h"\n'
+                '#include "printer_target.h"\n'
+                'static bool s_net_cfg = false;\n'
+                'static printer_driver_t s_drv = { .id = "generic-pcl5e", .make_model = "Generic PCL5e" };\n'
+                'bool net_printer_configured(void) { return s_net_cfg; }\n'
+                'const printer_driver_t *printer_target_driver(void) { return s_net_cfg ? &s_drv : NULL; }\n'
+                'void printer_target_get(printer_target_config_t *out) {\n'
+                '    memset(out, 0, sizeof(*out));\n'
+                '    out->mode = PRINTER_TARGET_NET;\n'
+                '    out->port = 9100;\n'
+                '    if (s_net_cfg) strcpy(out->host, "192.168.1.50");\n'
+                '    strcpy(out->driver_id, "generic-pcl5e");\n'
+                '}\n'
+                'void airprint_http_close_after_response(airprint_http_t *h) { (void)h; }\n'
+                'void airprint_http_send(airprint_http_t *h, const char *s, const char *ct, const void *b, size_t n) { (void)h;(void)s;(void)ct;(void)b;(void)n; }\n'
+                'void airprint_http_send_ex(airprint_http_t *h, const char *s, const char *ct, const char *eh, const void *b, size_t n) { (void)h;(void)s;(void)ct;(void)eh;(void)b;(void)n; }\n'
+                'int main(void) {\n'
+                '    char ubuf[256];\n'
+                '    int un = usbip_status_json(NULL, ubuf, sizeof(ubuf));\n'
+                '    assert(un > 0);\n'
+                '    printf("USBIP:%s\\n", ubuf);\n'
+                '    s_net_cfg = false;\n'
+                '    char *d0 = usb_diag_json();\n'
+                '    assert(d0 != NULL);\n'
+                '    printf("DIAG0:%s\\n", d0);\n'
+                '    free(d0);\n'
+                '    s_net_cfg = true;\n'
+                '    char *d1 = usb_diag_json();\n'
+                '    assert(d1 != NULL);\n'
+                '    printf("DIAG1:%s\\n", d1);\n'
+                '    free(d1);\n'
+                '    return 0;\n'
+                '}\n',
+                encoding="utf8",
+            )
+            exe = tmp_dir / ("test_stub.exe" if os.name == "nt" else "test_stub")
             subprocess.run(
                 [
                     gcc,
@@ -247,16 +297,44 @@ def check_usb_stub():
                     "-Wall",
                     "-Wextra",
                     "-Werror",
-                    "-fsyntax-only",
                     "-DPRINTSERVER_NO_USB=1",
                     f"-I{tmp_dir}",
                     f"-I{ROOT / 'src'}",
                     f"-I{ROOT / 'components/airprint/include'}",
                     f"-I{ROOT / 'components/printers/include'}",
                     f"-I{ROOT / 'components/scanner/include'}",
+                    str(runner),
                     str(stub_path),
+                    "-o",
+                    str(exe),
                 ],
                 check=True,
+            )
+            out = subprocess.check_output([str(exe)]).decode("utf8").splitlines()
+            vals = dict(line.split(":", 1) for line in out)
+            usbip = json.loads(vals["USBIP"])
+            require(
+                usbip.get("supported") is False
+                and usbip.get("state") == "disabled"
+                and usbip.get("listening") is False
+                and usbip.get("port") == 3240
+                and bool(re.fullmatch(r"\d{1,3}-\d{1,3}", str(usbip.get("busid", "")))),
+                "usbip_status_json failed parseUsbIpStatus contract",
+            )
+            diag_keys = {"capacity", "overwritten", "claimed", "vid", "pid", "driver", "events"}
+            d0 = json.loads(vals["DIAG0"])
+            d1 = json.loads(vals["DIAG1"])
+            require(
+                set(d0.keys()) == diag_keys and d0["claimed"] is False and d0["vid"] == 0 and d0["driver"] == "",
+                "usb_diag_json unconfigured snapshot violated 7-key cloud contract",
+            )
+            require(
+                set(d1.keys()) == diag_keys
+                and d1["claimed"] is True
+                and d1["vid"] == 0xFFFE
+                and d1["pid"] == 9100
+                and d1["driver"] == "generic-pcl5e",
+                "usb_diag_json configured snapshot violated 7-key cloud contract",
             )
 
 
@@ -291,6 +369,25 @@ def check_sources():
 
     led = (ROOT / "src/status_led.c").read_text("utf8")
     require("STATUS_LED_SIMPLE_GPIO" in led, "status_led.c missing monochrome GPIO LED driver")
+
+    stub = (ROOT / "src/usb_stub.c").read_text("utf8")
+    require(
+        '\\"capacity\\":0' in stub and '\\"overwritten\\":0' in stub and '\\"claimed\\":' in stub,
+        "usb_stub.c usb_diag_json must emit 7-key diagnostics object",
+    )
+    require(
+        '\\"state\\":\\"disabled\\"' in stub and '\\"busid\\":\\"1-1\\"' in stub,
+        "usb_stub.c usbip_status_json must match frontend parseUsbIpStatus contract",
+    )
+
+    scan_tgt = (ROOT / "components/scanner/scan_target.c").read_text("utf8")
+    require(
+        "PRINTSERVER_NO_USB" in scan_tgt and "SCAN_TARGET_NET" in scan_tgt,
+        "scan_target.c missing PRINTSERVER_NO_USB network default",
+    )
+
+    sign_ps1 = (ROOT / "tools/sign_ota.ps1").read_text("utf8")
+    require("ESPPRINT/WROOM32/1" in sign_ps1, "tools/sign_ota.ps1 missing ESPPRINT/WROOM32/1 support")
 
     pio = (ROOT / "platformio.ini").read_text("utf8")
     require("[env:esp32-wroom-32]" in pio, "platformio.ini missing [env:esp32-wroom-32]")

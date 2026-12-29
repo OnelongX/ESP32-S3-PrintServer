@@ -97,7 +97,11 @@ void scan_target_defaults(scan_target_config_t *out)
         return;
     memset(out, 0, sizeof(*out));
     out->version = SCAN_TARGET_VERSION;
+#ifdef PRINTSERVER_NO_USB
+    out->mode = SCAN_TARGET_NET;
+#else
     out->mode = SCAN_TARGET_USB;
+#endif
     out->port = SCAN_TARGET_DEFAULT_PORT;
     snprintf(out->root, sizeof(out->root), "%s", SCAN_TARGET_DEFAULT_ROOT);
 }
@@ -208,6 +212,12 @@ bool scan_target_validate(const scan_target_config_t *cfg, bool allow_loopback, 
         set_err(err, err_len, "invalid mode");
         return false;
     }
+#ifdef PRINTSERVER_NO_USB
+    if (cfg->mode == SCAN_TARGET_USB) {
+        set_err(err, err_len, "USB mode not supported on this board");
+        return false;
+    }
+#endif
     if (!cfg->port) {
         set_err(err, err_len, "invalid port");
         return false;
@@ -1284,6 +1294,9 @@ int scan_target_status_json(void *ctx, char *buf, size_t n)
     STR(model);
     PUT(",\"error\":");
     STR(perr);
+#ifdef PRINTSERVER_NO_USB
+    PUT(",\"usb_supported\":false");
+#endif
     PUT("}");
 #undef PUT
 #undef STR

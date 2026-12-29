@@ -34,7 +34,9 @@
     <table>
       <thead><tr><th>内存 (KiB)</th><th>可用</th><th>最低</th><th>最大连续块</th></tr></thead>
       <tbody>
-        {#each [['内部', data.internal], ['PSRAM', data.psram]] as const as [label, heap]}
+        {#each (data.psram.free > 0 || data.psram.minimum > 0 || data.psram.largest > 0
+          ? ([['内部', data.internal], ['PSRAM', data.psram]] as const)
+          : ([['内部', data.internal]] as const)) as [label, heap]}
           <tr><th scope="row">{label}</th><td>{size(heap.free)}</td><td>{size(heap.minimum)}</td><td>{size(heap.largest)}</td></tr>
         {/each}
       </tbody>

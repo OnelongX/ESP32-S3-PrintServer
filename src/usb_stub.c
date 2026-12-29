@@ -7,6 +7,7 @@
 #include "usbip_wire.h"
 #include "printer_fw_store.h"
 #include "printer_fw_policy.h"
+#include "printer_target.h"
 #include "usb_diag.h"
 
 #include <stdio.h>
@@ -199,7 +200,11 @@ void usbip_discovery_registered(bool ok) { (void)ok; }
 int usbip_status_json(void *ctx, char *buf, size_t n)
 {
     (void)ctx;
-    int w = snprintf(buf, n, "{\"supported\":false,\"enabled\":false,\"listening\":false,\"attached\":false,\"active\":false}");
+    int w = snprintf(buf, n,
+                     "{\"supported\":false,\"state\":\"disabled\",\"listening\":false,"
+                     "\"port\":3240,\"busid\":\"1-1\",\"enabled\":false,\"automatic\":false,"
+                     "\"discovery\":false,\"lastError\":\"none\",\"lastDenied\":\"none\","
+                     "\"proxyBytes\":0,\"proxyUrbs\":0}");
     return (w > 0 && (size_t)w < n) ? w : -1;
 }
 bool usbip_attached(void) { return false; }
@@ -333,14 +338,38 @@ bool usb_diag_http(airprint_http_t *h, const char *method, const char *path)
         airprint_http_send_ex(h, "405 Method Not Allowed", "text/plain", "Allow: GET\r\n", "", 0);
         return true;
     }
-    static const char body[] = "{\"supported\":false,\"events\":[]}";
-    airprint_http_send_ex(h, "200 OK", "application/json", JSON_HDRS, body, sizeof(body) - 1);
+    char *buf = usb_diag_json();
+    if (buf) {
+        airprint_http_send_ex(h, "200 OK", "application/json", JSON_HDRS, buf, strlen(buf));
+        free(buf);
+    } else {
+        airprint_http_send(h, "503 Service Unavailable", "text/plain", "", 0);
+    }
     return true;
 }
 
 char *usb_diag_json(void)
 {
-    char *s = malloc(3);
-    if (s) memcpy(s, "[]", 3);
+    // Must emit the exact 7-key object expected by oneprint-control validReport()
+    // and match cloud_printer_snapshot() when a LAN TCP 9100 target is configured.
+    const printer_driver_t *drv = net_printer_configured() ? printer_target_driver() : NULL;
+    printer_target_config_t cfg;
+    printer_target_get(&cfg);
+    bool claimed = drv != NULL && cfg.mode == PRINTER_TARGET_NET && cfg.host[0] && cfg.port > 0;
+    unsigned vid = claimed ? 0xfffeu : 0u;
+    unsigned pid = claimed ? (unsigned)cfg.port : 0u;
+    const char *driver = (claimed && drv->id) ? drv->id : "";
+    const size_t cap = 192;
+    char *s = malloc(cap);
+    if (!s)
+        return NULL;
+    int n = snprintf(s, cap,
+                     "{\"capacity\":0,\"overwritten\":0,\"claimed\":%s,"
+                     "\"vid\":%u,\"pid\":%u,\"driver\":\"%s\",\"events\":[]}",
+                     claimed ? "true" : "false", vid, pid, driver);
+    if (n <= 0 || (size_t)n >= cap) {
+        free(s);
+        return NULL;
+    }
     return s;
 }

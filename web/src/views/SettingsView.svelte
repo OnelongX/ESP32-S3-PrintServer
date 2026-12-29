@@ -13,7 +13,7 @@
   import MessageSquare from '@lucide/svelte/icons/message-square';
   import RemotePrint from '../components/RemotePrint.svelte';
   import RecoverySettings from '../components/RecoverySettings.svelte';
-  import { device } from '../lib/device.svelte';
+  import { device, hasUsbHost } from '../lib/device.svelte';
 
   let { tab, version, maintenance }: {tab:string; version:string; maintenance:boolean} = $props();
   const tabs = [
@@ -276,7 +276,7 @@
         <strong class="grow">OnePrint {version}</strong>
         {#if version}<a class="btn primary" href="/update">固件更新</a>{:else}<small>暂未获取固件版本</small>{/if}
       </div>
-      <a class="row" href="/usb-diagnostics.html" target="_blank" rel="noopener noreferrer"><Usb size={19}/> USB 诊断</a>
+      {#if hasUsbHost(device)}<a class="row" href="/usb-diagnostics.html" target="_blank" rel="noopener noreferrer"><Usb size={19}/> USB 诊断</a>{/if}
     </section>
   {:else}
     <nav aria-label="设置分类">

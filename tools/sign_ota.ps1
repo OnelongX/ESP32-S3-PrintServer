@@ -17,7 +17,13 @@ try {
     if ([IO.File]::ReadAllText($pubFile).Trim() -cne $pub) { throw 'Public key does not match firmware trust anchor' }
     if (!$Image) { if ($Initialize) { return }; throw 'Specify -Image' }
     $data = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Image).Path)
-    if ($data.Length -lt 4096 -or $data.Length -gt 4MB -or $data[0] -ne 233 -or [Text.Encoding]::ASCII.GetString($data,288,16) -cne "ESPPRINT/N16R8/1") {throw 'Expected real hardware application image'}
+    $isN16r8 = $data.Length -ge 4096 -and $data.Length -le 4MB -and $data.Length -ge 305 -and
+        $data[12] -eq 9 -and $data[13] -eq 0 -and
+        [Text.Encoding]::ASCII.GetString($data,288,17) -ceq "ESPPRINT/N16R8/1`0"
+    $isWroom32 = $data.Length -ge 4096 -and $data.Length -le 0x1F0000 -and $data.Length -ge 307 -and
+        $data[12] -eq 0 -and $data[13] -eq 0 -and
+        [Text.Encoding]::ASCII.GetString($data,288,19) -ceq "ESPPRINT/WROOM32/1`0"
+    if ($data[0] -ne 233 -or (-not $isN16r8 -and -not $isWroom32)) {throw 'Expected real hardware application image (ESPPRINT/N16R8/1 or ESPPRINT/WROOM32/1)'}
     $sha = [Security.Cryptography.SHA256]::Create()
     $digest = $sha.ComputeHash($data,0,$data.Length-32)
     if ([Convert]::ToBase64String($digest) -cne [Convert]::ToBase64String($data,$data.Length-32,32)) {throw 'Invalid ESP image checksum'}

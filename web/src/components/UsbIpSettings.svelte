@@ -1,7 +1,9 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { device, hasUsbHost } from '../lib/device.svelte';
   import { requestSettings, SettingsError } from '../lib/settings';
   let { csrf }: { csrf: string } = $props();
+  const usbSupported = $derived(hasUsbHost(device));
   let enabled = $state(true);
   let loaded = $state(false);
   let supported = $state(true);
@@ -43,10 +45,10 @@
       error = true;
     } finally { busy = false; }
   }
-  onMount(() => { void load(); });
+  onMount(() => { if (hasUsbHost(device)) void load(); });
 </script>
 
-{#if supported}
+{#if supported && usbSupported}
   <section class="card card-pad" aria-labelledby="usbip-settings-heading">
     <h2 id="usbip-settings-heading">虚拟 USB 自动切换</h2>
     <p class="muted small">默认开启，TCP 3240。电脑端占用期间，本机打印/扫描会排队等待（最长约 90 秒）；断开电脑端连接后自动恢复。设置保存后立即生效。</p>

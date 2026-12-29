@@ -1,8 +1,10 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { device, hasUsbHost } from '../lib/device.svelte';
   import { driverLabel, fetchPrintQueues, testTargetConnection, updatePrintQueue, validateNetTarget,
     type PrintQueue, type PrintQueues } from '../lib/target';
   import { displayError, targetError } from '../lib/zh';
+  const usbSupported = $derived(hasUsbHost(device));
 
   let data = $state<PrintQueues | null>(null);
   let issue = $state('');
@@ -87,7 +89,7 @@
         <button class="btn" onclick={() => { issue = ''; void load().catch((e) => issue = displayError(e, '刷新失败')); }} disabled={busy}>刷新</button>
       {/if}
     </div>
-    <p class="small muted">可同时保留一台 USB 和最多 {data?.maxNetwork ?? 4} 台网络打印机。在打印窗口选择目标；不影响下方的 AirPrint 默认打印机，也不改变原有的 USB 9100 入口。</p>
+    <p class="small muted">{usbSupported ? `可同时保留一台 USB 和最多 ${data?.maxNetwork ?? 4} 台网络打印机。在打印窗口选择目标；不影响下方的 AirPrint 默认打印机，也不改变原有的 USB 9100 入口。` : `最多可添加 ${data?.maxNetwork ?? 4} 台网络打印机。在打印窗口选择目标；不影响下方的 AirPrint 默认打印机。`}</p>
     {#each data?.queues ?? [] as q (q.id)}
       <div class="row wrap queue">
         <div class="grow">
@@ -100,7 +102,7 @@
         {/if}
       </div>
     {/each}
-    {#if data && data.queues.length === 0}<p class="muted">未连接支持的 USB 打印机，也未添加网络打印机。</p>{/if}
+    {#if data && data.queues.length === 0}<p class="muted">{usbSupported ? '未连接支持的 USB 打印机，也未添加网络打印机。' : '尚未添加网络打印机。'}</p>{/if}
     {#if editing !== null && data}
       <form class="queue-form" onsubmit={save}>
         <label class="field">名称<input class="input" required maxlength="63" bind:value={name} disabled={busy} /></label>

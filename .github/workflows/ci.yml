@@ -145,3 +145,43 @@ jobs:
           fi
           echo "QEMU_SELFTEST ipp ready"
           curl -fsS --max-time 10 http://127.0.0.1:18000/api/state || true
+
+  firmware-esp32-wroom32:
+    needs: host-and-web
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v6.1.1
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Generate config and packed web assets
+        shell: bash
+        run: |
+          touch web/dist/index.html
+          python3 tools/gen_local_config.py
+          python3 tools/gen_web.py
+
+      - name: Build ESP32-WROOM-32 (4 MB Flash / 0 PSRAM) network print gateway firmware
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          set -o pipefail
+          if ! (
+            python tools/wroom32_harness.py &&
+            idf.py -B build-wroom32 -DIDF_TARGET=esp32 -DCOMPONENTS=src \
+              "-DSDKCONFIG=$PWD/build-wroom32/sdkconfig" \
+              "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults.wroom32" build &&
+            (cd build-wroom32 && python -m esptool --chip esp32 merge-bin -o /tmp/wroom32-4mb.bin $(cat flash_args)) &&
+            truncate -s 4M /tmp/wroom32-4mb.bin &&
+            python tools/wroom32_harness.py --build build-wroom32 --full /tmp/wroom32-4mb.bin
+          ) 2>&1 | tee /tmp/idf-wroom32.log; then
+            ERRS=$(grep -E "CMake Error|: error:|fatal error:|undefined reference|overflowed|multiple definition|collect2:|FAIL WROOM32" /tmp/idf-wroom32.log | tail -n 20 | tr '\n' ' ' | cut -c1-1800 || true)
+            TAIL=$(tail -n 25 /tmp/idf-wroom32.log | tr '\n' ' ' | cut -c1-1800 || true)
+            echo "::error title=WROOM32 IDF Build Errors::${ERRS:-$TAIL}"
+            exit 1
+          fi

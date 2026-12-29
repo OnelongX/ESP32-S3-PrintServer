@@ -887,6 +887,9 @@ int printer_target_status_json(void *ctx, char *buf, size_t n)
     STR(cfg.driver_id);
     PUT(",\"probe\":\"%s\",\"error\":", probe_name(pstate));
     STR(perr);
+#ifdef PRINTSERVER_NO_USB
+    PUT(",\"usb_supported\":false");
+#endif
     PUT("}");
 #undef PUT
 #undef STR

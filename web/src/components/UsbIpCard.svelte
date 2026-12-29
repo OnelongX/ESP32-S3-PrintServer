@@ -1,6 +1,6 @@
 <script lang="ts">
   import Usb from '@lucide/svelte/icons/usb';
-  import { device } from '../lib/device.svelte';
+  import { device, hasUsbHost } from '../lib/device.svelte';
   import { usbIpAddress, type UsbIpState, type UsbIpError } from '../lib/usbip';
 
   const states: Record<UsbIpState, [label: string, tone: string, next: string]> = {
@@ -52,6 +52,7 @@
   const canAttach = $derived(live?.state === 'ready' && address && !aclMissing);
 </script>
 
+{#if hasUsbHost(device)}
 <section class="card card-pad usbip" id="usbip" aria-labelledby="usbip-heading">
   <div class="row wrap">
     <div class="row grow"><Usb size={20} aria-hidden="true" /><h2 id="usbip-heading">虚拟 USB（USB/IP）</h2></div>
@@ -120,6 +121,7 @@
     <p class="muted small">恢复与设备的连接后，才会显示当前地址和挂载状态。</p>
   {/if}
 </section>
+{/if}
 
 <style>
   .usbip { grid-column: 1 / -1; display: grid; gap: 10px; }

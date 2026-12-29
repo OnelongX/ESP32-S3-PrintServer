@@ -45,4 +45,6 @@ test('automatic sharing keeps local operations admitted while legacy exclusive f
   assert.equal(usbIpExclusive(null), false);
   const disabled = {...ready, listening:false, state:'disabled', enabled:false, automatic:true};
   assert.deepEqual(parseUsbIpStatus(disabled), disabled);
+  const zeroUsb = {...ready, listening:false, state:'disabled', supported:false, enabled:false, automatic:false};
+  assert.deepEqual(parseUsbIpStatus(zeroUsb), zeroUsb);
 });

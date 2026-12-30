@@ -1,5 +1,13 @@
 # USB/IP optimization worktree
 
+## OnePrint 0.5.15 stable OTA (2026-12-29)
+
+- Published the normal ESP32-S3 N16R8 image from d532357 plus the local version bump and unfiltered inline PDF image fix. The decoder uses row-aligned sample lengths so embedded EI and trailing CR pixels survive. No board flash, forced cloud dispatch or Git tag.
+- Signed package `release-0.5.15/ota/OnePrint-0.5.15.espota`, 3046812 bytes, SHA-256 `09c8cc8536506f174815deeda3244dea722e6ad1d9a28d0c1cfe76da0d5ab845`. Both public stable manifests returned 0.5.15. The downloaded package passed `tools/n16r8_harness.py --build build --variant normal --package` and matched the final normal image byte-for-byte.
+- `pwsh tools/preflight.ps1` passed 14 gates, with optional browser E2E and full POSIX host suite skipped. Rebuilt normal firmware with `tools/build-n16r8.ps1` after the PDF fix and verified its final hash at signing. QEMU covered boot, LED, resolution persistence, 7470D landscape IPP, state and scanning. Web unit tests passed 52/52.
+- Native checks passed for 109 drivers, PDF filters (445 checks), HP USB IPP, RAW 9100/CAPT, 7470D output, scanner, buffers, logging and catalog. Simulated cloud dispatch used the real package with a disposable device. QEMU tested signed upgrades using emulated firmware. Early-reboot rollback first reached the valid old slot on serial but HTTP timed out. Two reruns passed, first with a 10 s wait and then with immediate polling.
+- Physical upgrade, paper output, large colour jobs and scan acceptance still require a board and printer.
+
 ## COM7 acceptance after updating to ab1fee6
 
 - Built OnePrint 0.5.12 with the local build fixes and PDF inline-image fix, after regenerating the PlatformIO configs. Normal image SHA-256 `f3f7f10c21e1aea5f002f211082f3bbcb61e21c1d1ad04efe929eff4f76f5640`. Backed up and verified the previous application, then wrote only the active app at 0x20000. Flash verification passed and the board rejoined its existing Wi-Fi. No signed package.

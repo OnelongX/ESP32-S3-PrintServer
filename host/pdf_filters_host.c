@@ -264,6 +264,31 @@ static void test_inline_image_bounds_and_bpc(void)
         doc = NULL;
     }
 
+    // Each one-bit scanline is independently byte-aligned. The second sample
+    // byte is whitespace, followed by the actual CRLF separator.
+    const uint8_t packed[] = "BI /W 3 /H 2 /BPC 1 /CS /G ID \xa0\x20\r\nEI";
+    n = build_content_pdf(pdf, sizeof(pdf), packed, sizeof(packed) - 1);
+    CHECK(pdf_open(&doc, pdf, (size_t)n, NULL) == PDF_OK);
+    if (doc) {
+        const uint8_t bits[] = {255, 0, 255, 0, 0, 255};
+        CHECK(pdf_render_build(doc, 0, 72, &r) == PDF_OK);
+        CHECK(r.nops == 1 && r.mem == sizeof(bits) && r.ops[0].img.data &&
+              !memcmp(r.ops[0].img.data, bits, sizeof(bits)));
+        pdf_render_free(&r);
+        pdf_close(doc);
+        doc = NULL;
+    }
+
+    const uint8_t short_raw[] = "BI /W 8 /H 1 /BPC 8 /CS /G ID abc\nEI";
+    n = build_content_pdf(pdf, sizeof(pdf), short_raw, sizeof(short_raw) - 1);
+    CHECK(pdf_open(&doc, pdf, (size_t)n, NULL) == PDF_OK);
+    if (doc) {
+        CHECK(pdf_render_build(doc, 0, 72, &r) == PDF_ERR_FORMAT);
+        pdf_render_free(&r);
+        pdf_close(doc);
+        doc = NULL;
+    }
+
     // 3. Oversized dimensions (65536x65536 that wrapped 32-bit size_t) must fail closed with PDF_ERR_FORMAT.
     const uint8_t cs_wrap[] = "BI /W 65536 /H 65536 /BPC 8 /CS /RGB ID \x11\x22\x33\nEI";
     n = build_content_pdf(pdf, sizeof(pdf), cs_wrap, sizeof(cs_wrap) - 1);

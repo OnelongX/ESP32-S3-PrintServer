@@ -875,7 +875,7 @@ static int do_inline_image(pdf_render_t *r, cs_t *cs, int depth)
     char key[64] = {0};
     size_t klen = 0;
     int width = 0, height = 0, bpc = 8, comps = 1;
-    bool has_bpc = false, mask = false, jpeg = false, reverse_decode = false;
+    bool has_bpc = false, mask = false, jpeg = false, filtered = false, reverse_decode = false;
     size_t data_start = 0;
 
     for (;;) {
@@ -915,6 +915,8 @@ static int do_inline_image(pdf_render_t *r, cs_t *cs, int depth)
             continue;
         }
         free(owned);
+        if (!strcmp(key, "F") || !strcmp(key, "Filter"))
+            filtered = true;
         if (kind == TK_NUM) {
             int iv = (num >= -1e8 && num <= 1e8) ? (int)num : -1;
             if (!strcmp(key, "W") || !strcmp(key, "Width"))
@@ -960,19 +962,41 @@ static int do_inline_image(pdf_render_t *r, cs_t *cs, int depth)
             bpc = 1;
     }
 
-    // the data ends at the next "EI" preceded by whitespace
+    // In an unfiltered image even " EI " and a trailing CR are pixel data.
+    // Use the byte-aligned row size before looking for the separator.
+    if (width > 32767 || height > 32767)
+        return PDF_ERR_FORMAT;
     size_t end = data_start;
+    size_t raw_len = 0;
+    if (!filtered && width > 0 && height > 0 && (bpc == 1 || bpc == 2 || bpc == 4 || bpc == 8)) {
+        uint64_t row = ((uint64_t)width * comps * bpc + 7u) / 8u;
+        uint64_t bytes = row * height;
+        if (bytes > cs->len - data_start)
+            return PDF_ERR_FORMAT;
+        raw_len = (size_t)bytes;
+        end += raw_len;
+        if (end == cs->len || !pdf_is_ws(cs->buf[end]))
+            return PDF_ERR_FORMAT;
+        while (end < cs->len && pdf_is_ws(cs->buf[end]))
+            end++;
+        if (cs->len - end < 2)
+            return PDF_ERR_FORMAT;
+    }
     while (end + 1 < cs->len) {
         if (cs->buf[end] == 'E' && cs->buf[end + 1] == 'I' && end > data_start &&
             pdf_is_ws(cs->buf[end - 1]) &&
             (end + 2 >= cs->len || pdf_is_ws(cs->buf[end + 2]) || cs_is_delim(cs->buf[end + 2])))
             break;
+        if (raw_len)
+            return PDF_ERR_FORMAT;
         end++;
     }
     if (end + 1 >= cs->len)
         end = cs->len;
     size_t data_len = end > data_start ? end - data_start : 0;
-    if (data_len && cs->buf[data_start + data_len - 1] == '\n') {
+    if (raw_len) {
+        data_len = raw_len;
+    } else if (data_len && cs->buf[data_start + data_len - 1] == '\n') {
         data_len--;
         if (data_len && cs->buf[data_start + data_len - 1] == '\r')
             data_len--;
@@ -983,9 +1007,6 @@ static int do_inline_image(pdf_render_t *r, cs_t *cs, int depth)
 
     if (width <= 0 || height <= 0 || !data_len)
         return PDF_OK;
-    if (width > 32767 || height > 32767)
-        return PDF_ERR_FORMAT;
-
     float dev[6];
     pdf_mat_identity(dev);
     dev[0] = 1.0f / (float)width;

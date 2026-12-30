@@ -953,6 +953,10 @@ static int cmd_selftest(void)
             // PCL3GUI identities remain unmatched below.
             {0x03f0, 0x4444, "MFG:HP;CMD:LDL,MLC,PML,PCL3GUI;MDL:DeskJet 2130;", "hp-deskjet1110"},
             {0x03f0, 0x4446, "MFG:HP;CMD:PCL3GUI,PJL;MDL:DeskJet 2135;", "hp-deskjet1110"},
+            {0x03f0, 0x2654, "MFG:HP;MDL:DeskJet 1200 series;CMD:PCL3GUI,PJL,Automatic,DW-PCL,DESKJET,DYN;", "hp-deskjet1110"},
+            {0x03f0, 0x2655, "MFG:HP;MDL:DeskJet Ink Advantage 1200 series;CMD:PCL3GUI,PJL;", "hp-deskjet1110"},
+            // Legacy PCL5 DeskJet 1200C and non-PCL3GUI lookalikes must never match hp-deskjet1110.
+            {0x03f0, 0x0104, "MFG:HP;MDL:DeskJet 1200C;CMD:MLC,PCL,PJL;", "generic-pcl5e"},
             // Never falsely map an unrelated inkjet PCL3GUI identity.
             {0x03f0, 0x4447, "MFG:HP;CMD:PCL3GUI;MDL:DeskJet 930C;", NULL},
             {0x03f0, 0x4445, "MFG:HP;CMD:PCL3,DYN;MDL:DeskJet 930C;", NULL},

@@ -1312,8 +1312,8 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
     static const char *const hp1110_models[] = {
         "DeskJet 1110", "DeskJet 1111", "DeskJet 1112",
         "DeskJet Ink Advantage 1110", "DeskJet Ink Advantage 1115", "DeskJet Ink Advantage 1118",
-        "DeskJet 1210", "DeskJet 1211", "DeskJet 1212",
-        "DeskJet Ink Advantage 1210", "DeskJet Ink Advantage 1211", "DeskJet Ink Advantage 1212",
+        "DeskJet 1200", "DeskJet 1210", "DeskJet 1211", "DeskJet 1212",
+        "DeskJet Ink Advantage 1200", "DeskJet Ink Advantage 1210", "DeskJet Ink Advantage 1211", "DeskJet Ink Advantage 1212",
         // DeskJet 2130/2135 use the same PCL3GUI host-raster family. Keep
         // the model allow-list explicit because generic PCL3GUI identities
         // can describe other HP inkjets with different geometry.

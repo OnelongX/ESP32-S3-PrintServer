@@ -52,3 +52,5 @@ int usb_ipp_sync(void) { return -1; }
 void usb_ipp_close(void) {}
 
 bool usb_ipp_active(void) { return false; }
+
+bool usb_ipp_wrote(void) { return false; }

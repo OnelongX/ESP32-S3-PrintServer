@@ -1122,6 +1122,124 @@ static void check_remote_print(void)
     }
 }
 
+typedef struct {
+    size_t bytes, posts, ends, syncs;
+    bool stop;
+    uint8_t tail[5];
+    uint8_t head[512];
+    size_t head_len;
+} urf_stream_t;
+
+static int urf_stream_write(void *ctx, const uint8_t *data, size_t n)
+{
+    urf_stream_t *u = ctx;
+    for (size_t i = 0; i < n; i++) {
+        if (u->head_len < sizeof(u->head)) u->head[u->head_len++] = data[i];
+        memmove(u->tail, u->tail + 1, 4);
+        u->tail[4] = data[i];
+        u->bytes++;
+        if (u->bytes >= 5 && !memcmp(u->tail, "0\r\n\r\n", 5)) u->ends++;
+    }
+    if (n >= 5 && !memcmp(data, "POST ", 5)) u->posts++;
+    return 0;
+}
+
+static int urf_stream_sync(void *ctx, const char *what)
+{
+    urf_stream_t *u = ctx;
+    if (!what || strcmp(what, "UNIRAST")) return -1;
+    u->syncs++;
+    return 0;
+}
+
+static bool urf_stream_stop(void *ctx)
+{
+    return ((urf_stream_t *)ctx)->stop;
+}
+
+static void check_urf_ippusb_streaming(void)
+{
+    // 1. epson-l3110-urf (.usb_ipp = false): 2-page 600 dpi color streams during page_line().
+    const printer_driver_t *ep = printer_driver_find("epson-l3110-urf");
+    if (!ep) {
+        fail(NULL, "epson-l3110-urf missing");
+    } else {
+        urf_stream_t u = {0};
+        printer_io_t io = {.ctx = &u, .write = urf_stream_write, .sync = urf_stream_sync, .stopped = urf_stream_stop};
+        void *job = ep->job_begin(ep, &io, 600, 0);
+        uint8_t row[256 * 3];
+        for (int i = 0; i < (int)sizeof(row); i++) row[i] = (uint8_t)((i * 37 + 11) & 255);
+        bool streamed_mid_page = false;
+        if (!job) {
+            fail(ep, "job_begin failed");
+        } else {
+            for (int pg = 0; pg < 2; pg++) {
+                size_t before = u.bytes;
+                if (ep->page_begin(job, 256, 32, 3)) { fail(ep, "page_begin"); break; }
+                for (int y = 0; y < 32; y++) {
+                    if (ep->page_line(job, y, row)) { fail(ep, "page_line"); break; }
+                    if (u.bytes > before + 4096) streamed_mid_page = true;
+                }
+                if (ep->page_end(job)) { fail(ep, "page_end"); break; }
+            }
+            if (ep->job_end(job)) fail(ep, "job_end");
+            if (!streamed_mid_page || u.posts != 2 || u.ends != 2 || u.syncs != 2)
+                fail(ep, "expected streaming per-page HTTP chunked UNIRAST");
+        }
+
+        // Mid-page cancel must stop immediately without calling sync.
+        memset(&u, 0, sizeof(u));
+        job = ep->job_begin(ep, &io, 300, 0);
+        if (!job || ep->page_begin(job, 256, 16, 3)) {
+            fail(ep, "cancel setup");
+        } else {
+            u.stop = true;
+            if (ep->page_line(job, 0, row) >= 0) fail(ep, "cancel did not abort page_line");
+            if (ep->job_end(job) >= 0 || u.syncs != 0) fail(ep, "cancel called sync or succeeded");
+        }
+    }
+
+    // 2. hp-m15w (.usb_ipp = true): 2-page 600 dpi mono streams as one UNIRAST page_count=0 job.
+    const printer_driver_t *m15 = printer_driver_find("hp-m15w");
+    if (!m15) {
+        fail(NULL, "hp-m15w missing");
+    } else {
+        urf_stream_t u = {0};
+        printer_io_t io = {.ctx = &u, .write = urf_stream_write, .sync = urf_stream_sync, .stopped = urf_stream_stop};
+        void *job = m15->job_begin(m15, &io, 600, 0);
+        uint8_t row[256];
+        for (int i = 0; i < (int)sizeof(row); i++) row[i] = (uint8_t)((i * 53 + 7) & 255);
+        bool streamed_mid_page = false;
+        if (!job) {
+            fail(m15, "job_begin failed");
+        } else {
+            for (int pg = 0; pg < 2; pg++) {
+                if (m15->page_begin(job, 256, 32, 1)) { fail(m15, "page_begin"); break; }
+                for (int y = 0; y < 32; y++) {
+                    if (m15->page_line(job, y, row)) { fail(m15, "page_line"); break; }
+                    if (u.bytes > 4096) streamed_mid_page = true;
+                }
+                if (m15->page_end(job)) { fail(m15, "page_end"); break; }
+            }
+            if (m15->job_end(job)) fail(m15, "job_end");
+            int urf_at = find_seq(u.head, u.head_len, (const uint8_t *)"UNIRAST\0\0\0\0\0", 12);
+            if (!streamed_mid_page || u.posts != 1 || u.ends != 1 || u.syncs != 1 || urf_at < 0)
+                fail(m15, "expected single streaming UNIRAST page_count=0 request");
+        }
+
+        // Mid-page cancel on hp-m15w must abort immediately without sync.
+        memset(&u, 0, sizeof(u));
+        job = m15->job_begin(m15, &io, 600, 0);
+        if (!job || m15->page_begin(job, 256, 16, 1)) {
+            fail(m15, "cancel setup");
+        } else {
+            u.stop = true;
+            if (m15->page_line(job, 0, row) >= 0) fail(m15, "cancel did not abort page_line");
+            if (m15->job_end(job) >= 0 || u.syncs != 0) fail(m15, "cancel called sync or succeeded");
+        }
+    }
+}
+
 int main(void)
 {
     check_remote_print();
@@ -1199,6 +1317,7 @@ int main(void)
     check_l1110_raster(300, 1);
     check_l1110_raster(360, 3);
     check_reference_matches();
+    check_urf_ippusb_streaming();
 
     printf("%d drivers, %d failures\n", n, failures);
     return failures ? 1 : 0;

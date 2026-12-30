@@ -5,10 +5,12 @@
 // the printer_io_t callbacks the platform binds to this transport:
 //   io.write -> usb_ipp_write(), io.sync -> usb_ipp_sync(),
 //   io.read  -> usb_ipp_read().
-// write() spools one request; sync() converts a chunked body to a
-// Content-Length body, sends it over the printer's bulk OUT endpoint and
-// receives the HTTP response; read() returns the IPP body with HTTP headers
-// and chunk framing removed. Mirrors the reference pb_usb_ipp.h API.
+// write() buffers up to 512 KiB in reversible PSRAM blocks; if a chunked
+// request fits, sync() converts it to Content-Length, sends it over bulk OUT
+// and reads the HTTP response. When a Transfer-Encoding: chunked request
+// exceeds the spool (or PSRAM is tight), write() flushes the spooled prefix
+// and streams remaining HTTP chunks directly over bulk OUT with no 4 MiB cap.
+// read() returns the IPP body with HTTP headers and chunk framing removed.
 //
 // Single-job contract: usb_ipp_open() takes main's USB job gate
 // (usb_printer_job_begin_wait) and usb_ipp_close() releases it
@@ -41,21 +43,25 @@ int usb_ipp_port_status(unsigned vid, unsigned pid, unsigned *port);
 // release the print worker promptly; also cancels the active USB job through
 // usb_printer_cancel(). The next open resets the flag.
 void usb_ipp_request_cancel(void);
-// Appends bytes to the current HTTP request. Returns 0, or -1 when the
-// transport is not open, the job was cancelled/aborted, or the request exceeds
-// the bounded spool.
+// Appends bytes to the current HTTP request (spooled up to 512 KiB, then
+// streamed directly over USB for chunked requests). Returns 0, or -1 when the
+// transport is not open, the job was cancelled/aborted, a non-chunked request
+// exceeds the spool, or a USB write fails.
 int usb_ipp_write(const uint8_t *data, size_t len);
 // Returns the IPP response body bytes (> 0), 0 when the current reply is
 // exhausted or timed out, or -1 on error/cancel.
 int usb_ipp_read(uint8_t *buf, size_t cap, uint32_t timeout_ms);
-// Sends the spooled request over USB and reads the HTTP response. Returns 0 for
-// HTTP 200/201, -1 on transport failure, cancellation or another HTTP status.
-// The DeskJet 2700 also requires a complete, successful IPP Print-Job reply.
+// Flushes the spooled or streamed request over USB and reads the HTTP response.
+// Returns 0 for HTTP 200/201, -1 on transport failure, cancellation or another
+// HTTP status. The DeskJet 2700 also requires a complete, successful IPP
+// Print-Job reply.
 int usb_ipp_sync(void);
 // Frees transport buffers and releases the USB job gate.
 void usb_ipp_close(void);
 // True between a successful usb_ipp_open() and usb_ipp_close().
 bool usb_ipp_active(void);
+// True once the current open session has written any request bytes to USB.
+bool usb_ipp_wrote(void);
 
 #ifdef __cplusplus
 }

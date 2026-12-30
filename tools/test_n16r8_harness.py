@@ -130,6 +130,21 @@ class HardwareRules(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
                 layout(bad)
 
+    def test_tls_worker_stacks(self):
+        real_read = Path.read_text
+        for rel, pattern, bad, expected in (
+            ('printer_fw_store.c', r'#define\s+PFW_SUPERVISOR_STACK\s+\(\d+\s*\*\s*1024\)',
+             '#define PFW_SUPERVISOR_STACK (8 * 1024)', 'PFW_SUPERVISOR_STACK'),
+            ('pb_remote_esp32.c', r'#define\s+ESP_WSS_TASK_STACK\s+\d+u?',
+             '#define ESP_WSS_TASK_STACK 6144u', 'ESP_WSS_TASK_STACK'),
+        ):
+            def fake_read(path_self, *args, _rel=rel, _pat=pattern, _bad=bad, **kwargs):
+                text = real_read(path_self, *args, **kwargs)
+                return re.sub(_pat, _bad, text, count=1) if path_self.name == _rel else text
+            with self.subTest(file=rel), patch.object(Path, 'read_text', fake_read):
+                with self.assertRaisesRegex(ValueError, expected):
+                    source_rules()
+
 
 class WorkbenchTests(unittest.TestCase):
     """Use loopback so preflight exercises real HTTP framing without a board."""

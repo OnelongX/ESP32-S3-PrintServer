@@ -60,6 +60,15 @@ python3 tools/test_printer_catalog.py
 host/scan_host selftest 2>/dev/null | tail -1
 host/ipp_out_host
 host/pdf_filters_host
+host/pdf_render_host
+host/pdf_jpeg_host
+(cd "$OUT" && python3 ../../tools/gen_pdf_inflate_vectors.py && ../../host/pdf_inflate_host inflate_comp.bin inflate_raw.bin)
+host/pb_remote_host
+if python3 -c "import cryptography" >/dev/null 2>&1; then
+    python3 tools/test_oneprint_adapter.py
+else
+    echo "SKIP test_oneprint_adapter.py (python3-cryptography unavailable)"
+fi
 host/airprint_host selftest
 python3 tools/test_print_diagnostics.py
 python3 tools/test_ipp_async_pdf.py

@@ -152,6 +152,11 @@ Run 'static resource budgets' {
     if ($cloudStack -gt 20 * 1024) {
         throw "cloud CLOUD_WORKER_STACK $cloudStack > 20 KB (an internal stack this large starves the heap)"
     }
+    $pfw = Read-Utf8 (Join-Path $root 'src/printer_fw_store.c')
+    $pfwStack = [int]([regex]::Match($pfw, '#define\s+PFW_SUPERVISOR_STACK\s+\((\d+)\s*\*\s*1024\)').Groups[1].Value) * 1024
+    if ($pfwStack -lt 16 * 1024 -or $pfwStack -gt 20 * 1024) {
+        throw "printer_fw PFW_SUPERVISOR_STACK $pfwStack outside 16..20 KB (runs mbedTLS + flash writes)"
+    }
     $connStack = [int]([regex]::Match($air, 'CONN_STACK_SIZE\s+\((\d+)\s*\*\s*1024\)').Groups[1].Value) * 1024
     if ($connStack -lt 16 * 1024) {
         throw "CONN_STACK_SIZE $connStack < 16 KB"
@@ -188,7 +193,7 @@ Run 'static resource budgets' {
     if ($sdk -notmatch 'CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y') {
         throw 'mbedTLS allocations are internal: one cloud poll handshake can exhaust the internal heap and starve the flash-touching workers'
     }
-    Write-Host "  OUT DMA $($outSize * $outCount) B, scan stack $scanStack B, hub $hubStack B, conn $connStack B, cloud $cloudStack B, always-internal $always, sdkconfig $sdkPath"
+    Write-Host "  OUT DMA $($outSize * $outCount) B, scan stack $scanStack B, hub $hubStack B, conn $connStack B, cloud $cloudStack B, pfw $pfwStack B, always-internal $always, sdkconfig $sdkPath"
 }
 
 # ---------------------------------------------------------------------------
@@ -202,6 +207,10 @@ if (-not $SkipHost) {
     Run 'host USB/IP tests' {
         & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'run-usbip-tests.ps1')
         if ($LASTEXITCODE -ne 0) { throw "run-usbip-tests.ps1 exited $LASTEXITCODE" }
+    }
+    Run 'portable C and Python host suites' {
+        & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'run-portable-host-tests.ps1') -Python (Find-IdfPython)
+        if ($LASTEXITCODE -ne 0) { throw "run-portable-host-tests.ps1 exited $LASTEXITCODE" }
     }
 } else { Skip 'host USB/IP tests' 'skipped by flag' }
 
@@ -261,11 +270,43 @@ if (-not $SkipWeb) {
 } else { Skip 'web type check' 'skipped by flag' }
 
 if ($E2e) {
-    Run 'web e2e (headless Chrome)' {
+    Run 'web e2e (Playwright mocked suites)' {
+        $browserExe = $env:BROWSER_EXE
+        if (-not $browserExe) {
+            foreach ($cand in @(
+                'C:\Program Files\Google\Chrome\Application\chrome.exe',
+                'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe',
+                'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe',
+                'C:\Program Files\Microsoft\Edge\Application\msedge.exe'
+            )) {
+                if (Test-Path -LiteralPath $cand) { $browserExe = $cand; break }
+            }
+        }
         Push-Location (Join-Path $root 'web')
         try {
-            & node tests/e2e.mjs
-            if ($LASTEXITCODE -ne 0) { throw "web e2e exited $LASTEXITCODE" }
+            & npm.cmd run build
+            if ($LASTEXITCODE -ne 0) { throw "web build exited $LASTEXITCODE" }
+            $prevBrowser = $env:BROWSER_EXE
+            $prevPython = $env:PYTHON
+            if ($browserExe) { $env:BROWSER_EXE = $browserExe }
+            $env:PYTHON = (Find-IdfPython)
+            try {
+                foreach ($suite in @('tests/workbench.mjs', 'tests/wifi-picker.mjs', 'tests/ota-ui.mjs',
+                                     'tests/site-tools.mjs', 'tests/cups-quality.mjs', 'tests/scan-recovery.mjs')) {
+                    Write-Host "  == Playwright: $suite"
+                    & node $suite
+                    if ($LASTEXITCODE -ne 0) { throw "$suite exited $LASTEXITCODE" }
+                }
+                if ($env:BASE -or $env:SERVER_PID) {
+                    & node tests/e2e.mjs
+                    if ($LASTEXITCODE -ne 0) { throw "web e2e.mjs exited $LASTEXITCODE" }
+                }
+            } finally {
+                if ($null -eq $prevBrowser) { Remove-Item Env:BROWSER_EXE -ErrorAction SilentlyContinue }
+                else { $env:BROWSER_EXE = $prevBrowser }
+                if ($null -eq $prevPython) { Remove-Item Env:PYTHON -ErrorAction SilentlyContinue }
+                else { $env:PYTHON = $prevPython }
+            }
         } finally { Pop-Location }
     }
     $privateRoot = if ($env:ONEPRINT_PRIVATE_ROOT) { $env:ONEPRINT_PRIVATE_ROOT } else { Join-Path (Split-Path $root -Parent) 'OnePrint-Private' }

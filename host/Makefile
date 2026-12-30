@@ -22,7 +22,7 @@ INC = -I../components/canon_bjl/include -I../components/airprint/include -I../co
       -I../components/scanner/include -I../components/scanner -I../components/webui/include \
       -I../components/oled/include
 
-all: shared_buf_host ipp_out_host pdf_filters_host printer_fw_manifest_host printer_fw_online_host printer_fw_format_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host jbig1_hd_host capt_host capt_sim bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host hp_usb_escl_host hp_usb_ipp_host status_led_host ml1915_qpdl_host hp1110_host drivers_host
+all: shared_buf_host ipp_out_host pdf_filters_host pdf_render_host pdf_jpeg_host pdf_inflate_host pb_remote_host printer_fw_manifest_host printer_fw_online_host printer_fw_format_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host jbig1_hd_host capt_host capt_sim bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host hp_usb_escl_host hp_usb_ipp_host status_led_host ml1915_qpdl_host hp1110_host drivers_host
 
 bjl_host: bjl_host.c $(BJL) $(PRINTERS) $(JPEG_ENC) ../components/airprint/printer_driver.c ../components/canon_bjl/include/*.h \
           ../components/airprint/include/printer_driver.h
@@ -119,8 +119,9 @@ pdf_jpeg_host: pdf_jpeg_host.c $(PDF_RENDER) $(JPEG_ENC) ../components/pdf/jpeg.
 # DEFLATE round trip against vectors produced by Python's zlib.
 pdf_inflate_host: pdf_inflate_host.c ../components/pdf/inflate.c ../components/pdf/include/pdf.h ../components/pdf/pdf_internal.h
 	$(CC) $(CFLAGS) -I../components/pdf/include -I../components/pdf $(filter %.c,$^) -o $@
-	@$(PYTHON) ../tools/gen_pdf_inflate_vectors.py
-	./$@ inflate_comp.bin inflate_raw.bin
+
+pb_remote_host: pb_remote_host.c ../components/oneprint_remote/src/pb_remote.c ../components/oneprint_remote/src/*.h ../components/oneprint_remote/include/*.h ../components/airprint/raster.c ../components/airprint/printer_driver.c ../components/printers/generic_pcl5e.c
+	$(CC) $(CFLAGS) $(INC) -I../components/oneprint_remote/include -I../components/oneprint_remote/src pb_remote_host.c ../components/airprint/raster.c ../components/airprint/printer_driver.c ../components/printers/generic_pcl5e.c -o $@
 
 scan_host: scan_host.c $(SCAN_CORE) ../components/scanner/include/*.h ../src/usb_scan_wait.h
 	$(CC) $(CFLAGS) $(INC) scan_host.c $(SCAN_CORE) -lm -o $@
@@ -188,4 +189,4 @@ status_led_host: status_led_host.c ../src/led_state.h
 	$(CC) $(CFLAGS) -I../src status_led_host.c -o $@
 
 clean:
-	rm -rf pdf_host pdf_filters_host pdf_render_host pdf_jpeg_host pdf_inflate_host inflate_comp.bin inflate_raw.bin pdf_content.bin ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_format_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host jbig1_hd_host capt_host capt_sim capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host hp_usb_escl_host hp_usb_ipp_host status_led_host ml1915_qpdl_host hp1110_host drivers_host out *.prn *.png *.raw
+	rm -rf pdf_host pdf_filters_host pdf_render_host pdf_jpeg_host pdf_inflate_host pb_remote_host inflate_comp.bin inflate_raw.bin pdf_content.bin ipp_out_host printer_fw_manifest_host printer_fw_online_host printer_fw_format_host printer_fw_host usbip_wire_host usbip_session_host usb_share_host mfc7360_shared_host log_ring_host catalog_host jbig1_hd_host capt_host capt_sim capt_alloc.o bjl_host airprint_host scan_host oled_host raw9100_host net_printer_host brother_host brother_7470d_host brother_scan_host wifi_setup_host hp_usb_escl_host hp_usb_ipp_host status_led_host ml1915_qpdl_host hp1110_host drivers_host out *.prn *.png *.raw

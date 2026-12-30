@@ -19,7 +19,7 @@ jobs:
       - name: Install native host test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential python3-pil python3-numpy libjpeg-turbo-progs
+          sudo apt-get install -y build-essential python3-pil python3-numpy python3-cryptography libjpeg-turbo-progs
 
       - name: Check, test, and build Web Workbench
         working-directory: web
@@ -91,7 +91,7 @@ jobs:
           python3 tools/gen_local_config.py
           python3 tools/gen_web.py
 
-      - name: Build ESP32-S3-N16R8 production & QEMU selftest firmware
+      - name: Build ESP32-S3-N16R8 production, USB/IP & QEMU selftest firmware
         shell: bash
         run: |
           . /opt/esp/idf/export.sh
@@ -99,6 +99,10 @@ jobs:
           if ! (
             idf.py -B build -DIDF_TARGET=esp32s3 -DCOMPONENTS=src "-DSDKCONFIG=$PWD/build/sdkconfig" build &&
             python tools/n16r8_harness.py --build build --variant normal &&
+            idf.py -B build-usbip -DIDF_TARGET=esp32s3 -DCOMPONENTS=src "-DSDKCONFIG=$PWD/build-usbip/sdkconfig" \
+              -DPRINTSERVER_USBIP=ON -DPRINTSERVER_USBIP_IMPORT=OFF -DPRINTSERVER_EMBED_HP1020_FW= \
+              -DPRINTSERVER_PTHREAD_DIAG=OFF -DPRINTSERVER_HEAP_DIAG=OFF build &&
+            python tools/n16r8_harness.py --build build-usbip --variant usbip &&
             idf.py -B build-qemu -DIDF_TARGET=esp32s3 -DCOMPONENTS=src "-DSDKCONFIG=$PWD/build-qemu/sdkconfig" \
               -DPRINTSERVER_QEMU_SELFTEST=ON "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.qemu" build
           ) 2>&1 | tee /tmp/idf.log; then
@@ -108,7 +112,7 @@ jobs:
             exit 1
           fi
 
-      - name: QEMU boot smoke (emulated ESP32-S3)
+      - name: QEMU bridge smoke (RAW 9100, IPP, Web, SSE & eSCL on emulated ESP32-S3)
         shell: bash
         run: |
           set -euo pipefail
@@ -117,31 +121,4 @@ jobs:
             https://github.com/espressif/qemu/releases/download/esp-develop-9.2.2-20260417/qemu-xtensa-softmmu-esp_develop_9.2.2_20260417-x86_64-linux-gnu.tar.xz
           mkdir -p /opt/qemu
           tar -xJf /tmp/qemu.tar.xz -C /opt/qemu --strip-components=1
-          python -m esptool --chip esp32s3 merge-bin -o /tmp/merged.bin \
-            --flash-mode dio --flash-freq 80m --flash-size 16MB \
-            0x0 build-qemu/bootloader/bootloader.bin \
-            0x8000 build-qemu/partition_table/partition-table.bin \
-            0xf000 build-qemu/ota_data_initial.bin \
-            0x20000 build-qemu/usb_host_probe.bin
-          truncate -s 16M /tmp/merged.bin
-          /opt/qemu/bin/qemu-system-xtensa -nographic -machine esp32s3 \
-            -drive file=/tmp/merged.bin,if=mtd,format=raw \
-            -nic user,model=open_eth,hostfwd=tcp::18000-:80,hostfwd=tcp::18631-:631 \
-            -serial file:/tmp/serial.log -monitor none &
-          QEMU_PID=$!
-          trap 'kill $QEMU_PID 2>/dev/null || true' EXIT
-          READY=0
-          for i in $(seq 1 90); do
-            if ! kill -0 $QEMU_PID 2>/dev/null; then
-              echo "::error title=QEMU exited early::$(tail -n 20 /tmp/serial.log | tr '\n' ' ' | cut -c1-1800)"
-              exit 1
-            fi
-            if grep -q 'QEMU_SELFTEST ipp ready' /tmp/serial.log 2>/dev/null; then READY=1; break; fi
-            sleep 1
-          done
-          if [ "$READY" != 1 ]; then
-            echo "::error title=QEMU selftest timeout::$(tail -n 20 /tmp/serial.log | tr '\n' ' ' | cut -c1-1800)"
-            exit 1
-          fi
-          echo "QEMU_SELFTEST ipp ready"
-          curl -fsS --max-time 10 http://127.0.0.1:18000/api/state || true
+          python tools/qemu_bridge_smoke.py /opt/qemu/bin/qemu-system-xtensa --build build-qemu

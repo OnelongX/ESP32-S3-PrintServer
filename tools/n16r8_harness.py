@@ -86,6 +86,17 @@ def source_rules():
     calls = re.findall(r'xTaskCreate\w*\(\s*worker\s*,\s*"cloud"[^;]*?\)', cloud)
     require(calls and all('MALLOC_CAP_INTERNAL' in c and 'CLOUD_WORKER_STACK' in c for c in calls),
             'every cloud worker must use an internal stack')
+    pfw = (ROOT / 'src/printer_fw_store.c').read_text('utf8')
+    pfw_stack = re.search(r'^#define\s+PFW_SUPERVISOR_STACK\s+\((\d+)\s*\*\s*1024\)', pfw, re.M)
+    require(pfw_stack and 16 <= int(pfw_stack[1]) <= 20,
+            'PFW_SUPERVISOR_STACK must be 16..20 KiB (mbedTLS + prn_fw flash writes)')
+    pfw_calls = re.findall(r'xTaskCreate\w*\(\s*fw_supervisor\s*,\s*"fw_supervisor"[^;]*?\)', pfw)
+    require(pfw_calls and all('MALLOC_CAP_INTERNAL' in c and 'PFW_SUPERVISOR_STACK' in c for c in pfw_calls),
+            'fw_supervisor must use an internal stack of PFW_SUPERVISOR_STACK')
+    remote_pal = (ROOT / 'components/oneprint_remote/src/pb_remote_esp32.c').read_text('utf8')
+    for key in ('ESP_WSS_TASK_STACK', 'ESP_JOB_TASK_STACK'):
+        m = re.search(r'^#define\s+' + key + r'\s+(\d+)u?\b', remote_pal, re.M)
+        require(m and int(m[1]) >= 16384, f'{key} below 16384 bytes (mbedTLS handshake requires >= 16 KiB)')
     for src, key, minimum in ((air, 'PDF_STACK_SIZE', 64), (esp, 'PSRAM_RESERVE', 768)):
         value = re.search(r'^#define\s+' + key + r'\s+\((\d+)\s*\*\s*1024\)', src, re.M)
         require(value and int(value[1]) >= minimum, f'{key} below {minimum} KiB or missing')

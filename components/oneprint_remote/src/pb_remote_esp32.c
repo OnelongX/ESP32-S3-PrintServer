@@ -86,9 +86,12 @@
 
 // Internal SRAM stack sizes (bytes) — deliberately kept in internal DRAM rather than
 // PSRAM while large 64 KiB + 4 KiB buffers live in 8 MB Octal PSRAM.
-#define ESP_WSS_TASK_STACK  6144u
+// Both tasks perform mbedTLS handshakes / X.509 certificate verification (>= 16 KiB).
+#define ESP_WSS_TASK_STACK  16384u
 #define ESP_JOB_TASK_STACK  16384u
 #define ESP_TASK_PRIORITY   5u
+_Static_assert(ESP_WSS_TASK_STACK >= 16384u && ESP_JOB_TASK_STACK >= 16384u,
+               "TLS/HTTPS tasks require >= 16 KiB stack");
 
 // 4 KiB 16-byte aligned internal DMA sliding window for hardware AES-128-GCM:
 // Allocated on demand during active job decryption so idle builds pay 0 B of

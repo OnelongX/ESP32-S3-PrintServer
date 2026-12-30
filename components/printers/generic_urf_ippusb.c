@@ -25,10 +25,8 @@ typedef struct {
     int dpi, src_w, src_h, bpp, out_bpp, next_y;
     uint8_t buf[4096];
     size_t used;
-    bool buffering, multipage, job_request, doc_mode;
+    bool multipage, http_started;
     int doc_pages;
-    uint8_t *request;
-    size_t request_len, request_cap;
 } urf_job_t;
 
 static void be16(uint8_t *p, unsigned v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
@@ -38,33 +36,12 @@ static void be32(uint8_t *p, uint32_t v) {
 }
 static int raw_write(urf_job_t *j, const void *p, size_t n)
 {
-    if (j->buffering && !j->failed) {
-        if (j->request_len + n > j->request_cap) {
-            size_t cap = j->request_cap ? j->request_cap : 8192;
-            while (cap < j->request_len + n) cap *= 2;
-            uint8_t *q = realloc(j->request, cap);
-            if (!q) j->failed = true;
-            else { j->request = q; j->request_cap = cap; }
-        }
-        if (!j->failed) {
-            memcpy(j->request + j->request_len, p, n);
-            j->request_len += n;
-        }
-        return j->failed ? -1 : 0;
-    }
     if (!j->failed && n && j->io.write(j->io.ctx, p, n) < 0) j->failed = true;
     return j->failed ? -1 : 0;
 }
 static int chunk_flush(urf_job_t *j)
 {
     if (j->failed || !j->used) return j->failed ? -1 : 0;
-    if (j->doc_mode) {
-        // Multipage mode first accumulates the raw URF pages; the HTTP/IPP
-        // wrapper is built once at job_end with the real page count.
-        if (raw_write(j, j->buf, j->used)) return -1;
-        j->used = 0;
-        return 0;
-    }
     char h[24];
     int n = snprintf(h, sizeof(h), "%zx\r\n", j->used);
     if (n < 0 || (size_t)n >= sizeof(h) || raw_write(j, h, (size_t)n) ||
@@ -210,12 +187,10 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     urf_job_t *j = calloc(1,sizeof(*j));
     if (!j) return NULL;
     j->io = *io; j->dpi = dpi; j->color = d && d->color;
-    // Assemble the complete HTTP request in memory. Cancel-Job can then drop
-    // a partial page without leaving an unterminated chunk stream in the
-    // IPP-USB printer's parser.
-    j->buffering = true;
+    // Stream HTTP/1.1 chunked requests with a constant 4 KiB buffer.
+    // Multipage IPP-over-USB drivers (e.g. HP M15w) emit UNIRAST page_count=0
+    // so pages stream directly without holding the whole job in RAM.
     j->multipage = d && d->usb_ipp;
-    j->doc_mode = j->multipage;
     return j;
 }
 static int page_begin(void *job,int src_w,int src_h,int bpp)
@@ -224,11 +199,15 @@ static int page_begin(void *job,int src_w,int src_h,int bpp)
     if (!j || j->open || j->failed || src_w < 1 || src_w > 10000 || src_h < 1 || src_h > 20000 ||
         (bpp != 1 && bpp != 3)) return -1;
     j->src_w=src_w; j->src_h=src_h; j->bpp=bpp; j->out_bpp=(j->color && bpp==3)?3:1; j->next_y=0;
-    j->buffering=true;
     if (j->multipage) {
+        if (!j->http_started) {
+            j->used = 0;
+            if (start_request(j, 0)) return -1;
+            j->http_started = true;
+        }
         j->doc_pages++;
     } else {
-        j->used=0; j->request_len=0;
+        j->used = 0;
         if (start_request(j, 1)) return -1;
     }
     if (write_page_header(j)) return -1;
@@ -248,59 +227,30 @@ static int page_end(void *job)
     if (!j->open || j->failed) return -1;
     while (j->next_y < j->src_h)
         if (encode_row(j,NULL) || ++j->next_y < 0) return -1;
-    if (j->io.stopped && j->io.stopped(j->io.ctx)) return -1;
+    if (j->io.stopped && j->io.stopped(j->io.ctx)) { j->failed = true; return -1; }
+    if (chunk_flush(j)) return -1;
     if (j->multipage) {
-        if (chunk_flush(j)) return -1;
         j->open=false;
         return 0;
     }
-    if (chunk_flush(j) || raw_write(j,"0\r\n\r\n",5)) return -1;
-    j->buffering = false;
-    if (!j->io.sync) return -1;
-    if ((j->request_len && raw_write(j,j->request,j->request_len) < 0)) return -1;
-    j->request_len = 0;
-    if (j->io.sync(j->io.ctx,"UNIRAST")) return -1;
+    if (raw_write(j,"0\r\n\r\n",5)) return -1;
+    if (!j->io.sync || j->io.sync(j->io.ctx,"UNIRAST")) return -1;
     j->open=false;
     return 0;
 }
 static int job_end(void *job)
 {
     urf_job_t *j=job;
-    if (j->multipage) {
+    if (j->multipage && j->http_started && !j->failed && j->doc_pages > 0) {
         bool canceled = j->io.stopped && j->io.stopped(j->io.ctx);
-        if (!canceled && !j->failed && j->doc_pages > 0 && j->request_len) {
-            // The controller may cancel immediately after the document
-            // truncates; give the IPP cancel flag a moment to arrive so an
-            // aborted job does not leave an unsolicited HTTP response in the
-            // simulator/printer IN endpoint for the next job.
-#ifdef ESP_PLATFORM
-            vTaskDelay(pdMS_TO_TICKS(30));
-#else
-            usleep(30000);
-#endif
-            if (j->io.stopped && j->io.stopped(j->io.ctx)) canceled = true;
-        }
-        if (!canceled && !j->failed && j->doc_pages > 0 && j->request_len) {
-            uint8_t *raw_doc = j->request;
-            size_t raw_len = j->request_len;
-            unsigned pages = (unsigned)j->doc_pages;
-            j->request = NULL; j->request_len = 0; j->request_cap = 0;
-            j->doc_mode = false; j->buffering = true; j->used = 0;
-            if (start_request(j, pages) || chunk_append(j, raw_doc, raw_len) ||
-                chunk_flush(j) || raw_write(j, "0\r\n\r\n", 5)) j->failed = true;
-            j->buffering = false;
-            if (!j->failed && raw_write(j, j->request, j->request_len) < 0) j->failed = true;
+        if (!canceled) {
+            if (chunk_flush(j) || raw_write(j, "0\r\n\r\n", 5)) j->failed = true;
             if (!j->failed && j->io.sync && j->io.sync(j->io.ctx, "UNIRAST") < 0) j->failed = true;
-            free(raw_doc);
-            j->request_len = 0;
+        } else {
+            j->failed = true;
         }
-        int rc=j->failed || j->open ? -1 : 0;
-        free(j->request);
-        free(j);
-        return rc;
     }
     int rc=j->failed || j->open ? -1 : 0;
-    free(j->request);
     free(j);
     return rc;
 }

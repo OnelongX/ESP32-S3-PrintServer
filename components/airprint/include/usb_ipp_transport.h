@@ -5,8 +5,8 @@
 // the printer_io_t callbacks the platform binds to this transport:
 //   io.write -> usb_ipp_write(), io.sync -> usb_ipp_sync(),
 //   io.read  -> usb_ipp_read().
-// write() spools one request; sync() converts a chunked body to a
-// Content-Length body, sends it over the printer's bulk OUT endpoint and
+// write() streams the HTTP/IPP request header (inspected in a 1 KiB buffer)
+// and body straight over the printer's bulk OUT endpoint; sync() flushes and
 // receives the HTTP response; read() returns the IPP body with HTTP headers
 // and chunk framing removed. Mirrors the reference pb_usb_ipp.h API.
 //

@@ -1,15 +1,13 @@
 // ESP32 IPP-over-USB transport (class 7/1/4) over main's USB host layer.
 //
-// Reference pb_usb_ipp.c spooled requests to /tmp and converted a chunked
-// body to Content-Length in two streaming file passes. ESP32 has no /tmp, so
-// this implementation spools the request in bounded fixed-size PSRAM blocks
-// and runs the same two passes over the block list:
-//   1. measure the chunk sizes (no USB traffic),
-//   2. send a Content-Length HTTP header, then only the chunk payloads.
-// Memory: up to USB_IPP_SPOOL_MAX (4 MiB) in 16 KiB PSRAM blocks, plus a
-// 32 KiB reply buffer allocated on first sync. The spool is released before
-// the reply buffer is filled, so peak PSRAM is the spool, not their sum.
-// Static internal RAM: 256 block pointers (1 KiB) + a 1 KiB header copy.
+// Streams HTTP/1.1 IPP requests directly over USB bulk OUT with constant memory:
+//   - Headers are inspected in a 1 KiB static buffer until "\r\n\r\n".
+//   - Transfer-Encoding: chunked and Content-Length requests pass straight
+//     through to usb_printer_write() with zero PSRAM spool allocation, so
+//     multi-megabyte colour pages (e.g. HP DeskJet 2700 300 dpi sRGB) never
+//     hit an artificial spool cap or exhaust heap/PSRAM.
+//   - Only the 32 KiB HTTP/IPP reply buffer is allocated on first sync and
+//     released in usb_ipp_close().
 // The transport holds main's single-job gate from open to close.
 #include "usb_ipp_transport.h"
 
@@ -30,219 +28,66 @@
 
 static const char *TAG = "usb_ipp";
 
-#define USB_IPP_SPOOL_BLOCK 16384u
-#define USB_IPP_SPOOL_MAX_BLOCKS 256u                 // 256 * 16 KiB = 4 MiB
-#define USB_IPP_SPOOL_MAX (USB_IPP_SPOOL_BLOCK * USB_IPP_SPOOL_MAX_BLOCKS)
 #define USB_IPP_MAX_REPLY 32768u                      // same cap as reference
 #define USB_IPP_HDR_MAX 1024u
 #define USB_IPP_RESPONSE_TIMEOUT_MS 120000
 #define USB_IPP_RESPONSE_IDLE_MS 2000
 #define USB_IPP_READ_SLICE_MS 250
 
-_Static_assert(USB_IPP_SPOOL_MAX == 4u * 1024u * 1024u, "IPP spool budget changed");
-_Static_assert(USB_IPP_SPOOL_MAX % USB_IPP_SPOOL_BLOCK == 0, "IPP spool block size");
-
 static struct {
-    uint8_t *blocks[USB_IPP_SPOOL_MAX_BLOCKS];
-    unsigned nblocks;
-    size_t spool_len;
     char *reply;                 // USB_IPP_MAX_REPLY, allocated on first sync
     size_t reply_off, reply_len;
-    char hdr[USB_IPP_HDR_MAX];   // request header copy
+    char hdr[USB_IPP_HDR_MAX];   // static header capture buffer (<= 1 KiB)
+    size_t hdr_len;
     bool open, deskjet, wait_reply;
+    bool hdr_done, streaming;
+    size_t bytes_sent;
 } s;
 static atomic_bool s_cancel;
-
-typedef struct {
-    size_t off;
-} spool_cur_t;
 
 static int64_t now_ms(void)
 {
     return esp_timer_get_time() / 1000;
 }
 
-static void spool_free(void)
+static void reset_request(void)
 {
-    for (unsigned i = 0; i < s.nblocks; i++) {
-        heap_caps_free(s.blocks[i]);
-        s.blocks[i] = NULL;
-    }
-    s.nblocks = 0;
-    s.spool_len = 0;
-}
-
-static uint8_t *block_alloc(unsigned idx)
-{
-    uint8_t *p = heap_caps_malloc(USB_IPP_SPOOL_BLOCK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!p && idx == 0) {
-        // No PSRAM (e.g. QEMU): small capability exchanges still fit in one
-        // internal block; a document that needs a second block fails cleanly.
-        p = heap_caps_malloc(USB_IPP_SPOOL_BLOCK, MALLOC_CAP_8BIT);
-    }
-    return p;
-}
-
-static int spool_append(const uint8_t *data, size_t len)
-{
-    while (len) {
-        size_t fill = s.spool_len % USB_IPP_SPOOL_BLOCK;
-        if (fill == 0) {
-            if (s.nblocks >= USB_IPP_SPOOL_MAX_BLOCKS) {
-                ESP_LOGW(TAG, "request exceeds the %u KiB spool", (unsigned)(USB_IPP_SPOOL_MAX / 1024));
-                return -1;
-            }
-            uint8_t *b = block_alloc(s.nblocks);
-            if (!b) {
-                ESP_LOGW(TAG, "no memory for IPP spool block %u", s.nblocks);
-                return -1;
-            }
-            s.blocks[s.nblocks++] = b;
-        }
-        size_t take = USB_IPP_SPOOL_BLOCK - fill;
-        if (take > len) take = len;
-        memcpy(s.blocks[s.nblocks - 1] + fill, data, take);
-        s.spool_len += take;
-        data += take;
-        len -= take;
-    }
-    return 0;
-}
-
-static int spool_get_byte(spool_cur_t *c, uint8_t *out)
-{
-    if (c->off >= s.spool_len) return -1;
-    *out = s.blocks[c->off / USB_IPP_SPOOL_BLOCK][c->off % USB_IPP_SPOOL_BLOCK];
-    c->off++;
-    return 0;
-}
-
-// Reads exactly n bytes; the caller guarantees off + n <= s.spool_len.
-static void spool_copy(size_t off, void *dst, size_t n)
-{
-    uint8_t *d = dst;
-    while (n) {
-        size_t in_block = off % USB_IPP_SPOOL_BLOCK;
-        size_t take = USB_IPP_SPOOL_BLOCK - in_block;
-        if (take > n) take = n;
-        memcpy(d, s.blocks[off / USB_IPP_SPOOL_BLOCK] + in_block, take);
-        d += take;
-        off += take;
-        n -= take;
-    }
-}
-
-// fgets() over the spool: stores at most cap-1 bytes, stops after a newline.
-static int spool_line(spool_cur_t *c, char *line, size_t cap)
-{
-    size_t n = 0;
-    while (n + 1 < cap) {
-        uint8_t ch;
-        if (spool_get_byte(c, &ch)) break;
-        line[n++] = (char)ch;
-        if (ch == '\n') break;
-    }
-    line[n] = 0;
-    return n ? (int)n : -1;
-}
-
-static int spool_skip_to_nl(spool_cur_t *c)
-{
-    int extra = 0;
-    for (;;) {
-        uint8_t ch;
-        if (spool_get_byte(c, &ch)) return -1;
-        if (ch == '\n') return 0;
-        if (++extra > 1024) return -1;
-    }
+    s.hdr_len = 0;
+    s.hdr_done = false;
+    s.streaming = false;
+    s.bytes_sent = 0;
 }
 
 static int send_usb(const uint8_t *data, size_t len)
 {
-    if (!s.open || atomic_load(&s_cancel)) return -1;
-    return usb_printer_write(data, len) == ESP_OK ? 0 : -1;
-}
-
-static int send_spool_range(size_t off, size_t len)
-{
-    while (len) {
-        if (atomic_load(&s_cancel) || !usb_printer_job_ready()) return -1;
-        size_t in_block = off % USB_IPP_SPOOL_BLOCK;
-        size_t take = USB_IPP_SPOOL_BLOCK - in_block;
-        if (take > len) take = len;
-        if (usb_printer_write(s.blocks[off / USB_IPP_SPOOL_BLOCK] + in_block, take) != ESP_OK) return -1;
-        off += take;
-        len -= take;
-    }
+    if (!s.open || atomic_load(&s_cancel) || !usb_printer_job_ready()) return -1;
+    if (!len) return 0;
+    if (usb_printer_write(data, len) != ESP_OK) return -1;
+    s.bytes_sent += len;
     return 0;
 }
 
-// Chunk-size line parser; mirrors the reference chunk_size().
-static long chunk_size(spool_cur_t *c)
+static bool has_header_ci(const char *head, const char *name)
 {
-    char line[128];
-    if (spool_line(c, line, sizeof(line)) < 0) return -1;
-    bool has_nl = strchr(line, '\n') != NULL;
-    const char *p = line;
-    unsigned long sz = 0;
-    int digits = 0;
-    while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F')) {
-        unsigned v = *p <= '9' ? (unsigned)(*p - '0') : (unsigned)((*p | 0x20) - 'a' + 10);
-        if (sz > (0x3fffffffUL - v) / 16UL) return -1;
-        sz = (sz << 4) | v;
-        p++;
-        digits++;
+    size_t nlen = strlen(name);
+    const char *end = strstr(head, "\r\n\r\n");
+    for (const char *p = strstr(head, "\r\n"); p && end && p < end; p = strstr(p + 2, "\r\n")) {
+        if (!strncasecmp(p + 2, name, nlen)) return true;
     }
-    while (*p == ' ' || *p == '\t') p++;
-    if (!digits) return -1;
-    if (*p == ';') {
-        if (!has_nl && spool_skip_to_nl(c)) return -1;
-        return (long)sz;
-    }
-    if (!has_nl) return -1;
-    if (*p == '\r') p++;
-    if (*p != '\n') return -1;
-    return (long)sz;
+    return false;
 }
 
-// First pass: sum the chunk payloads without touching USB.
-static long measure_chunks(spool_cur_t *c)
+static bool header_is_chunked(const char *head)
 {
-    long total = 0;
-    for (;;) {
-        long sz = chunk_size(c);
-        if (sz < 0) return -1;
-        if (sz == 0) {
-            char line[128];
-            while (spool_line(c, line, sizeof(line)) > 0) {
-                if (line[0] == '\r' || line[0] == '\n') break;
-            }
-            return total;
+    const char *end = strstr(head, "\r\n\r\n");
+    for (const char *p = strstr(head, "\r\n"); p && end && p < end; p = strstr(p + 2, "\r\n")) {
+        if (!strncasecmp(p + 2, "Transfer-Encoding:", 18)) {
+            const char *v = p + 2 + 18;
+            while (*v == ' ' || *v == '\t') v++;
+            if (!strncasecmp(v, "chunked", 7)) return true;
         }
-        if (sz > 0x3fffffffL - total) return -1;
-        if ((size_t)sz > s.spool_len - c->off) return -1;
-        c->off += (size_t)sz;
-        uint8_t cr, lf;
-        if (spool_get_byte(c, &cr) || cr != '\r') return -1;
-        if (spool_get_byte(c, &lf) || lf != '\n') return -1;
-        total += sz;
     }
-}
-
-// Second pass: stream only the chunk payloads to the printer.
-static int send_chunks(spool_cur_t *c)
-{
-    for (;;) {
-        long sz = chunk_size(c);
-        if (sz < 0) return -1;
-        if (sz == 0) return 0;
-        if ((size_t)sz > s.spool_len - c->off) return -1;
-        if (send_spool_range(c->off, (size_t)sz)) return -1;
-        c->off += (size_t)sz;
-        uint8_t cr, lf;
-        if (spool_get_byte(c, &cr) || cr != '\r') return -1;
-        if (spool_get_byte(c, &lf) || lf != '\n') return -1;
-    }
+    return false;
 }
 
 // ---------------------------------------------------------------- response
@@ -376,7 +221,7 @@ int usb_ipp_open(unsigned vid, unsigned pid, int bus, int address, bool standard
         return -1;
     }
     atomic_store(&s_cancel, false);
-    spool_free();
+    reset_request();
     s.reply_off = s.reply_len = 0;
     s.deskjet = info.vid == 0x03f0 && info.pid == 0x1853;
     s.wait_reply = s.deskjet || (info.vid == 0x03f0 && info.pid == 0xbf2a);
@@ -409,62 +254,77 @@ int usb_ipp_write(const uint8_t *data, size_t len)
     if (!s.open) return -1;
     if (!len) return 0;
     if (!data || atomic_load(&s_cancel) || !usb_printer_job_ready()) return -1;
-    return spool_append(data, len);
+
+    if (s.streaming)
+        return send_usb(data, len);
+
+    // Collect just the HTTP request header (<= 1 KiB) so we can validate it
+    // before committing the first byte to USB bulk OUT.
+    while (len && !s.hdr_done) {
+        size_t avail = (USB_IPP_HDR_MAX - 1) - s.hdr_len;
+        if (avail == 0) {
+            ESP_LOGW(TAG, "HTTP request header exceeds %u bytes", (unsigned)USB_IPP_HDR_MAX);
+            return -1;
+        }
+        size_t take = len < avail ? len : avail;
+        memcpy(s.hdr + s.hdr_len, data, take);
+        s.hdr_len += take;
+        s.hdr[s.hdr_len] = 0;
+
+        char *hend = strstr(s.hdr, "\r\n\r\n");
+        if (!hend) {
+            if (take < len) {
+                ESP_LOGW(TAG, "HTTP request header exceeds %u bytes", (unsigned)USB_IPP_HDR_MAX);
+                return -1;
+            }
+            return 0;
+        }
+
+        size_t hlen = (size_t)(hend + 4 - s.hdr);
+        if (hlen < 12 || memcmp(s.hdr, "POST ", 5) != 0) {
+            ESP_LOGW(TAG, "bad request header (%u bytes)", (unsigned)hlen);
+            return -1;
+        }
+        bool chunked = header_is_chunked(s.hdr);
+        bool has_cl = has_header_ci(s.hdr, "Content-Length:");
+        if (!chunked && !has_cl) {
+            ESP_LOGW(TAG, "request missing Transfer-Encoding: chunked and Content-Length");
+            return -1;
+        }
+        if (send_usb((const uint8_t *)s.hdr, hlen) != 0) {
+            ESP_LOGW(TAG, "header send failed");
+            return -1;
+        }
+        s.hdr_done = true;
+        s.streaming = true;
+
+        // Forward any body bytes that arrived in the same write call.
+        size_t body_in_hdr = s.hdr_len - hlen;
+        if (body_in_hdr && send_usb((const uint8_t *)s.hdr + hlen, body_in_hdr) != 0)
+            return -1;
+        data += take;
+        len -= take;
+    }
+
+    if (len && s.streaming)
+        return send_usb(data, len);
+    return 0;
 }
 
 int usb_ipp_sync(void)
 {
-    if (!s.open || !s.spool_len) return -1;
+    if (!s.open || !s.streaming) return -1;
     if (atomic_load(&s_cancel) || !usb_printer_job_ready()) return -1;
 
-    size_t hn = s.spool_len < USB_IPP_HDR_MAX - 1 ? s.spool_len : USB_IPP_HDR_MAX - 1;
-    spool_copy(0, s.hdr, hn);
-    s.hdr[hn] = 0;
-    char *hend = strstr(s.hdr, "\r\n\r\n");
-    if (hn < 12 || memcmp(s.hdr, "POST ", 5) != 0 || !hend) {
-        ESP_LOGW(TAG, "bad request header (%u bytes)", (unsigned)hn);
-        return -1;
-    }
-    size_t hlen = (size_t)(hend + 4 - s.hdr);
-    s.hdr[hlen] = 0;
-    bool chunked = strstr(s.hdr, "chunked") != NULL || strstr(s.hdr, "CHUNKED") != NULL;
-    spool_cur_t cur = {hlen};
-    long body_len = 0;
-    if (chunked) {
-        body_len = measure_chunks(&cur);
-        if (body_len <= 0) {
-            ESP_LOGW(TAG, "chunk measure failed");
-            return -1;
-        }
-    } else {
-        body_len = (long)(s.spool_len - hlen);
-    }
-    if (body_len <= 0) return -1;
-
     int64_t t0 = now_ms();
-    ESP_LOGI(TAG, "upload body=%ld bytes", (long)body_len);
-    char req[192];
-    int rn = snprintf(req, sizeof(req), "POST /ipp/print HTTP/1.1\r\nHost: localhost\r\n"
-                      "Content-Type: application/ipp\r\nContent-Length: %ld\r\nConnection: close\r\n\r\n",
-                      (long)body_len);
-    if (rn <= 0 || (size_t)rn >= sizeof(req) || send_usb((const uint8_t *)req, (size_t)rn) != 0) {
-        ESP_LOGW(TAG, "header send failed");
+    size_t sent_bytes = s.bytes_sent;
+    if (usb_printer_flush() != ESP_OK) {
+        ESP_LOGW(TAG, "stream flush failed after %zu bytes", sent_bytes);
+        reset_request();
         return -1;
     }
-    cur.off = hlen;
-    int send_rc;
-    if (chunked)
-        send_rc = send_chunks(&cur);
-    else
-        send_rc = send_spool_range(hlen, (size_t)body_len);
-    if (send_rc == 0 && usb_printer_flush() != ESP_OK) send_rc = -1;
-    if (send_rc != 0) {
-        ESP_LOGW(TAG, "body send failed after %lld ms", (long long)(now_ms() - t0));
-        return -1;
-    }
-    // The request is on the wire: drop the spool before allocating the reply.
-    spool_free();
-    ESP_LOGI(TAG, "body sent in %lld ms; waiting IPP response", (long long)(now_ms() - t0));
+    reset_request();
+    ESP_LOGI(TAG, "streamed %zu bytes; waiting IPP response", sent_bytes);
 
     if (!s.reply) {
         s.reply = heap_caps_malloc(USB_IPP_MAX_REPLY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -583,7 +443,7 @@ int usb_ipp_read(uint8_t *buf, size_t cap, uint32_t timeout_ms)
 
 void usb_ipp_close(void)
 {
-    spool_free();
+    reset_request();
     if (s.reply) {
         heap_caps_free(s.reply);
         s.reply = NULL;

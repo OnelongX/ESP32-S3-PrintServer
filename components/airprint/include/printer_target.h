@@ -58,6 +58,8 @@ typedef struct {
 } net_printer_identity_t;
 
 int net_printer_probe(const char *host, uint16_t port, int timeout_ms, char *err, size_t err_len);
+// Interactive probe with one wake-up retry for sleeping LAN/Wi-Fi printers.
+int net_printer_probe_wake(const char *host, uint16_t port, char *err, size_t err_len);
 int net_printer_detect_snmp(const char *host, uint16_t snmp_port, int timeout_ms, net_printer_identity_t *out);
 bool net_printer_configured(void);
 bool net_printer_job_active(void);
@@ -66,6 +68,9 @@ void net_printer_maintenance_end(void);
 int net_printer_job_begin(void);
 // Use the supplied snapshot without changing the default target.
 int net_printer_job_begin_for(const printer_target_config_t *target);
+// Cancellable job open with automatic wake-up retries for deep-sleeping network printers.
+int net_printer_job_begin_wait(const printer_target_config_t *target,
+                               airprint_stop_fn stop, void *stop_ctx);
 int net_printer_write(const uint8_t *data, size_t len);
 int net_printer_flush(void);
 void net_printer_cancel(void);

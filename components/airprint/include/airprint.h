@@ -84,6 +84,9 @@ typedef struct {
     bool (*get_queue)(void *ctx, uint32_t id, airprint_queue_t *out);
     // For explicit destinations: claim the exact backend or fail, never fall back.
     int (*queue_open)(void *ctx, uint32_t id, const struct printer_driver *driver);
+    // Optional cancellable form of queue_open() (e.g. waking a sleeping network printer).
+    int (*queue_wait_open)(void *ctx, uint32_t id, const struct printer_driver *driver,
+                           airprint_stop_fn stop, void *stop_ctx);
     // Optional admission while another USB operation is running. Return
     // promptly if stop() is true; never retain stop_ctx after this call.
     int (*job_wait_open)(void *ctx, const struct printer_driver *driver,

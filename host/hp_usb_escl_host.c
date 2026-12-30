@@ -8,7 +8,7 @@
 #define OK "HTTP/1.1 200 OK\r\n"
 #define BUSY "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n"
 #define JPEG "\xff\xd8" "data" "\xff\xd9"
-enum mode { FIXED, CHUNKS, CANCEL, BLOCKED, OTHER_JOB, WRONG_PATH, BAD_LENGTH, SHORT_JPEG, SILENT };
+enum mode { FIXED, CHUNKS, CANCEL, BLOCKED, OTHER_JOB, WRONG_PATH, BAD_LENGTH, SHORT_JPEG, SILENT, WAKE_503 };
 typedef struct {
     enum mode mode;
     int writes, docs, deletes, sleeps;
@@ -26,11 +26,12 @@ static int send_req(void *u, const uint8_t *p, size_t len, int timeout)
     assert(timeout > 0 && strlen(req) == len && (!m->reply || !*m->reply));
     ++m->writes;
     if (!strncmp(req, "GET /eSCL/ScannerStatus ", 24)) {
-        assert(m->writes == 1 || m->mode == OTHER_JOB);
+        assert(m->writes == 1 || m->mode == OTHER_JOB || m->mode == WAKE_503);
         m->reply = m->mode == OTHER_JOB ? OK "Content-Length: 21\r\n\r\n<s>Processing</s>    " :
+                   m->mode == WAKE_503 ? (m->writes <= 2 ? BUSY : OK "Content-Length: 11\r\n\r\n<s>Idle</s>") :
                    m->mode == SILENT ? "" : OK "Content-Length: 11\r\n\r\n<s>Idle</s>";
     } else if (!strncmp(req, "POST /eSCL/ScanJobs ", 20)) {
-        assert(m->writes == 2);
+        assert(m->writes == 2 || (m->mode == WAKE_503 && m->writes == 4));
         assert(strstr(req, m->gray ? ">Grayscale8<" : ">RGB24<"));
         assert(strstr(req, ">Platen<") && strstr(req, "<scan:DocumentFormatExt>image/jpeg"));
         assert(strstr(req, "<pwg:Width>2480<") && strstr(req, "<pwg:Height>3508<"));
@@ -103,6 +104,9 @@ int main(void)
         if (i == CHUNKS) assert(m.docs == 2 && m.sleeps == 1);
         if (i < CANCEL) assert(m.n == 8 && !memcmp(m.image, JPEG, 8));
     }
+    mock_t wake = {.mode = WAKE_503, .step = 4096};
+    assert(run(&wake, 300, false) == PIXMA_OK);
+    assert(wake.sleeps == 2 && wake.deletes == 1 && wake.n == 8 && !memcmp(wake.image, JPEG, 8));
     mock_t m = {0};
     assert(run(&m, 150, false) == PIXMA_EINVAL && run(&m, 300, true) == PIXMA_EINVAL && !m.writes);
     puts("HP DeskJet 2700/2722 USB eSCL replay OK");

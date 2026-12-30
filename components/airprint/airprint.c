@@ -2155,6 +2155,7 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
                 .cfg = {
                     .driver = cfg->driver, .ctx = cfg->ctx,
                     .job_open = cfg->job_open, .queue_open = cfg->queue_open,
+                    .queue_wait_open = cfg->queue_wait_open,
                     .job_wait_open = cfg->job_wait_open, .job_write = cfg->job_write,
                     .job_read = cfg->job_read, .job_sync = cfg->job_sync,
                     .job_close = cfg->job_close, .job_state = cfg->job_state,
@@ -2199,7 +2200,8 @@ static int run_document(doc_reader_t rd, const airprint_config_t *cfg, uint8_t *
     }
     print_wait_t wait = {.conn = c, .job = j};
     int opened = cfg->job_wait_open ? cfg->job_wait_open(cfg->ctx, cfg->driver, print_wait_stopped, &wait) :
-                 j->queue ? cfg->queue_open(cfg->ctx, j->queue, cfg->driver) :
+                 j->queue ? (cfg->queue_wait_open ? cfg->queue_wait_open(cfg->ctx, j->queue, cfg->driver, print_wait_stopped, &wait)
+                                                  : cfg->queue_open(cfg->ctx, j->queue, cfg->driver)) :
                  cfg->job_open ? cfg->job_open(cfg->ctx) : 0;
     if (opened != 0) {
         pthread_mutex_lock(&s_lock);

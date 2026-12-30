@@ -1079,6 +1079,37 @@ static bool sleep_cancellable_ms(int ms, volatile bool *cancel)
     return !(cancel && *cancel);
 }
 
+static bool is_scan_wake_retryable_err(const char *err)
+{
+    return err && (!strcmp(err, "connect timeout") || !strcmp(err, "connection refused") ||
+                   !strcmp(err, "connect failed"));
+}
+
+static int connect_host_wake(const char *host, uint16_t port, volatile bool *cancel, char *err, size_t err_len)
+{
+    static const int wake_timeouts_ms[4] = {3000, 3500, 3500, 4000};
+    static const int refused_backoff_ms[3] = {1000, 1500, 2000};
+    static const int timeout_backoff_ms[3] = {400, 600, 800};
+    char local_err[96] = "";
+    for (int attempt = 0; attempt < 4; attempt++) {
+        int fd = connect_host_timeout(host, port, wake_timeouts_ms[attempt], cancel, local_err, sizeof(local_err));
+        if (fd >= 0) {
+            set_err(err, err_len, "");
+            return fd;
+        }
+        if (attempt >= 3 || !is_scan_wake_retryable_err(local_err) || (cancel && *cancel))
+            break;
+        LOGI("waking scanner %s:%u (%s), retry %d/3", host, (unsigned)port, local_err, attempt + 1);
+        int backoff = !strcmp(local_err, "connect timeout") ? timeout_backoff_ms[attempt] : refused_backoff_ms[attempt];
+        if (!sleep_cancellable_ms(backoff, cancel)) {
+            snprintf(local_err, sizeof(local_err), "canceled");
+            break;
+        }
+    }
+    set_err(err, err_len, local_err);
+    return -1;
+}
+
 int net_scan_acquire_jpeg(const pixma_params_t *params, bool gray,
                           int (*emit)(void *u, const uint8_t *data, size_t len), void *emit_u,
                           void (*phase)(void *u, const char *name), void *phase_u,
@@ -1125,9 +1156,19 @@ int net_scan_acquire_jpeg(const pixma_params_t *params, bool gray,
     if (cfg.port == 443) {
         char https_post_path[64];
         join_escl_path(cfg.root, "/ScanJobs", https_post_path, sizeof(https_post_path));
+        int rc = PIXMA_EIO;
         jpeg_sink_t js = {.emit = emit, .emit_u = emit_u};
-        int rc = net_scan_acquire_https(&cfg, https_post_path,
+        for (int attempt = 0; attempt < 3; attempt++) {
+            js = (jpeg_sink_t){.emit = emit, .emit_u = emit_u};
+            rc = net_scan_acquire_https(&cfg, https_post_path,
                                         xml, xlen, jpeg_stream_emit, &js, NULL, 0);
+            if (rc == PIXMA_OK || js.total > 0 || js.bad_magic ||
+                (rc != PIXMA_EIO && rc != PIXMA_ETIMEDOUT) || attempt >= 2)
+                break;
+            LOGI("waking HTTPS scanner %s:443 (rc=%d), retry %d/2", cfg.host, rc, attempt + 1);
+            if (!sleep_cancellable_ms(1000, cancel))
+                return PIXMA_ECANCELED;
+        }
         if (rc != PIXMA_OK || js.bad_magic || js.total < ESCL_MIN_JPEG_BYTES)
             return rc == PIXMA_OK ? PIXMA_EPROTO : rc;
         return PIXMA_OK;
@@ -1135,13 +1176,6 @@ int net_scan_acquire_jpeg(const pixma_params_t *params, bool gray,
 #endif
 
     char err[96] = "";
-    int fd = connect_host_timeout(cfg.host, cfg.port, 4000, cancel, err, sizeof(err));
-    if (fd < 0) {
-        if (cancel && *cancel) return PIXMA_ECANCELED;
-        if (phase) phase(phase_u, NULL);
-        return !strcmp(err, "connect timeout") ? PIXMA_ETIMEDOUT : PIXMA_EIO;
-    }
-
     char post_path[64], hval[80], req[512];
     join_escl_path(cfg.root, "/ScanJobs", post_path, sizeof(post_path));
     host_header_val(cfg.host, cfg.port, hval, sizeof(hval));
@@ -1149,23 +1183,45 @@ int net_scan_acquire_jpeg(const pixma_params_t *params, bool gray,
                         "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: text/xml; charset=utf-8\r\n"
                         "Content-Length: %d\r\nConnection: close\r\n\r\n",
                         post_path, hval, xlen);
-    if (rlen <= 0 || (size_t)rlen >= sizeof(req) ||
-        send_all_buf(fd, req, (size_t)rlen) != 0 || send_all_buf(fd, xml, (size_t)xlen) != 0) {
-        close(fd);
+    if (rlen <= 0 || (size_t)rlen >= sizeof(req)) {
         if (phase) phase(phase_u, NULL);
-        return (cancel && *cancel) ? PIXMA_ECANCELED : PIXMA_EIO;
+        return PIXMA_EINVAL;
     }
 
     uint8_t hbuf[2048];
     size_t body_off = 0, filled = 0;
-    http_resp_meta_t meta;
-    if (http_read_headers(fd, hbuf, sizeof(hbuf), &body_off, &filled, &meta, 5000, cancel, err, sizeof(err)) != 0) {
+    http_resp_meta_t meta = {0};
+    for (int post_attempt = 0; post_attempt < 3; post_attempt++) {
+        int fd = post_attempt == 0
+                     ? connect_host_wake(cfg.host, cfg.port, cancel, err, sizeof(err))
+                     : connect_host_timeout(cfg.host, cfg.port, 4000, cancel, err, sizeof(err));
+        if (fd < 0) {
+            if (cancel && *cancel) return PIXMA_ECANCELED;
+            if (phase) phase(phase_u, NULL);
+            return !strcmp(err, "connect timeout") ? PIXMA_ETIMEDOUT : PIXMA_EIO;
+        }
+        if (send_all_buf(fd, req, (size_t)rlen) != 0 || send_all_buf(fd, xml, (size_t)xlen) != 0) {
+            close(fd);
+            if (phase) phase(phase_u, NULL);
+            return (cancel && *cancel) ? PIXMA_ECANCELED : PIXMA_EIO;
+        }
+        body_off = filled = 0;
+        memset(&meta, 0, sizeof(meta));
+        if (http_read_headers(fd, hbuf, sizeof(hbuf), &body_off, &filled, &meta, 5000, cancel, err, sizeof(err)) != 0) {
+            close(fd);
+            if (cancel && *cancel) return PIXMA_ECANCELED;
+            if (phase) phase(phase_u, NULL);
+            return !strcmp(err, "read timeout") ? PIXMA_ETIMEDOUT : PIXMA_EPROTO;
+        }
         close(fd);
-        if (cancel && *cancel) return PIXMA_ECANCELED;
-        if (phase) phase(phase_u, NULL);
-        return !strcmp(err, "read timeout") ? PIXMA_ETIMEDOUT : PIXMA_EPROTO;
+        if (meta.status == 503 && post_attempt < 2) {
+            LOGI("scanner %s:%u warming up (HTTP 503), retry %d/2", cfg.host, (unsigned)cfg.port, post_attempt + 1);
+            if (!sleep_cancellable_ms(1000, cancel))
+                return PIXMA_ECANCELED;
+            continue;
+        }
+        break;
     }
-    close(fd);
 
     if (meta.status == 503) {
         if (phase) phase(phase_u, NULL);
@@ -1671,6 +1727,10 @@ static void handle_post_test(airprint_http_t *h)
     }
     char err[96] = "", model[96] = "";
     bool ok = net_scan_probe(host, port, root, NET_PROBE_DEFAULT_MS, model, sizeof(model), err, sizeof(err)) == 0;
+    if (!ok && is_scan_wake_retryable_err(err)) {
+        usleep(600000u);
+        ok = net_scan_probe(host, port, root, 2400, model, sizeof(model), err, sizeof(err)) == 0;
+    }
     if (!ok && (!strcmp(err, "host required for network mode") || !strcmp(err, "invalid host") ||
                 !strcmp(err, "invalid root path") || !strcmp(err, "localhost not allowed") ||
                 !strcmp(err, "disallowed ip") || !strcmp(err, "disallowed address") ||

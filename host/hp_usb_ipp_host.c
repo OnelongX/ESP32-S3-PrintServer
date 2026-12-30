@@ -15,7 +15,7 @@
 typedef int esp_err_t;
 typedef struct { unsigned vid, pid; bool ipp_usb, ipp_usb_vendor; } usb_printer_info_t;
 static bool held;
-static unsigned ms;
+static unsigned ms, wake_delay_ms = 3000;
 static uint8_t packet[12*1024*1024];
 static size_t sent, left;
 static const char *reply;
@@ -50,7 +50,7 @@ static int usb_printer_write(const uint8_t *data, size_t len)
 static int usb_printer_read(uint8_t *data, size_t cap, uint32_t wait)
 {
     assert(held && sent && cap);
-    if (ms < 3000 || !left) { ms += wait; return 0; }
+    if (ms < wake_delay_ms || !left) { ms += wait; return 0; }
     *data = (uint8_t)*reply++;
     --left;
     return 1;
@@ -481,8 +481,7 @@ static void test_m15w_streaming_usb_ipp(void)
     assert(!sent && !usb_ipp_wrote());
     reply = print_ok;
     left = sizeof(print_ok) - 1;
-    ms = 3000;
-    assert(!usb_ipp_sync() && sent && !left);
+    assert(!usb_ipp_sync() && sent && !left && ms >= 3000);
     assert(find_bytes("Content-Length: ") && find_bytes("UNIRAST"));
     usb_ipp_close();
     free(bits);
@@ -492,8 +491,7 @@ static void test_m15w_streaming_usb_ipp(void)
     const int w = 4960, h = 200;
     uint8_t *row600 = malloc((size_t)w);
     assert(row600);
-    sent = 0;
-    ms = 3000;
+    sent = ms = 0;
     reply = print_ok;
     left = sizeof(print_ok) - 1;
     assert(!usb_ipp_open(0x03f0, 0x8f2a, 0, 0, true));
@@ -512,7 +510,7 @@ static void test_m15w_streaming_usb_ipp(void)
         assert(!d->page_end(job));
     }
     assert(s.streaming && s.nblocks == 0 && usb_ipp_wrote() && sent > 1500u * 1024u);
-    assert(!d->job_end(job) && !left && !s.streaming);
+    assert(!d->job_end(job) && !left && !s.streaming && ms >= 3000);
     uint8_t head_buf[2048];
     size_t head_len = 0, body_total = 0;
     verify_chunked_wire(packet, sent, head_buf, sizeof(head_buf), &head_len, &body_total);
@@ -523,6 +521,17 @@ static void test_m15w_streaming_usb_ipp(void)
     free(row600);
     usb_ipp_close();
     assert(!held);
+
+    // Non-HP IPP-over-USB printer (e.g. Epson) waking for 12 s before first reply byte.
+    s_sim_usb = (usb_printer_info_t){0x04b8, 0x1142, true, false};
+    wake_delay_ms = 12000;
+    sent = ms = 0;
+    reply = print_ok;
+    left = sizeof(print_ok) - 1;
+    assert(!usb_ipp_open(0x04b8, 0x1142, 0, 0, true));
+    assert(!d->test_page(d, &io, 300, NULL) && ms >= 12000 && !left);
+    usb_ipp_close();
+    wake_delay_ms = 3000;
     s_sim_usb = (usb_printer_info_t){0x03f0, 0x1853, true, true};
 }
 

@@ -193,12 +193,18 @@ bool printer_queues_get(uint32_t id, airprint_queue_t *out)
     return true;
 }
 
-int printer_queues_open(uint32_t id, const printer_driver_t *driver)
+int printer_queues_open_wait(uint32_t id, const printer_driver_t *driver,
+                             airprint_stop_fn stop, void *stop_ctx)
 {
     queue_entry_t entry;
     if (web_ota_busy() || management_restarting() || !find_entry(id, &entry) ||
         printer_driver_find(entry.target.driver_id) != driver) return -1;
-    return net_printer_job_begin_for(&entry.target);
+    return net_printer_job_begin_wait(&entry.target, stop, stop_ctx);
+}
+
+int printer_queues_open(uint32_t id, const printer_driver_t *driver)
+{
+    return printer_queues_open_wait(id, driver, NULL, NULL);
 }
 
 static void json_result(airprint_http_t *h, const char *status, const char *error)

@@ -2788,6 +2788,104 @@ static void test_concurrent_net_print_and_net_scan(void)
     puts("PASS concurrent network print (TCP 9100) + network scan (eSCL) without contention");
 }
 
+typedef struct {
+    uint16_t port;
+    int delay_ms;
+    mem_buf_t rx;
+} delayed_9100_t;
+
+static void *delayed_9100_thread(void *arg)
+{
+    delayed_9100_t *d = arg;
+    usleep((useconds_t)d->delay_ms * 1000u);
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0)
+        return NULL;
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = htons(d->port)};
+    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(lfd, 2) == 0) {
+        int cfd = accept(lfd, NULL, NULL);
+        if (cfd >= 0) {
+            uint8_t buf[2048];
+            for (;;) {
+                ssize_t n = recv(cfd, buf, sizeof(buf), 0);
+                if (n <= 0)
+                    break;
+                mem_write(&d->rx, buf, (size_t)n);
+            }
+            close(cfd);
+        }
+    }
+    close(lfd);
+    return NULL;
+}
+
+static bool immediate_stop_cb(void *ctx)
+{
+    int *calls = ctx;
+    if (calls) (*calls)++;
+    return true;
+}
+
+static void test_sleeping_printer_wakeup_and_cancel(void)
+{
+    // Reserve an unused loopback port, then close it so the initial connect gets
+    // ECONNREFUSED until the delayed listener opens ~600 ms later (simulating wake-up).
+    int tmp = socket(AF_INET, SOCK_STREAM, 0);
+    assert(tmp >= 0);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    assert(bind(tmp, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    socklen_t alen = sizeof(addr);
+    assert(getsockname(tmp, (struct sockaddr *)&addr, &alen) == 0);
+    uint16_t port = ntohs(addr.sin_port);
+    close(tmp);
+
+    printer_target_config_t cfg;
+    printer_target_defaults(&cfg);
+    cfg.mode = PRINTER_TARGET_NET;
+    snprintf(cfg.host, sizeof(cfg.host), "127.0.0.1");
+    cfg.port = port;
+    snprintf(cfg.driver_id, sizeof(cfg.driver_id), "generic-pcl5e");
+    static const printer_target_hooks_t hooks = {.allow_loopback = true};
+    printer_target_init(&cfg, &hooks);
+
+    // Immediate cancel must abort promptly without marking probe as failed.
+    int stop_calls = 0;
+    struct timespec t0, t1;
+    assert(clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
+    assert(net_printer_job_begin_wait(NULL, immediate_stop_cb, &stop_calls) < 0);
+    assert(clock_gettime(CLOCK_MONOTONIC, &t1) == 0);
+    long long cancel_ms = ((long long)t1.tv_sec - (long long)t0.tv_sec) * 1000LL +
+                          ((long long)t1.tv_nsec - (long long)t0.tv_nsec) / 1000000LL;
+    assert(stop_calls > 0 && cancel_ms < 500);
+    char status[384];
+    assert(printer_target_status_json(NULL, status, sizeof(status)) > 0);
+    assert(strstr(status, "\"probe\":\"idle\"") != NULL);
+
+    // Now simulate a sleeping printer whose port 9100 opens 600 ms after the first SYN.
+    delayed_9100_t dsrv = {.port = port, .delay_ms = 600};
+    pthread_t th;
+    assert(pthread_create(&th, NULL, delayed_9100_thread, &dsrv) == 0);
+
+    const printer_driver_t *pcl = printer_target_driver();
+    assert(pcl != NULL);
+    mem_buf_t ref = {0};
+    printer_io_t rio = {.write = mem_write, .ctx = &ref};
+    assert(pcl->test_page(pcl, &rio, 300, "WAKE") == 0);
+
+    assert(net_printer_job_begin() == 0);
+    printer_io_t tio = {.write = tcp_write_cb, .sync = tcp_sync_cb};
+    assert(pcl->test_page(pcl, &tio, 300, "WAKE") == 0);
+    net_printer_job_end(false);
+    pthread_join(th, NULL);
+
+    assert(dsrv.rx.len == ref.len && memcmp(dsrv.rx.data, ref.data, ref.len) == 0);
+    free(ref.data);
+    free(dsrv.rx.data);
+    puts("PASS sleeping network printer wake-up retry and prompt cancel");
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -2809,6 +2907,7 @@ int main(void)
     test_ps_driver();
     test_snmp_detect();
     test_loopback_tcp9100();
+    test_sleeping_printer_wakeup_and_cancel();
     test_scan_target_validation();
     test_scan_target_self_ip_rejection();
     test_net_scan_escl_loopback();

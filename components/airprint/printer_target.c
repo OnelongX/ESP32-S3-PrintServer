@@ -19,6 +19,7 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "events.h"
@@ -38,7 +39,8 @@
 
 #define NET_CONNECT_TIMEOUT_MS 4000
 #define NET_PROBE_DEFAULT_MS 1500
-#define NET_SND_TIMEOUT_S 15
+#define NET_SND_SLICE_S 1
+#define NET_SND_STALL_LIMIT_MS 45000
 #define NET_TX_BUF_SIZE 4096
 
 typedef enum {
@@ -288,9 +290,53 @@ void net_printer_maintenance_end(void)
     pthread_mutex_unlock(&s_job_lock);
 }
 
-static int connect_host_timeout(const char *host, uint16_t port, int timeout_ms, char *err, size_t err_len)
+static long long mono_ms(void)
+{
+#ifdef CLOCK_MONOTONIC
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+#endif
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (long long)tv.tv_sec * 1000LL + tv.tv_usec / 1000;
+}
+
+static bool connect_should_stop(airprint_stop_fn stop, void *stop_ctx, bool use_job_cancel)
+{
+    if (use_job_cancel && (atomic_load(&s_canceled) || atomic_load(&s_maintenance)))
+        return true;
+    return stop && stop(stop_ctx);
+}
+
+static bool is_wake_retryable_err(const char *err)
+{
+    return err && (!strcmp(err, "connect timeout") || !strcmp(err, "connection refused") ||
+                   !strcmp(err, "connect failed"));
+}
+
+static bool sleep_connect_backoff_ms(int ms, airprint_stop_fn stop, void *stop_ctx, bool use_job_cancel)
+{
+    for (int rem = ms; rem > 0; rem -= 50) {
+        if (connect_should_stop(stop, stop_ctx, use_job_cancel))
+            return false;
+        int step = rem > 50 ? 50 : rem;
+        usleep((useconds_t)step * 1000u);
+    }
+    return !connect_should_stop(stop, stop_ctx, use_job_cancel);
+}
+
+static int connect_host_timeout_ex(const char *host, uint16_t port, int timeout_ms,
+                                   airprint_stop_fn stop, void *stop_ctx, bool use_job_cancel,
+                                   char *err, size_t err_len)
 {
     set_err(err, err_len, "");
+    if (connect_should_stop(stop, stop_ctx, use_job_cancel)) {
+        set_err(err, err_len, "canceled");
+        return -1;
+    }
+    if (timeout_ms <= 0)
+        timeout_ms = NET_PROBE_DEFAULT_MS;
     char port_str[8];
     snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
 
@@ -311,6 +357,10 @@ static int connect_host_timeout(const char *host, uint16_t port, int timeout_ms,
     int connected_fd = -1;
     char last_err[96] = "connect failed";
     for (const struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        if (connect_should_stop(stop, stop_ctx, use_job_cancel)) {
+            snprintf(last_err, sizeof(last_err), "canceled");
+            break;
+        }
         if (forbidden_addr(ai->ai_addr, ai->ai_addrlen, s_hooks.allow_loopback, last_err, sizeof(last_err)))
             continue;
         int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
@@ -326,13 +376,32 @@ static int connect_host_timeout(const char *host, uint16_t port, int timeout_ms,
             continue;
         }
         if (rc != 0) {
-            fd_set wfds;
-            FD_ZERO(&wfds);
-            FD_SET(fd, &wfds);
-            struct timeval tv = {.tv_sec = timeout_ms / 1000, .tv_usec = (timeout_ms % 1000) * 1000};
-            rc = select(fd + 1, NULL, &wfds, NULL, &tv);
-            if (rc <= 0) {
-                snprintf(last_err, sizeof(last_err), "%s", rc == 0 ? "connect timeout" : "select failed");
+            long long deadline = mono_ms() + timeout_ms;
+            int sel = 0;
+            while (!connect_should_stop(stop, stop_ctx, use_job_cancel)) {
+                long long rem = deadline - mono_ms();
+                if (rem <= 0) {
+                    sel = 0;
+                    break;
+                }
+                long long slice = rem > 200 ? 200 : rem;
+                fd_set wfds;
+                FD_ZERO(&wfds);
+                FD_SET(fd, &wfds);
+                struct timeval tv = {.tv_sec = (long)(slice / 1000), .tv_usec = (long)((slice % 1000) * 1000)};
+                sel = select(fd + 1, NULL, &wfds, NULL, &tv);
+                if (sel < 0 && errno == EINTR)
+                    continue;
+                if (sel != 0)
+                    break;
+            }
+            if (connect_should_stop(stop, stop_ctx, use_job_cancel)) {
+                snprintf(last_err, sizeof(last_err), "canceled");
+                close(fd);
+                break;
+            }
+            if (sel <= 0) {
+                snprintf(last_err, sizeof(last_err), "%s", sel == 0 ? "connect timeout" : "select failed");
                 close(fd);
                 continue;
             }
@@ -357,6 +426,11 @@ static int connect_host_timeout(const char *host, uint16_t port, int timeout_ms,
     return connected_fd;
 }
 
+static int connect_host_timeout(const char *host, uint16_t port, int timeout_ms, char *err, size_t err_len)
+{
+    return connect_host_timeout_ex(host, port, timeout_ms, NULL, NULL, false, err, err_len);
+}
+
 int net_printer_probe(const char *host, uint16_t port, int timeout_ms, char *err, size_t err_len)
 {
     printer_target_config_t check;
@@ -378,6 +452,24 @@ int net_printer_probe(const char *host, uint16_t port, int timeout_ms, char *err
     return 0;
 }
 
+int net_printer_probe_wake(const char *host, uint16_t port, char *err, size_t err_len)
+{
+    char local_err[96] = "";
+    if (net_printer_probe(host, port, NET_PROBE_DEFAULT_MS, local_err, sizeof(local_err)) == 0) {
+        set_err(err, err_len, "");
+        return 0;
+    }
+    if (is_wake_retryable_err(local_err)) {
+        usleep(600000u);
+        if (net_printer_probe(host, port, 2400, local_err, sizeof(local_err)) == 0) {
+            set_err(err, err_len, "");
+            return 0;
+        }
+    }
+    set_err(err, err_len, local_err);
+    return -1;
+}
+
 static void record_probe_for(const printer_target_config_t *target, bool ok, const char *err)
 {
     pthread_mutex_lock(&s_cfg_lock);
@@ -391,10 +483,15 @@ static void record_probe_for(const printer_target_config_t *target, bool ok, con
 
 int net_printer_job_begin(void)
 {
-    return net_printer_job_begin_for(NULL);
+    return net_printer_job_begin_wait(NULL, NULL, NULL);
 }
 
 int net_printer_job_begin_for(const printer_target_config_t *target)
+{
+    return net_printer_job_begin_wait(target, NULL, NULL);
+}
+
+int net_printer_job_begin_wait(const printer_target_config_t *target, airprint_stop_fn stop, void *stop_ctx)
 {
     if (pthread_mutex_trylock(&s_job_lock) != 0)
         return -1;
@@ -409,15 +506,38 @@ int net_printer_job_begin_for(const printer_target_config_t *target)
         pthread_mutex_unlock(&s_job_lock);
         return -1;
     }
+    atomic_store(&s_canceled, false);
+    // Deep-sleeping Wi-Fi/Ethernet printers wake on the first ARP/TCP SYN but
+    // often drop the initial SYN or refuse connections for 2-12 s while their
+    // NIC/SoC and port 9100/631 daemon come online.
+    static const int wake_timeouts_ms[4] = {3000, 3500, 3500, 4000};
+    static const int refused_backoff_ms[3] = {1000, 1500, 2000};
+    static const int timeout_backoff_ms[3] = {400, 600, 800};
     char err[96] = "";
-    int fd = connect_host_timeout(cfg.host, cfg.port, NET_CONNECT_TIMEOUT_MS, err, sizeof(err));
+    int fd = -1;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        fd = connect_host_timeout_ex(cfg.host, cfg.port, wake_timeouts_ms[attempt],
+                                     stop, stop_ctx, true, err, sizeof(err));
+        if (fd >= 0)
+            break;
+        if (attempt >= 3 || !is_wake_retryable_err(err) || connect_should_stop(stop, stop_ctx, true))
+            break;
+        LOGI("waking %s:%u (%s), retry %d/3", cfg.host, (unsigned)cfg.port, err, attempt + 1);
+        int backoff = !strcmp(err, "connect timeout") ? timeout_backoff_ms[attempt] : refused_backoff_ms[attempt];
+        if (!sleep_connect_backoff_ms(backoff, stop, stop_ctx, true)) {
+            snprintf(err, sizeof(err), "canceled");
+            break;
+        }
+    }
     if (fd < 0) {
-        LOGW("connect %s:%u failed: %s", cfg.host, (unsigned)cfg.port, err);
-        record_probe_for(&cfg, false, err);
+        if (strcmp(err, "canceled") != 0) {
+            LOGW("connect %s:%u failed: %s", cfg.host, (unsigned)cfg.port, err);
+            record_probe_for(&cfg, false, err);
+        }
         pthread_mutex_unlock(&s_job_lock);
         return -1;
     }
-    struct timeval tv = {.tv_sec = NET_SND_TIMEOUT_S};
+    struct timeval tv = {.tv_sec = NET_SND_SLICE_S};
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -438,6 +558,7 @@ int net_printer_job_begin_for(const printer_target_config_t *target)
 static int send_raw_all(const uint8_t *data, size_t len)
 {
     size_t off = 0;
+    long long stall_deadline = mono_ms() + NET_SND_STALL_LIMIT_MS;
     while (off < len) {
         if (atomic_load(&s_canceled))
             return -1;
@@ -447,12 +568,20 @@ static int send_raw_all(const uint8_t *data, size_t len)
         if (fd < 0)
             return -1;
         ssize_t n = send(fd, data + off, len - off, MSG_NOSIGNAL);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR && !atomic_load(&s_canceled))
-                continue;
-            return -1;
+        if (n > 0) {
+            off += (size_t)n;
+            stall_deadline = mono_ms() + NET_SND_STALL_LIMIT_MS;
+            continue;
         }
-        off += (size_t)n;
+        if (n < 0 && !atomic_load(&s_canceled)) {
+            if (errno == EINTR)
+                continue;
+            // Tolerate TCP zero-window stalls up to 45 s while a newly woken
+            // laser printer heats its fuser, checking s_canceled every 1 s slice.
+            if ((errno == EAGAIN || errno == EWOULDBLOCK) && mono_ms() < stall_deadline)
+                continue;
+        }
+        return -1;
     }
     return 0;
 }
@@ -1322,7 +1451,7 @@ static void handle_post_test(airprint_http_t *h)
         port = (uint16_t)req.port;
     }
     char err[96] = "";
-    bool ok = net_printer_probe(host, port, NET_PROBE_DEFAULT_MS, err, sizeof(err)) == 0;
+    bool ok = net_printer_probe_wake(host, port, err, sizeof(err)) == 0;
     if (!ok && (!strcmp(err, "host required for network mode") || !strcmp(err, "invalid host") ||
                 !strcmp(err, "localhost not allowed") || !strcmp(err, "disallowed ip") ||
                 !strcmp(err, "disallowed address") || !strcmp(err, "cannot target bridge itself"))) {
@@ -1337,7 +1466,7 @@ static void handle_post_test(airprint_http_t *h)
 
     net_printer_identity_t ident = {0};
     if (ok) {
-        (void)net_printer_detect_snmp(host, 161, 400, &ident);
+        (void)net_printer_detect_snmp(host, 161, 600, &ident);
         if (port == 631)
             snprintf(ident.driver_id, sizeof(ident.driver_id), "generic-ipp-pwg");
     }

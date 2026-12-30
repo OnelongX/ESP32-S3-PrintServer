@@ -71,7 +71,7 @@ static struct {
     char *reply;                 // USB_IPP_MAX_REPLY, allocated on first sync
     size_t reply_off, reply_len;
     char hdr[USB_IPP_HDR_MAX];   // request header copy
-    bool open, deskjet, wait_reply, wrote;
+    bool open, deskjet, wrote;
     bool streaming, stream_err, chunk_ws;
     unsigned ch_state, chunk_digits, chunk_ext;
     size_t chunk_rem, stream_body_len;
@@ -634,7 +634,6 @@ int usb_ipp_open_wait(unsigned vid, unsigned pid, int bus, int address, bool sta
     s.wrote = false;
     s.reply_off = s.reply_len = 0;
     s.deskjet = info.vid == 0x03f0 && info.pid == 0x1853;
-    s.wait_reply = s.deskjet || (info.vid == 0x03f0 && info.pid == 0xbf2a);
     s.open = true;
     return 0;
 }
@@ -732,9 +731,10 @@ static int read_ipp_response(int64_t t0, uint32_t timeout_ms, uint32_t idle_ms, 
             continue;
         }
         if (got < 0) break;
-        // HP DeskJet and LaserJet M28-M31 IPP-over-USB engines can take several
-        // seconds to start an HTTP response while waking or consuming a page.
-        if ((used || !s.wait_reply) && now_ms() - last >= (int64_t)idle_ms) break;
+        // Any sleeping IPP-over-USB engine (laser fuser warm-up or inkjet uncapping)
+        // can take many seconds before sending the first byte of its HTTP reply.
+        // Apply the short idle cutoff only after reply bytes have started.
+        if (used && now_ms() - last >= (int64_t)idle_ms) break;
     }
     if (!strict_reply)
         return 0;

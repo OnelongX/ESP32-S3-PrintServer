@@ -176,10 +176,10 @@ static void usb_status(void *ctx, airprint_status_t *st)
 
 static int usb_job_open(const printer_driver_t *expected, airprint_stop_fn stop, void *stop_ctx);
 
-static int job_open(void *ctx)
+static int job_open_wait(void *ctx, airprint_stop_fn stop, void *stop_ctx)
 {
     if (printer_target_is_net()) {
-        if (web_ota_busy() || net_printer_job_begin() != 0) {
+        if (web_ota_busy() || management_restarting() || net_printer_job_begin_wait(NULL, stop, stop_ctx) != 0) {
             ESP_LOGW(TAG, "network printer not reachable");
             return -1;
         }
@@ -192,7 +192,12 @@ static int job_open(void *ctx)
         s_job_running = true;
         return 0;
     }
-    return usb_job_open(s_cfg.driver, NULL, NULL);
+    return usb_job_open(s_cfg.driver, stop, stop_ctx);
+}
+
+static int job_open(void *ctx)
+{
+    return job_open_wait(ctx, NULL, NULL);
 }
 
 static int usb_job_open(const printer_driver_t *expected, airprint_stop_fn stop, void *stop_ctx)
@@ -237,7 +242,7 @@ static int usb_job_open(const printer_driver_t *expected, airprint_stop_fn stop,
 static int default_wait_open(void *ctx, const printer_driver_t *expected, airprint_stop_fn stop, void *stop_ctx)
 {
     if (stop && stop(stop_ctx)) return -1;
-    if (printer_target_is_net()) return expected == s_cfg.driver ? job_open(ctx) : -1;
+    if (printer_target_is_net()) return expected == s_cfg.driver ? job_open_wait(ctx, stop, stop_ctx) : -1;
     return usb_job_open(expected, stop, stop_ctx);
 }
 
@@ -360,6 +365,13 @@ static int queue_open(void *ctx, uint32_t id, const printer_driver_t *driver)
     return id == PRINTER_QUEUE_USB ? usb_job_open(driver, NULL, NULL) : printer_queues_open(id, driver);
 }
 
+static int queue_wait_open(void *ctx, uint32_t id, const printer_driver_t *driver,
+                           airprint_stop_fn stop, void *stop_ctx)
+{
+    return id == PRINTER_QUEUE_USB ? usb_job_open(driver, stop, stop_ctx)
+                                   : printer_queues_open_wait(id, driver, stop, stop_ctx);
+}
+
 static bool release_kept_memory(void *ctx);
 
 static bool queue_get(void *ctx, uint32_t id, airprint_queue_t *out)
@@ -368,6 +380,7 @@ static bool queue_get(void *ctx, uint32_t id, airprint_queue_t *out)
     out->cfg.port = s_cfg.port;
     out->cfg.web_port = s_cfg.web_port;
     out->cfg.queue_open = queue_open;
+    out->cfg.queue_wait_open = queue_wait_open;
     out->cfg.job_state = job_state;
     out->cfg.pdf_spool_bytes = s_cfg.pdf_spool_bytes;
     out->cfg.pdf_memory_bytes = s_cfg.pdf_memory_bytes;
@@ -1513,6 +1526,7 @@ esp_err_t airprint_esp_start(const char *hostname, const char *name, void (*on_j
         .job_state = job_state,
         .get_queue = queue_get,
         .queue_open = queue_open,
+        .queue_wait_open = queue_wait_open,
         .identify = identify,
         .authorize = access_control_http,
         .pdf_spool_bytes = pdf_spool_limit(),

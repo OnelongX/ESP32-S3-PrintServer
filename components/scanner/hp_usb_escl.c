@@ -210,11 +210,17 @@ static int scan(session_t *s, const pixma_params_t *p, bool gray)
     if (io->phase) io->phase(io->ctx, "usb_escl");
     s->deadline = now(s) + 10000;
     int rc;
-    // Wait briefly for the previous scan to clear. Never delete another client's job.
+    // Wait briefly for the previous scan to clear or the eSCL service to wake.
+    // Never delete another client's job.
     for (int retry = 0; ; ++retry) {
         memset(s->status_xml, 0, sizeof s->status_xml);
         rc = request(s, STATUS, "GET /eSCL/ScannerStatus HTTP/1.1\r\nHost: HPLIP\r\nAccept: text/xml\r\n\r\n");
         if (rc) return rc;
+        if (s->status == 503) {
+            if (retry >= 8 || now(s) + 500 >= s->deadline) return PIXMA_EBUSY;
+            io->sleep_ms(io->ctx, 500);
+            continue;
+        }
         if (s->status != 200) return PIXMA_EIO;
         if (!strstr(s->status_xml, ">Processing<")) break;
         if (retry >= 8 || now(s) + 500 >= s->deadline) return PIXMA_EBUSY;

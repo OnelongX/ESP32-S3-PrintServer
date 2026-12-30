@@ -1,5 +1,18 @@
 # USB/IP optimization worktree
 
+## OnePrint 0.5.17 stable OTA (2026-12-30)
+
+- Published the ESP32-S3 N16R8 normal image from 5a914a7 with the 0.5.17 version bump. HP DeskJet 1200 series and DeskJet Ink Advantage 1200 series select the PCL3GUI driver when the USB identity and command set match. The legacy DeskJet 1200C retains its PCL5 route.
+- Signed package `release-0.5.17/ota/OnePrint-0.5.17.espota`, 3047708 bytes, SHA-256 `f1059c2af678bc1987365c74d539fdb2a203326bdcfff82ce2172b9f62e3a432`. Both public stable manifests and the downloaded package were verified.
+- Preflight passed 14 checks with two optional skips (browser E2E and full POSIX host suite). `tools/test_hp_1110_1136.py` passed all seven tests. Simulated cloud dispatch used the signed package to exercise the 0.5.16 to 0.5.17 transition. DeskJet 1200 physical print output remains unverified.
+
+## OnePrint 0.5.16 stable OTA (2026-12-30)
+
+- Published the ESP32-S3 N16R8 normal image from cc8f6be with the 0.5.16 version bump. This is the first stable package to include the Android and HyperOS IPP changes in 74aef06.
+- Signed package `release-0.5.16/ota/OnePrint-0.5.16.espota`, 3047660 bytes, SHA-256 `c9ce91e4e881d7123d11bc4a96accc7e3595df6ae34ba813df70791ae70c6e5a`. Both public stable manifests returned 0.5.16. Verified the downloaded package with `tools/n16r8_harness.py`.
+- Preflight finished with 14 passes and two optional skips (browser E2E and full POSIX host suite). QEMU verified the IPP alias, PWG Raster format negotiation, multiple media collections, strict and relaxed job validation, and completion of an Android-style PWG job. Simulated cloud dispatch used the actual signed package to exercise the 0.5.15 to 0.5.16 transition. Physical phone printing and device upgrade remain unverified.
+
+
 ## OnePrint 0.5.15 stable OTA (2026-12-29)
 
 - Published the normal ESP32-S3 N16R8 image from d532357 plus the local version bump and unfiltered inline PDF image fix. The decoder uses row-aligned sample lengths so embedded EI and trailing CR pixels survive. No board flash, forced cloud dispatch or Git tag.

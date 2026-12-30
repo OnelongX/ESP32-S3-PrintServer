@@ -525,14 +525,17 @@ static int doc_read(void *ctx, uint8_t *buf, size_t n)
 // simply leaves a short head.
 static void doc_peek(doc_reader_t *d, size_t want)
 {
-    if (!d->head) {
-        d->head = malloc(want);
-        if (!d->head)
+    if (want > d->head_cap) {
+        uint8_t *nb = realloc(d->head, want);
+        if (!nb) {
+            d->head_pos = 0;
             return;
+        }
+        d->head = nb;
         d->head_cap = want;
     }
-    while (d->head_len < d->head_cap) {
-        int k = doc_body_read(d, d->head + d->head_len, d->head_cap - d->head_len);
+    while (d->head_len < want) {
+        int k = doc_body_read(d, d->head + d->head_len, want - d->head_len);
         if (k <= 0)
             break;
         d->head_len += (size_t)k;
@@ -548,6 +551,17 @@ static void doc_reader_free(doc_reader_t *d)
 }
 
 #ifndef AIRPRINT_NO_PDF
+static bool head_is_raster(const doc_reader_t *d)
+{
+    if (!d->head)
+        return false;
+    if (d->head_len >= 4 && !memcmp(d->head, "RaS2", 4))
+        return true;
+    if (d->head_len >= 8 && !memcmp(d->head, "UNIRAST\0", 8))
+        return true;
+    return false;
+}
+
 // %PDF- anywhere in the sniffed window, like pdf_open itself.
 static bool head_is_pdf(const doc_reader_t *d)
 {
@@ -837,9 +851,35 @@ static bool want(const filter_t *f, const char *name)
     return false;
 }
 
+static void sanitize_uri_host(const char *in, char *out, size_t n)
+{
+    if (!in || !in[0]) {
+        snprintf(out, n, "localhost");
+        return;
+    }
+    // Strip IPv6 zone IDs (%wlan0 / %25wlan0) inside bracketed literals so
+    // clients calling httpSeparateURI() accept printer-uri-supported.
+    if (in[0] == '[') {
+        const char *close = strchr(in, ']');
+        const char *pct = close ? memchr(in, '%', (size_t)(close - in)) : NULL;
+        if (pct && close) {
+            size_t head = (size_t)(pct - in);
+            size_t tail = strlen(close);
+            if (head + tail + 1 <= n) {
+                memcpy(out, in, head);
+                memcpy(out + head, close, tail + 1);
+                return;
+            }
+        }
+    }
+    snprintf(out, n, "%s", in);
+}
+
 static void uri_for(const conn_t *c, char *out, size_t n, const char *scheme, const char *path)
 {
-    snprintf(out, n, "%s://%s%s", scheme, c->host[0] ? c->host : "localhost", path);
+    char host[sizeof(c->host)];
+    sanitize_uri_host(c->host, host, sizeof(host));
+    snprintf(out, n, "%s://%s%s", scheme, host, path);
 }
 
 static void media_size(ipp_out_t *o, const char *member, int x, int y)
@@ -946,11 +986,15 @@ static bool path_number(const char **p, uint32_t limit, uint32_t *out)
 static bool parse_queue_path(const char *path, uint32_t *queue, uint32_t *job)
 {
     *queue = *job = 0;
-    if (!strcmp(path, "/") || !strcmp(path, "/ipp/print/")) return true;
+    if (!strcmp(path, "/") || !strcmp(path, "/ipp") || !strcmp(path, "/ipp/") ||
+        !strcmp(path, "/ipp/print/") || !strcmp(path, "/ipp/printer/"))
+        return true;
     if (!strncmp(path, QUEUE_PREFIX, sizeof(QUEUE_PREFIX) - 1)) {
         path += sizeof(QUEUE_PREFIX) - 1;
         if (!path_number(&path, UINT32_MAX, queue)) return false;
-    } else if (!strncmp(path, "/ipp/print", 10)) {
+    } else if (!strncmp(path, "/ipp/printer", 12) && (!path[12] || path[12] == '/')) {
+        path += 12;
+    } else if (!strncmp(path, "/ipp/print", 10) && (!path[10] || path[10] == '/')) {
         path += 10;
     } else return false;
     return !*path || (*path++ == '/' && path_number(&path, INT32_MAX, job) && !*path);
@@ -1039,18 +1083,13 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f,
     if (W("copies-supported"))
         ipp_out_range(o, "copies-supported", 1, 1);
     if (W("document-format-default"))
-        // Android's Default Print Service and Mopria use this value when the
-        // application does not supply a format explicitly. Prefer the format
-        // that this firmware can actually render, while retaining octet-stream
-        // as a supported fallback for raw IPP clients.
-        ipp_out_str(o, IPP_TAG_MIMETYPE, "document-format-default",
-                    pdf_enabled(cfg) ? "application/pdf" : "image/pwg-raster");
+        // Keep application/pdf unadvertised so Android / HyperOS / Mopria
+        // rasterize on the phone (avoiding multi-MB PDFs and missing CJK
+        // fonts), while still accepting and auto-sniffing %PDF- payloads.
+        ipp_out_str(o, IPP_TAG_MIMETYPE, "document-format-default", "image/pwg-raster");
     if (W("document-format-supported"))
         ipp_out_strs(o, IPP_TAG_MIMETYPE, "document-format-supported",
-                     pdf_enabled(cfg)
-                         ? (const char *[]){"application/octet-stream", "image/pwg-raster", "image/urf",
-                                            "application/pdf", NULL}
-                         : (const char *[]){"application/octet-stream", "image/pwg-raster", "image/urf", NULL});
+                     (const char *[]){"application/octet-stream", "image/pwg-raster", "image/urf", NULL});
     if (W("finishings-default"))
         ipp_out_int(o, IPP_TAG_ENUM, "finishings-default", 3);
     if (W("finishings-supported"))
@@ -2007,6 +2046,9 @@ static int spool_document(doc_reader_t *rd, size_t limit, uint8_t **out, size_t 
 }
 #endif // !AIRPRINT_NO_PDF
 
+static int run_document(doc_reader_t rd, const airprint_config_t *cfg, uint8_t *spool,
+                        size_t spool_len, int64_t t_start, const char **message);
+
 static bool system_cancel(void *ctx)
 {
     return ((job_t *)ctx)->cancel;
@@ -2028,6 +2070,7 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
         j->opening = false;
         j->state = JOB_PROCESSING;
         j->processing = time(NULL);
+        j->processing_at = printer_uptime();
         pthread_mutex_unlock(&s_lock);
         if (cfg->job_state) cfg->job_state(cfg->ctx, true);
         bool sent = !c->web_listener && !j->sides &&
@@ -2053,9 +2096,12 @@ static int print_document(conn_t *c, job_t *j, const airprint_config_t *cfg, con
     if (pdf_enabled(cfg)) {
         if (!strcmp(j->format, "application/pdf")) {
             is_pdf = true;
-        } else if (!j->format[0] || !strcmp(j->format, "application/octet-stream")) {
-            doc_peek(&rd, PDF_SNIFF_BYTES);
-            is_pdf = head_is_pdf(&rd);
+        } else {
+            doc_peek(&rd, 8);
+            if (!head_is_raster(&rd)) {
+                doc_peek(&rd, PDF_SNIFF_BYTES);
+                is_pdf = head_is_pdf(&rd);
+            }
         }
     }
     if (is_pdf) {
@@ -2447,6 +2493,13 @@ static int requested_dpi(const printer_driver_t *d, const ipp_attr_t *v)
     return x == y && printer_driver_has_dpi(d, x) ? x : 0;
 }
 
+static bool attr_bool(const ipp_attr_t *a, bool def);
+
+static bool media_source_supported_val(const ipp_attr_t *v)
+{
+    return ipp_attr_is(v, "auto") || ipp_attr_is(v, "main") || ipp_attr_is(v, "main-tray");
+}
+
 // One value of a job template attribute, against what add_printer_attrs advertises.
 static bool template_value_supported(const printer_driver_t *d, const char *device_id, const char *name, const ipp_attr_t *v)
 {
@@ -2465,10 +2518,15 @@ static bool template_value_supported(const printer_driver_t *d, const char *devi
         // With only one output mode "auto" resolves to monochrome.
         return ipp_attr_is(v, "monochrome") || ipp_attr_is(v, "auto") ||
                (d->color && ipp_attr_is(v, "color"));
+    if (!strcmp(name, "print-scaling"))
+        return ipp_attr_is(v, "auto") || ipp_attr_is(v, "auto-fit") ||
+               ipp_attr_is(v, "fit") || ipp_attr_is(v, "fill") || ipp_attr_is(v, "none");
+    if (!strcmp(name, "pdf-fit-to-page") || !strcmp(name, "margins-pre-applied"))
+        return v && v->tag == IPP_TAG_BOOLEAN && v->value_len == 1;
     if (!strcmp(name, "output-bin")) return ipp_attr_is(v, "face-up");
     if (!strcmp(name, "media")) return paper_named(d, v);
     if (!strcmp(name, "media-type")) return ipp_attr_is(v, "stationery");
-    if (!strcmp(name, "media-source")) return ipp_attr_is(v, "auto");
+    if (!strcmp(name, "media-source")) return media_source_supported_val(v);
     if (!strcmp(name, "printer-resolution")) return requested_dpi(d, v) != 0;
     if (!strcmp(name, "multiple-document-handling"))
         return ipp_attr_is(v, "separate-documents-uncollated-copies");
@@ -2482,60 +2540,72 @@ static bool template_value_supported(const printer_driver_t *d, const char *devi
     return false;                                // not advertised, so it cannot be honoured
 }
 
-// media-col: every member must be one of media-col-supported and every value one
-// the printer advertises. *end receives the last index the collection occupies.
+// media-col (including 1setOf collection as sent by Android BuiltInPrintService):
+// every member must be one of media-col-supported and every value one the printer
+// advertises. *end receives the last index occupied by the attribute.
 static bool media_col_supported(const printer_driver_t *d, const ipp_request_t *req, int begin, int *end)
 {
-    char member[64] = "";
-    int depth = 0, w = -1, h = -1, last = begin;
-    bool ok = false, closed = false;
-    for (int i = begin; i < req->nattrs && !closed; i++) {
-        const ipp_attr_t *a = &req->attrs[i];
-        last = i;
-        if (a->group != IPP_TAG_JOB || (i > begin && a->name_len)) break;   // members are unnamed
-        if (a->tag == IPP_TAG_BEGIN_COLLECTION) {
-            if (++depth == 2 && strcmp(member, "media-size")) break;
-            continue;
-        }
-        if (a->tag == IPP_TAG_END_COLLECTION) {
-            if (depth == 2 && (w < 0 || h < 0 || !paper_sized(d, w, h))) break;
-            member[0] = 0;
-            if (--depth == 0) {
-                ok = true;
-                closed = true;
+    bool all_ok = true;
+    int i = begin;
+    while (i < req->nattrs) {
+        const ipp_attr_t *first = &req->attrs[i];
+        if (first->group != IPP_TAG_JOB || (i > begin && first->name_len) ||
+            first->tag != IPP_TAG_BEGIN_COLLECTION)
+            break;
+        char member[64] = "";
+        int depth = 0, w = -1, h = -1, last = i;
+        bool ok = true, closed = false;
+        for (int j = i; j < req->nattrs && !closed; j++) {
+            const ipp_attr_t *a = &req->attrs[j];
+            last = j;
+            if (a->group != IPP_TAG_JOB || (j > i && a->name_len)) {
+                ok = false;
+                break;
             }
-            continue;
+            if (a->tag == IPP_TAG_BEGIN_COLLECTION) {
+                if (++depth == 2 && strcmp(member, "media-size")) ok = false;
+                continue;
+            }
+            if (a->tag == IPP_TAG_END_COLLECTION) {
+                if (depth == 2 && (w < 0 || h < 0 || !paper_sized(d, w, h))) ok = false;
+                member[0] = 0;
+                if (--depth == 0) closed = true;
+                continue;
+            }
+            if (a->tag == IPP_TAG_MEMBERNAME) {
+                ipp_attr_str(a, member, sizeof(member));
+                continue;
+            }
+            if (depth == 1) {
+                if (!strcmp(member, "media-size-name")) {
+                    if (!paper_named(d, a)) ok = false;
+                } else if (!strcmp(member, "media-source")) {
+                    if (!media_source_supported_val(a)) ok = false;
+                } else if (!strcmp(member, "media-type")) {
+                    if (!ipp_attr_is(a, "stationery")) ok = false;
+                } else if (!strcmp(member, "media-size")) {
+                    ok = false;                     // media-size is a collection; its value must be one
+                } else if (!strcmp(member, "media-bottom-margin")) {
+                    if (ipp_attr_int(a, -1) != d->margin_bottom) ok = false;
+                } else if (!strcmp(member, "media-left-margin")) {
+                    if (ipp_attr_int(a, -1) != d->margin_left) ok = false;
+                } else if (!strcmp(member, "media-right-margin")) {
+                    if (ipp_attr_int(a, -1) != d->margin_right) ok = false;
+                } else if (!strcmp(member, "media-top-margin")) {
+                    if (ipp_attr_int(a, -1) != d->margin_top) ok = false;
+                } else ok = false;                  // a member media-col-supported does not list
+            } else if (depth == 2) {
+                if (!strcmp(member, "x-dimension")) w = ipp_attr_int(a, -1);
+                else if (!strcmp(member, "y-dimension")) h = ipp_attr_int(a, -1);
+                else ok = false;
+            } else ok = false;
         }
-        if (a->tag == IPP_TAG_MEMBERNAME) {
-            ipp_attr_str(a, member, sizeof(member));
-            continue;
-        }
-        if (depth == 1) {
-            if (!strcmp(member, "media-size-name")) {
-                if (!paper_named(d, a)) break;
-            } else if (!strcmp(member, "media-source")) {
-                if (!ipp_attr_is(a, "auto")) break;
-            } else if (!strcmp(member, "media-type")) {
-                if (!ipp_attr_is(a, "stationery")) break;
-            } else if (!strcmp(member, "media-size")) {
-                break;                          // media-size is a collection; its value must be one
-            } else if (!strcmp(member, "media-bottom-margin")) {
-                if (ipp_attr_int(a, -1) != d->margin_bottom) break;
-            } else if (!strcmp(member, "media-left-margin")) {
-                if (ipp_attr_int(a, -1) != d->margin_left) break;
-            } else if (!strcmp(member, "media-right-margin")) {
-                if (ipp_attr_int(a, -1) != d->margin_right) break;
-            } else if (!strcmp(member, "media-top-margin")) {
-                if (ipp_attr_int(a, -1) != d->margin_top) break;
-            } else break;                       // a member media-col-supported does not list
-        } else if (depth == 2) {
-            if (!strcmp(member, "x-dimension")) w = ipp_attr_int(a, -1);
-            else if (!strcmp(member, "y-dimension")) h = ipp_attr_int(a, -1);
-            else break;
-        } else break;
+        if (!closed) ok = false;
+        if (!ok) all_ok = false;
+        *end = last;
+        i = last + 1;
     }
-    *end = last;
-    return ok && closed;
+    return all_ok;
 }
 
 // Names the rejected attribute in the unsupported-attributes group.
@@ -2558,13 +2628,14 @@ static int check_job_template(const ipp_request_t *req, const airprint_config_t 
     const printer_driver_t *d = effective_driver(cfg, 0, &sys_drv);
     const char *printer_id = system ? NULL : (cfg ? cfg->printer_id : NULL);
     if (!d) return IPP_OK;      // no capabilities to check against; the job cannot print either
+    bool fidelity = attr_bool(ipp_find(req, IPP_TAG_OPERATION, "ipp-attribute-fidelity"), false);
     int status = IPP_OK;
     for (int i = 0; i < req->nattrs; i++) {
         const ipp_attr_t *a = &req->attrs[i];
         if (a->group != IPP_TAG_JOB || !a->name_len) continue;   // values without a name belong to the last one
         char name[128];
         if (a->name_len >= sizeof(name)) {
-            status = IPP_ATTRIBUTES_NOT_SUPPORTED;
+            status = fidelity ? IPP_ATTRIBUTES_NOT_SUPPORTED : (status == IPP_OK ? IPP_OK_IGNORED : status);
             continue;
         }
         memcpy(name, a->name, a->name_len);
@@ -2573,7 +2644,22 @@ static int check_job_template(const ipp_request_t *req, const airprint_config_t 
         int end = i;
         bool ok = true;
         if (a->tag == IPP_TAG_BEGIN_COLLECTION) {
-            ok = tattr_named(a, "media-col") && media_col_supported(d, req, i, &end);
+            if (tattr_named(a, "media-col")) {
+                ok = media_col_supported(d, req, i, &end);
+            } else {
+                ok = false;
+                // Advance past unnamed collection values so the outer loop stays aligned.
+                int depth = 0;
+                for (int j = i; j < req->nattrs; j++) {
+                    if (req->attrs[j].group != IPP_TAG_JOB || (j > i && req->attrs[j].name_len)) break;
+                    if (req->attrs[j].tag == IPP_TAG_BEGIN_COLLECTION) depth++;
+                    else if (req->attrs[j].tag == IPP_TAG_END_COLLECTION && depth > 0) depth--;
+                    end = j;
+                    if (depth == 0 && j + 1 < req->nattrs &&
+                        req->attrs[j + 1].tag != IPP_TAG_BEGIN_COLLECTION)
+                        break;
+                }
+            }
         } else {
             for (int j = i; j < req->nattrs; j++) {
                 if (j > i && (req->attrs[j].name_len || req->attrs[j].group != IPP_TAG_JOB)) break;
@@ -2582,9 +2668,9 @@ static int check_job_template(const ipp_request_t *req, const airprint_config_t 
             }
         }
         if (!ok) {
-            LOGW("IPP job attribute unsupported: %.64s", name);
+            LOGW("IPP job attribute unsupported: %.64s (fidelity=%d)", name, fidelity ? 1 : 0);
             echo_unsupported(unsup, req, i, end, name);
-            status = IPP_ATTRIBUTES_NOT_SUPPORTED;
+            status = fidelity ? IPP_ATTRIBUTES_NOT_SUPPORTED : (status == IPP_OK ? IPP_OK_IGNORED : status);
         }
         i = end;
     }
@@ -2607,11 +2693,12 @@ static int check_job_request(const ipp_request_t *req, ipp_out_t *unsup, const a
         ipp_out_str(unsup, IPP_TAG_KEYWORD, "compression", comp);
         return IPP_COMPRESSION_NOT_SUPPORTED;
     }
-    if (check_job_template(req, cfg, unsup) != IPP_OK) {
+    int tpl = check_job_template(req, cfg, unsup);
+    if (tpl == IPP_ATTRIBUTES_NOT_SUPPORTED) {
         if (message) *message = "The printer cannot honour every job attribute in this request";
         return IPP_ATTRIBUTES_NOT_SUPPORTED;
     }
-    return IPP_OK;
+    return tpl;
 }
 
 // True when id is one of the values of the 1setOf integer attribute at idx.
@@ -3088,9 +3175,10 @@ static void handle_ipp(conn_t *c)
             break;
 
         case IPP_OP_PRINT_JOB:
-        case IPP_OP_CREATE_JOB:
-            status = check_job_request(req, &unsup, cfg, &message);
-            if (status)
+        case IPP_OP_CREATE_JOB: {
+            int tpl_status = check_job_request(req, &unsup, cfg, &message);
+            status = tpl_status;
+            if (status >= IPP_BAD_REQUEST)
                 break;
             uint32_t grant = !queue && !c->web_listener && cfg->system_route ? cfg->system_route(c) : 0;
             if (grant == UINT32_MAX) {
@@ -3125,13 +3213,17 @@ static void handle_ipp(conn_t *c)
             if (j->opening) s_print_pending = true;
             snprintf(j->format, sizeof(j->format), "%s", fmt[0] ? fmt : "application/octet-stream");
             pthread_mutex_unlock(&s_lock);
-            if (req->op == IPP_OP_PRINT_JOB)
+            if (req->op == IPP_OP_PRINT_JOB) {
                 status = print_document(c, j, cfg, &message, &handoff, &req);
+                if (status == IPP_OK && tpl_status == IPP_OK_IGNORED)
+                    status = IPP_OK_IGNORED;
+            }
             pthread_mutex_lock(&s_lock);
             ipp_out_group(&body, IPP_TAG_JOB);
             add_job_attrs(&body, c, j, NULL);
             pthread_mutex_unlock(&s_lock);
             break;
+        }
 
         case IPP_OP_SEND_DOCUMENT:
             pthread_mutex_lock(&s_lock);
@@ -3588,7 +3680,12 @@ static void handle_get(conn_t *c)
 static void *conn_thread(void *arg)
 {
     conn_t *c = arg;
-    struct timeval tv = {.tv_sec = IDLE_TIMEOUT_S};
+#ifdef ESP_PLATFORM
+    int idle_s = heap_caps_get_total_size(MALLOC_CAP_SPIRAM) ? IDLE_TIMEOUT_S : 8;
+#else
+    int idle_s = IDLE_TIMEOUT_S;
+#endif
+    struct timeval tv = {.tv_sec = idle_s};
     setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     int one = 1;
     setsockopt(c->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -3751,7 +3848,12 @@ static void *conn_thread(void *arg)
         // Release idle workbench sockets promptly. Only the wait between
         // requests is short; partial headers, uploads and IPP retain 15 s.
         if (c->web_listener && c->pos == c->len) {
-            struct timeval idle = {.tv_sec = 2};
+#ifdef ESP_PLATFORM
+            int web_idle_s = heap_caps_get_total_size(MALLOC_CAP_SPIRAM) ? 2 : 1;
+#else
+            int web_idle_s = 2;
+#endif
+            struct timeval idle = {.tv_sec = web_idle_s};
             setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &idle, sizeof(idle));
             if (conn_fill(c)) break;
             setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));

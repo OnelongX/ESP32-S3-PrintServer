@@ -1305,6 +1305,24 @@ static void t_tick(void)
     pdf_close(doc);
     free(pdf2.p);
 }
+static void t_nonfinite_coords(void)
+{
+    fixture_t f;
+    memset(&f, 0, sizeof(f));
+    f.mediabox = "[0 0 200 100]";
+    f.content = "q 0 10 m 1e39 20 l 10 30 l f 1e39 0 0 1e39 0 0 cm 0 0 10 10 re f Q "
+                "0 0 0 rg 10 10 20 20 re f";
+    buf_t pdf = {0};
+    build_pdf(&f, &pdf);
+
+    page_t p;
+    int st = render(&pdf, 0, 72, true, &p);
+    CHECK(st == PDF_OK, "nonfinite coords: status %d", st);
+    check_px("nonfinite valid rect", &p, 15, 75, 0, 0, 0, 0);
+    page_free(&p);
+    free(pdf.p);
+}
+
 int main(int argc, char **argv)
 {
     const char *font_path = getenv("PDF_RENDER_FONT");
@@ -1328,6 +1346,7 @@ int main(int argc, char **argv)
     t_form();
     t_truncated();
     t_tick();
+    t_nonfinite_coords();
     t_roundtrip();
     t_text(font_path);
 

@@ -648,7 +648,7 @@ struct pb_pal_thread {
 
 pb_pal_wake_t *pb_pal_wake_create(void)
 {
-    esp_vfs_eventfd_config_t cfg = ESP_VFS_EVENTFD_CONFIG_DEFAULT();
+    esp_vfs_eventfd_config_t cfg = { .max_fds = 5 };
     esp_err_t rc = esp_vfs_eventfd_register(&cfg);
     if (rc != ESP_OK && rc != ESP_ERR_INVALID_STATE)
         return NULL;

@@ -303,6 +303,7 @@ export interface PrinterFwStatus {
   download_state?: 'idle' | 'downloading' | 'cached' | 'failed';
   download_error?: string;
   download_received?: number;
+  download_total?: number;
   download_retry_after?: number;
 }
 
@@ -357,6 +358,35 @@ export async function retryPrinterFwDownload(): Promise<PrinterFwStatus> {
   return js as PrinterFwStatus;
 }
 
+export async function downloadPrinterFw(pid: number): Promise<PrinterFwStatus> {
+  if (!PRINTER_FW_MODELS.some((model) => model.pid === pid)) throw new Error('请选择已核验的 HP 冷启动打印机型号');
+  const params = new URLSearchParams({ pid: pid.toString(16).padStart(4, '0') });
+  const r = await fetchAuth(`/api/printer-fw/download?${params.toString()}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-espprint-settings' },
+  });
+  const js = await r.json().catch(() => null);
+  if (!r.ok || !js) throw new Error(js?.error ? printerFwMessage(js.error) : `在线下载打印机固件失败（HTTP ${r.status}）`);
+  return js as PrinterFwStatus;
+}
+
+export function printerFwDownloadLabel(status: PrinterFwStatus): string {
+  if (status.download_state === 'downloading') {
+    const got = status.download_received ?? 0;
+    const total = status.download_total ?? 0;
+    if (total > 0 && got > 0) {
+      const pct = Math.min(100, Math.round((got * 100) / total));
+      return `正在在线下载固件（${pct}% · ${Math.round(got / 1024)} / ${Math.round(total / 1024)} KiB）`;
+    }
+    return got > 0 ? `正在在线下载固件（已接收 ${Math.round(got / 1024)} KiB）` : '正在连接官方固件源并下载…';
+  }
+  if (status.download_state === 'cached') return '在线固件已下载并校验入槽';
+  if (status.download_state === 'failed') {
+    return `在线下载未完成：${printerFwMessage(status.download_error || '')}`;
+  }
+  return '';
+}
+
 export const PRINTER_FW_MODELS = [
   { pid: 0x4117, model: 'HP LaserJet 1018' },
   { pid: 0x2b17, model: 'HP LaserJet 1020' },
@@ -409,7 +439,12 @@ export function printerFwMessage(reason: string): string {
   if (reason.includes('length does not match')) return '固件大小与所选型号不符，原缓存未更改';
   if (reason.includes('SHA-256 not reviewed')) return '缓存内容不在所选型号的已核验版本中，已禁止自动下发';
   if (reason.includes('incomplete or unreviewed')) return '文件接收不完整，或不是所选型号的已核验固件版本；原缓存未更改';
-  if (reason.includes('explicit reviewed printer model')) return '请明确选择已核验的 HP 冷启动打印机型号';
+  if (reason.includes('explicit reviewed printer model') || reason.includes('select an explicit reviewed')) return '请明确选择已核验的 HP 冷启动打印机型号';
+  if (reason.includes('network time not synchronized')) return '设备尚未完成网络校时，请等待几秒后重试';
+  if (reason.includes('HTTPS connection failed') || reason.includes('download headers') || reason.includes('download read') || reason.includes('download incomplete')) {
+    return '无法连接固件下载服务器或传输中断，请检查设备外网连接后重试';
+  }
+  if (reason.includes('download canceled or timed out')) return '在线下载已取消或超时，原缓存未更改，请稍后重试';
   if (reason.includes('out of memory')) return '设备内存不足，原缓存未更改，请待设备空闲后重试';
   if (reason.includes('legacy firmware may exceed')) return '无法准备备用槽。若旧缓存跨越两个槽，请先确认不再需要旧缓存，再手动清除';
   if (reason.includes('flash write or verification failed')) return 'Flash 写入或回读校验失败，请刷新并检查已提交的缓存';

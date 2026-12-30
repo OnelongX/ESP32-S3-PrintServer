@@ -80,14 +80,20 @@ static void load_cid_widths(pdf_doc_t *doc, pdf_font_t *f, pdf_obj_t *cid)
             continue;
         pdf_obj_t *b = pdf_resolve(doc, w->u.arr.v[i + 1]);
         if (b && b->type == PDF_T_ARRAY) {
-            int last = (int)a->u.num + b->u.arr.n - 1;
-            if (last > max_cid)
-                max_cid = last;
+            if (isfinite(a->u.num) && a->u.num >= 0.0 && a->u.num < (double)PDF_MAX_CID_WIDTHS) {
+                long last = (long)a->u.num + (long)b->u.arr.n - 1;
+                if (last >= PDF_MAX_CID_WIDTHS)
+                    return;
+                if (last > max_cid)
+                    max_cid = (int)last;
+            }
             i++;
         } else if (b && b->type == PDF_T_NUM && i + 2 < w->u.arr.n) {
             pdf_obj_t *c = pdf_resolve(doc, w->u.arr.v[i + 2]);
             if (c && c->type == PDF_T_NUM) {
-                if ((int)b->u.num > max_cid)
+                if (isfinite(b->u.num) && b->u.num >= (double)PDF_MAX_CID_WIDTHS)
+                    return;
+                if (isfinite(b->u.num) && b->u.num >= 0.0 && (int)b->u.num > max_cid)
                     max_cid = (int)b->u.num;
                 i += 2;
             }
@@ -106,22 +112,27 @@ static void load_cid_widths(pdf_doc_t *doc, pdf_font_t *f, pdf_obj_t *cid)
         pdf_obj_t *a = pdf_resolve(doc, w->u.arr.v[i]);
         if (!a || a->type != PDF_T_NUM)
             continue;
-        int first = (int)a->u.num;
+        bool valid_first = isfinite(a->u.num) && a->u.num >= 0.0 && a->u.num <= (double)max_cid;
+        int first = valid_first ? (int)a->u.num : -1;
         pdf_obj_t *b = pdf_resolve(doc, w->u.arr.v[i + 1]);
         if (b && b->type == PDF_T_ARRAY) {
-            for (int k = 0; k < b->u.arr.n; k++) {
-                int code = first + k;
-                if (code >= 0 && code <= max_cid)
-                    widths[code] = (float)pdf_obj_num(doc, b->u.arr.v[k], 0);
+            if (valid_first) {
+                int limit = b->u.arr.n;
+                if (limit > max_cid - first + 1)
+                    limit = max_cid - first + 1;
+                for (int k = 0; k < limit; k++)
+                    widths[first + k] = (float)pdf_obj_num(doc, b->u.arr.v[k], 0);
             }
             i++;
         } else if (b && b->type == PDF_T_NUM && i + 2 < w->u.arr.n) {
             pdf_obj_t *c = pdf_resolve(doc, w->u.arr.v[i + 2]);
             if (c && c->type == PDF_T_NUM) {
-                int last = (int)b->u.num;
-                for (int code = first; code <= last && code <= max_cid; code++)
-                    if (code >= 0)
+                if (isfinite(a->u.num) && isfinite(b->u.num) && b->u.num >= 0.0) {
+                    int lo = a->u.num < 0.0 ? 0 : (a->u.num > (double)max_cid ? max_cid + 1 : (int)a->u.num);
+                    int hi = b->u.num > (double)max_cid ? max_cid : (int)b->u.num;
+                    for (int code = lo; code <= hi; code++)
                         widths[code] = (float)c->u.num;
+                }
                 i += 2;
             }
         }

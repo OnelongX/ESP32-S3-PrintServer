@@ -13,6 +13,14 @@ int usb_ipp_open(unsigned vid, unsigned pid, int bus, int address, bool standard
     return -1;
 }
 
+int usb_ipp_open_wait(unsigned vid, unsigned pid, int bus, int address, bool standard,
+                      bool (*stop)(void *), void *stop_ctx)
+{
+    (void)stop;
+    (void)stop_ctx;
+    return usb_ipp_open(vid, pid, bus, address, standard);
+}
+
 int usb_ipp_port_status(unsigned vid, unsigned pid, unsigned *port)
 {
     (void)vid;
@@ -44,3 +52,5 @@ int usb_ipp_sync(void) { return -1; }
 void usb_ipp_close(void) {}
 
 bool usb_ipp_active(void) { return false; }
+
+bool usb_ipp_wrote(void) { return false; }

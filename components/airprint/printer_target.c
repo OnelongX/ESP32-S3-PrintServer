@@ -165,6 +165,50 @@ static bool forbidden_addr(const struct sockaddr *sa, socklen_t len, bool allow_
     return false;
 }
 
+static bool target_driver_supported(const printer_driver_t *d)
+{
+    if (!d || !d->id || !d->id[0])
+        return false;
+#ifdef PRINTSERVER_NO_USB
+    // On PSRAM-less, zero-USB gateways (ESP32-WROOM-32, 520 KB SRAM), reject
+    // USB-only IPP-over-USB drivers, bench-reference encoders, and whole-page /
+    // large-band drivers that exceed the internal SRAM heap budget.
+    if (d->usb_ipp)
+        return false;
+    if (strstr(d->id, "-ref") || strstr(d->id, "-jbig1"))
+        return false;
+    static const char *const psram_or_usb_only[] = {
+        "canon-g3010-ivec",
+        "canon-lbp6030",
+        "hp-clj2600",
+        "oki-hiperc",
+        "pantum-pl",
+        "hp-cp1025-color",
+        "ricoh-ddst",
+        "xerox-hbpl2",
+        "xerox-hbpl2-color",
+        "km-lavaflow",
+        "km-opl",
+        "samsung-qpdl-color1",
+        "samsung-qpdl-color2",
+        "samsung-qpdl-color5",
+        "samsung-qpdl-color620",
+        "canon-capt",
+        "canon-capt-lbp3000",
+        "canon-capt-v3",
+        "canon-capt-lbp6000",
+        "canon-capt-v1",
+        "canon-ufrii-jbig",
+        "canon-ufrii-jbig600",
+    };
+    for (size_t i = 0; i < sizeof(psram_or_usb_only) / sizeof(psram_or_usb_only[0]); i++) {
+        if (!strcmp(d->id, psram_or_usb_only[i]))
+            return false;
+    }
+#endif
+    return true;
+}
+
 bool printer_target_validate(const printer_target_config_t *cfg, bool allow_loopback, char *err, size_t err_len)
 {
     set_err(err, err_len, "");
@@ -186,8 +230,13 @@ bool printer_target_validate(const printer_target_config_t *cfg, bool allow_loop
         set_err(err, err_len, "invalid port");
         return false;
     }
-    if (!cfg->driver_id[0] || !printer_driver_find(cfg->driver_id)) {
+    const printer_driver_t *drv = cfg->driver_id[0] ? printer_driver_find(cfg->driver_id) : NULL;
+    if (!drv) {
         set_err(err, err_len, "unknown printer driver");
+        return false;
+    }
+    if (!target_driver_supported(drv)) {
+        set_err(err, err_len, "driver requires PSRAM or USB hardware");
         return false;
     }
     if (cfg->host[0]) {
@@ -835,7 +884,7 @@ int net_printer_detect_snmp(const char *host, uint16_t snmp_port, int timeout_ms
 
     if (out->device_id[0]) {
         const printer_driver_t *d = printer_driver_match(0, 0, out->device_id);
-        if (d)
+        if (d && target_driver_supported(d))
             snprintf(out->driver_id, sizeof(out->driver_id), "%s", d->id);
     }
     if (!out->driver_id[0]) {
@@ -1106,6 +1155,8 @@ static void handle_get_target(airprint_http_t *h)
     // instead of a fixed cap, otherwise /target truncates and answers 503.
     size_t need = (size_t)n + 256;
     for (int i = 0; printer_drivers[i]; i++) {
+        if (!target_driver_supported(printer_drivers[i]))
+            continue;
         const char *did = printer_drivers[i]->id;
         const char *dmm = printer_drivers[i]->make_model;
         need += 2 * ((did ? strlen(did) : 0) + (dmm ? strlen(dmm) : 0)) + 64; // JSON escaping headroom
@@ -1132,7 +1183,7 @@ static void handle_get_target(airprint_http_t *h)
     bool first = true;
     for (size_t fi = 0; fi < sizeof(featured) / sizeof(featured[0]); fi++) {
         const printer_driver_t *d = printer_driver_find(featured[fi]);
-        if (!d)
+        if (!target_driver_supported(d))
             continue;
         PUT("%s{\"id\":", first ? "" : ",");
         first = false;
@@ -1143,6 +1194,8 @@ static void handle_get_target(airprint_http_t *h)
     }
     for (int i = 0; printer_drivers[i] && p < cap - 160; i++) {
         const printer_driver_t *d = printer_drivers[i];
+        if (!target_driver_supported(d))
+            continue;
         bool seen = false;
         for (size_t fi = 0; fi < sizeof(featured) / sizeof(featured[0]); fi++)
             if (!strcmp(d->id, featured[fi]))

@@ -1,18 +1,13 @@
-// IPP-USB persona over the printer-class usblp bulk endpoint with UNIRAST W8.
-// The delivered iP2780 target exposes class7/1/2 and parses HTTP chunked
-// requests directly. One HTTP/IPP Print-Job per network page. Target: A4 simplex.
+// Streaming IPP-USB UNIRAST (image/urf) driver for printer-class 7/1/2
+// endpoints (per-page HTTP chunked Print-Job) and .usb_ipp devices (one
+// multi-page HTTP chunked Print-Job with streaming UNIRAST page_count = 0).
+// Constant O(1) memory (~4 KiB chunk buffer): no full-page or full-doc spool.
 #include "printer_driver.h"
 #include "usb_ipp_transport.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef ESP_PLATFORM
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#else
-#include <unistd.h>
-#endif
 
 static const printer_paper_t papers[] = {
     {"A4", "iso_a4_210x297mm", 21000, 29700},
@@ -21,14 +16,10 @@ static const printer_paper_t papers[] = {
 
 typedef struct {
     printer_io_t io;
-    bool open, failed, color;
-    int dpi, src_w, src_h, bpp, out_bpp, next_y;
+    bool open, failed, color, multipage, http_started;
+    int dpi, src_w, src_h, bpp, out_bpp, next_y, doc_pages;
     uint8_t buf[4096];
     size_t used;
-    bool buffering, multipage, job_request, doc_mode;
-    int doc_pages;
-    uint8_t *request;
-    size_t request_len, request_cap;
 } urf_job_t;
 
 static void be16(uint8_t *p, unsigned v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
@@ -38,33 +29,12 @@ static void be32(uint8_t *p, uint32_t v) {
 }
 static int raw_write(urf_job_t *j, const void *p, size_t n)
 {
-    if (j->buffering && !j->failed) {
-        if (j->request_len + n > j->request_cap) {
-            size_t cap = j->request_cap ? j->request_cap : 8192;
-            while (cap < j->request_len + n) cap *= 2;
-            uint8_t *q = realloc(j->request, cap);
-            if (!q) j->failed = true;
-            else { j->request = q; j->request_cap = cap; }
-        }
-        if (!j->failed) {
-            memcpy(j->request + j->request_len, p, n);
-            j->request_len += n;
-        }
-        return j->failed ? -1 : 0;
-    }
     if (!j->failed && n && j->io.write(j->io.ctx, p, n) < 0) j->failed = true;
     return j->failed ? -1 : 0;
 }
 static int chunk_flush(urf_job_t *j)
 {
     if (j->failed || !j->used) return j->failed ? -1 : 0;
-    if (j->doc_mode) {
-        // Multipage mode first accumulates the raw URF pages; the HTTP/IPP
-        // wrapper is built once at job_end with the real page count.
-        if (raw_write(j, j->buf, j->used)) return -1;
-        j->used = 0;
-        return 0;
-    }
     char h[24];
     int n = snprintf(h, sizeof(h), "%zx\r\n", j->used);
     if (n < 0 || (size_t)n >= sizeof(h) || raw_write(j, h, (size_t)n) ||
@@ -207,100 +177,85 @@ static int encode_row(urf_job_t *j, const uint8_t *px)
 static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dpi, int paper)
 {
     if (!io || !io->write || (dpi != 300 && dpi != 600) || paper < 0 || paper >= 2) return NULL;
-    urf_job_t *j = calloc(1,sizeof(*j));
+    urf_job_t *j = calloc(1, sizeof(*j));
     if (!j) return NULL;
-    j->io = *io; j->dpi = dpi; j->color = d && d->color;
-    // Assemble the complete HTTP request in memory. Cancel-Job can then drop
-    // a partial page without leaving an unterminated chunk stream in the
-    // IPP-USB printer's parser.
-    j->buffering = true;
+    j->io = *io;
+    j->dpi = dpi;
+    j->color = d && d->color;
     j->multipage = d && d->usb_ipp;
-    j->doc_mode = j->multipage;
     return j;
 }
-static int page_begin(void *job,int src_w,int src_h,int bpp)
+static int page_begin(void *job, int src_w, int src_h, int bpp)
 {
     urf_job_t *j = job;
     if (!j || j->open || j->failed || src_w < 1 || src_w > 10000 || src_h < 1 || src_h > 20000 ||
         (bpp != 1 && bpp != 3)) return -1;
-    j->src_w=src_w; j->src_h=src_h; j->bpp=bpp; j->out_bpp=(j->color && bpp==3)?3:1; j->next_y=0;
-    j->buffering=true;
+    j->src_w = src_w;
+    j->src_h = src_h;
+    j->bpp = bpp;
+    j->out_bpp = (j->color && bpp == 3) ? 3 : 1;
+    j->next_y = 0;
     if (j->multipage) {
-        j->doc_pages++;
+        if (!j->http_started) {
+            j->used = 0;
+            // UNIRAST streaming header: page_count = 0 signals unknown page count.
+            if (start_request(j, 0)) return -1;
+            j->http_started = true;
+        }
     } else {
-        j->used=0; j->request_len=0;
+        j->used = 0;
         if (start_request(j, 1)) return -1;
+        j->http_started = true;
     }
     if (write_page_header(j)) return -1;
-    j->open=true;
+    j->doc_pages++;
+    j->open = true;
     return 0;
 }
-static int page_line(void *job,int y,const uint8_t *px)
+static int page_line(void *job, int y, const uint8_t *px)
 {
-    urf_job_t *j=job;
+    urf_job_t *j = job;
     if (!j->open || j->failed || y != j->next_y || y >= j->src_h) return -1;
+    if (j->io.stopped && j->io.stopped(j->io.ctx)) {
+        j->failed = true;
+        return -1;
+    }
     j->next_y++;
-    return encode_row(j,px);
+    return encode_row(j, px);
 }
 static int page_end(void *job)
 {
-    urf_job_t *j=job;
+    urf_job_t *j = job;
     if (!j->open || j->failed) return -1;
     while (j->next_y < j->src_h)
-        if (encode_row(j,NULL) || ++j->next_y < 0) return -1;
-    if (j->io.stopped && j->io.stopped(j->io.ctx)) return -1;
+        if (encode_row(j, NULL) || ++j->next_y < 0) return -1;
+    if (j->io.stopped && j->io.stopped(j->io.ctx)) {
+        j->failed = true;
+        return -1;
+    }
     if (j->multipage) {
-        if (chunk_flush(j)) return -1;
-        j->open=false;
+        j->open = false;
         return 0;
     }
-    if (chunk_flush(j) || raw_write(j,"0\r\n\r\n",5)) return -1;
-    j->buffering = false;
-    if (!j->io.sync) return -1;
-    if ((j->request_len && raw_write(j,j->request,j->request_len) < 0)) return -1;
-    j->request_len = 0;
-    if (j->io.sync(j->io.ctx,"UNIRAST")) return -1;
-    j->open=false;
+    if (chunk_flush(j) || raw_write(j, "0\r\n\r\n", 5)) return -1;
+    j->http_started = false;
+    j->open = false;
+    if (j->io.sync && j->io.sync(j->io.ctx, "UNIRAST") < 0) {
+        j->failed = true;
+        return -1;
+    }
     return 0;
 }
 static int job_end(void *job)
 {
-    urf_job_t *j=job;
-    if (j->multipage) {
-        bool canceled = j->io.stopped && j->io.stopped(j->io.ctx);
-        if (!canceled && !j->failed && j->doc_pages > 0 && j->request_len) {
-            // The controller may cancel immediately after the document
-            // truncates; give the IPP cancel flag a moment to arrive so an
-            // aborted job does not leave an unsolicited HTTP response in the
-            // simulator/printer IN endpoint for the next job.
-#ifdef ESP_PLATFORM
-            vTaskDelay(pdMS_TO_TICKS(30));
-#else
-            usleep(30000);
-#endif
-            if (j->io.stopped && j->io.stopped(j->io.ctx)) canceled = true;
-        }
-        if (!canceled && !j->failed && j->doc_pages > 0 && j->request_len) {
-            uint8_t *raw_doc = j->request;
-            size_t raw_len = j->request_len;
-            unsigned pages = (unsigned)j->doc_pages;
-            j->request = NULL; j->request_len = 0; j->request_cap = 0;
-            j->doc_mode = false; j->buffering = true; j->used = 0;
-            if (start_request(j, pages) || chunk_append(j, raw_doc, raw_len) ||
-                chunk_flush(j) || raw_write(j, "0\r\n\r\n", 5)) j->failed = true;
-            j->buffering = false;
-            if (!j->failed && raw_write(j, j->request, j->request_len) < 0) j->failed = true;
-            if (!j->failed && j->io.sync && j->io.sync(j->io.ctx, "UNIRAST") < 0) j->failed = true;
-            free(raw_doc);
-            j->request_len = 0;
-        }
-        int rc=j->failed || j->open ? -1 : 0;
-        free(j->request);
-        free(j);
-        return rc;
+    urf_job_t *j = job;
+    bool canceled = j->io.stopped && j->io.stopped(j->io.ctx);
+    if (canceled || j->open) j->failed = true;
+    if (j->multipage && !j->failed && j->http_started) {
+        if (chunk_flush(j) || raw_write(j, "0\r\n\r\n", 5)) j->failed = true;
+        if (!j->failed && j->io.sync && j->io.sync(j->io.ctx, "UNIRAST") < 0) j->failed = true;
     }
-    int rc=j->failed || j->open ? -1 : 0;
-    free(j->request);
+    int rc = j->failed ? -1 : 0;
     free(j);
     return rc;
 }
@@ -330,8 +285,8 @@ const printer_driver_t generic_urf_ippusb_driver = {
 };
 
 // Epson EcoTank L3110 exposes class7/1/2 printer interface first; its formal
-// airprint_ippusb profile accepts the same buffered HTTP/IPP UNIRAST W8
-// requests. Keep distinct identity and leave legacy epson-escpr untouched.
+// airprint_ippusb profile accepts streaming HTTP/IPP chunked UNIRAST requests.
+// Keep distinct identity and leave legacy epson-escpr untouched.
 const printer_driver_t epson_l3110_urf_driver = {
     .id="epson-l3110-urf", .make_model="Epson EcoTank L3110 (URF IPP-USB)",
     .usb_mfg="Epson", .usb_mdl="L3110 Series",
@@ -387,9 +342,8 @@ const printer_driver_t hp_m126a_urf_driver = {
 };
 
 // HP LaserJet Pro M15w exposes only class7/1/4 IPP-USB interfaces (no usblp).
-// Use the buffered URF request builder over the usb_ipp HTTP transport.
-// URF is the profile's native IPP-USB document format and is decoded by the
-// formal AirPrint IPP-USB simulator, so it also gives verifiable page capture.
+// Streams a single multi-page HTTP/IPP chunked UNIRAST request (page_count=0)
+// through the usb_ipp transport (512 KiB reversible spool + live USB stream).
 const printer_driver_t hp_m15w_driver = {
     .id="hp-m15w", .make_model="HP LaserJet Pro M15w (URF IPP-USB)",
     .usb_mfg="HP", .usb_mdl="HP LaserJet M15w",

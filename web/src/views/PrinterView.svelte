@@ -1,13 +1,14 @@
 <script lang="ts">
   import SystemPrint from '../components/SystemPrint.svelte';
   import { onMount } from 'svelte';
-  import { cupsAvailable } from '../lib/cups';
+  import { conversionOffer, type ConversionOffer } from '../lib/cups';
   import PrinterQueues from '../components/PrinterQueues.svelte';
   import { displayError, jobName, jobUser, printerMessage, printerReason, supplyName, targetError } from '../lib/zh';
   import machine from '../printer.svg?inline';
   import Tasks from '../components/Tasks.svelte';
   let {manage}: {manage:boolean} = $props();
   import Upload from '@lucide/svelte/icons/upload';
+  import CloudDownload from '@lucide/svelte/icons/cloud-download';
   import FolderOpen from '@lucide/svelte/icons/folder-open';
   import Lightbulb from '@lucide/svelte/icons/lightbulb';
   import CircleStop from '@lucide/svelte/icons/circle-stop';
@@ -21,7 +22,9 @@
     PRINTER_FW_MODELS,
     printerFwMessage,
     printerFwDeliveryLabel,
+    printerFwDownloadLabel,
     deletePrinterFw,
+    downloadPrinterFw,
     driverLabel,
     fetchPrinterFwStatus,
     fetchTargetConfig,
@@ -39,6 +42,7 @@
   };
   let usb = $state<UsbStatus | null>(null);
   let cupsReady = $state(false);
+  let cupsOffer = $state<ConversionOffer>({ ready: false });
   const p = $derived(device.printer);
   const t = $derived(device.target);
   const usbSupported = $derived(hasUsbHost(device));
@@ -67,6 +71,14 @@
   let fwPickedPid = 0;
   let fwReadPending = false;
   let fwRevision = 0;
+  let fwDownloadTimer: ReturnType<typeof setInterval> | null = null;
+
+  function stopFwDownloadPoll() {
+    if (fwDownloadTimer) {
+      clearInterval(fwDownloadTimer);
+      fwDownloadTimer = null;
+    }
+  }
 
   onMount(() => {
     if (!manage) return;
@@ -110,17 +122,27 @@
         if (!res.ok) throw new Error();
         const value: UsbStatus = await res.json();
         if (!stopped) usb = value;
-        const ready = value.connected && await cupsAvailable(AbortSignal.timeout(2500)).catch(() => false);
-        if (!stopped) cupsReady = ready;
+        const offer: ConversionOffer = value.connected
+          ? await conversionOffer(AbortSignal.timeout(2500)).catch(() => ({ ready: false }))
+          : { ready: false };
+        if (!stopped) { cupsOffer = offer; cupsReady = offer.ready; }
       } catch {
         // Never keep displaying a match after losing the device connection.
-        if (!stopped) { usb = null; cupsReady = false; }
+        if (!stopped) { usb = null; cupsOffer = { ready: false }; cupsReady = false; }
       } finally { usbPending = false; }
     };
-    void pollFw();
-    void pollUsb();
-    const timer = setInterval(() => { void pollFw(); void pollUsb(); }, 2000);
-    return () => { stopped = true; clearInterval(timer); };
+    let managePending = false;
+    const pollManage = async () => {
+      if (managePending) return;
+      managePending = true;
+      try {
+        await pollFw();
+        await pollUsb();
+      } finally { managePending = false; }
+    };
+    void pollManage();
+    const timer = setInterval(() => { void pollManage(); }, 2000);
+    return () => { stopped = true; clearInterval(timer); stopFwDownloadPoll(); };
   });
 
   $effect(() => {
@@ -328,6 +350,7 @@
   }
 
   async function clearFw() {
+    stopFwDownloadPoll();
     fwRevision++;
     fwBusy = true;
     try {
@@ -335,6 +358,62 @@
       toast('已清空冷启动固件槽', 'ok');
     } catch (err) {
       toast(`清除失败：${displayError(err, '请重试')}`, 'error');
+    } finally {
+      fwBusy = false;
+    }
+  }
+
+  async function onDownloadFw() {
+    const pid = fwTargetPid;
+    if (!pid || fwBusy) return;
+    stopFwDownloadPoll();
+    const rev = ++fwRevision;
+    fwBusy = true;
+    try {
+      const next = await downloadPrinterFw(pid);
+      if (rev !== fwRevision) return;
+      fwStatus = next;
+      if (next.download_state === 'cached') {
+        toast(`在线固件已下载并写入「${next.name || 'oneprint-online.dl'}」`, 'ok');
+        return;
+      }
+      if (next.download_state === 'failed') {
+        toast(`在线下载失败：${printerFwMessage(next.download_error || '')}`, 'error');
+        return;
+      }
+      toast('已开始在线下载固件，完成后将自动校验并写入固件槽');
+      let polls = 0;
+      let pollInFlight = false;
+      fwDownloadTimer = setInterval(() => {
+        if (pollInFlight || rev !== fwRevision) return;
+        polls++;
+        if (polls > 100) {
+          stopFwDownloadPoll();
+          toast('在线下载等待超时，请点击「刷新固件状态」查看最新结果', 'error');
+          return;
+        }
+        pollInFlight = true;
+        void fetchPrinterFwStatus()
+          .then((cur) => {
+            if (rev !== fwRevision) {
+              stopFwDownloadPoll();
+              return;
+            }
+            fwStatus = cur;
+            if (cur.download_state !== 'downloading') {
+              stopFwDownloadPoll();
+              if (cur.download_state === 'cached') {
+                toast(`在线固件已写入「${cur.name || 'oneprint-online.dl'}」（${formatSize(cur.size)}）`, 'ok');
+              } else if (cur.download_state === 'failed') {
+                toast(`在线下载失败：${printerFwMessage(cur.download_error || '')}`, 'error');
+              }
+            }
+          })
+          .catch(() => {})
+          .finally(() => { pollInFlight = false; });
+      }, 800);
+    } catch (err) {
+      toast(`在线下载失败：${displayError(err, '请检查网络连接或设备状态')}`, 'error');
     } finally {
       fwBusy = false;
     }
@@ -392,7 +471,7 @@
     </section>
   {/if}
 
-  {#if device.online && (!manage || cupsReady)}<SystemPrint />{/if}
+  {#if device.online && (!manage || cupsReady)}<SystemPrint externalOffer={manage ? cupsOffer : undefined} onOffer={(next) => { cupsOffer = next; cupsReady = next.ready; }} />{/if}
 
   {#if p && p.reasons.length}
     <section class="card card-pad alerts">
@@ -556,6 +635,11 @@
         {#if fwStatus.last_upload === 'failed'}
           <p class="small err" role="status">最近下发未成功：{printerFwMessage(fwStatus.last_error)}</p>
         {/if}
+        {#if fwStatus.download_state && fwStatus.download_state !== 'idle'}
+          <p class="small {fwStatus.download_state === 'failed' ? 'err' : fwStatus.download_state === 'cached' ? 'ok-note' : ''}" role="status">
+            {printerFwDownloadLabel(fwStatus)}
+          </p>
+        {/if}
         {#if fwStatus.stored}
           <p class="small">
             已缓存 <code>{fwStatus.name}</code> · 绑定：{fwStatus.model || '未核验型号'}
@@ -569,7 +653,7 @@
           {/if}
         {/if}
         <p class="muted small">
-          请选择目标型号，再上传自行准备的 .dl 文件。仅接受已登记型号的核验版本，按型号、大小和 SHA-256 校验；不按文件名猜测型号，哈希不等于厂商认证。
+          请选择目标型号，点击「在线下载固件」从官方源获取，或上传自行准备的 .dl 文件。仅接受已登记型号的核验版本，按型号、大小和 SHA-256 校验；不按文件名猜测型号，哈希不等于厂商认证。
           {fwStatus.dual_slot ? '替换时先校验备用槽，再切换；只使用一份已提交缓存。' : '旧版单槽设备更换时请保持供电。'}
         </p>
         {#if fwAttached}
@@ -578,7 +662,7 @@
         {:else}
           <label class="field">
             <span>冷启动固件目标型号</span>
-            <select bind:value={fwPid} disabled={fwBusy || fwStatus.busy}>
+            <select bind:value={fwPid} disabled={fwBusy || fwStatus.busy || fwStatus.download_state === 'downloading'}>
               <option value={0}>请明确选择型号</option>
               {#each PRINTER_FW_MODELS as model}
                 <option value={model.pid}>{model.model}</option>
@@ -588,11 +672,14 @@
         {/if}
         <div class="row wrap">
           <button type="button" class="btn ghost" onclick={refreshFw} disabled={fwBusy}>刷新固件状态</button>
-          <button type="button" class="btn" onclick={() => { fwPickedPid = fwTargetPid; fwInput?.click(); }} disabled={fwBusy || fwStatus.busy || !fwTargetPid}>
+          <button type="button" class="btn primary" onclick={onDownloadFw} disabled={fwBusy || fwStatus.busy || !fwTargetPid || fwStatus.download_state === 'downloading'}>
+            <CloudDownload size={17} /> {fwStatus.download_state === 'downloading' ? '在线下载中…' : '在线下载固件 (.dl)'}
+          </button>
+          <button type="button" class="btn" onclick={() => { fwPickedPid = fwTargetPid; fwInput?.click(); }} disabled={fwBusy || fwStatus.busy || !fwTargetPid || fwStatus.download_state === 'downloading'}>
             <Upload size={17} /> {fwBusy ? '处理中…' : fwStatus.stored ? '更换固件 (.dl)' : '上传固件 (.dl)'}
           </button>
           {#if fwStatus.stored}
-            <button type="button" class="btn ghost" onclick={clearFw} disabled={fwBusy || fwStatus.busy}>清除固件槽</button>
+            <button type="button" class="btn ghost" onclick={clearFw} disabled={fwBusy || fwStatus.busy || fwStatus.download_state === 'downloading'}>清除固件槽</button>
           {/if}
         </div>
         <input bind:this={fwInput} type="file" accept=".dl,application/octet-stream" hidden onchange={onFwFile} />

@@ -6,7 +6,7 @@
 |---|---|---|---|
 | 爱印 T300 `353d:121a` | AiYin、T300、TSP 或 TSPL/TSPL2 | `aiyin-t300`，黑白 300 dpi，100 × 150 mm 间隙标签 | 先校纸，确认 2 mm 间隙、首张方向和连续两张走纸 |
 | Canon MF4700 Series `04a9:2774` | Canon、MF4700 系列、同时声明 LIPSLX 和 CPCA | 实验性复用 `canon-ufrii-jbig600`，300/600 dpi 输入，600 dpi 单色引擎 | 记录准确子型号。确认面板结束处理，连续两页正常，检查双向状态和取消恢复 |
-| Canon G3030 series `04a9:1105` | Canon、G3030、IVEC，已取得标准 7/1/4 USB 接口 | `generic-ipp-usb`，先查询光栅能力，再用 URF 或 PWG，检查任务响应 | 检查真实支持格式、纸张及彩色照片。USB IPP 缓冲上限 4 MiB，未启用共用接口扫描 |
+| Canon G3030 series `04a9:1105` | Canon、G3030、IVEC，已取得标准 7/1/4 USB 接口 | `generic-ipp-usb`，先查询光栅能力，再用 URF 或 PWG，检查任务响应 | 检查真实支持格式、纸张及彩色照片。512 KiB 以上 chunked 作业自动切换 USB 流式直出，未启用共用接口扫描 |
 | Epson L1110 Series `04b8:00a8` | EPSON、L1110 系列、ESCPR 或 ESCPR1 | `epson-l1110-escpr`，300 或 360 dpi 输入，按 360 dpi 输出 | 检查页面四边、色块及第二页。旧 L1119 配置保留待核对，不作为默认选择 |
 
 ## 资料及验证方法

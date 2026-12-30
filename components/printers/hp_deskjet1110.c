@@ -114,8 +114,8 @@ static int mode10_row(const uint32_t *src, uint32_t *seed, uint32_t *row,
     uint32_t realLast = row[n - 1];
     uint32_t newLast = realLast;
     while (row[n - 2] == newLast || seed[n - 1] == newLast) {
-        newLast += 0x100;
-        row[n - 1] = newLast & M10_WHITE;
+        newLast = (newLast + 0x100u) & M10_WHITE;
+        row[n - 1] = newLast;
     }
     unsigned cur = 0;
     uint32_t cached = M10_WHITE;
@@ -127,6 +127,8 @@ static int mode10_row(const uint32_t *src, uint32_t *seed, uint32_t *row,
             cur++;
         seedCopy = cur - seedCopy;
         int source = 0;
+        if (cur >= n)
+            goto done;
         if (cur == n - 1) {
             row[n - 1] = realLast;
             if (seed[cur] == realLast)
@@ -139,7 +141,7 @@ static int mode10_row(const uint32_t *src, uint32_t *seed, uint32_t *row,
             repl = (int)cur;
             uint32_t rle = row[cur];
             cur++;
-            while (rle == row[cur])
+            while (cur < n && rle == row[cur])
                 cur++;
             cur--;
             repl = (int)(cur - (unsigned)repl);
@@ -178,20 +180,26 @@ static int mode10_row(const uint32_t *src, uint32_t *seed, uint32_t *row,
                     source = 0;
                     cached = temp;
                 }
-                uint32_t next = row[cur + 1];
-                unsigned start = cur;
-                do {
-                    if (++cur == n - 1) {
-                        row[n - 1] = realLast;
-                        cur++;
-                        break;
-                    }
-                    uint32_t cache = next;
-                    next = row[cur + 1];
-                    if (cache == next || cache == seed[cur])
-                        break;
-                } while (1);
-                repl = (int)(cur - start);
+                if (cur + 1 >= n) {
+                    row[n - 1] = realLast;
+                    repl = 1;
+                    cur = n;
+                } else {
+                    uint32_t next = row[cur + 1];
+                    unsigned start = cur;
+                    do {
+                        if (++cur >= n - 1) {
+                            row[n - 1] = realLast;
+                            cur = n;
+                            break;
+                        }
+                        uint32_t cache = next;
+                        next = row[cur + 1];
+                        if (cache == next || cache == seed[cur])
+                            break;
+                    } while (1);
+                    repl = (int)(cur - start);
+                }
             }
         }
         if (cmd == 0) {
@@ -210,6 +218,8 @@ static int mode10_row(const uint32_t *src, uint32_t *seed, uint32_t *row,
                 up = 2;
             }
             for (; up <= total; up++) {
+                if ((size_t)(w - out) + 8 > cap)
+                    return -1;
                 uint32_t cp = row[cur - (unsigned)repl];
                 uint32_t sp = seed[cur - (unsigned)repl];
                 uint16_t delta = short_delta(cp, sp);
@@ -414,6 +424,8 @@ static int test_page(const printer_driver_t *d, const printer_io_t *io, int dpi,
             px = row;
         }
         rc = page_line(job, y, px);
+        if (io->progress && (y & 63) == 63)
+            io->progress(io->ctx, y, h);
     }
     if (!rc)
         rc = page_end(job);

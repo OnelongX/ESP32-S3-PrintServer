@@ -31,7 +31,13 @@ _Static_assert(HUB_STACK <= 12 * 1024, "events hub stack exceeds the internal bl
 #endif
 
 #define MAX_SOURCES 8
+#ifdef PRINTSERVER_NO_USB
+#define SNAPSHOT_SIZE 3072  // internal SRAM budget on PSRAM-less targets
+#define PART_SIZE 1536
+#else
 #define SNAPSHOT_SIZE 6144  // six jobs with escaped labels plus scanner, targets and network (PSRAM)
+#define PART_SIZE SNAPSHOT_SIZE
+#endif
 #define TICK_MS 1000
 #define WAKE_MS 250             // how often a poke is noticed
 #define KEEPALIVE_S 15
@@ -125,10 +131,10 @@ static int build_snapshot(char *buf, size_t n)
 {
     size_t pos = 0;
     buf[pos++] = '{';
-    char *part = ALLOC(SNAPSHOT_SIZE);
+    char *part = ALLOC(PART_SIZE);
     for (int i = 0; part && i < s_nsrc; i++) {
-        int k = s_src[i].fn(s_src[i].ctx, part, SNAPSHOT_SIZE);
-        if (k < 0 || k >= SNAPSHOT_SIZE)
+        int k = s_src[i].fn(s_src[i].ctx, part, PART_SIZE);
+        if (k < 0 || k >= PART_SIZE)
             continue;
         size_t need = strlen(s_src[i].key) + (size_t)k + 5;
         if (pos + need >= n - 2)

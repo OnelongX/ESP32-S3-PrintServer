@@ -18,8 +18,11 @@
   };
   const printNotes:Record<string,string>={
     no_printer:'请连接 USB 打印机。',target:'请将本机 USB 打印机设为默认打印目标。',
+    waiting_fw:'正在初始化打印机固件，请稍候。',
     unsupported:'当前打印驱动暂不支持扫码打印。',syncing:'正在同步权限，请稍候。',
-    mono:'支持 A4 黑白打印，每次最多 3 页。',cups:'云端转换需要已验证的打印配置。'
+    mono:'支持 A4 黑白打印，每次最多 3 页。',
+    color:'支持 A4 彩色 / 黑白打印，每次最多 8 页。',
+    cups:'云端转换需要已验证的打印配置。'
   };
   const link=$derived(!settings?.enabled?'云连接已关闭':
     settings.registration==='revoked'?'设备授权已撤销，请联系管理员。':
@@ -82,7 +85,7 @@
   {/if}
 </section>
 {#if advanced && settings && !settings.autoManaged && !stale}<CloudSupport {csrf}/>{/if}
-{#if settings?.remotePrint && settings.online && !stale && ['mono','cups',undefined].includes(settings.remoteState)}
+{#if settings?.remotePrint && settings.online && !stale && ['mono','color','cups',undefined].includes(settings.remoteState)}
   <DeviceSupport {csrf} printing />
 {/if}
 {/if}

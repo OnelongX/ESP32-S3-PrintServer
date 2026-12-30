@@ -172,6 +172,12 @@ int usb_ipp_open(unsigned vid, unsigned pid, int bus, int address, bool standard
     (void)vid; (void)pid; (void)bus; (void)address; (void)standard;
     return -1;
 }
+int usb_ipp_open_wait(unsigned vid, unsigned pid, int bus, int address, bool standard,
+                      bool (*stop)(void *), void *stop_ctx)
+{
+    (void)vid; (void)pid; (void)bus; (void)address; (void)standard; (void)stop; (void)stop_ctx;
+    return -1;
+}
 int usb_ipp_port_status(unsigned vid, unsigned pid, unsigned *port)
 {
     (void)vid; (void)pid;
@@ -188,6 +194,7 @@ int usb_ipp_read(uint8_t *buf, size_t cap, uint32_t timeout_ms)
 int usb_ipp_sync(void) { return -1; }
 void usb_ipp_close(void) {}
 bool usb_ipp_active(void) { return false; }
+bool usb_ipp_wrote(void) { return false; }
 
 // --- usbip_server.h --------------------------------------------------------
 

@@ -1,5 +1,40 @@
 # USB/IP optimization worktree
 
+## ESP32-WROOM-32 4MB/0-PSRAM main merge & memory hardening (0.5.17, 2026-12-31)
+
+- Merged `main` (`1cfb5f7`) into `feat/esp32-wroom-32` and hardened the 4 MB Flash / 0 PSRAM (520 KB internal SRAM) network print gateway against OOM/stack/Flash exhaustion.
+- Excluded 14 unreachable USB-only and >80 KB PSRAM-only printer driver translation units (36 drivers) under `IDF_TARGET=esp32` (`PRINTSERVER_NO_USB=1`) while keeping all 73 low-RAM streaming network drivers and full Web Workbench (`pdf.js` 658 KiB gzipped); `canon_capt.c` remains untouched (`docs/capt-evidence.json` SHA-256 preserved).
+- Added 0-PSRAM guards in `oki_hiperc.c`, `generic_pclm.c` (`>300 dpi`), `airprint_esp.c` (`40 KiB` print / `48 KiB` scan internal heap gates), halved `events.c` SSE snapshot buffers, shortened idle HTTP timeouts, disabled 30s cloud TLS long-polling without PSRAM, fixed ESP-IDF v6.1.1 build issues (`idf_component.yml`, `mdns` CLI, `run_document`, `usb_stub.c`, `cloud_control.c`), switched CI 4 MB merge to `--fill-flash-size 4MB`, and enabled `CONFIG_MBEDTLS_TLS_CLIENT_ONLY=y`.
+- Verified: offline `wroom32_harness.py` & `n16r8_harness.py` PASS; Web `check` (0 errors/warnings) & `test` (53/53) PASS; Linux ASan+UBSan `drivers_host` (109 drivers, 0 failures), `bjl_host selftest` (OK), `net_printer_host` (all PASS); Docker ESP-IDF v6.1.1 `ESP32-WROOM-32` `0.5.17` `2,016,880 / 2,031,616 B` (`99.3%` slot, `14,736 B` free), DRAM `69,736 / 180,736 B` (`38.58%`), IRAM `59,319 / 131,072 B` (`45.26%`), `wroom32_usb_host_probe.bin` SHA-256 `2f5e0954f7336ad4c8f3b27afd66214f8268502c63c36e32cd8bbe14afa1582f`, `wroom32_merged-4mb.bin` SHA-256 `9fbd1adf91b39ebdcc81a4cad527ac83d31c1b0a899dbbf971e7c27eda29fe4b`, `wroom32_harness.py --build --full` PASS; `ESP32-S3-N16R8` regression `3,058,304 / 4,194,304 B` (`n16r8_harness.py` PASS).
+- Unverified / pending: physical ESP32-WROOM-32 board boot/heap, Web Workbench concurrency, LAN TCP 9100 AirPrint/browser-PDF print, and signed `ESPPRINT/WROOM32/1` OTA upgrade; no device was flashed or rebooted.
+
+## OnePrint 0.5.17 stable OTA (2026-12-30)
+
+- Published the ESP32-S3 N16R8 normal image from 5a914a7 with the 0.5.17 version bump. HP DeskJet 1200 series and DeskJet Ink Advantage 1200 series select the PCL3GUI driver when the USB identity and command set match. The legacy DeskJet 1200C retains its PCL5 route.
+- Signed package `release-0.5.17/ota/OnePrint-0.5.17.espota`, 3047708 bytes, SHA-256 `f1059c2af678bc1987365c74d539fdb2a203326bdcfff82ce2172b9f62e3a432`. Both public stable manifests and the downloaded package were verified.
+- Preflight passed 14 checks with two optional skips (browser E2E and full POSIX host suite). `tools/test_hp_1110_1136.py` passed all seven tests. Simulated cloud dispatch used the signed package to exercise the 0.5.16 to 0.5.17 transition. DeskJet 1200 physical print output remains unverified.
+
+## OnePrint 0.5.16 stable OTA (2026-12-30)
+
+- Published the ESP32-S3 N16R8 normal image from cc8f6be with the 0.5.16 version bump. This is the first stable package to include the Android and HyperOS IPP changes in 74aef06.
+- Signed package `release-0.5.16/ota/OnePrint-0.5.16.espota`, 3047660 bytes, SHA-256 `c9ce91e4e881d7123d11bc4a96accc7e3595df6ae34ba813df70791ae70c6e5a`. Both public stable manifests returned 0.5.16. Verified the downloaded package with `tools/n16r8_harness.py`.
+- Preflight finished with 14 passes and two optional skips (browser E2E and full POSIX host suite). QEMU verified the IPP alias, PWG Raster format negotiation, multiple media collections, strict and relaxed job validation, and completion of an Android-style PWG job. Simulated cloud dispatch used the actual signed package to exercise the 0.5.15 to 0.5.16 transition. Physical phone printing and device upgrade remain unverified.
+
+
+## OnePrint 0.5.15 stable OTA (2026-12-29)
+
+- Published the normal ESP32-S3 N16R8 image from d532357 plus the local version bump and unfiltered inline PDF image fix. The decoder uses row-aligned sample lengths so embedded EI and trailing CR pixels survive. No board flash, forced cloud dispatch or Git tag.
+- Signed package `release-0.5.15/ota/OnePrint-0.5.15.espota`, 3046812 bytes, SHA-256 `09c8cc8536506f174815deeda3244dea722e6ad1d9a28d0c1cfe76da0d5ab845`. Both public stable manifests returned 0.5.15. The downloaded package passed `tools/n16r8_harness.py --build build --variant normal --package` and matched the final normal image byte-for-byte.
+- `pwsh tools/preflight.ps1` passed 14 gates, with optional browser E2E and full POSIX host suite skipped. Rebuilt normal firmware with `tools/build-n16r8.ps1` after the PDF fix and verified its final hash at signing. QEMU covered boot, LED, resolution persistence, 7470D landscape IPP, state and scanning. Web unit tests passed 52/52.
+- Native checks passed for 109 drivers, PDF filters (445 checks), HP USB IPP, RAW 9100/CAPT, 7470D output, scanner, buffers, logging and catalog. Simulated cloud dispatch used the real package with a disposable device. QEMU tested signed upgrades using emulated firmware. Early-reboot rollback first reached the valid old slot on serial but HTTP timed out. Two reruns passed, first with a 10 s wait and then with immediate polling.
+- Physical upgrade, paper output, large colour jobs and scan acceptance still require a board and printer.
+
+## COM7 acceptance after updating to ab1fee6
+
+- Built OnePrint 0.5.12 with the local build fixes and PDF inline-image fix, after regenerating the PlatformIO configs. Normal image SHA-256 `f3f7f10c21e1aea5f002f211082f3bbcb61e21c1d1ad04efe929eff4f76f5640`. Backed up and verified the previous application, then wrote only the active app at 0x20000. Flash verification passed and the board rejoined its existing Wi-Fi. No signed package.
+- HP DeskJet 2700 series was detected and idle. The workbench harness passed twice at 42–43 s and 64 s uptime. All six JS/CSS downloads matched the local build, with JS taking 95–184 ms. State and SSE checks passed. Cloud reported online, registration approved and remote printing enabled. Actual paper output, scanning and a remote print job remain unverified.
+- Fresh QEMU startup, print self-test and HTTP state checks passed. The earlier full QEMU bridge run reproduced incomplete 300 dpi scan bodies on both the new and prior images. N16R8, USB/IP, JBIG1 and PDF tests passed. The full Linux host run stopped at 19 printer_fw_online failures, identical on unchanged ab1fee6. Windows preflight reported 6 passes, 4 failures and 4 skips with GCC and standalone IDF unavailable.
+
 ## COM7 workbench memory fix (local 0.5.12)
 
 - Reflashed the same normal PlatformIO application (SHA-256 `da78afb309c850900d13e23727a732feaf59fa429775d5e8af8c0837c61939ea`) on COM7 at 0x20000 after adding the harness. Flash verification passed, OTA slot 0 was valid and Wi-Fi settings persisted. HP DeskJet 2700 series was idle. Both boot-log and workbench checks passed at 23 s and 63–64 s uptime (six script downloads in 69–105 ms, internal minimum 6,059 bytes). Cloud remained unreachable. No print or scan. Windows preflight 6 passed, 4 failed (GCC and standalone IDF unavailable), 4 skipped (web e2e, full host, signing, QEMU). Separate Docker N16R8 10/10, USB/IP and Windows QEMU boot/web smoke passed. COM11 untouched.

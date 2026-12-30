@@ -176,8 +176,7 @@ jobs:
             idf.py -B build-wroom32 -DIDF_TARGET=esp32 -DCOMPONENTS=src \
               "-DSDKCONFIG=$PWD/build-wroom32/sdkconfig" \
               "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults.wroom32" build &&
-            (cd build-wroom32 && python -m esptool --chip esp32 merge-bin -o /tmp/wroom32-4mb.bin $(cat flash_args)) &&
-            truncate -s 4M /tmp/wroom32-4mb.bin &&
+            (cd build-wroom32 && python -m esptool --chip esp32 merge-bin --fill-flash-size 4MB -o /tmp/wroom32-4mb.bin $(cat flash_args)) &&
             python tools/wroom32_harness.py --build build-wroom32 --full /tmp/wroom32-4mb.bin
           ) 2>&1 | tee /tmp/idf-wroom32.log; then
             ERRS=$(grep -E "CMake Error|: error:|fatal error:|undefined reference|overflowed|multiple definition|collect2:|FAIL WROOM32" /tmp/idf-wroom32.log | tail -n 20 | tr '\n' ' ' | cut -c1-1800 || true)

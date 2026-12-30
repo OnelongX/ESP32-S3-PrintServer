@@ -7,6 +7,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#endif
 
 #define MARGIN_PT 12
 #define MARGIN_HMM 423
@@ -221,6 +224,11 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
 {
     if (!io || !io->write || !printer_driver_has_dpi(d, dpi) || paper < 0 || paper >= d->npapers)
         return NULL;
+#ifdef ESP_PLATFORM
+    // 600 dpi colour JPEG strip buffers need ~140 KiB; refuse on PSRAM-less targets.
+    if (!heap_caps_get_total_size(MALLOC_CAP_SPIRAM) && dpi > 300)
+        return NULL;
+#endif
     pclm_job_t *j = calloc(1, sizeof(*j));
     if (!j)
         return NULL;

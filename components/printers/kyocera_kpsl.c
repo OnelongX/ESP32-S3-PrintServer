@@ -588,6 +588,8 @@ static int kpsl_test_page(const printer_driver_t *d, const printer_io_t *io, int
             }
         }
         rc = kpsl_page_line(job, y, row);
+        if (io->progress && (y & 63) == 63)
+            io->progress(io->ctx, y, h);
     }
     if (rc == 0)
         rc = kpsl_page_end(job);

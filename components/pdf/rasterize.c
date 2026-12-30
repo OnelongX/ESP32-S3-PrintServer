@@ -31,6 +31,30 @@ static int cmp_crossing(const void *a, const void *b)
     return xa < xb ? -1 : (xa > xb ? 1 : 0);
 }
 
+static int clamp_floor_int(float v, int lo, int hi)
+{
+    if (!isfinite(v))
+        return hi;
+    float f = floorf(v);
+    if (f <= (float)lo)
+        return lo;
+    if (f >= (float)hi)
+        return hi;
+    return (int)f;
+}
+
+static int clamp_ceil_int(float v, int lo, int hi)
+{
+    if (!isfinite(v))
+        return lo;
+    float c = ceilf(v);
+    if (c <= (float)lo)
+        return lo;
+    if (c >= (float)hi)
+        return hi;
+    return (int)c;
+}
+
 static bool build_edges(const pdf_path_t *p, edge_t **out, int *nout)
 {
     int cap = 64, n = 0;
@@ -50,6 +74,9 @@ static bool build_edges(const pdf_path_t *p, edge_t **out, int *nout)
         for (int i = 0; i < count; i++) {
             const pdf_pt_t *a = &pts[i];
             const pdf_pt_t *b = &pts[(i + 1) % count];    // fills close every subpath
+            if (!isfinite(a->x) || !isfinite(a->y) || !isfinite(b->x) || !isfinite(b->y) ||
+                fabsf(a->x) > 1e7f || fabsf(a->y) > 1e7f || fabsf(b->x) > 1e7f || fabsf(b->y) > 1e7f)
+                continue;
             if (a->y == b->y)
                 continue;
             if (n == cap) {
@@ -87,7 +114,7 @@ static bool build_edges(const pdf_path_t *p, edge_t **out, int *nout)
 
 static void add_span(uint16_t *cov, int width, float xa, float xb, int cx0, int cx1)
 {
-    if (xb <= xa)
+    if (!isfinite(xa) || !isfinite(xb) || xb <= xa)
         return;
     if (xa < (float)cx0)
         xa = (float)cx0;
@@ -97,6 +124,8 @@ static void add_span(uint16_t *cov, int width, float xa, float xb, int cx0, int 
         return;
     int ia = (int)xa;
     int ib = (int)xb;
+    if (ia < 0)
+        ia = 0;
     if (ib >= width)
         ib = width - 1;
     if (ia > ib)
@@ -132,14 +161,10 @@ static void blend_row(uint8_t *row, int bpp, const uint16_t *cov, int width, con
 static void fill_op(rast_t *rs, const pdf_op_t *op, int band_y0, int band_y1)
 {
     // a row y covers [y, y + 1), so the last row is ceil(bound) - 1
-    int y0 = (int)floorf(op->bbox[1]);
-    int y1 = (int)ceilf(op->bbox[3]);
-    if (y0 < band_y0)
-        y0 = band_y0;
-    if (y1 > band_y1)
-        y1 = band_y1;
-    int cy0 = (int)floorf(op->clip[1]);
-    int cy1 = (int)ceilf(op->clip[3]);
+    int y0 = clamp_floor_int(op->bbox[1], band_y0, band_y1);
+    int y1 = clamp_ceil_int(op->bbox[3], band_y0, band_y1);
+    int cy0 = clamp_floor_int(op->clip[1], band_y0, band_y1);
+    int cy1 = clamp_ceil_int(op->clip[3], band_y0, band_y1);
     if (y0 < cy0)
         y0 = cy0;
     if (y1 > cy1)
@@ -147,12 +172,8 @@ static void fill_op(rast_t *rs, const pdf_op_t *op, int band_y0, int band_y1)
     if (y0 >= y1)
         return;
 
-    int cx0 = (int)floorf(op->clip[0]);
-    int cx1 = (int)ceilf(op->clip[2]);
-    if (cx0 < 0)
-        cx0 = 0;
-    if (cx1 > rs->width)
-        cx1 = rs->width;
+    int cx0 = clamp_floor_int(op->clip[0], 0, rs->width);
+    int cx1 = clamp_ceil_int(op->clip[2], 0, rs->width);
     if (cx0 >= cx1)
         return;
 
@@ -290,14 +311,10 @@ static void image_op(rast_t *rs, const pdf_op_t *op, int band_y0, int band_y1)
     if (!img->data || img->width <= 0 || img->height <= 0)
         return;
 
-    int y0 = (int)floorf(op->bbox[1]);
-    int y1 = (int)ceilf(op->bbox[3]);
-    if (y0 < band_y0)
-        y0 = band_y0;
-    if (y1 > band_y1)
-        y1 = band_y1;
-    int cy0 = (int)floorf(op->clip[1]);
-    int cy1 = (int)ceilf(op->clip[3]);
+    int y0 = clamp_floor_int(op->bbox[1], band_y0, band_y1);
+    int y1 = clamp_ceil_int(op->bbox[3], band_y0, band_y1);
+    int cy0 = clamp_floor_int(op->clip[1], band_y0, band_y1);
+    int cy1 = clamp_ceil_int(op->clip[3], band_y0, band_y1);
     if (y0 < cy0)
         y0 = cy0;
     if (y1 > cy1)
@@ -305,18 +322,14 @@ static void image_op(rast_t *rs, const pdf_op_t *op, int band_y0, int band_y1)
     if (y0 >= y1)
         return;
 
-    int x0 = (int)floorf(op->bbox[0]);
-    int x1 = (int)ceilf(op->bbox[2]);
-    int cx0 = (int)floorf(op->clip[0]);
-    int cx1 = (int)ceilf(op->clip[2]);
+    int x0 = clamp_floor_int(op->bbox[0], 0, rs->width);
+    int x1 = clamp_ceil_int(op->bbox[2], 0, rs->width);
+    int cx0 = clamp_floor_int(op->clip[0], 0, rs->width);
+    int cx1 = clamp_ceil_int(op->clip[2], 0, rs->width);
     if (x0 < cx0)
         x0 = cx0;
     if (x1 > cx1)
         x1 = cx1;
-    if (x0 < 0)
-        x0 = 0;
-    if (x1 > rs->width)
-        x1 = rs->width;
     if (x0 >= x1)
         return;
 

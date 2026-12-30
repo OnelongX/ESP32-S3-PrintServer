@@ -35,6 +35,7 @@ typedef struct {
     int16_t *err, *next;
     uint8_t *comp;
     size_t comp_cap;
+    uint8_t pkt_buf[MAX_DATA_LEN];
 } carps_job_t;
 
 static int send_raw(carps_job_t *j, const void *d, size_t n)
@@ -306,10 +307,9 @@ static int flush_strip(carps_job_t *j, bool last)
 
     j->strip_used = 0;
     if (hlen + w.len <= MAX_DATA_LEN) {
-        uint8_t pkt[MAX_DATA_LEN];
-        memcpy(pkt, shdr, hlen);
-        memcpy(pkt + hlen, payload, w.len);
-        return send_block(j, 0x02, 0x1a, pkt, (uint16_t)(hlen + w.len));
+        memcpy(j->pkt_buf, shdr, hlen);
+        memcpy(j->pkt_buf + hlen, payload, w.len);
+        return send_block(j, 0x02, 0x1a, j->pkt_buf, (uint16_t)(hlen + w.len));
     }
     if (send_block(j, 0x02, 0x1a, shdr, (uint16_t)hlen))
         return -1;

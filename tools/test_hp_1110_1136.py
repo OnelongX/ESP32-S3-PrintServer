@@ -91,17 +91,24 @@ class HpProfilesTests(unittest.TestCase):
 
     @unittest.skipUnless(exe(HOST / "bjl_host").is_file(), "build host/bjl_host first")
     def test_hp1210_matches_pcl3gui_identity(self):
-        r = subprocess.run([str(exe(HOST / "bjl_host")), "match", "03f0", "0000",
-                            "MFG:HP;MDL:DeskJet 1210;CMD:PCL3GUI,PJL,Automatic,DW-PCL,DESKJET,DYN;"],
-                           capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "hp-deskjet1110")
-
-        wrong = subprocess.run([str(exe(HOST / "bjl_host")), "match", "03f0", "0000",
-                                "MFG:HP;MDL:DeskJet 1210;CMD:ESC/P;"],
+        for model in ("DeskJet 1210", "DeskJet 1200 series", "DeskJet Ink Advantage 1200 series"):
+            r = subprocess.run([str(exe(HOST / "bjl_host")), "match", "03f0", "0000",
+                                f"MFG:HP;MDL:{model};CMD:PCL3GUI,PJL,Automatic,DW-PCL,DESKJET,DYN;"],
                                capture_output=True, text=True)
-        self.assertEqual(wrong.returncode, 0, wrong.stderr)
-        self.assertNotEqual(wrong.stdout.strip(), "hp-deskjet1110")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.strip(), "hp-deskjet1110")
+
+            wrong = subprocess.run([str(exe(HOST / "bjl_host")), "match", "03f0", "0000",
+                                    f"MFG:HP;MDL:{model};CMD:ESC/P;"],
+                                   capture_output=True, text=True)
+            self.assertEqual(wrong.returncode, 0, wrong.stderr)
+            self.assertNotEqual(wrong.stdout.strip(), "hp-deskjet1110")
+
+        legacy = subprocess.run([str(exe(HOST / "bjl_host")), "match", "03f0", "0000",
+                                 "MFG:HP;MDL:DeskJet 1200C;CMD:MLC,PCL,PJL;"],
+                                capture_output=True, text=True)
+        self.assertEqual(legacy.returncode, 0, legacy.stderr)
+        self.assertEqual(legacy.stdout.strip(), "generic-pcl5e")
 
     @unittest.skipUnless(exe(HOST / "bjl_host").is_file(), "build host/bjl_host first")
     def test_hp2130_and_2135_match_only_pcl3gui(self):

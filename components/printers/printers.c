@@ -9,6 +9,12 @@
 #include "brother_models.h"
 #include "printer_driver.h"
 
+#ifdef PRINTSERVER_NO_USB
+#define NO_USB_DRV(sym) ((const printer_driver_t *)NULL)
+#else
+#define NO_USB_DRV(sym) (&(sym))
+#endif
+
 extern const printer_driver_t canon_g3010_driver, canon_mg2500_driver, canon_mg2400_driver, canon_p200_driver, canon_mg2900_driver,
     canon_mg3000_driver, canon_e470_driver, canon_e460_driver, canon_ip2800_driver, canon_e3100_driver,
     canon_ts3100_driver, canon_mp230_driver, canon_ip2700_driver, canon_mp250_driver, canon_mp270_driver,
@@ -38,12 +44,19 @@ extern const printer_driver_t canon_capt_v1_driver, canon_carps_driver, canon_lb
     epson_l4168_urf_driver, epson_l4268_urf_driver, hp_deskjet_2700_driver;
 
 const printer_driver_t *const printer_drivers[] = {
-    &canon_mg2500_driver, &canon_g1010_driver, &canon_g3010_driver, &canon_mg2400_driver, &canon_p200_driver, &canon_mg2900_driver, &canon_mg3000_driver,
+    &canon_mg2500_driver, &canon_g1010_driver,
+#ifndef PRINTSERVER_NO_USB
+    &canon_g3010_driver,
+#endif
+    &canon_mg2400_driver, &canon_p200_driver, &canon_mg2900_driver, &canon_mg3000_driver,
     &canon_e470_driver, &canon_e460_driver, &canon_ip2800_driver, &canon_e3100_driver, &canon_ts3100_driver,
     &canon_mp230_driver, &canon_ip2700_driver, &canon_mp250_driver, &canon_mp270_driver, &canon_mp280_driver,
     &canon_mp490_driver, &canon_mp493_driver, &canon_mp495_driver, &canon_mx340_driver, &canon_mx350_driver,
-    &canon_mx360_driver, &canon_mx410_driver, &canon_mx420_driver, &canon_capt_driver, &canon_capt_lbp3000_driver,
+    &canon_mx360_driver, &canon_mx410_driver, &canon_mx420_driver,
+#ifndef PRINTSERVER_NO_USB
+    &canon_capt_driver, &canon_capt_lbp3000_driver,
     &canon_capt_v3_driver, &canon_capt_lbp6000_driver,
+#endif
     &brother_7360_driver, &brother_7380_driver, &brother_hl2240_driver, &brother_hl7x0_driver,
     &brother_hbp2260_driver,
     &generic_brlaser_driver, &brother_7470d_driver,
@@ -53,22 +66,28 @@ const printer_driver_t *const printer_drivers[] = {
     &generic_pclm_driver, &hp_m153_m154_driver, &hp_m125_m126_driver, &generic_ipp_pwg_driver, &epson_escpr_driver, &epson_l1110_driver, &epson_lq630k_driver, &generic_spl2_driver,
     &hp_laser_mfp_1136_driver, &hp_deskjet1110_driver,
     &samsung_ml1915_driver, &samsung_ml191x_252x_driver, &dell_b1163_driver, &xerox_phaser_3140_driver,
+#ifndef PRINTSERVER_NO_USB
     &samsung_qpdl_color1_driver, &samsung_qpdl_color2_driver, &samsung_qpdl_color5_driver, &samsung_qpdl_color620_driver,
+#endif
     &hp_zjstream_driver, &hp_zjstream_1018_driver, &hp_zjstream_pro_driver, &hp_xqx_driver, &thermal_escpos_80_driver,
     &thermal_escpos_58_driver, &thermal_tspl_driver, &aiyin_t300_driver, &thermal_zpl_driver,
     // New driver families merged from the reference bridge.
-    &canon_capt_v1_driver, &canon_carps_driver, &canon_lbp6030_driver, &canon_ufrii_jbig_driver,
-    &canon_ufrii_jbig600_driver, &epson_escp2_driver, &kyocera_kpsl_driver, &oki_hiperc_driver,
+    &canon_carps_driver, &epson_escp2_driver, &kyocera_kpsl_driver,
+    &hp_laserjet_tank_260x_driver, &brother_dcp_l2548dw_driver,
+    &samsung_qpdl1_driver, &samsung_qpdl3_driver, &samsung_qpdl5_driver, &samsung_m2020_driver,
+    &samsung_scx4000_driver, &hp_deskjet_2700_driver,
+#ifndef PRINTSERVER_NO_USB
+    &canon_capt_v1_driver, &canon_lbp6030_driver, &canon_ufrii_jbig_driver,
+    &canon_ufrii_jbig600_driver, &oki_hiperc_driver,
     &pantum_pl_driver, &ricoh_ddst_driver, &xerox_hbpl2_driver, &xerox_hbpl2_color_driver,
     &hp_clj2600_driver, &km_lavaflow_driver, &km_opl_driver, &hp_cp1025_color_driver,
-    &hp_qpdl3_jbig1_driver, &hp_laserjet_tank_260x_driver, &hp_m15w_driver, &hp_m126a_urf_driver,
-    &brother_dcp_l2548dw_driver, &brother_dcp7080_ref_driver,
-    &samsung_qpdl1_driver, &samsung_qpdl3_driver, &samsung_qpdl5_driver, &samsung_m2020_driver,
-    &samsung_scx4000_driver, &samsung_m2070_ref_driver, &samsung_ml2160_ref_driver,
-    &samsung_scx3400_ref_driver,
+    &hp_qpdl3_jbig1_driver, &hp_m15w_driver, &hp_m126a_urf_driver,
+    &brother_dcp7080_ref_driver,
+    &samsung_m2070_ref_driver, &samsung_ml2160_ref_driver, &samsung_scx3400_ref_driver,
     &generic_ipp_usb_driver, &generic_urf_ippusb_driver, &epson_l3110_urf_driver,
     &epson_l3150_urf_driver, &epson_l3250_urf_driver, &epson_l4168_urf_driver,
-    &epson_l4268_urf_driver, &hp_deskjet_2700_driver,
+    &epson_l4268_urf_driver,
+#endif
     NULL,
 };
 
@@ -650,28 +669,28 @@ static const printer_driver_t *match_foo2(uint16_t vid, const char *mfg, const c
     const bool canon = (!vid || vid == 0x04a9) && (mfg[0] ? !strncasecmp(mfg, "Canon", 5) : vid);
     const bool kyocera = (!vid || vid == 0x0482) && (mfg[0] ? !strncasecmp(mfg, "Kyocera", 7) : vid);
     if (ric && (any_model(name, ricoh) || has_substr_ci(cmd, "DDST")))
-        return &ricoh_ddst_driver;
+        return NO_USB_DRV(ricoh_ddst_driver);
     if ((xerox || epson || dell) && (any_model(name, color) || (dell && has_substr_ci(name, "1355"))))
-        return &xerox_hbpl2_color_driver;
+        return NO_USB_DRV(xerox_hbpl2_color_driver);
     if ((xerox || epson) && any_model(name, mono))
-        return &xerox_hbpl2_driver;
+        return NO_USB_DRV(xerox_hbpl2_driver);
     if (km && has_model_ci(name, "2480"))
-        return &km_opl_driver;
+        return NO_USB_DRV(km_opl_driver);
     if ((km && any_exact_model(name, lava_km)) || (oki && has_model_ci(name, "C110")) ||
         (xerox && any_exact_model(name, lava_xerox)))
-        return &km_lavaflow_driver;
+        return NO_USB_DRV(km_lavaflow_driver);
     if ((oki && any_exact_model(name, hiperc_oki)) || (olivetti && has_model_ci(name, "P160")))
-        return &oki_hiperc_driver;
+        return NO_USB_DRV(oki_hiperc_driver);
     if (pantum && any_exact_model(name, pantum_pl))
-        return &pantum_pl_driver;
+        return NO_USB_DRV(pantum_pl_driver);
     if (canon && any_exact_model(name, carps_canon))
         return &canon_carps_driver;
     if (canon && any_exact_model(name, ufrii_lbp6030))
-        return &canon_lbp6030_driver;
+        return NO_USB_DRV(canon_lbp6030_driver);
     if (canon && has_model_ci(name, "MF3010"))
-        return &canon_ufrii_jbig_driver;
+        return NO_USB_DRV(canon_ufrii_jbig_driver);
     if (canon && any_exact_model(name, ufrii_jbig600))
-        return &canon_ufrii_jbig600_driver;
+        return NO_USB_DRV(canon_ufrii_jbig600_driver);
     if (kyocera && any_exact_model(name, kpsl_kyocera))
         return &kyocera_kpsl_driver;
     return NULL;
@@ -723,10 +742,10 @@ static bool match_qpdl(uint16_t vid, const char *mfg, const char *name, const ch
     static const char *const color_v2[] = {"CLP-200", "CLP-300", "CLP-600", "CLX-2160", "CLX-2170", "CLX-3160", "Phaser 6110", NULL};
     static const char *const color_v5[] = {"CLP-310", "CLP-315", "CLP-320", "CLP-325", "CLP-610", "CLX-3170", "CLX-3175", "CLX-3180", "CLX-3185", "1230c", "1235cn", NULL};
     static const char *const color_620[] = {"CLP-360", "CLP-365", "CLP-620", NULL};
-    if ((samsung || xerox || dell) && any_model(name, color_620)) { *out = &samsung_qpdl_color620_driver; return true; }
-    if ((samsung || xerox) && any_model(name, color_v1)) { *out = &samsung_qpdl_color1_driver; return true; }
-    if ((samsung || xerox) && any_model(name, color_v2)) { *out = &samsung_qpdl_color2_driver; return true; }
-    if ((samsung || dell) && any_model(name, color_v5)) { *out = &samsung_qpdl_color5_driver; return true; }
+    if ((samsung || xerox || dell) && any_model(name, color_620)) { *out = NO_USB_DRV(samsung_qpdl_color620_driver); return *out != NULL; }
+    if ((samsung || xerox) && any_model(name, color_v1)) { *out = NO_USB_DRV(samsung_qpdl_color1_driver); return *out != NULL; }
+    if ((samsung || xerox) && any_model(name, color_v2)) { *out = NO_USB_DRV(samsung_qpdl_color2_driver); return *out != NULL; }
+    if ((samsung || dell) && any_model(name, color_v5)) { *out = NO_USB_DRV(samsung_qpdl_color5_driver); return *out != NULL; }
     if (hp && has_substr_ci(name, "Neverstop")) { *out = NULL; return true; }
     const printer_driver_t *d = NULL;
     if ((samsung && any_model(name, v3_2020)) || (xerox && any_model(name, x2020)) || (hp && any_model(name, hp2020)))
@@ -780,7 +799,7 @@ static const printer_driver_t *match_by_cmd(uint16_t vid, uint16_t pid, const ch
         return NULL;
     }
     if (canon_mfg && cmd_has_token(cmd, is_capt_tok))
-        return &canon_capt_driver;
+        return NO_USB_DRV(canon_capt_driver);
     if (cmd_has_token(cmd, is_tspl_tok))
         return &thermal_tspl_driver;
     if (cmd_has_token(cmd, is_zpl_tok))
@@ -800,13 +819,13 @@ static const printer_driver_t *match_by_cmd(uint16_t vid, uint16_t pid, const ch
     if (cmd_has_token(cmd, is_pcl5_tok))
         return &generic_pcl5e_driver;
     if (cmd_has_token(cmd, is_lavaflow_tok))
-        return &km_lavaflow_driver;
+        return NO_USB_DRV(km_lavaflow_driver);
     if (cmd_has_token(cmd, is_hiperc_tok))
-        return &oki_hiperc_driver;
+        return NO_USB_DRV(oki_hiperc_driver);
     if (kyocera_mfg && cmd_has_token(cmd, is_kpsl_tok))
         return &kyocera_kpsl_driver;
     if (pantum_mfg && cmd_has_token(cmd, is_pl_tok))
-        return &pantum_pl_driver;
+        return NO_USB_DRV(pantum_pl_driver);
     if (cmd_has_token(cmd, is_spl_tok) || (samsung_mfg && cmd_has_token(cmd, is_gdi_tok)))
         return &generic_spl2_driver;
     if (hp_mfg && hp_zjstream_1018_pid(pid) && cmd_has_token(cmd, is_acl_tok))
@@ -860,7 +879,7 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
                        ? &aiyin_t300_driver : NULL;
         if (same_model(without_prefix(mdl, "Canon "), "MF4700"))
             return !strcasecmp(mfg, "Canon") && cmd_has_token(cmd, is_lipslx_tok) && cmd_has_token(cmd, is_cpca_tok)
-                       ? &canon_ufrii_jbig600_driver : NULL;
+                       ? NO_USB_DRV(canon_ufrii_jbig600_driver) : NULL;
         // Individual MF47xx model names retain their existing match below.
     }
     // GDI describes host rendering, not the wire format. Require the exact
@@ -934,17 +953,17 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
             p = q + 1;
         }
         // Never select MG-series BJL or a generic encoder for this identity.
-        return ivec ? &canon_g3010_driver : NULL;
+        return ivec ? NO_USB_DRV(canon_g3010_driver) : NULL;
     }
     if (vid == 0x04a9) {
         if (pid == 0x2676)
-            return &canon_capt_driver;
+            return NO_USB_DRV(canon_capt_driver);
         if (pid == 0x266a)
-            return &canon_capt_lbp3000_driver;
+            return NO_USB_DRV(canon_capt_lbp3000_driver);
         if (pid == 0x26da || pid == 0x26db)
-            return &canon_capt_v3_driver;
+            return NO_USB_DRV(canon_capt_v3_driver);
         if (pid == 0x271a)
-            return &canon_capt_lbp6000_driver;
+            return NO_USB_DRV(canon_capt_lbp6000_driver);
     }
     if (vid == 0x03f0) {
         // HP LaserJet 1020 (03f0:2b17) supports 1200x600 bpp=2 HD; 1018/1022
@@ -981,27 +1000,27 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
                 return NULL;
         }
         if (pid == 0x10d3 || pid == 0x1840)
-            return &generic_urf_ippusb_driver;
+            return NO_USB_DRV(generic_urf_ippusb_driver);
         if (pid == 0x260a || pid == 0x2617 || pid == 0x262b || pid == 0x2636) // CAPT v1 SCoA
-            return &canon_capt_v1_driver;
+            return NO_USB_DRV(canon_capt_v1_driver);
         if (pid == 0x2795 || pid == 0x2796)
-            return &canon_lbp6030_driver;
+            return NO_USB_DRV(canon_lbp6030_driver);
         if (pid == 0x2759)
-            return &canon_ufrii_jbig_driver;
+            return NO_USB_DRV(canon_ufrii_jbig_driver);
     }
     if (vid == 0x04b8) {
         if (pid == 0x0081) // Epson L805 Series, ESC/P-R
             return &epson_escpr_driver;
         if (pid == 0x1142)
-            return &epson_l3110_urf_driver;
+            return NO_USB_DRV(epson_l3110_urf_driver);
         if (pid == 0x1143)
-            return &epson_l3150_urf_driver;
+            return NO_USB_DRV(epson_l3150_urf_driver);
         if (pid == 0x118a)
-            return &epson_l3250_urf_driver;
+            return NO_USB_DRV(epson_l3250_urf_driver);
         if (pid == 0x1135)
-            return &epson_l4168_urf_driver;
+            return NO_USB_DRV(epson_l4168_urf_driver);
         if (pid == 0x118e)
-            return &epson_l4268_urf_driver;
+            return NO_USB_DRV(epson_l4268_urf_driver);
         if (pid == 0x08d1)
             return &epson_escp2_driver;                      // L220/L360 Series
     }
@@ -1009,9 +1028,9 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
         if (pid == 0x6417 || pid == 0x6617) // HP LaserJet 5200 / 5200L, PCL-XL
             return &generic_pclxl_driver;
         if (pid == 0x0b2a || pid == 0x122a)                  // CP1025 / CP1025nw
-            return &hp_cp1025_color_driver;
+            return NO_USB_DRV(hp_cp1025_color_driver);
         if (pid == 0x3a17 || pid == 0x2e17 || pid == 0x4717) // CLJ 1600, 2600n, CP1215
-            return &hp_clj2600_driver;
+            return NO_USB_DRV(hp_clj2600_driver);
         if (pid == 0x1853) {
             char vendor[32], model[80];
             if (!device_id_field(device_id, "MFG", "MANUFACTURER", vendor, sizeof vendor) ||
@@ -1024,7 +1043,7 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
         if (pid == 0x0774)
             return &hp_laserjet_tank_260x_driver;
         if (pid == 0x8f2a)
-            return &hp_m15w_driver;
+            return NO_USB_DRV(hp_m15w_driver);
         if (pid == 0x8c4a || pid == 0xe82a || pid == 0xf22a || pid == 0xf32a || pid == 0xc02a) {
             // HP Laser 103/107/108, MFP 131-138, MFP M433 share the Samsung
             // M2020 QPDL v3 engine; Neverstop stays unmatched.
@@ -1044,19 +1063,19 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
             bool explicit_qpdl = has_substr_ci(h_cmd, "QPDL") || has_substr_ci(h_cmd, "SPL");
             if (explicit_qpdl &&
                 (has_model_ci(h_name, "Laser 107") || has_model_ci(h_name, "Laser MFP 136")))
-                return &hp_qpdl3_jbig1_driver;
+                return NO_USB_DRV(hp_qpdl3_jbig1_driver);
             return &samsung_m2020_driver;
         }
     }
     for (int i = 0; printer_drivers[i]; i++)
         if (printer_drivers[i] != lq && printer_drivers[i] != &hp_m153_m154_driver && printer_drivers[i] != &hp_m125_m126_driver &&
             printer_drivers[i] != &hp_laser_mfp_1136_driver && printer_drivers[i] != &hp_deskjet1110_driver &&
-            printer_drivers[i] != &hp_m126a_urf_driver &&
+            printer_drivers[i] != NO_USB_DRV(hp_m126a_urf_driver) &&
             // Bench-reference encoders are never auto-selected; the M126a URF
             // profile shares 03f0:222a and must not preempt MAIN's PCLm path.
-            printer_drivers[i] != &samsung_m2070_ref_driver && printer_drivers[i] != &samsung_ml2160_ref_driver &&
-            printer_drivers[i] != &samsung_scx3400_ref_driver && printer_drivers[i] != &hp_qpdl3_jbig1_driver &&
-            printer_drivers[i] != &brother_dcp7080_ref_driver &&
+            printer_drivers[i] != NO_USB_DRV(samsung_m2070_ref_driver) && printer_drivers[i] != NO_USB_DRV(samsung_ml2160_ref_driver) &&
+            printer_drivers[i] != NO_USB_DRV(samsung_scx3400_ref_driver) && printer_drivers[i] != NO_USB_DRV(hp_qpdl3_jbig1_driver) &&
+            printer_drivers[i] != NO_USB_DRV(brother_dcp7080_ref_driver) &&
             printer_drivers[i]->usb_vid &&
             printer_drivers[i]->usb_vid == vid && printer_drivers[i]->usb_pid == pid)
             return printer_drivers[i];
@@ -1139,14 +1158,14 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
             return &canon_g1010_driver;
         const char *lbp = without_prefix(name, "Canon ");
         if (same_model(lbp, "LBP2900") || same_model(lbp, "LBP2900+"))
-            return &canon_capt_driver;
+            return NO_USB_DRV(canon_capt_driver);
         if (same_model(lbp, "LBP3000"))
-            return &canon_capt_lbp3000_driver;
+            return NO_USB_DRV(canon_capt_lbp3000_driver);
         if (same_model(lbp, "LBP3010") || same_model(lbp, "LBP3018") || same_model(lbp, "LBP3050") ||
             same_model(lbp, "LBP3100") || same_model(lbp, "LBP3108") || same_model(lbp, "LBP3150"))
-            return &canon_capt_v3_driver;
+            return NO_USB_DRV(canon_capt_v3_driver);
         if (same_model(lbp, "LBP6000") || same_model(lbp, "LBP6018"))
-            return &canon_capt_lbp6000_driver;
+            return NO_USB_DRV(canon_capt_lbp6000_driver);
         // Colour CAPT (C3PL) profiles are not the mono CAPT stream: accept
         // only a model that advertises a standard PDL instead.
         if (is_color_capt_model(lbp)) {
@@ -1166,13 +1185,13 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
         if (has_substr_ci(lbp, "LBP6030") || has_substr_ci(lbp, "LBP6040") ||
             has_substr_ci(lbp, "LBP6018L") || has_substr_ci(lbp, "LBP6018w") ||
             has_substr_ci(lbp, "LBP6230"))
-            return &canon_lbp6030_driver;
+            return NO_USB_DRV(canon_lbp6030_driver);
         if (has_model_ci(lbp, "LBP-800") || has_model_ci(lbp, "LBP800") ||
             has_model_ci(lbp, "LBP-810") || has_model_ci(lbp, "LBP810") ||
             has_model_ci(lbp, "LBP-1120") || has_model_ci(lbp, "LBP1120") ||
             has_model_ci(lbp, "LBP-1210") || has_model_ci(lbp, "LBP1210") ||
             has_model_ci(lbp, "LBP-3200") || has_model_ci(lbp, "LBP3200"))
-            return &canon_capt_v1_driver;
+            return NO_USB_DRV(canon_capt_v1_driver);
     }
     // 04e8:3297 identifies the ML-191x / ML-252x family, not a specific model.
     // Both families use QPDL v3 (SpliX ML-1910/1915/2525 PPDs).
@@ -1312,8 +1331,8 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
     static const char *const hp1110_models[] = {
         "DeskJet 1110", "DeskJet 1111", "DeskJet 1112",
         "DeskJet Ink Advantage 1110", "DeskJet Ink Advantage 1115", "DeskJet Ink Advantage 1118",
-        "DeskJet 1210", "DeskJet 1211", "DeskJet 1212",
-        "DeskJet Ink Advantage 1210", "DeskJet Ink Advantage 1211", "DeskJet Ink Advantage 1212",
+        "DeskJet 1200", "DeskJet 1210", "DeskJet 1211", "DeskJet 1212",
+        "DeskJet Ink Advantage 1200", "DeskJet Ink Advantage 1210", "DeskJet Ink Advantage 1211", "DeskJet Ink Advantage 1212",
         // DeskJet 2130/2135 use the same PCL3GUI host-raster family. Keep
         // the model allow-list explicit because generic PCL3GUI identities
         // can describe other HP inkjets with different geometry.
@@ -1354,10 +1373,10 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
     if ((vid == 0x03f0 && (!mfg[0] || hp_mfg)) || (!vid && hp_mfg)) {
         const char *name = mdl[0] ? mdl : vid == 0x03f0 && usb_product ? usb_product : "";
         if (has_substr_ci(name, "CP1025"))
-            return &hp_cp1025_color_driver;
+            return NO_USB_DRV(hp_cp1025_color_driver);
         if (has_substr_ci(name, "Color LaserJet 1600") || has_substr_ci(name, "Color LaserJet 2600") ||
             has_substr_ci(name, "CP1215") || has_substr_ci(name, "CP1217"))
-            return &hp_clj2600_driver;
+            return NO_USB_DRV(hp_clj2600_driver);
         if (has_substr_ci(name, "LaserJet Tank MFP 260"))
             return &hp_laserjet_tank_260x_driver;
     }
@@ -1374,16 +1393,16 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
             d != &dell_b1163_driver && d != &xerox_phaser_3140_driver &&
             d != &hp_laser_mfp_1136_driver && d != &hp_deskjet1110_driver &&
             // Bench-reference encoders never match automatically.
-            d != &samsung_m2070_ref_driver && d != &samsung_ml2160_ref_driver &&
-            d != &samsung_scx3400_ref_driver && d != &hp_qpdl3_jbig1_driver &&
-            d != &brother_dcp7080_ref_driver &&
+            d != NO_USB_DRV(samsung_m2070_ref_driver) && d != NO_USB_DRV(samsung_ml2160_ref_driver) &&
+            d != NO_USB_DRV(samsung_scx3400_ref_driver) && d != NO_USB_DRV(hp_qpdl3_jbig1_driver) &&
+            d != NO_USB_DRV(brother_dcp7080_ref_driver) &&
             // New URF profiles keep MAIN's existing non-match when a different
             // PID is reported for the same model string.
-            (d != &epson_l3110_urf_driver || !vid || !pid || pid == 0x1142) &&
-            (d != &epson_l3150_urf_driver || !vid || !pid || pid == 0x1143) &&
-            (d != &epson_l3250_urf_driver || !vid || !pid || pid == 0x118a) &&
-            (d != &epson_l4168_urf_driver || !vid || !pid || pid == 0x1135) &&
-            (d != &epson_l4268_urf_driver || !vid || !pid || pid == 0x118e) &&
+            (d != NO_USB_DRV(epson_l3110_urf_driver) || !vid || !pid || pid == 0x1142) &&
+            (d != NO_USB_DRV(epson_l3150_urf_driver) || !vid || !pid || pid == 0x1143) &&
+            (d != NO_USB_DRV(epson_l3250_urf_driver) || !vid || !pid || pid == 0x118a) &&
+            (d != NO_USB_DRV(epson_l4168_urf_driver) || !vid || !pid || pid == 0x1135) &&
+            (d != NO_USB_DRV(epson_l4268_urf_driver) || !vid || !pid || pid == 0x118e) &&
             // usb_mdl names the classic, Pro and XQX families: keep all three
             // USB-identity bound unless the caller reports no USB identity at
             // all (LAN probe).
@@ -1434,7 +1453,7 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
         (!mfg[0] || !strncasecmp(mfg, "Hewlett-Packard", 15) || !strncasecmp(mfg, "HP", 2))) {
         const char *name = mdl[0] ? mdl : usb_product ? usb_product : "";
         if (!(has_model_ci(name, "M125") || has_substr_ci(name, "M126nw")))
-            return &hp_m126a_urf_driver;
+            return NO_USB_DRV(hp_m126a_urf_driver);
     }
     // Reference host-based/model fallbacks, only when MAIN's own command-set
     // matching and Gutenprint fallbacks selected nothing.

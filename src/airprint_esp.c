@@ -184,9 +184,25 @@ static void usb_status(void *ctx, airprint_status_t *st)
 
 static int usb_job_open(const printer_driver_t *expected, airprint_stop_fn stop, void *stop_ctx);
 
+static bool internal_heap_ready(size_t min_free, size_t min_largest)
+{
+    if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM))
+        return true;
+    size_t free_int = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t largest_int = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (free_int < min_free || largest_int < min_largest) {
+        ESP_LOGW(TAG, "low internal RAM (free %u, largest %u; need %u/%u)",
+                 (unsigned)free_int, (unsigned)largest_int, (unsigned)min_free, (unsigned)min_largest);
+        return false;
+    }
+    return true;
+}
+
 static int job_open(void *ctx)
 {
     if (printer_target_is_net()) {
+        if (!internal_heap_ready(40 * 1024, 16 * 1024))
+            return -1;
         if (web_ota_busy() || net_printer_job_begin() != 0) {
             ESP_LOGW(TAG, "network printer not reachable");
             return -1;
@@ -210,7 +226,8 @@ static int usb_job_open(const printer_driver_t *expected, airprint_stop_fn stop,
     bool use_ipp = before && before->usb_ipp;
     if (use_ipp) {
         usb_printer_info_t info;
-        if (!usb_printer_get_info(&info) || usb_ipp_open(info.vid, info.pid, 0, 0, !info.ipp_usb_vendor) != 0) {
+        if (!usb_printer_get_info(&info) ||
+            usb_ipp_open_wait(info.vid, info.pid, 0, 0, !info.ipp_usb_vendor, stop, stop_ctx) != 0) {
             ESP_LOGW(TAG, "printer not available: IPP-over-USB open failed");
             return -1;
         }
@@ -839,11 +856,15 @@ static bool web_http(airprint_http_t *h, const char *method, const char *path)
     // and every flash write must run on an internal stack. NVS-only reads are
     // safe on the PSRAM connection stack and must not compete for internal RAM.
     size_t plen = strcspn(path, "?#");
-    bool internal = (plen >= 15 && !memcmp(path, "/api/printer-fw", 15) && (plen == 15 || path[15] == '/')) ||
-                    (plen == 15 && !memcmp(path, "/api/cups-print", 15));
+    bool internal = plen >= 15 && !memcmp(path, "/api/printer-fw", 15) && (plen == 15 || path[15] == '/');
     if (!internal) {
         bool write = strcmp(method, "GET") != 0 && strcmp(method, "HEAD") != 0;
         internal = write && http_touches_flash(path);
+        if (internal && plen == 15 && !memcmp(path, "/api/cups-print", 15)) {
+            const char *ct = airprint_http_content_type(h);
+            if (ct && !strcmp(ct, "application/x-oneprint-cups-pdf"))
+                internal = false; // PDF upload reads NVS readonly and runs TLS (needs 16 KB stack)
+        }
     }
     if (!internal || !heap_caps_get_total_size(MALLOC_CAP_SPIRAM))
         return web_dispatch(h, method, path);
@@ -941,7 +962,7 @@ static int scan_open_common(void *ctx, airprint_stop_fn stop, void *stop_ctx)
 {
     if (management_restarting() || web_ota_busy()) return -1;
     if (scan_target_is_net()) {
-        if (!net_scan_configured())
+        if (!net_scan_configured() || !internal_heap_ready(48 * 1024, 16 * 1024))
             return -1;
         atomic_store(&s_scan_is_net, true);
         return 0;
@@ -1184,7 +1205,7 @@ static esp_err_t announce(const char *hostname)
             {"Color", color ? "T" : "F"},
             {"UUID", s_uuid},
             {"URF", urf},
-            {"pdl", s_cfg.pdf_spool_bytes && !sys ? AIRPRINT_PDL_PDF : AIRPRINT_PDL},
+            {"pdl", AIRPRINT_PDL},
             {"priority", "50"},
             {"adminurl", adminurl},
             {"note", ""},

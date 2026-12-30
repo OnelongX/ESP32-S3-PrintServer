@@ -703,6 +703,8 @@ static int test_page(const printer_driver_t *d, const printer_io_t *io, int dpi,
         for (int x = 0; x < w && frame; x++)
             row[x] = x < w / 8 || x >= w * 7 / 8 ? 255 : (uint8_t)((x - w / 8) * 255 / (w * 3 / 4));
         r = page_line(j, y, frame ? row : NULL);
+        if (io->progress && (y & 63) == 63)
+            io->progress(io->ctx, y, h);
     }
     if (!r)
         r = page_end(j);

@@ -2,11 +2,19 @@
   import { onMount } from 'svelte';
   import { conversionOffer, setSystemPrint, type ConversionOffer } from '../lib/cups';
 
+  let { externalOffer, onOffer }: { externalOffer?: ConversionOffer; onOffer?: (next: ConversionOffer) => void } = $props();
   let offer = $state<ConversionOffer>({ ready: false });
   let pending = $state(false);
   let message = $state('');
   let serial = 0;
   const seconds = $derived(offer.systemRemaining ?? 0);
+
+  $effect(() => {
+    if (externalOffer !== undefined && !pending) {
+      if (offer.ticket !== externalOffer.ticket) message = '';
+      offer = externalOffer;
+    }
+  });
 
   async function refresh() {
     if (pending) return;
@@ -16,9 +24,13 @@
       if (revision === serial) {
         if (offer.ticket !== next.ticket) message = '';
         offer = next;
+        onOffer?.(next);
       }
     } catch {
-      if (revision === serial) offer = { ready: false };
+      if (revision === serial) {
+        offer = { ready: false };
+        onOffer?.(offer);
+      }
     }
   }
 
@@ -29,6 +41,7 @@
     ++serial;
     try {
       offer = await setSystemPrint(offer.ticket, !seconds, AbortSignal.timeout(6000));
+      onOffer?.(offer);
     } catch {
       message = '授权状态已变化，请核对当前状态再操作。';
       pending = false;
@@ -39,6 +52,7 @@
   }
 
   onMount(() => {
+    if (externalOffer !== undefined) return;
     void refresh();
     const timer = setInterval(() => void refresh(), 10000);
     return () => { ++serial; clearInterval(timer); };

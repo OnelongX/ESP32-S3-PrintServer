@@ -61,6 +61,8 @@ static probe_state_t s_probe_state;
 static char s_probe_model[96];
 static char s_probe_err[96];
 
+static bool self_ip_check(const char *host, char *err, size_t err_len);
+
 static void set_err(char *err, size_t err_len, const char *msg)
 {
     if (err && err_len)
@@ -744,7 +746,8 @@ static void host_header_val(const char *host, uint16_t port, char *out, size_t n
 #ifdef ESP_PLATFORM
 static int normalize_job_path(const char *root, const char *loc, char *out, size_t cap);
 typedef struct {
-    char body[ESCL_PROBE_MAX_BODY + 1];
+    char *body;
+    size_t body_cap;
     size_t body_len;
     char location[260];
     int (*emit)(void *u, const uint8_t *data, size_t len);
@@ -764,10 +767,10 @@ static esp_err_t https_escl_event(esp_http_client_event_t *event)
         if (ctx->emit) {
             if (ctx->emit(ctx->emit_u, event->data, (size_t)event->data_len) < 0)
                 ctx->bad_emit = true;
-        } else if (ctx->body_len < ESCL_PROBE_MAX_BODY) {
+        } else if (ctx->body && ctx->body_cap > 0 && ctx->body_len < ctx->body_cap) {
             size_t n = (size_t)event->data_len;
-            if (n > ESCL_PROBE_MAX_BODY - ctx->body_len)
-                n = ESCL_PROBE_MAX_BODY - ctx->body_len;
+            if (n > ctx->body_cap - ctx->body_len)
+                n = ctx->body_cap - ctx->body_len;
             memcpy(ctx->body + ctx->body_len, event->data, n);
             ctx->body_len += n;
             ctx->body[ctx->body_len] = 0;
@@ -879,14 +882,21 @@ static int net_scan_probe_https(const char *host, uint16_t port, const char *roo
 {
     char path[64];
     join_escl_path(root, "/ScannerCapabilities", path, sizeof(path));
-    https_escl_ctx_t ctx = {0};
+    char *body = calloc(1, ESCL_PROBE_MAX_BODY + 1);
+    if (!body) {
+        set_err(err, err_len, "HTTPS client allocation failed");
+        return -1;
+    }
+    https_escl_ctx_t ctx = {.body = body, .body_cap = ESCL_PROBE_MAX_BODY};
     int status = https_escl_request(host, port, path, "GET", NULL, &ctx, NET_PROBE_DEFAULT_MS, err, err_len);
-    if (status != 200 || !strstr(ctx.body, "ScannerCapabilities")) {
+    if (status != 200 || !strstr(body, "ScannerCapabilities")) {
+        free(body);
         if (!err || !err[0]) set_err(err, err_len, status ? "not an eSCL scanner" : "HTTPS eSCL unavailable");
         return -1;
     }
     if (model && model_len)
-        xml_tag_get(ctx.body, "MakeAndModel", model, model_len);
+        xml_tag_get(body, "MakeAndModel", model, model_len);
+    free(body);
     set_err(err, err_len, "");
     return 0;
 }

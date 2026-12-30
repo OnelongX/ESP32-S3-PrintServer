@@ -13,8 +13,9 @@ The ESP32 firmware now uses the existing `hp-deskjet-2700` encoder with the
 R6830 vendor USB layout and a separate flatbed eSCL transport. For the observed
 `03f0:1853` layout, send IPP/PWG to `ff/cc/00`, read the IPP response there,
 and scan on a distinct `ff/04/01` interface. The two jobs share the USB queue.
-The ESP32 retains the 4 MiB PSRAM spool limit. It does not use the router's
-temporary filesystem.
+The ESP32 uses a 512 KiB reversible PSRAM spool and automatically spills larger
+`Transfer-Encoding: chunked` print jobs to live USB streaming, instead of using
+the router's temporary filesystem.
 
 Run `tools/test_usb_selector.py`, `host/bjl_host selftest`, `host/hp_usb_ipp_host`
 and `host/hp_usb_escl_host` to replay the descriptors, model matching, print

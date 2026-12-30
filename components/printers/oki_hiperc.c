@@ -147,6 +147,11 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
 {
     if (!io || !io->write || !printer_driver_has_dpi(d, dpi) || paper < 0 || paper >= d->npapers)
         return NULL;
+#ifdef ESP_PLATFORM
+    // Whole-page 1-bpp K plane alone needs ~4.4 MB at 600 dpi (~1.1 MB at 300 dpi).
+    if (!heap_caps_get_total_size(MALLOC_CAP_SPIRAM))
+        return NULL;
+#endif
     hiperc_job_t *j = calloc(1, sizeof(*j));
     if (!j)
         return NULL;

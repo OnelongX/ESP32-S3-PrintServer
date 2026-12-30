@@ -3,9 +3,22 @@
 typedef struct {
     unsigned generation;
     int64_t deadline;
-    bool wrote, ipp;
+    bool wrote, ipp, ipp_dirty;
+    unsigned ipp_exchanges;
     esp_http_client_handle_t cli;
 } remote_transfer_t;
+
+typedef struct {
+    size_t output;
+    char root[65];
+    bool invalid;
+} remote_fetch_hdr_t;
+
+typedef struct {
+    esp_http_client_handle_t cli;
+    remote_transfer_t *t;
+    psa_hash_operation_t *whole;
+} remote_stream_ctx_t;
 
 static bool remote_stop(void *ctx) {
     remote_transfer_t *t=ctx;
@@ -17,10 +30,46 @@ static bool remote_stop(void *ctx) {
 static int remote_write(void *ctx,const uint8_t *b,size_t n) {
     remote_transfer_t *t=ctx;
     if (remote_stop(t)) return -1;
-    // Spooling is reversible. Only sync after every page has rendered.
-    if (t->ipp) return usb_ipp_write(b,n);
+    // Spooling is reversible on small IPP requests; once large chunked jobs spill
+    // onto USB bulk OUT, mark wrote so failures become uncertain, never replayed.
+    if (t->ipp) {
+        int rc = usb_ipp_write(b,n);
+        if (usb_ipp_wrote()) t->wrote=true;
+        if (rc!=0) return -1;
+        if (n) t->ipp_dirty=true;
+        return 0;
+    }
     if (n) t->wrote=true;
     return cups_sink_write(b,n)==ESP_OK?0:-1;
+}
+
+static int remote_sync(void *ctx,const char *what) {
+    remote_transfer_t *t=ctx;
+    if (remote_stop(t)) return -1;
+    if (t->ipp) {
+        if (!what) return 0; // Defer final commit sync until full stream authenticates.
+        if (!t->ipp_dirty) return 0;
+        t->ipp_dirty=false;
+        if (strcmp(what,"IPP")!=0 || t->ipp_exchanges++>0) t->wrote=true;
+        return usb_ipp_sync();
+    }
+#if defined(PRINTSERVER_QEMU_CLOUD_TEST) || defined(PRINTSERVER_NO_USB)
+    return what ? 0 : (cups_sink_flush()==ESP_OK?0:-1);
+#else
+    return print_job_sync(what);
+#endif
+}
+
+static int remote_read(void *ctx,uint8_t *buf,size_t cap,uint32_t timeout_ms) {
+    remote_transfer_t *t=ctx;
+    if (remote_stop(t)) return -1;
+    if (t->ipp) return usb_ipp_read(buf,cap,timeout_ms);
+#if defined(PRINTSERVER_QEMU_CLOUD_TEST) || defined(PRINTSERVER_NO_USB)
+    (void)buf;(void)cap;(void)timeout_ms;
+    return -1;
+#else
+    return usb_printer_read(buf,cap,timeout_ms);
+#endif
 }
 
 static void remote_close_client(remote_transfer_t *t) {
@@ -28,6 +77,43 @@ static void remote_close_client(remote_transfer_t *t) {
         esp_http_client_cleanup(t->cli);
         t->cli=NULL;
     }
+}
+
+static esp_err_t remote_fetch_header(esp_http_client_event_t *e) {
+    if (e->event_id!=HTTP_EVENT_ON_HEADER) return ESP_OK;
+    remote_fetch_hdr_t *h=e->user_data;
+    const char *v=e->header_value;
+    if (!strcasecmp(e->header_key,"X-OnePrint-Output-Length")) {
+        if (h->output||!*v||*v=='0'||strlen(v)>8||strspn(v,"0123456789")!=strlen(v)) h->invalid=true;
+        else h->output=strtoul(v,NULL,10);
+    } else if (!strcasecmp(e->header_key,"X-OnePrint-Block-Root")) {
+        if (h->root[0]||strlen(v)!=64) h->invalid=true;
+        else memcpy(h->root,v,65);
+    }
+    return ESP_OK;
+}
+
+static int remote_stream_wire_read(void *ctx,uint8_t *dst,size_t len) {
+    remote_stream_ctx_t *s=ctx;
+    if (remote_stop(s->t)) return -1;
+    int got=esp_http_client_read(s->cli,(char*)dst,(int)len);
+    return got>0?got:-1;
+}
+
+static bool remote_stream_complete(void *ctx) {
+    remote_stream_ctx_t *s=ctx;
+    return esp_http_client_is_complete_data_received(s->cli);
+}
+
+static bool remote_stream_total_update(void *ctx,const uint8_t *data,size_t len) {
+    remote_stream_ctx_t *s=ctx;
+    return psa_hash_update(s->whole,data,len)==PSA_SUCCESS;
+}
+
+static bool remote_stream_total_finish(void *ctx,uint8_t out[32]) {
+    remote_stream_ctx_t *s=ctx;
+    size_t sz=0;
+    return psa_hash_finish(s->whole,out,32,&sz)==PSA_SUCCESS && sz==32;
 }
 
 static bool remote_request(const char *id, const char *op, uint8_t *out, size_t len, remote_transfer_t *t) {
@@ -65,49 +151,163 @@ static bool remote_request(const char *id, const char *op, uint8_t *out, size_t 
     return false;
 }
 
+static bool remote_oneshot_start(const char *id,remote_transfer_t *t) {
+    char body[176];
+    uint8_t ack[2];
+    int n=snprintf(body,sizeof body,"{\"id\":\"%s\",\"op\":\"start\",\"boot\":\"%s\",\"generation\":%u}",
+                   id,boot_id,t->generation);
+    if(n<1 || n>=sizeof body || !enabled(0)) return false;
+    esp_http_client_handle_t c=client_sized_keepalive(HOST "/api/v1/control/remote",1024,4000,false);
+    if(!c) return false;
+    esp_http_client_set_method(c,HTTP_METHOD_POST);
+    bool ok=signed_json(c,"remote",body,n)&&esp_http_client_open(c,n)==ESP_OK&&
+        esp_http_client_write(c,body,n)==n&&esp_http_client_fetch_headers(c)==2&&
+        esp_http_client_get_status_code(c)==200&&!esp_http_client_is_chunked_response(c)&&
+        esp_http_client_read(c,(char*)ack,2)==2&&esp_http_client_is_complete_data_received(c)&&
+        memcmp(ack,"OK",2)==0;
+    esp_http_client_cleanup(c);
+    return ok;
+}
+
 static void remote_print(const char *id,const char *sha,const char *bytes,const char *generation,const char *type) {
-    uint8_t expected[32], actual[32],ack[2];
-    if(!id||!uuid(id)||!sha||!unhex(sha,expected,32)||!bytes||strlen(bytes)>7||
+    uint8_t expected[32], actual[32], ack[2];
+    if(!id||!uuid(id)||!sha||!unhex(sha,expected,32)||!bytes||strlen(bytes)>8||
        strspn(bytes,"0123456789")!=strlen(bytes)||!generation||!type||!atomic_load(&remote_enabled))return;
     size_t n=strtoul(bytes,NULL,10);
     remote_transfer_t t={.generation=cloud_target_generation(),.deadline=esp_timer_get_time()+75000000};
     char gen[12];
     snprintf(gen,sizeof gen,"%u",t.generation);
-    if(strcmp(gen,generation)||remote_stop(&t)||is_busy())return;
+    if(strcmp(gen,generation)||remote_stop(&t)||is_busy()||!printer_fw_ready_for_jobs())return;
     usb_printer_info_t info;
     const printer_driver_t *drv=NULL;
     if(!cloud_printer_snapshot(&info,&drv))return;
     const char *route=rp_route(drv,info.vid,info.pid,info.ipp_usb);
+    bool raster=rp_is_raster_type(type);
     bool mono600=!strcmp(type,"mono600");
-    bool local=mono600||!strcmp(type,"mono");
+    bool mono=!strcmp(type,"mono");
+    bool local=raster||mono600||mono;
     if(!route||(local?strcmp(route,"mono"):strcmp(type,route)))return;
     t.ipp=info.ipp_usb;
-    if(local?(!rp_supported(drv)||(mono600?(n<RP600_HDR_BYTES+1||n>RP600_MAX_BYTES):!rp_valid_size(n))):
-        (strcmp(type,"cups")||drv||n<100||n>CUPS_RESULT_MAX))return;
-    size_t cap=0,row_bytes=mono600?RP600_WIDTH:RP_WIDTH;
-    bool owns=false,ok=false;
+    if(raster) {
+        if(!rp_supported(drv)||(rp_type_requires_color(type)&&!drv->color)||n<44||n>RP_RASTER_MAX_BYTES)return;
+    } else if(mono600) {
+        if(!rp_supported(drv)||n<RP600_HDR_BYTES+1||n>RP600_MAX_BYTES)return;
+    } else if(mono) {
+        if(!rp_supported(drv)||!rp_valid_size(n))return;
+    } else if(strcmp(type,"cups")||drv||n<100||n>CUPS_RESULT_MAX) {
+        return;
+    }
+    size_t cap=0;
+    size_t row_bytes=0;
+    if(mono600) row_bytes=RP600_WIDTH;
+    else if(mono) row_bytes=(!printer_driver_has_dpi(drv,300)&&printer_driver_has_dpi(drv,600))?RP600_WIDTH:RP_WIDTH;
+    bool owns=false, ok=false, framed=false;
     const char *status="failed";
-    uint8_t *row=NULL,*payload=sbuf_acquire_sized(SBUF_PRINT,n,&cap);
-    if(!payload||cap<n)goto cleanup;
+    uint8_t *row=NULL, *payload=NULL;
+    esp_http_client_handle_t stream_cli=NULL;
+    psa_hash_operation_t whole=PSA_HASH_OPERATION_INIT;
+    rp_block_reader_t blk={0};
+    remote_stream_ctx_t sctx={0};
+
+    if(raster) {
+        // Advertise sha256-32k-v1 streaming blocks; also accept unframed payloads <= 4 MiB.
+        remote_fetch_hdr_t hdr={0};
+        char fbody[176];
+        int fn=snprintf(fbody,sizeof fbody,"{\"id\":\"%s\",\"op\":\"fetch\",\"boot\":\"%s\",\"generation\":%u}",
+                        id,boot_id,t.generation);
+        if(fn<1||fn>=(int)sizeof fbody)goto cleanup;
+        const esp_http_client_config_t fcfg={
+            .url=HOST "/api/v1/control/remote",.timeout_ms=15000,.buffer_size=1024,.buffer_size_tx=1024,
+            .disable_auto_redirect=true,.keep_alive_enable=false,.crt_bundle_attach=esp_crt_bundle_attach,
+            .event_handler=remote_fetch_header,.user_data=&hdr
+        };
+        stream_cli=esp_http_client_init(&fcfg);
+        if(!stream_cli)goto cleanup;
+        esp_http_client_set_method(stream_cli,HTTP_METHOD_POST);
+        if(!signed_json(stream_cli,"remote",fbody,(size_t)fn)||
+           esp_http_client_set_header(stream_cli,"X-OnePrint-Blocks","sha256-32k-v1")!=ESP_OK||
+           esp_http_client_open(stream_cli,fn)!=ESP_OK||
+           esp_http_client_write(stream_cli,fbody,fn)!=fn)goto cleanup;
+        int64_t flen=esp_http_client_fetch_headers(stream_cli);
+        if(esp_http_client_get_status_code(stream_cli)!=200||esp_http_client_is_chunked_response(stream_cli))goto cleanup;
+        framed=hdr.output||hdr.root[0];
+        if(framed) {
+            uint8_t root_hash[32];
+            if(hdr.invalid||hdr.output!=n||flen!=(int64_t)rp_framed_wire_size(n)||!unhex(hdr.root,root_hash,32))
+                goto cleanup;
+            size_t need=(n>RP_BLOCK_DATA_MAX?RP_BLOCK_DATA_MAX:n)+32u;
+            payload=sbuf_acquire_sized(SBUF_PRINT,need,&cap);
+            if(!payload||cap<need||psa_hash_setup(&whole,PSA_ALG_SHA_256)!=PSA_SUCCESS)goto cleanup;
+            sctx=(remote_stream_ctx_t){.cli=stream_cli,.t=&t,.whole=&whole};
+            blk=(rp_block_reader_t){
+                .ctx=&sctx,.read_wire=remote_stream_wire_read,.is_complete=remote_stream_complete,
+                .sha256=digest,.total_update=remote_stream_total_update,.total_finish=remote_stream_total_finish
+            };
+            if(!rp_block_init(&blk,payload,n,root_hash,expected)||
+               !rp_raster_magic_ok(type,payload+32,blk.cur_len)||remote_stop(&t))goto cleanup;
+            if(!blk.total_left) {
+                esp_http_client_cleanup(stream_cli);
+                stream_cli=NULL;
+            }
+        } else {
+            if(n>CUPS_RESULT_MAX||flen!=(int64_t)n)goto cleanup;
+            payload=sbuf_acquire_sized(SBUF_PRINT,n,&cap);
+            if(!payload||cap<n)goto cleanup;
+            for(size_t pos=0;pos<n;) {
+                if(remote_stop(&t))goto cleanup;
+                size_t count=n-pos>4096?4096:n-pos;
+                int got=esp_http_client_read(stream_cli,(char*)payload+pos,(int)count);
+                if(got<=0)goto cleanup;
+                pos+=(size_t)got;
+            }
+            if(!esp_http_client_is_complete_data_received(stream_cli)||
+               !digest(payload,n,actual)||memcmp(expected,actual,32)||
+               !rp_raster_magic_ok(type,payload,n)||remote_stop(&t))goto cleanup;
+            esp_http_client_cleanup(stream_cli);
+            stream_cli=NULL;
+        }
+    } else {
+        payload=sbuf_acquire_sized(SBUF_PRINT,n,&cap);
+        if(!payload||cap<n)goto cleanup;
 #if defined(PRINTSERVER_QEMU_CLOUD_TEST) || defined(PRINTSERVER_NO_USB)
-    if(local)row=heap_caps_malloc_prefer(row_bytes,2,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT,MALLOC_CAP_DEFAULT);
+        if(row_bytes)row=heap_caps_malloc_prefer(row_bytes,2,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT,MALLOC_CAP_DEFAULT);
 #else
-    if(local)row=heap_caps_malloc(row_bytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+        if(row_bytes)row=heap_caps_malloc(row_bytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
 #endif
-    if((local&&!row)||!remote_request(id,"fetch",payload,n,&t)||
-       !digest(payload,n,actual)||memcmp(expected,actual,32)||remote_stop(&t))goto cleanup;
-    uint16_t pack_dpi=0;
-    if(mono600&&(!rp_mono_pack_parse(payload,n,NULL,NULL,&pack_dpi,NULL)||!printer_driver_has_dpi(drv,(int)pack_dpi)))goto cleanup;
+        if((row_bytes&&!row)||!remote_request(id,"fetch",payload,n,&t)||
+           !digest(payload,n,actual)||memcmp(expected,actual,32)||remote_stop(&t))goto cleanup;
+        uint16_t pack_dpi=0;
+        if(mono600&&(!rp_mono_pack_parse(payload,n,NULL,NULL,&pack_dpi,NULL)||
+                     (!printer_driver_has_dpi(drv,(int)pack_dpi)&&
+                      !(pack_dpi==300&&printer_driver_has_dpi(drv,600)))))goto cleanup;
+    }
+
     if(t.ipp) {
         if(usb_ipp_open(info.vid,info.pid,0,0,!info.ipp_usb_vendor)!=0)goto cleanup;
-    } else if(cups_sink_begin(remote_stop,&t)!=ESP_OK)goto cleanup;
+    } else {
+        if(cups_sink_begin(remote_stop,&t)!=ESP_OK)goto cleanup;
+#ifndef PRINTSERVER_QEMU_CLOUD_TEST
+        print_job_reset_sync();
+#endif
+    }
     owns=true;
-    if(remote_stop(&t)||cloud_current_driver()!=drv)goto cleanup;
-    if(!remote_request(id,"start",ack,2,&t)||memcmp(ack,"OK",2)||remote_stop(&t))goto cleanup;
-    t.deadline=esp_timer_get_time()+120000000;
+    if(remote_stop(&t)||cloud_current_driver()!=drv||!printer_fw_ready_for_jobs())goto cleanup;
+    if(stream_cli) {
+        if(!remote_oneshot_start(id,&t)||remote_stop(&t))goto cleanup;
+    } else {
+        if(!remote_request(id,"start",ack,2,&t)||memcmp(ack,"OK",2)||remote_stop(&t))goto cleanup;
+    }
+    t.deadline=esp_timer_get_time()+(raster?180000000LL:120000000LL);
     if(local) {
-        printer_io_t io={.ctx=&t,.write=remote_write};
-        ok=(mono600?rp_render_mono600(drv,&io,payload,n,row,remote_stop):rp_render(drv,&io,payload,n,row,remote_stop))==0;
+        printer_io_t io={.ctx=&t,.write=remote_write,.sync=remote_sync,.read=remote_read,.stopped=remote_stop};
+        if(raster) {
+            ok=(framed ? rp_render_raster(drv,&io,rp_block_read,&blk,rp_type_requires_color(type),remote_stop)
+                       : rp_render_raster_mem(drv,&io,payload,n,type,remote_stop))==0;
+        } else if(mono600) {
+            ok=rp_render_mono600(drv,&io,payload,n,row,remote_stop)==0;
+        } else {
+            ok=rp_render(drv,&io,payload,n,row,remote_stop)==0;
+        }
     } else {
         ok=true;
         for(size_t at=0;at<n;at+=4096) {
@@ -115,14 +315,23 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
             if(remote_write(&t,payload+at,count)<0){ok=false;break;}
         }
     }
+    if(stream_cli) {
+        esp_http_client_cleanup(stream_cli);
+        stream_cli=NULL;
+    }
     if(t.ipp) {
         if(ok&&!remote_stop(&t)) {
-            t.wrote=true; // Transport failure may follow acceptance. Never replay automatically.
-            ok=usb_ipp_sync()==0&&!remote_stop(&t);
+            if(t.ipp_dirty) {
+                t.wrote=true; // Transport failure may follow acceptance. Never replay automatically.
+                t.ipp_dirty=false;
+                ok=usb_ipp_sync()==0&&!remote_stop(&t);
+            }
         } else ok=false;
     } else ok=ok&&t.wrote&&!remote_stop(&t)&&cups_sink_flush()==ESP_OK&&!remote_stop(&t);
     status=ok?"sent":t.wrote?"uncertain":"failed";
 cleanup:
+    psa_hash_abort(&whole);
+    if(stream_cli)esp_http_client_cleanup(stream_cli);
     if(owns) {
         if(t.ipp)usb_ipp_close();
         else cups_sink_end(t.wrote&&!ok);

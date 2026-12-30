@@ -30,6 +30,9 @@ extern "C" {
 // interface, clear it for a matched vendor-specific IPP interface.
 // Returns 0 on success, -1 on error. The next open resets the cancel flag.
 int usb_ipp_open(unsigned vid, unsigned pid, int bus, int address, bool standard);
+// Same as usb_ipp_open(), passing an optional stop callback to the USB job gate wait.
+int usb_ipp_open_wait(unsigned vid, unsigned pid, int bus, int address, bool standard,
+                      bool (*stop)(void *), void *stop_ctx);
 // Standard USB printer-class GET_PORT_STATUS over EP0, for idle IPP-over-USB
 // devices which expose no usblp node (e.g. HP LaserJet Pro M15w).
 // Returns 0 and stores the status byte in *port, or -1.

@@ -34,7 +34,7 @@ static esp_err_t usb_host_endpoint_clear(void *dev, uint8_t ep) { CHECK(dev && e
 static esp_err_t usb_host_interface_release(void *client, void *dev, uint8_t iface)
 {
     CHECK(s_jobs.owned && !s_p.out_inflight && !s_p.in_inflight && !s_p.ctrl_inflight &&
-          !s_p.scan_intr_pending && !s_p.scan_wait.ep);
+          !s_p.scan_intr_pending && !s_p.p_intr_pending && !s_p.scan_wait.ep);
     if (release_fails) return ESP_FAIL;
     ++releases; return ESP_OK;
 }
@@ -53,9 +53,9 @@ static void reset(void)
     CHECK(!s_jobs.owned && !s_share_owned);
     memset(&s_p, 0, sizeof(s_p));
     s_p.dev = s_p.client = s_p.ctrl_mutex = s_p.lock = &token;
-    s_p.scan_intr_sem = s_p.scan_in_sem = s_p.scan_out_sem = &token;
+    s_p.scan_intr_sem = s_p.p_intr_sem = s_p.scan_in_sem = s_p.scan_out_sem = &token;
     s_p.claimed = s_p.scan_claimed = s_p.connected = true;
-    s_p.ep_in = 0x81; s_p.ep_out = 1; s_p.scan_ep_intr = 0x82;
+    s_p.ep_in = 0x81; s_p.ep_out = 1; s_p.scan_ep_intr = 0x82; s_p.p_intr = 0x84;
     s_p.conn_cb = connection;
     drain = present = true; stop_now = release_fails = false;
     releases = freed = closes = aborts = callbacks = ticks = gate_returns = 0;
@@ -75,13 +75,13 @@ int main(void)
     CHECK(s_p.dev && !s_share_owned && !s_jobs.owned && gate_returns == 1 && !s_p.generation);
 
     reset(); s_p.out_inflight = s_p.in_inflight = s_p.ctrl_inflight = true;
-    s_p.scan_intr_pending = true; s_p.scan_wait.ep = 0x83; drain = false;
+    s_p.scan_intr_pending = true; s_p.p_intr_pending = true; s_p.scan_wait.ep = 0x83; drain = false;
     CHECK(!usb_printer_share_begin(stopped, NULL)); // bounded handoff timeout
     CHECK(s_jobs.owned && s_share_owned && !s_share_suspended && !freed && !closes && aborts);
     s_p.out_inflight = s_p.in_inflight = s_p.ctrl_inflight = false; drain = true;
     share_poll(); ticks += RESTORE_GRACE_TICKS;
     share_poll();
-    CHECK(!s_jobs.owned && !s_share_owned && freed == 1 && s_p.dev && !s_p.generation);
+    CHECK(!s_jobs.owned && !s_share_owned && !s_p.p_intr_pending && freed == 1 && s_p.dev && !s_p.generation);
 
     reset(); release_fails = true;
     CHECK(!usb_printer_share_begin(stopped, NULL));

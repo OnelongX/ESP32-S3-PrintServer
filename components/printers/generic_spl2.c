@@ -680,6 +680,7 @@ typedef struct {
     uint8_t *col_buf;
     uint8_t *out_buf;
     int16_t *err_cur, *err_nxt;
+    jbig1_enc_t jbig;
 } qpdl_job_t;
 
 static int qpdl_raw_write(qpdl_job_t *j, const void *data, size_t len)
@@ -900,30 +901,30 @@ static int qpdl_send_row_band(qpdl_job_t *j)
     uint8_t comp = j->model->comp;
     size_t n = 0, h = 6;
     if (comp == 0x15) {
-        jbig1_enc_t e;
+        jbig1_enc_t *e = &j->jbig;
         j->jbig_len = 0;
-        if (jbig1_enc_init(&e, j->width, j->band_h, (uint32_t)j->band_h, qpdl_take_jbig, j))
+        if (jbig1_enc_init(e, j->width, j->band_h, (uint32_t)j->band_h, qpdl_take_jbig, j))
             return -1;
-        e.no_tp = true;
+        e->no_tp = true;
         if (!j->bih_sent) {
             uint8_t aux[40] = {0x13, 0, 0, 0, 0x23, 0x15};
             aux[15] = 0x14;
-            jbig1_enc_bih(&e, aux + 16);
+            jbig1_enc_bih(e, aux + 16);
             uint32_t sum = 0;
             for (int i = 0; i < 20; i++)
                 sum += aux[16 + i];
             put_be32(aux + 36, sum);
             if (qpdl_raw_write(j, aux, sizeof(aux))) {
-                jbig1_enc_free(&e);
+                jbig1_enc_free(e);
                 return -1;
             }
             j->bih_sent = true;
         }
         int r = 0;
         for (int y = 0; y < j->band_h && !r; y++)
-            r = jbig1_enc_row(&e, j->col_buf + (size_t)y * (size_t)j->row_bytes);
-        r = r || jbig1_enc_finish(&e, false);
-        jbig1_enc_free(&e);
+            r = jbig1_enc_row(e, j->col_buf + (size_t)y * (size_t)j->row_bytes);
+        r = r || jbig1_enc_finish(e, false);
+        jbig1_enc_free(e);
         if (r)
             return -1;
         n = j->jbig_len;

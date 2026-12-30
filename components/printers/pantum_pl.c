@@ -36,6 +36,7 @@ typedef struct {
     int16_t *err, *next;
     uint8_t *band;
     size_t band_len, band_cap;
+    jbig1_enc_t enc;
 } pl_job_t;
 
 static void put_le16(uint8_t *p, uint16_t v)
@@ -265,16 +266,16 @@ static int page_end(void *job)
     uint32_t band_idx = 0;
     for (int by = 0; by < j->height; by += BAND_ROWS, band_idx++) {
         int bh = j->height - by < BAND_ROWS ? j->height - by : BAND_ROWS;
-        jbig1_enc_t enc;
+        jbig1_enc_t *enc = &j->enc;
         j->band_len = 0;
-        if (jbig1_enc_init(&enc, j->width, bh, (uint32_t)bh, band_emit, j))
+        if (jbig1_enc_init(enc, j->width, bh, (uint32_t)bh, band_emit, j))
             return -1;
         int rc = 0;
         for (int r = 0; r < bh && !rc; r++)
-            rc = jbig1_enc_row(&enc, j->bitmap + (size_t)(by + r) * (size_t)j->stride);
+            rc = jbig1_enc_row(enc, j->bitmap + (size_t)(by + r) * (size_t)j->stride);
         if (!rc)
-            rc = jbig1_enc_finish(&enc, false);
-        jbig1_enc_free(&enc);
+            rc = jbig1_enc_finish(enc, false);
+        jbig1_enc_free(enc);
         if (rc || j->band_len == 0)
             return -1;
 

@@ -471,6 +471,7 @@ typedef struct {
 
     // CPCA 0x001A PDL packet buffer (4075 bytes max payload after 0x01)
     uint8_t pdl_buf[CPCA_PDL_CHUNK];
+    uint8_t pdl_pkt[1 + CPCA_PDL_CHUNK];
     size_t pdl_len;
     size_t flush_acc;
 
@@ -530,12 +531,11 @@ static int pdl_flush_pkt(ufr_job_t *j, uint8_t flags)
 {
     if (j->pdl_len == 0)
         return 0;
-    uint8_t pkt[1 + CPCA_PDL_CHUNK];
-    pkt[0] = 0x01;
-    memcpy(pkt + 1, j->pdl_buf, j->pdl_len);
+    j->pdl_pkt[0] = 0x01;
+    memcpy(j->pdl_pkt + 1, j->pdl_buf, j->pdl_len);
     size_t n = 1 + j->pdl_len;
     j->pdl_len = 0;
-    return cpca_send(j, 0x001a, flags, pkt, n);
+    return cpca_send(j, 0x001a, flags, j->pdl_pkt, n);
 }
 
 static int pdl_send_empty_1a(ufr_job_t *j, uint8_t flags)
@@ -1205,6 +1205,8 @@ static int ufr_test_page(const printer_driver_t *d, const printer_io_t *io, int 
             }
         }
         rc = ufr_page_line(job, y, row);
+        if (io->progress && (y & 63) == 63)
+            io->progress(io->ctx, y, h);
     }
     if (rc == 0)
         rc = ufr_page_end(job);

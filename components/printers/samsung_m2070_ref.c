@@ -231,7 +231,11 @@ static int test_page(const printer_driver_t *d, const printer_io_t *io, int dpi,
     row = malloc((size_t)w);
     int rc = row ? page_begin(j, w, h, 1) : -1;
     if (!rc) memset(row, 255, (size_t)w);
-    for (int y = 0; !rc && y < h; y++) rc = page_line(j, y, y == h / 2 ? row : NULL);
+    for (int y = 0; !rc && y < h; y++) {
+        rc = page_line(j, y, y == h / 2 ? row : NULL);
+        if (io->progress && (y & 63) == 63)
+            io->progress(io->ctx, y, h);
+    }
     if (!rc) rc = page_end(j);
     free(row);
     int end = job_end(j);

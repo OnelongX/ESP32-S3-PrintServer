@@ -86,8 +86,13 @@ static uint32_t s_consent_epoch;
 static atomic_bool s_download_enabled, s_online_initialized;
 static bool s_preference_pending, s_download_committing;
 static const char *s_download_state="idle", *s_download_error="";
-static size_t s_download_received;
+static size_t s_download_received, s_download_total;
+static uint16_t s_manual_download_pid;
+static uint32_t s_manual_download_gen, s_manual_download_consent;
+static bool s_manual_download_connected;
+static atomic_bool s_manual_pending;
 static void maybe_download(const usb_printer_info_t *,uint32_t);
+static void maybe_manual_download(void);
 static void maybe_probe(const usb_printer_info_t *,uint32_t);
 static atomic_int s_owner;
 static portMUX_TYPE s_status_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -156,6 +161,12 @@ void printer_fw_on_disconnect(void)
     s_download_state="idle";
     s_download_error="";
     s_download_received=0;
+    s_download_total=0;
+    s_manual_download_pid=0;
+    s_manual_download_gen=0;
+    s_manual_download_consent=0;
+    s_manual_download_connected=false;
+    atomic_store(&s_manual_pending,false);
     s_last_upload[0]=s_last_error[0]=0;
     portEXIT_CRITICAL(&s_status_mux);
 }
@@ -730,13 +741,19 @@ static void printer_fw_maybe_upload_async(const usb_printer_info_t *info)
 }
 void printer_fw_poll(void)
 {
+    if (ota_confirmation_pending()) return;
+    maybe_manual_download();
     usb_printer_info_t info;
-    if (!ota_confirmation_pending() && usb_printer_get_info(&info)) printer_fw_maybe_upload_async(&info);
+    if (usb_printer_get_info(&info)) printer_fw_maybe_upload_async(&info);
 }
 static void fw_supervisor(void *arg)
 {
     (void)arg;
-    for (;;) { printer_fw_poll(); vTaskDelay(pdMS_TO_TICKS(2000)); }
+    for (;;) {
+        printer_fw_poll();
+        for (int i=0; i<20 && !atomic_load(&s_manual_pending); ++i)
+            vTaskDelay(pdMS_TO_TICKS(100));
+    }
 }
 #ifdef PRINTSERVER_EMBED_HP1020_FW
 // The reviewed HP LaserJet 1020 blob linked into this image: src/CMakeLists.txt
@@ -778,13 +795,16 @@ static void seed_builtin_firmware(void)
 }
 #endif
 
+#define PFW_SUPERVISOR_STACK (16 * 1024)
+_Static_assert(PFW_SUPERVISOR_STACK >= 16 * 1024, "fw_supervisor runs mbedTLS + flash writes");
+
 void printer_fw_start(void)
 {
 #ifdef PRINTSERVER_EMBED_HP1020_FW
     seed_builtin_firmware();
 #endif
     // fw_supervisor performs HTTPS downloads and prn_fw flash writes, so its stack must stay in internal RAM.
-    if (xTaskCreatePinnedToCoreWithCaps(fw_supervisor,"fw_supervisor",8192,NULL,2,NULL,1,
+    if (xTaskCreatePinnedToCoreWithCaps(fw_supervisor,"fw_supervisor",PFW_SUPERVISOR_STACK,NULL,2,NULL,1,
                                         MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)!=pdPASS)
         set_upload_state("failed","cannot spawn firmware supervisor");
 }
@@ -820,12 +840,13 @@ static void build_status_json(char *buf,size_t n)
     bool needs=attached && !compat_ready(&info) && printer_fw_needs_upload(info.vid,info.pid,info.device_id);
     char last_up[24],last_err[96];
     const char *download_state,*download_error;
-    size_t download_received;
+    size_t download_received,download_total;
     int64_t now=esp_timer_get_time(),wait=0;
     taskENTER_CRITICAL(&s_status_mux);
     snprintf(last_up,sizeof last_up,"%s",s_last_upload[0]?s_last_upload:"idle");
     snprintf(last_err,sizeof last_err,"%s",s_last_error);
-    download_state=s_download_state; download_error=s_download_error; download_received=s_download_received;
+    download_state=s_download_state; download_error=s_download_error;
+    download_received=s_download_received; download_total=s_download_total;
     if (attached) wait=s_download_next[hp_download_slot(attached->pid)]-now;
     taskEXIT_CRITICAL(&s_status_mux);
     size_t p=0;
@@ -844,8 +865,8 @@ static void build_status_json(char *buf,size_t n)
     PUT(",\"usb_needs_fw\":%s,\"last_upload\":",needs?"true":"false");STR(last_up);
     PUT(",\"last_error\":");STR(last_err);
     if (atomic_load(&s_online_initialized)) {
-    PUT(",\"device_enrollment_supported\":true,\"download_enabled\":%s,\"download_received\":%u,\"download_retry_after\":%u,\"download_state\":",
-        atomic_load(&s_download_enabled)?"true":"false",(unsigned)download_received,wait>0?(unsigned)((wait+999999)/1000000):0);
+    PUT(",\"device_enrollment_supported\":true,\"download_enabled\":%s,\"download_received\":%u,\"download_total\":%u,\"download_retry_after\":%u,\"download_state\":",
+        atomic_load(&s_download_enabled)?"true":"false",(unsigned)download_received,(unsigned)download_total,wait>0?(unsigned)((wait+999999)/1000000):0);
     STR(download_state);
     PUT(",\"download_error\":");STR(download_error);
     }
@@ -971,7 +992,7 @@ static void maybe_download(const usb_printer_info_t *info,uint32_t gen)
     if (allowed) {
         s_download_attempted=true;
         s_download_next[model]=now+PFW_DOWNLOAD_COOLDOWN_US;
-        s_download_received=0; s_download_state="downloading"; s_download_error="";
+        s_download_received=0; s_download_total=p->length; s_download_state="downloading"; s_download_error="";
     }
     portEXIT_CRITICAL(&s_status_mux);
     if (!allowed) { atomic_store(&s_owner,PFW_IDLE); return; }
@@ -1027,6 +1048,131 @@ finish:
     atomic_store(&s_owner,PFW_IDLE);
     events_poke();
 }
+typedef struct { uint32_t gen, consent; uint16_t pid; bool connected; } manual_online_job_t;
+static bool manual_online_guard(void *arg)
+{
+    const manual_online_job_t *job=arg;
+    if (!wifi_connected() || ota_confirmation_pending() || system_busy()) return false;
+    usb_printer_info_t info;
+    if (job->connected) {
+        if (!attachment_matches(job->gen,0x03f0,job->pid)) return false;
+    } else {
+        if (job->gen!=attach_generation() || usb_printer_get_info(&info) || job->gen!=attach_generation())
+            return false;
+    }
+    portENTER_CRITICAL(&s_status_mux);
+    bool current=job->consent==s_consent_epoch && job->gen==s_attach_generation;
+    portEXIT_CRITICAL(&s_status_mux);
+    return current;
+}
+static bool manual_download_progress(size_t n,size_t total,void *arg)
+{
+    const manual_online_job_t *job=arg;
+    if (!manual_online_guard(arg)) return false;
+    portENTER_CRITICAL(&s_status_mux);
+    if (job->gen==s_attach_generation && job->consent==s_consent_epoch) {
+        s_download_received=n;
+        if (total) s_download_total=total;
+    }
+    portEXIT_CRITICAL(&s_status_mux);
+    return true;
+}
+static void maybe_manual_download(void)
+{
+    if (!atomic_load(&s_manual_pending)) return;
+    if (ota_confirmation_pending() || system_busy() || !claim(PFW_FLASH)) return;
+    manual_online_job_t job={0};
+    portENTER_CRITICAL(&s_status_mux);
+    bool pending=atomic_exchange(&s_manual_pending,false);
+    if (pending) {
+        job.pid=s_manual_download_pid;
+        job.gen=s_manual_download_gen;
+        job.consent=s_manual_download_consent;
+        job.connected=s_manual_download_connected;
+        s_manual_download_pid=0;
+    }
+    portEXIT_CRITICAL(&s_status_mux);
+    if (!pending || !job.pid) { atomic_store(&s_owner,PFW_IDLE); return; }
+    const printer_fw_profile_t *p=printer_fw_profile(0x03f0,job.pid);
+    const esp_partition_t *part=find_slot();
+    const char *error=NULL;
+    if (!p) error="select an explicit reviewed HP LaserJet cold-boot model";
+    else if (!slot_available(part)) error="printer firmware partition unavailable";
+    else if (!wifi_connected()) error="device must be online and fully started";
+    else if (time(NULL)<1735689600) error="network time not synchronized";
+    else if (!manual_online_guard(&job)) error="printer busy or attachment changed; old firmware preserved";
+    if (!error) {
+        portENTER_CRITICAL(&s_status_mux);
+        if (job.gen==s_attach_generation && job.consent==s_consent_epoch) {
+            s_download_received=0;
+            s_download_total=p->length;
+            s_download_state="downloading";
+            s_download_error="";
+        }
+        portEXIT_CRITICAL(&s_status_mux);
+        events_poke();
+        uint8_t *data=heap_caps_malloc((p->length+3u)&~3u,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+        if (!data) data=heap_caps_malloc((p->length+3u)&~3u,MALLOC_CAP_8BIT);
+        if (!data) {
+            error="out of memory; old firmware preserved";
+        } else {
+            error=printer_fw_download(p,data,manual_download_progress,&job);
+            if (!error) {
+                uint8_t hash[32];
+                psa_hash_operation_t sha=PSA_HASH_OPERATION_INIT;
+                bool ok=fw_hash_start(&sha) && psa_hash_update(&sha,data,p->length)==PSA_SUCCESS &&
+                    fw_hash_finish(&sha,hash);
+                (void)psa_hash_abort(&sha);
+                error=ok?printer_fw_payload_error(0x03f0,p->pid,p->length,hash):"SHA-256 computation failed";
+                if (!error) {
+                    printer_fw_format_t format=printer_fw_format_classify(data,p->length<256?p->length:256);
+                    if (!printer_fw_format_pushable(format))
+                        error="incomplete or unreviewed firmware for selected model; old firmware preserved";
+                }
+                if (!error) {
+                    bool usb=manual_online_guard(&job) && usb_printer_maintenance_begin();
+                    bool net=usb && net_printer_maintenance_begin();
+                    bool committing=net && manual_online_guard(&job);
+                    portENTER_CRITICAL(&s_status_mux);
+                    committing=committing && !s_preference_pending && job.consent==s_consent_epoch && job.gen==s_attach_generation;
+                    if (committing) s_download_committing=true;
+                    portEXIT_CRITICAL(&s_status_mux);
+                    if (!committing) error="printer busy or attachment changed; old firmware preserved";
+                    else if (commit_payload(part,p->pid,data,p->length,"oneprint-online.dl",crc32_update(0,data,p->length),
+                                            hash,manual_online_guard,&job)!=ESP_OK)
+                        error="firmware cache commit failed; previous record preserved";
+                    if (committing) {
+                        portENTER_CRITICAL(&s_status_mux);
+                        s_download_committing=false;
+                        portEXIT_CRITICAL(&s_status_mux);
+                    }
+                    if (net) net_printer_maintenance_end();
+                    if (usb) usb_printer_maintenance_end();
+                }
+            }
+            free(data);
+        }
+    }
+    portENTER_CRITICAL(&s_status_mux);
+    if (job.gen==s_attach_generation && job.consent==s_consent_epoch) {
+        s_download_state=error?"failed":"cached";
+        s_download_error=error?error:"";
+        if (!error) {
+            if (p) s_download_received=s_download_total=p->length;
+            s_write_attempted=false;
+            s_compat_pid=s_complete_pid=0;
+            s_delivery_path="none";
+            s_delivery_bytes=0;
+            strcpy(s_last_upload,"idle");
+            s_last_error[0]=0;
+            s_auto_attempts=0;
+            s_next_attempt_us=0;
+        }
+    }
+    portEXIT_CRITICAL(&s_status_mux);
+    atomic_store(&s_owner,PFW_IDLE);
+    events_poke();
+}
 static void maybe_probe(const usb_printer_info_t *info,uint32_t gen)
 {
     int64_t now=esp_timer_get_time();
@@ -1059,6 +1205,14 @@ static void maybe_probe(const usb_printer_info_t *info,uint32_t gen)
 // Network startup restores opt-in from its dedicated NVS key. It does not start the local supervisor.
 void printer_fw_online_init(void)
 {
+    portENTER_CRITICAL(&s_status_mux);
+    s_download_total=0;
+    s_manual_download_pid=0;
+    s_manual_download_gen=0;
+    s_manual_download_consent=0;
+    s_manual_download_connected=false;
+    portEXIT_CRITICAL(&s_status_mux);
+    atomic_store(&s_manual_pending,false);
     atomic_store(&s_download_enabled,printer_fw_auto_load());
     atomic_store(&s_online_initialized,true);
 }
@@ -1269,7 +1423,7 @@ static void handle_enrollment(airprint_http_t *h,const char *query)
     portENTER_CRITICAL(&s_status_mux);
     if (saved && rotate) {
         s_consent_epoch++;
-        s_download_state="idle"; s_download_error=""; s_download_received=0;
+        s_download_state="idle"; s_download_error=""; s_download_received=0; s_download_total=0;
     }
     s_preference_pending=false;
     portEXIT_CRITICAL(&s_status_mux);
@@ -1285,9 +1439,10 @@ bool printer_fw_http(airprint_http_t *h,const char *method,const char *path)
     size_t plen=strcspn(path,"?#");
     bool config=plen==20 && !strncmp(path,"/api/printer-fw/auto",20);
     bool retry=plen==21 && !strncmp(path,"/api/printer-fw/retry",21);
+    bool manual_dl=plen==24 && !strncmp(path,"/api/printer-fw/download",24);
     static const char enrollment_path[]="/api/printer-fw/authorization";
     bool enrollment=plen==sizeof enrollment_path-1 && !memcmp(path,enrollment_path,plen);
-    if (config || retry || enrollment) {
+    if (config || retry || enrollment || manual_dl) {
         if (!atomic_load(&s_online_initialized)) return false;
         if (strcmp(method,"POST")) { send_json(h,"405 Method Not Allowed","{\"error\":\"POST required\"}"); return true; }
         // Require a non-simple header in addition to the existing LAN credential.
@@ -1296,6 +1451,63 @@ bool printer_fw_http(airprint_http_t *h,const char *method,const char *path)
             send_json(h,"415 Unsupported Media Type","{\"error\":\"settings content type required\"}"); return true;
         }
         if (enrollment) { handle_enrollment(h,path+plen); return true; }
+        if (manual_dl) {
+            if (ota_confirmation_pending()) {
+                send_json(h,"409 Conflict","{\"error\":\"app update confirmation pending; firmware cache unchanged\"}"); return true;
+            }
+            uint16_t pid=0;
+            if (!printer_fw_parse_pid(path,&pid)) {
+                send_json(h,"400 Bad Request","{\"error\":\"select an explicit reviewed HP LaserJet cold-boot model\"}"); return true;
+            }
+            const printer_fw_profile_t *prof=printer_fw_profile(0x03f0,pid);
+            const esp_partition_t *part=find_slot();
+            if (!prof) {
+                send_json(h,"400 Bad Request","{\"error\":\"select an explicit reviewed HP LaserJet cold-boot model\"}"); return true;
+            }
+            if (!slot_available(part)) {
+                send_json(h,"503 Service Unavailable","{\"error\":\"printer firmware partition unavailable\"}"); return true;
+            }
+            if (!wifi_connected()) {
+                send_json(h,"409 Conflict","{\"error\":\"device must be online and fully started\"}"); return true;
+            }
+            if (time(NULL)<1735689600) {
+                send_json(h,"409 Conflict","{\"error\":\"network time not synchronized\"}"); return true;
+            }
+            if (system_busy() || atomic_load(&s_owner)!=PFW_IDLE) {
+                send_json(h,"409 Conflict","{\"error\":\"printer busy\"}"); return true;
+            }
+            uint32_t gen=attach_generation();
+            usb_printer_info_t info;
+            bool connected=usb_printer_get_info(&info);
+            if (connected && (info.vid!=0x03f0 || info.pid!=pid)) {
+                send_json(h,"409 Conflict","{\"error\":\"firmware model does not match connected USB printer\"}"); return true;
+            }
+            portENTER_CRITICAL(&s_status_mux);
+            bool already=atomic_load(&s_manual_pending) || s_download_committing ||
+                         !strcmp(s_download_state,"downloading") || s_preference_pending;
+            bool same=gen==s_attach_generation;
+            if (!already && same) {
+                s_manual_download_pid=pid;
+                s_manual_download_gen=gen;
+                s_manual_download_consent=s_consent_epoch;
+                s_manual_download_connected=connected;
+                s_download_received=0;
+                s_download_total=prof->length;
+                s_download_state="downloading";
+                s_download_error="";
+                atomic_store(&s_manual_pending,true);
+            }
+            portEXIT_CRITICAL(&s_status_mux);
+            if (!same) {
+                send_json(h,"409 Conflict","{\"error\":\"USB attachment changed\"}"); return true;
+            }
+            if (already) {
+                send_json(h,"409 Conflict","{\"error\":\"printer busy\"}"); return true;
+            }
+            events_poke();
+            char resp[1536]; build_status_json(resp,sizeof resp); send_json(h,"200 OK",resp);
+            return true;
+        }
         if (config) {
             char v[2];
             if (printer_fw_query(path,"enabled",v,sizeof v)!=1 || (strcmp(v,"0") && strcmp(v,"1"))) {
@@ -1313,7 +1525,7 @@ bool printer_fw_http(airprint_http_t *h,const char *method,const char *path)
             if (saved && atomic_load(&s_download_enabled)!=(v[0]=='1')) {
                 s_consent_epoch++;
                 atomic_store(&s_download_enabled,v[0]=='1');
-                s_download_state="idle"; s_download_error=""; s_download_received=0;
+                s_download_state="idle"; s_download_error=""; s_download_received=0; s_download_total=0;
             }
             s_preference_pending=false;
             portEXIT_CRITICAL(&s_status_mux);

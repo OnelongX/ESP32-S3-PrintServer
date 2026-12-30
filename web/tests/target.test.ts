@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { driverLabel, printerFwMessage, uploadPrinterFw, validateNetScanTarget, validateNetTarget } from '../src/lib/target.ts';
+import { downloadPrinterFw, driverLabel, printerFwDownloadLabel, printerFwMessage, uploadPrinterFw, validateNetScanTarget, validateNetTarget } from '../src/lib/target.ts';
 
 test('validateNetTarget accepts LAN IPs/hostnames and rejects unsafe targets', () => {
   assert.equal(validateNetTarget('192.168.1.50', 9100), null);
@@ -132,4 +132,37 @@ test('HP initialization and current model status never imply an unconfirmed prin
   assert.match(api.printerFwDeliveryLabel({...base, last_upload:'ready', usb_needs_fw:false}), /已确认.*就绪/);
   assert.match(api.printerFwDeliveryLabel({...base, last_upload:'ready'}), /当前连接仍需固件/);
   assert.match(api.printerFwDeliveryLabel({...base, last_upload:'checking'}), /等待打印机就绪/);
+});
+
+test('manual online printer firmware download validates model and formats progress/errors', async () => {
+  const original = globalThis.fetch;
+  let calls = 0;
+  let lastUrl = '';
+  let lastHeaders: Record<string, string> = {};
+  globalThis.fetch = async (url, init) => {
+    calls++;
+    lastUrl = String(url);
+    lastHeaders = (init?.headers ?? {}) as Record<string, string>;
+    return new Response('{"stored":false,"download_state":"downloading","download_received":0,"download_total":128999}');
+  };
+  try {
+    await assert.rejects(() => downloadPrinterFw(0), /型号/);
+    await assert.rejects(() => downloadPrinterFw(0x9999), /型号/);
+    assert.equal(calls, 0);
+    const res = await downloadPrinterFw(0x2b17);
+    assert.equal(calls, 1);
+    assert.equal(new URL(lastUrl, 'http://test').pathname, '/api/printer-fw/download');
+    assert.equal(new URL(lastUrl, 'http://test').searchParams.get('pid'), '2b17');
+    assert.equal(lastHeaders['Content-Type'], 'application/x-espprint-settings');
+    assert.equal(res.download_state, 'downloading');
+  } finally { globalThis.fetch = original; }
+
+  const base = { last_upload: 'idle', usb_needs_fw: false } as import('../src/lib/target.ts').PrinterFwStatus;
+  assert.equal(printerFwDownloadLabel({ ...base, download_state: 'idle' }), '');
+  assert.match(printerFwDownloadLabel({ ...base, download_state: 'downloading', download_received: 0, download_total: 128999 }), /正在连接官方固件源/);
+  assert.match(printerFwDownloadLabel({ ...base, download_state: 'downloading', download_received: 65536, download_total: 131072 }), /50%.*64 \/ 128 KiB/);
+  assert.match(printerFwDownloadLabel({ ...base, download_state: 'cached' }), /已下载并校验入槽/);
+  assert.match(printerFwDownloadLabel({ ...base, download_state: 'failed', download_error: 'network time not synchronized' }), /网络校时/);
+  assert.match(printerFwMessage('HTTPS connection failed'), /无法连接固件下载服务器/);
+  assert.match(printerFwMessage('download canceled or timed out'), /取消或超时/);
 });

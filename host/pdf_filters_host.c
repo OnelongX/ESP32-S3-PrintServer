@@ -312,6 +312,53 @@ static void test_inline_image_bounds_and_bpc(void)
     }
 }
 
+static void test_hex_string_limit_and_cid_widths_bounds(void)
+{
+    // 1. Oversized odd-nibble hex string hitting max_memory must not leak or crash.
+    size_t hex_n = 10001; // odd count -> triggers trailing nibble path on limit
+    size_t cap = hex_n + 512;
+    uint8_t *pdf = malloc(cap);
+    CHECK(pdf != NULL);
+    if (pdf) {
+        size_t pos = 0;
+        pos += (size_t)snprintf((char *)pdf + pos, cap - pos,
+                                "%%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R /Hex <");
+        memset(pdf + pos, '4', hex_n);
+        pos += hex_n;
+        pos += (size_t)snprintf((char *)pdf + pos, cap - pos,
+                                "> >> endobj\n2 0 obj << /Type /Pages /Count 0 /Kids [] >> endobj\n"
+                                "trailer << /Root 1 0 R >>\n%%%%EOF\n");
+        pdf_limits_t opts = {.max_memory = 4096};
+        pdf_doc_t *doc = NULL;
+        (void)pdf_open(&doc, pdf, pos, &opts);
+        if (doc)
+            pdf_close(doc);
+        free(pdf);
+    }
+
+    // 2. CIDFont /W array with extreme negative / huge numbers must finish immediately.
+    static const char cid_pdf[] =
+        "%PDF-1.4\n"
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100]"
+        " /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >> endobj\n"
+        "4 0 obj << /Type /Font /Subtype /Type0 /BaseFont /Test /Encoding /Identity-H"
+        " /DescendantFonts [5 0 R] >> endobj\n"
+        "5 0 obj << /Type /Font /Subtype /CIDFontType2 /BaseFont /Test /DW 500"
+        " /W [-2147483648 10 500 1e30 20 500 -5 [100 200] 1 3 600] >> endobj\n"
+        "6 0 obj << /Length 21 >> stream\nBT /F1 12 Tf <0001> Tj ET\nendstream endobj\n"
+        "trailer << /Root 1 0 R >>\n%%EOF\n";
+    pdf_doc_t *doc = NULL;
+    CHECK(pdf_open(&doc, (const uint8_t *)cid_pdf, sizeof(cid_pdf) - 1, NULL) == PDF_OK);
+    if (doc) {
+        pdf_render_t r;
+        CHECK(pdf_render_build(doc, 0, 72, &r) == PDF_OK);
+        pdf_render_free(&r);
+        pdf_close(doc);
+    }
+}
+
 int main(void)
 {
     test_runlength_high_compression_and_budget();
@@ -320,6 +367,7 @@ int main(void)
     test_doc_filter_chain_end_to_end();
     test_cid_to_gid_map_bounds();
     test_inline_image_bounds_and_bpc();
+    test_hex_string_limit_and_cid_widths_bounds();
     printf("pdf_filters_host: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

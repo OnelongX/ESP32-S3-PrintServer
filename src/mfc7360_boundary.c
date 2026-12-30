@@ -34,10 +34,10 @@ static bool bounded_decimal(const char *s, bool negative, size_t max_digits)
 static bool setting(const char *s)
 {
     static const char *const exact[] = {
-        "RAS1200MODE = TRUE", "RAS1200MODE = FALSE",
+        "RAS1200MODE = TRUE", "RAS1200MODE = FALSE", "RAS1200MODE = OFF",
         "PAPERFEEDSPEED = FULL", "PAPERFEEDSPEED = HALF",
         "ECONOMODE = ON", "ECONOMODE = OFF", "SOURCETRAY = AUTO",
-        "MEDIATYPE = PLAIN", "PAPER = A4", "PAPER = LETTER",
+        "MEDIATYPE = PLAIN", "MEDIATYPE = REGULAR", "PAPER = A4", "PAPER = LETTER",
         "PAGEPROTECT = AUTO", "ORIENTATION = PORTRAIT",
     };
     for (size_t i = 0; i < sizeof(exact) / sizeof(exact[0]); ++i)
@@ -72,23 +72,115 @@ static bool pjl_line(mfc7360_boundary_t *b)
     return true;
 }
 
+static bool pcl_prefix_digits(mfc7360_boundary_t *b, uint8_t c, const char *prefix, char end_ch)
+{
+    if (prefix[b->pos]) {
+        if (c != (uint8_t)prefix[b->pos]) return false;
+        ++b->pos;
+        return true;
+    }
+    if (c >= '0' && c <= '9')
+        return ++b->digits <= 4;
+    if (!b->digits || c != (uint8_t)end_ch)
+        return false;
+    b->pos = b->digits = 0;
+    return true;
+}
+
 static bool pcl_setup(mfc7360_boundary_t *b, uint8_t c)
 {
-    static const char *const prefix[] = {"\033E", "\033&l", "\033&u", "\033*t", "\033&l"};
-    static const char ending[] = {0, 'X', 'D', 'R', 'S'};
-    const char *s = prefix[b->pcl_step];
-    if (s[b->pos]) {
-        if (c != (uint8_t)s[b->pos]) return false;
-        ++b->pos;
-        if (b->pcl_step || s[b->pos]) return true;
-    } else if (c >= '0' && c <= '9') {
-        return ++b->digits <= 4;
-    } else if (!b->digits || c != (uint8_t)ending[b->pcl_step]) {
+    switch (b->pcl_step) {
+    case 0: /* \033E */
+        if (c != (uint8_t)(b->pos == 0 ? '\033' : 'E')) return false;
+        if (++b->pos == 2) {
+            b->pcl_step = 1;
+            b->pos = b->digits = b->value = 0;
+        }
+        return true;
+    case 1: /* \033& then 'u' (rawtobr3 2010) or 'l' (legacy &l<n>X or rawtobr3 2014 &l4096a...) */
+        if (b->pos == 0) { if (c != '\033') return false; b->pos = 1; return true; }
+        if (b->pos == 1) { if (c != '&') return false; b->pos = 2; return true; }
+        if (c == 'u') {
+            b->rawtobr3 = 1;
+            b->pcl_step = 4;
+            b->pos = 3; /* "\033&u" already matched */
+            b->digits = 0;
+            return true;
+        }
+        if (c == 'l') {
+            b->pcl_step = 2;
+            b->pos = b->digits = b->value = 0;
+            return true;
+        }
+        return false;
+    case 2: /* after \033&l: <1..4 digits>X (legacy) or 4096a (rawtobr3 2014) */
+        if (c >= '0' && c <= '9') {
+            if (++b->digits > 4) return false;
+            b->value = b->value * 10 + (c - '0');
+            return true;
+        }
+        if (c == 'X' && b->digits) {
+            b->rawtobr3 = 0;
+            b->pcl_step = 4;
+            b->pos = b->digits = b->value = 0;
+            return true;
+        }
+        if (c == 'a' && b->digits == 4 && b->value == 4096) {
+            b->rawtobr3 = 1;
+            b->pcl_step = 3;
+            b->pos = b->digits = b->value = 0;
+            return true;
+        }
+        return false;
+    case 3: /* after \033&l4096a: <26|2>a6d1E */
+        if (b->pos == 0) {
+            if (c >= '0' && c <= '9') {
+                if (++b->digits > 2) return false;
+                b->value = b->value * 10 + (c - '0');
+                return true;
+            }
+            if (c == 'a' && b->digits && (b->value == 26 || b->value == 2)) {
+                b->pos = 1;
+                return true;
+            }
+            return false;
+        }
+        if (c != (uint8_t)"6d1E"[b->pos - 1]) return false;
+        if (++b->pos == 5) {
+            b->pcl_step = 4;
+            b->pos = b->digits = b->value = 0;
+        }
+        return true;
+    case 4: /* \033&u<1..4 digits>D */
+        if (!pcl_prefix_digits(b, c, "\033&u", 'D')) return false;
+        if (!b->pos && !b->digits) b->pcl_step = 5;
+        return true;
+    case 5: /* \033*t<1..4 digits>R */
+        if (!pcl_prefix_digits(b, c, "\033*t", 'R')) return false;
+        if (!b->pos && !b->digits) b->pcl_step = b->rawtobr3 ? 7 : 6;
+        return true;
+    case 6: /* \033&l<1..4 digits>S */
+        if (!pcl_prefix_digits(b, c, "\033&l", 'S')) return false;
+        if (!b->pos && !b->digits) b->state = RASTER_START;
+        return true;
+    case 7: /* rawtobr3 post-resolution: optional \033&l<digits>S or directly \033*b1030m */
+        if (b->pos == 0) { if (c != '\033') return false; b->pos = 1; return true; }
+        if (c == '&') {
+            b->pcl_step = 6;
+            b->pos = 2; /* "\033&" already matched */
+            b->digits = 0;
+            return true;
+        }
+        if (c == '*') {
+            b->state = RASTER_START;
+            b->pos = 2; /* "\033*" of "\033*b1030m" already matched */
+            b->digits = 0;
+            return true;
+        }
+        return false;
+    default:
         return false;
     }
-    b->pos = b->digits = 0;
-    if (++b->pcl_step == sizeof(ending)) b->state = RASTER_START;
-    return true;
 }
 
 static bool accept(mfc7360_boundary_t *b, uint8_t c)
@@ -102,7 +194,7 @@ static bool accept(mfc7360_boundary_t *b, uint8_t c)
     case FOOTER_UEL:
         if (c != (uint8_t)uel[b->pos]) return false;
         if (++b->pos == sizeof(uel) - 1) {
-            b->state = b->state == UEL ? PJL : FOOTER_LF;
+            b->state = b->state == UEL ? PJL : (b->rawtobr3 ? ENDED : FOOTER_LF);
             b->pos = 0;
         }
         return true;

@@ -6,7 +6,7 @@
 /* Zero-initialize before a new job. These are framing states, not USB state. */
 typedef struct {
     unsigned state, pos, line_len, digits, value, band_left, pcl_step;
-    unsigned wake, pages_seen, bands_seen, row_count;
+    unsigned wake, pages_seen, bands_seen, row_count, rawtobr3;
     char line[160], name[81];
 } mfc7360_boundary_t;
 

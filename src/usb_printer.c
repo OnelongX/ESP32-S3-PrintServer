@@ -81,6 +81,9 @@ typedef struct {
     uint8_t intf, alt, ep_out, ep_in, protocol, config_index, ep0_mps;
     uint8_t p_intr;                     // printer-class interrupt IN (0x81)
     uint16_t p_intr_mps;
+    usb_transfer_t *p_intr_xfer;        // persistent URB: never freed while queued in HCD
+    SemaphoreHandle_t p_intr_sem;
+    bool p_intr_pending;
     bool claimed;
     usb_printer_info_t info;
 
@@ -545,6 +548,12 @@ static void release_device(void)
     s_p.scan_intr = NULL;
     s_p.scan_ep_in = s_p.scan_ep_out = s_p.scan_ep_intr = 0;
     s_p.scan_intr_mps = 0;
+    if (s_p.p_intr_xfer)
+        usb_host_transfer_free(s_p.p_intr_xfer);
+    s_p.p_intr_xfer = NULL;
+    s_p.p_intr_pending = false;
+    s_p.p_intr = 0;
+    s_p.p_intr_mps = 0;
     for (int i = 0; i < OUT_XFER_COUNT; i++) {
         if (s_p.out[i])
             usb_host_transfer_free(s_p.out[i]);
@@ -648,8 +657,7 @@ static bool find_ipp_usb_interface(const usb_config_desc_t *cfg, uint8_t *out_in
     int offset = 0;
     const usb_standard_desc_t *d = (const usb_standard_desc_t *)cfg;
     bool in_ipp = false;
-    uint8_t cur_intf = 0, cur_alt = 0, cur_out = 0, cur_in = 0, cur_intr = 0;
-    uint16_t cur_intr_mps = 0;
+    uint8_t cur_intf = 0, cur_alt = 0, cur_out = 0, cur_in = 0;
     for (;;) {
         d = usb_parse_next_descriptor(d, cfg->wTotalLength, &offset);
         if (!d || d->bDescriptorType == USB_B_DESCRIPTOR_TYPE_INTERFACE) {
@@ -667,8 +675,7 @@ static bool find_ipp_usb_interface(const usb_config_desc_t *cfg, uint8_t *out_in
                      intf->bInterfaceProtocol == 4;
             cur_intf = intf->bInterfaceNumber;
             cur_alt = intf->bAlternateSetting;
-            cur_out = cur_in = cur_intr = 0;
-            cur_intr_mps = 0;
+            cur_out = cur_in = 0;
         } else if (in_ipp && d->bDescriptorType == USB_B_DESCRIPTOR_TYPE_ENDPOINT) {
             const usb_ep_desc_t *ep = (const usb_ep_desc_t *)d;
             if ((ep->bmAttributes & USB_BM_ATTRIBUTES_XFERTYPE_MASK) == USB_BM_ATTRIBUTES_XFER_BULK) {
@@ -676,10 +683,6 @@ static bool find_ipp_usb_interface(const usb_config_desc_t *cfg, uint8_t *out_in
                     cur_in = ep->bEndpointAddress;
                 else
                     cur_out = ep->bEndpointAddress;
-            } else if ((ep->bmAttributes & USB_BM_ATTRIBUTES_XFERTYPE_MASK) == USB_BM_ATTRIBUTES_XFER_INT &&
-                       (ep->bEndpointAddress & USB_B_ENDPOINT_ADDRESS_EP_DIR_MASK)) {
-                cur_intr = ep->bEndpointAddress;
-                cur_intr_mps = ep->wMaxPacketSize & 0x7ff;
             }
         }
     }
@@ -825,6 +828,8 @@ static bool decode_attach_id(const uint8_t *data, size_t got, usb_printer_info_t
     info->device_id[len] = 0;
     return true;
 }
+
+static void printer_intr_cb(usb_transfer_t *x);
 
 static void open_device(uint8_t addr)
 {
@@ -1030,6 +1035,19 @@ static void open_device(uint8_t addr)
     s_p.in->device_handle = s_p.dev;
     s_p.in->bEndpointAddress = s_p.ep_in;
     s_p.in->callback = in_cb;
+    if (s_p.claimed && !info.ipp_usb && s_p.p_intr && s_p.p_intr_mps >= 1 && s_p.p_intr_mps <= 64 &&
+        s_p.p_intr_sem) {
+        if (usb_host_transfer_alloc(s_p.p_intr_mps, 0, &s_p.p_intr_xfer) == ESP_OK) {
+            s_p.p_intr_xfer->device_handle = s_p.dev;
+            s_p.p_intr_xfer->bEndpointAddress = s_p.p_intr;
+            s_p.p_intr_xfer->callback = printer_intr_cb;
+            s_p.p_intr_xfer->context = s_p.p_intr_sem;
+            s_p.p_intr_xfer->num_bytes = s_p.p_intr_mps;
+            s_p.p_intr_pending = false;
+        } else {
+            ESP_LOGW(TAG, "cannot alloc printer interrupt transfer (mps=%u)", (unsigned)s_p.p_intr_mps);
+        }
+    }
 
     uint8_t st;
     if (s_p.protocol != 4 && usb_printer_port_status(&st) == ESP_OK)
@@ -1086,13 +1104,18 @@ static bool share_release_device(void)
         if (xSemaphoreTake(s_p.scan_intr_sem, 0) == pdTRUE)
             s_p.scan_intr_pending = false;
     }
+    if (s_p.p_intr_pending) {
+        abort_endpoint(s_p.p_intr);
+        if (xSemaphoreTake(s_p.p_intr_sem, 0) == pdTRUE)
+            s_p.p_intr_pending = false;
+    }
     if (s_p.scan_wait.ep) {
         abort_endpoint(s_p.scan_wait.ep);
         SemaphoreHandle_t sem = (s_p.scan_wait.ep & 0x80) ? s_p.scan_in_sem : s_p.scan_out_sem;
         if (xSemaphoreTake(sem, 0) == pdTRUE) scan_wait_complete(&s_p.scan_wait);
     }
     if (s_p.out_inflight || s_p.in_inflight || s_p.ctrl_inflight ||
-        s_p.scan_intr_pending || s_p.scan_wait.ep ||
+        s_p.scan_intr_pending || s_p.p_intr_pending || s_p.scan_wait.ep ||
         xSemaphoreTake(s_p.ctrl_mutex, 0) != pdTRUE) return false;
     bool ok = true;
     if (s_p.scan_claimed) {
@@ -1260,12 +1283,17 @@ static void client_task(void *arg)
                     s_p.scan_intr_pending = false;
                 // DEV_GONE flushes this endpoint; keep pumping callbacks.
             }
+            if (s_p.p_intr_pending) {
+                if (xSemaphoreTake(s_p.p_intr_sem, 0) == pdTRUE)
+                    s_p.p_intr_pending = false;
+            }
             if (s_p.scan_wait.ep) {
                 SemaphoreHandle_t sem = (s_p.scan_wait.ep & 0x80) ? s_p.scan_in_sem : s_p.scan_out_sem;
                 if (xSemaphoreTake(sem, 0) == pdTRUE)
                     scan_wait_complete(&s_p.scan_wait);
             }
-            if (!s_p.scan_wait.ep && !s_p.scan_intr_pending && atomic_load(&s_p.out_inflight) == 0 &&
+            if (!s_p.scan_wait.ep && !s_p.scan_intr_pending && !s_p.p_intr_pending &&
+                atomic_load(&s_p.out_inflight) == 0 &&
                 !atomic_load(&s_p.in_inflight) &&
                 !atomic_load(&s_p.ctrl_inflight) &&
                 xSemaphoreTake(s_p.ctrl_mutex, 0) == pdTRUE) {
@@ -1311,9 +1339,10 @@ esp_err_t usb_printer_start(usb_printer_conn_cb_t cb)
     s_p.scan_out_sem = xSemaphoreCreateBinary();
     s_p.scan_in_sem = xSemaphoreCreateBinary();
     s_p.scan_intr_sem = xSemaphoreCreateBinary();
+    s_p.p_intr_sem = xSemaphoreCreateBinary();
     s_p.bin_rx_sem = xSemaphoreCreateBinary();
     if (!s_p.lock || !s_p.ctrl_mutex || !s_p.ctrl_sem || !s_p.out_free ||
-        !s_p.scan_out_sem || !s_p.scan_in_sem || !s_p.scan_intr_sem || !s_p.bin_rx_sem)
+        !s_p.scan_out_sem || !s_p.scan_in_sem || !s_p.scan_intr_sem || !s_p.p_intr_sem || !s_p.bin_rx_sem)
         return ESP_ERR_NO_MEM;
 
     const usb_host_config_t host_cfg = {.skip_phy_setup = false, .intr_flags = ESP_INTR_FLAG_LEVEL1};
@@ -2260,39 +2289,34 @@ static void printer_intr_cb(usb_transfer_t *x)
 
 // One synchronous read of the printer-class interrupt IN (0x81). The virtual
 // USB/IP printer interface exposes this endpoint and the Brother WIA driver
-// polls it; without it the scan item never initialises.
+// polls it; without it the scan item never initialises. Uses one persistent
+// MPS-aligned URB (like scan_intr) so a polling timeout never frees an in-flight
+// transfer owned by DWC_OTG HCD.
 int usb_printer_read_interrupt(uint8_t *buf, size_t len, uint32_t timeout_ms)
 {
-    if (!buf || !len || !s_p.p_intr || !s_p.dev || s_p.gone)
+    usb_transfer_t *x = s_p.p_intr_xfer;
+    if (!buf || !len || !x || !s_p.p_intr || !s_p.dev || s_p.gone)
         return USB_SCAN_ERROR;
-    usb_transfer_t *x = NULL;
-    if (usb_host_transfer_alloc(len, 0, &x) != ESP_OK)
-        return USB_SCAN_ERROR;
-    SemaphoreHandle_t sem = xSemaphoreCreateBinary();
-    if (!sem) {
-        usb_host_transfer_free(x);
-        return USB_SCAN_ERROR;
-    }
-    x->device_handle = s_p.dev;
-    x->bEndpointAddress = s_p.p_intr;
-    x->callback = printer_intr_cb;
-    x->context = sem;
-    x->num_bytes = len;
-    x->timeout_ms = timeout_ms;
-    esp_err_t err = usb_host_transfer_submit(x);
-    int got = USB_SCAN_ERROR;
-    if (err == ESP_OK && xSemaphoreTake(sem, pdMS_TO_TICKS(timeout_ms + 100)) == pdTRUE) {
-        if (x->status == USB_TRANSFER_STATUS_COMPLETED) {
-            got = (int)x->actual_num_bytes;
-            if (got > (int)len) got = (int)len;
-            if (got > 0) memcpy(buf, x->data_buffer, (size_t)got);
-        } else if (x->status == USB_TRANSFER_STATUS_TIMED_OUT) {
-            got = USB_SCAN_TIMEOUT;
+    if (!s_p.p_intr_pending) {
+        x->num_bytes = s_p.p_intr_mps;
+        esp_err_t err = usb_host_transfer_submit(x);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "printer interrupt submit: %s", esp_err_to_name(err));
+            return USB_SCAN_ERROR;
         }
+        s_p.p_intr_pending = true;
     }
-    vSemaphoreDelete(sem);
-    usb_host_transfer_free(x);
-    return got;
+    if (xSemaphoreTake(s_p.p_intr_sem, pdMS_TO_TICKS(timeout_ms)) != pdTRUE)
+        return USB_SCAN_TIMEOUT; // Leave queued for next poll; never free in-flight URB.
+    s_p.p_intr_pending = false;
+    if (x->status != USB_TRANSFER_STATUS_COMPLETED) {
+        scan_reopen_failed_pipe(x);
+        return USB_SCAN_ERROR;
+    }
+    size_t n = (size_t)x->actual_num_bytes;
+    if (n > len) n = len;
+    if (n > 0) memcpy(buf, x->data_buffer, n);
+    return (int)n;
 }
 
 esp_err_t usb_printer_get_string(uint8_t index, uint16_t langid, uint8_t *out, size_t cap, size_t *len)

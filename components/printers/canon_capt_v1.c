@@ -484,12 +484,18 @@ static int v1_raw_write(capt_v1_job_t *j, const void *data, size_t len)
     return j->failed ? -1 : 0;
 }
 
+#ifdef ESP_PLATFORM
+#define CAPT_V1_WRITE_BLOCK 1024
+#else
+#define CAPT_V1_WRITE_BLOCK 4096
+#endif
+
 static int v1_send(capt_v1_job_t *j, uint16_t cmd, const void *payload, size_t len)
 {
     uint8_t hdr[4];
     put_le16(hdr + 0, cmd);
     put_le16(hdr + 2, (uint16_t)(4u + len));
-    uint8_t block[4096];
+    uint8_t block[CAPT_V1_WRITE_BLOCK];
     size_t total = 4u + len, sent = 0;
     while (sent < total) {
         size_t n = total - sent;

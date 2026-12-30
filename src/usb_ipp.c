@@ -346,7 +346,8 @@ static size_t unchunk(char *b, size_t n)
     return out;
 }
 
-int usb_ipp_open(unsigned vid, unsigned pid, int bus, int address, bool standard)
+int usb_ipp_open_wait(unsigned vid, unsigned pid, int bus, int address, bool standard,
+                      bool (*stop)(void *), void *stop_ctx)
 {
     (void)bus;
     (void)address;
@@ -364,7 +365,7 @@ int usb_ipp_open(unsigned vid, unsigned pid, int bus, int address, bool standard
         return -1;
     }
     // Hold main's single-job gate for the whole transport session (open->close).
-    esp_err_t err = usb_printer_job_begin_wait(NULL, NULL);
+    esp_err_t err = usb_printer_job_begin_wait(stop, stop_ctx);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "cannot take USB job gate: %s", esp_err_to_name(err));
         return -1;
@@ -382,6 +383,11 @@ int usb_ipp_open(unsigned vid, unsigned pid, int bus, int address, bool standard
     s.wait_reply = s.deskjet || (info.vid == 0x03f0 && info.pid == 0xbf2a);
     s.open = true;
     return 0;
+}
+
+int usb_ipp_open(unsigned vid, unsigned pid, int bus, int address, bool standard)
+{
+    return usb_ipp_open_wait(vid, pid, bus, address, standard, NULL, NULL);
 }
 
 int usb_ipp_port_status(unsigned vid, unsigned pid, unsigned *port)

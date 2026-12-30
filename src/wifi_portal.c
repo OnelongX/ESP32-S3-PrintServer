@@ -907,7 +907,7 @@ esp_err_t wifi_portal_start(esp_netif_t *ap, esp_netif_t *sta, const wifi_setup_
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 8080;  // 80 stays free for the main web on the AP
     config.open_fn = open_ap_client;
-    config.stack_size = 6144;
+    config.stack_size = 10240;
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 0)
     // Portal handlers write NVS and run recovery OTA flash writes directly.
     config.task_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;

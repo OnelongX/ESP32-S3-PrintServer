@@ -894,7 +894,10 @@ static bool proxy_request(session_t *s, const usbip_request_t *r)
     if (r->command == USBIP_CMD_UNLINK)
         return reply(s, USBIP_RET_UNLINK, r->seq, 0, 0, NULL);
     if (r->command != USBIP_CMD_SUBMIT) return false;
-    if (r->rejection) return reply(s, USBIP_RET_SUBMIT, r->seq, r->rejection, 0, NULL);
+    if (r->rejection) {
+        if (!r->in && r->length && !drain_urb(s, r)) return false;
+        return reply(s, USBIP_RET_SUBMIT, r->seq, r->rejection, 0, NULL);
+    }
 
     if (r->ep == 0) {
         uint8_t out[512], ctl[512];
@@ -970,7 +973,9 @@ static bool proxy_request(session_t *s, const usbip_request_t *r)
             // gate: forwarding it unclaimed lets the 1 Hz control transfer
             // interleave with the local scan's bulk geometry and breaks it.
             bool session = (wValue == 2) || !r->in;
-            if (!proxy_scan_begin(s)) {
+            if ((r->in && want > sizeof(out)) || (!r->in && r->length > sizeof(ctl))) {
+                status = -UIP_EIO;
+            } else if (!proxy_scan_begin(s)) {
                 status = -UIP_EIO;
             } else {
                 size_t got = 0;

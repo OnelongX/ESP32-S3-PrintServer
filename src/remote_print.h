@@ -117,6 +117,10 @@ static inline int rp_render(const printer_driver_t *d, const printer_io_t *io, c
         rc = d->page_begin(job, upscale ? RP600_WIDTH : RP_WIDTH, upscale ? RP600_HEIGHT : RP_HEIGHT, 1);
         for (int y = 0; !rc && y < RP_HEIGHT; ++y) {
             if (stop(io->ctx)) { rc = -1; break; }
+#ifdef ESP_PLATFORM
+            if ((y & 63) == 63)
+                vTaskDelay(1);
+#endif
             if (upscale) {
                 for (int x = 0; x < RP_WIDTH; x++) {
                     uint8_t v = (bits[x >> 3] & (0x80 >> (x & 7))) ? 0 : 255;
@@ -187,6 +191,10 @@ static inline int rp_render_mono600(const printer_driver_t *d, const printer_io_
         rc = d->page_begin(job, upscale ? RP600_WIDTH : (int)w, upscale ? RP600_HEIGHT : (int)h, 1);
         for (uint32_t y = 0; !rc && y < h; ++y) {
             if (stop(io->ctx)) { rc = -1; break; }
+#ifdef ESP_PLATFORM
+            if ((y & 63) == 63)
+                vTaskDelay(1);
+#endif
             for (size_t bx = 0; bx < row_bytes; ) {
                 while (!run_left) {
                     if (pos >= n) { rc = -1; break; }

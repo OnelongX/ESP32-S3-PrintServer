@@ -672,6 +672,27 @@ int main(void)
     streamed_len = 0;
     ticks = 0;
 
+    // Rejected OUT URB with payload must drain its payload bytes so framing stays aligned,
+    // and an oversized vendor scanner control IN (wLength > 512) must return -EIO safely.
+    {
+        memset(input, 0xaa, 32);
+        input_len = 32;
+        rd = wr = 0;
+        usbip_request_t rej = {.command = USBIP_CMD_SUBMIT, .seq = 105, .ep = 0, .in = false,
+                               .length = 32, .rejection = -UIP_EPIPE};
+        CHECK(proxy_request(&ps, &rej));
+        CHECK(rd == 32 && wr == 48 && word(20) == (uint32_t)-UIP_EPIPE);
+
+        s_scan_export = true;
+        s_scan_if = 1;
+        scanner_control_calls = 0;
+        rd = wr = input_len = 0;
+        usbip_request_t big_ctl = {.command = USBIP_CMD_SUBMIT, .seq = 106, .ep = 0, .in = true,
+                                   .setup = {0xc0, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04}};
+        CHECK(proxy_request(&ps, &big_ctl));
+        CHECK(scanner_control_calls == 0 && wr == 48 && word(20) == (uint32_t)-UIP_EIO);
+    }
+
     // ACL refresh: a revoked peer makes the next OUT fail before any data.
     allowed = false;
     ticks += 2001; // > ACL_INTERVAL_MS (2000)

@@ -1060,6 +1060,66 @@ static void check_remote_print(void)
 
     // Multi-block (>70 KiB, 3-block) sha256-32k-v1 streaming verification.
     check_remote_blocks();
+
+    // Defensive NULL guard on printer_driver_has_dpi.
+    if (printer_driver_has_dpi(NULL, 300) || printer_driver_has_dpi(NULL, 600))
+        fail(NULL, "printer_driver_has_dpi(NULL) must return false");
+
+    // HP DeskJet 1110/1200 Mode10 sentinel edge case:
+    // rightmost white (#FFFFFF -> 0x00FFFFFE) over pure blue (#0000FF -> 0x000000FE)
+    // and horizontally adjacent pure blue -> white must never read/write OOB.
+    {
+        const printer_driver_t *dj = printer_driver_find("hp-deskjet1110");
+        const int w = 4960, h = 4;
+        uint8_t *r0 = malloc((size_t)w * 3u), *r1 = malloc((size_t)w * 3u);
+        if (dj && r0 && r1) {
+            memset(r0, 0xff, (size_t)w * 3u);
+            memset(r1, 0xff, (size_t)w * 3u);
+            // Printable region ends at x = HP1110_LEFT (70) + 4822 - 1 = 4891.
+            const int last_x = 70 + 4822 - 1;
+            r0[last_x * 3 + 0] = 0x00; r0[last_x * 3 + 1] = 0x00; r0[last_x * 3 + 2] = 0xff;
+            r1[(last_x - 1) * 3 + 0] = 0x00; r1[(last_x - 1) * 3 + 1] = 0x00; r1[(last_x - 1) * 3 + 2] = 0xff;
+            remote_test_t s = {0};
+            printer_io_t io = {.ctx = &s, .write = rp_write};
+            void *job = dj->job_begin(dj, &io, 600, 0);
+            int rc = job ? dj->page_begin(job, w, h, 3) : -1;
+            if (!rc) rc = dj->page_line(job, 0, r0);
+            if (!rc) rc = dj->page_line(job, 1, r1);
+            if (!rc) rc = dj->page_line(job, 2, r0);
+            if (!rc) rc = dj->page_line(job, 3, r1);
+            if (!rc) rc = dj->page_end(job);
+            int end = job ? dj->job_end(job) : -1;
+            if (rc || end || s.sent < 64)
+                fail(dj, "hp-deskjet1110 Mode10 sentinel blue/white edge case");
+        }
+        free(r0);
+        free(r1);
+    }
+
+    // Samsung QPDL color v5 (heap j->ink + j->p[i].enc) smoke check.
+    {
+        const printer_driver_t *sc = printer_driver_find("samsung-qpdl-color5");
+        if (sc) {
+            uint8_t urf600[512];
+            size_t u6_len = 0;
+            memcpy(urf600, "UNIRAST\0\0\0\0\1", 12); u6_len = 12;
+            uint8_t ph6[32] = {0};
+            ph6[0] = 24; ph6[1] = 1; ph6[3] = 4;
+            ph6[14] = (4960 >> 8) & 255; ph6[15] = 4960 & 255;
+            ph6[18] = (256 >> 8) & 255;  ph6[19] = 256 & 255;
+            ph6[22] = (600 >> 8) & 255;  ph6[23] = 600 & 255;
+            memcpy(urf600 + u6_len, ph6, 32); u6_len += 32;
+            urf600[u6_len++] = 15;
+            urf600[u6_len++] = 63; urf600[u6_len++] = 0x10; urf600[u6_len++] = 0x80; urf600[u6_len++] = 0xe0;
+            urf600[u6_len++] = 128;
+            urf600[u6_len++] = 239;
+            urf600[u6_len++] = 128;
+            remote_test_t s = {0};
+            printer_io_t io = {.ctx = &s, .write = rp_write};
+            if (rp_render_raster_mem(sc, &io, urf600, u6_len, "color", rp_stop) || s.sent < 100)
+                fail(sc, "samsung-qpdl-color5 heap ink/jbig1 color URF");
+        }
+    }
 }
 
 int main(void)

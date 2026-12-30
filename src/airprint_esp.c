@@ -1149,7 +1149,7 @@ static esp_err_t announce(const char *hostname)
             {"Color", color ? "T" : "F"},
             {"UUID", s_uuid},
             {"URF", urf},
-            {"pdl", s_cfg.pdf_spool_bytes && !sys ? AIRPRINT_PDL_PDF : AIRPRINT_PDL},
+            {"pdl", AIRPRINT_PDL},
             {"priority", "50"},
             {"adminurl", adminurl},
             {"note", ""},

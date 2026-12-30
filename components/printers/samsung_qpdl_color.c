@@ -81,6 +81,8 @@ struct qpdlc_job {
     size_t band_bytes, out_cap, jbig_len;
     uint8_t *out_buf;
     qpdlc_plane_t p[4]; // 0=C, 1=M, 2=Y, 3=K
+    // Per-row CMYK ink lives on the heap; 20 KB on a 16 KB ESP32 stack overflows.
+    uint8_t ink[4][5120];
 };
 
 static void put_be16(uint8_t *p, uint16_t v)
@@ -355,14 +357,14 @@ static int flush_band_v5(qpdlc_job_t *j)
     }
     // Emit auxiliary 0x13 and 0x14 BIH records once before the first band on this page.
     if (!j->bih_sent) {
-        jbig1_enc_t probe;
-        if (jbig1_enc_init(&probe, j->width, QPDLC_BAND_H, QPDLC_BAND_H, emit_v5_band, j))
+        jbig1_enc_t *probe = &j->p[0].enc;
+        if (jbig1_enc_init(probe, j->width, QPDLC_BAND_H, QPDLC_BAND_H, emit_v5_band, j))
             return -1;
-        probe.no_tp = true;
+        probe->no_tp = true;
         uint8_t aux[40] = {0x13, 0, 0, 0, 0x23, 0x15};
         aux[15] = 0x14;
-        jbig1_enc_bih(&probe, aux + 16);
-        jbig1_enc_free(&probe);
+        jbig1_enc_bih(probe, aux + 16);
+        jbig1_enc_free(probe);
         aux[36] = 0x00;
         aux[37] = 0x00;
         aux[38] = 0x01;
@@ -377,16 +379,16 @@ static int flush_band_v5(qpdlc_job_t *j)
     for (int idx = 0; idx < count; idx++) {
         int pi = order_cmyk[idx];
         uint8_t color_nr = (uint8_t)(pi + 1);
-        jbig1_enc_t e;
+        jbig1_enc_t *e = &j->p[pi].enc;
         j->jbig_len = 0;
-        if (jbig1_enc_init(&e, j->width, QPDLC_BAND_H, QPDLC_BAND_H, emit_v5_band, j))
+        if (jbig1_enc_init(e, j->width, QPDLC_BAND_H, QPDLC_BAND_H, emit_v5_band, j))
             return -1;
-        e.no_tp = true;
+        e->no_tp = true;
         int rc = 0;
         for (int row = 0; row < QPDLC_BAND_H && !rc; row++)
-            rc = jbig1_enc_row(&e, j->p[pi].band + (size_t)row * (size_t)j->row_bytes);
-        rc = rc || jbig1_enc_finish(&e, false);
-        jbig1_enc_free(&e);
+            rc = jbig1_enc_row(e, j->p[pi].band + (size_t)row * (size_t)j->row_bytes);
+        rc = rc || jbig1_enc_finish(e, false);
+        jbig1_enc_free(e);
         if (rc)
             return -1;
         uint8_t hdr[12];
@@ -701,12 +703,11 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
 
 static int put_active_line(qpdlc_job_t *j, const uint8_t *px)
 {
-    uint8_t ink[4][5120];
     int first_plane = j->bpp == 1 ? 3 : 0;
     bool have_px = px && j->src_w > j->left;
 
     if (have_px) {
-        memset(ink, 0, sizeof(ink));
+        memset(j->ink, 0, sizeof(j->ink));
         int limit = j->src_w - j->left;
         if (limit > j->active_w)
             limit = j->active_w;
@@ -717,12 +718,12 @@ static int put_active_line(qpdlc_job_t *j, const uint8_t *px)
                 int k = c < m ? c : m;
                 if (y < k)
                     k = y;
-                ink[0][x] = (uint8_t)(c - k);
-                ink[1][x] = (uint8_t)(m - k);
-                ink[2][x] = (uint8_t)(y - k);
-                ink[3][x] = (uint8_t)k;
+                j->ink[0][x] = (uint8_t)(c - k);
+                j->ink[1][x] = (uint8_t)(m - k);
+                j->ink[2][x] = (uint8_t)(y - k);
+                j->ink[3][x] = (uint8_t)k;
             } else {
-                ink[3][x] = (uint8_t)(255 - s[0]);
+                j->ink[3][x] = (uint8_t)(255 - s[0]);
             }
         }
     }
@@ -731,7 +732,7 @@ static int put_active_line(qpdlc_job_t *j, const uint8_t *px)
         for (int i = first_plane; i < 4; i++) {
             if (have_px) {
                 memset(j->p[i].band, 0, (size_t)j->row_bytes);
-                dither_row_bits(&j->p[i], ink[i], j->active_w, j->p[i].band, false, 0);
+                dither_row_bits(&j->p[i], j->ink[i], j->active_w, j->p[i].band, false, 0);
                 if (jbig1_enc_row(&j->p[i].enc, j->p[i].band))
                     return -1;
             } else {
@@ -750,7 +751,7 @@ static int put_active_line(qpdlc_job_t *j, const uint8_t *px)
         if (have_px) {
             if (!col_major)
                 memset(dst, 0, (size_t)j->row_bytes);
-            dither_row_bits(&j->p[i], ink[i], j->active_w, dst, col_major, j->band_y);
+            dither_row_bits(&j->p[i], j->ink[i], j->active_w, dst, col_major, j->band_y);
         } else {
             memset(j->p[i].err, 0, (size_t)(j->active_w + 2) * sizeof(int16_t));
             if (col_major) {

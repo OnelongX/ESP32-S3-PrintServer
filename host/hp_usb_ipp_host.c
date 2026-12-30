@@ -1,4 +1,4 @@
-// Exercise the streaming HTTP transport and PWG/URF encoders over a synthetic USB pair.
+// Exercise the real HTTP spool and PWG encoder together over a synthetic USB pair.
 #include "printer_driver.h"
 #include "../src/remote_print.h"
 #include <assert.h>
@@ -16,9 +16,8 @@ typedef int esp_err_t;
 typedef struct { unsigned vid, pid; bool ipp_usb, ipp_usb_vendor; } usb_printer_info_t;
 static bool held;
 static unsigned ms;
-static uint8_t packet[6*1024*1024];
-static size_t sent, left, total_streamed;
-static bool discard_mode;
+static uint8_t packet[12*1024*1024];
+static size_t sent, left;
 static const char *reply;
 static int64_t esp_timer_get_time(void) { return (int64_t)ms * 1000; }
 static bool usb_printer_connected(void) { return true; }
@@ -43,17 +42,14 @@ static void usb_printer_cancel(void) { assert(held); }
 static int usb_printer_flush(void) { return held ? 0 : -1; }
 static int usb_printer_write(const uint8_t *data, size_t len)
 {
-    assert(held);
-    total_streamed += len;
-    if (discard_mode) return 0;
-    assert(len <= sizeof packet - sent);
+    assert(held && len <= sizeof packet - sent);
     memcpy(packet + sent, data, len);
     sent += len;
     return 0;
 }
 static int usb_printer_read(uint8_t *data, size_t cap, uint32_t wait)
 {
-    assert(held && total_streamed && cap);
+    assert(held && sent && cap);
     if (ms < 3000 || !left) { ms += wait; return 0; }
     *data = (uint8_t)*reply++;
     --left;
@@ -61,48 +57,77 @@ static int usb_printer_read(uint8_t *data, size_t cap, uint32_t wait)
 }
 #include "../src/usb_ipp.c"
 
-extern const printer_driver_t hp_deskjet_2700_driver, generic_ipp_usb_driver;
-extern const printer_driver_t generic_urf_ippusb_driver, hp_m15w_driver;
+extern const printer_driver_t hp_deskjet_2700_driver, generic_ipp_usb_driver, hp_m15w_driver;
 static int write_cb(void *ctx, const uint8_t *buf, size_t n) { (void)ctx; return usb_ipp_write(buf,n); }
-static int sync_cb(void *ctx, const char *what) { (void)ctx; assert(!what || !strcmp(what, "IPP") || !strcmp(what, "UNIRAST")); return usb_ipp_sync(); }
+static int sync_cb(void *ctx, const char *what)
+{
+    (void)ctx;
+    assert(!what || !strcmp(what, "IPP") || !strcmp(what, "UNIRAST"));
+    return usb_ipp_sync();
+}
 static int read_cb(void *ctx, uint8_t *buf, size_t cap, uint32_t wait) { (void)ctx; return usb_ipp_read(buf, cap, wait); }
 static unsigned be32(const uint8_t *b) { return b[0]*16777216u + b[1]*65536u + b[2]*256u + b[3]; }
-static const uint8_t *find_bytes(const uint8_t *buf, size_t n, const char *s)
+static const uint8_t *find_bytes_in(const uint8_t *buf, size_t len, const char *s)
 {
-    size_t sl = strlen(s);
-    for (size_t i = 0; i + sl <= n; i++)
-        if (!memcmp(buf + i, s, sl)) return buf + i;
+    size_t slen = strlen(s);
+    for (size_t i = 0; i + slen <= len; i++)
+        if (!memcmp(buf + i, s, slen)) return buf + i;
     return NULL;
 }
 
-static size_t unchunk_packet(uint8_t *out, size_t out_cap)
+static const uint8_t *find_bytes(const char *s)
 {
-    const char *h = (const char *)packet;
+    return find_bytes_in(packet, sent, s);
+}
+
+static void verify_chunked_wire(const uint8_t *wire, size_t wire_len,
+                                uint8_t *body_head, size_t body_head_cap,
+                                size_t *out_head_len, size_t *out_body_total)
+{
+    const char *h = (const char *)wire;
     const char *end = strstr(h, "\r\n\r\n");
-    assert(end);
+    assert(end && (size_t)(end + 4 - h) < wire_len);
     size_t hlen = (size_t)(end + 4 - h);
-    const char *p = (const char *)packet + hlen;
-    size_t left_in = sent - hlen, used = 0;
-    while (left_in) {
-        size_t sz = 0, hl = 0;
-        assert(parse_chunk_head(p, left_in, &sz, &hl));
-        p += hl; left_in -= hl;
-        if (sz == 0) break;
-        assert(sz <= left_in && used + sz <= out_cap);
-        memcpy(out + used, p, sz);
-        used += sz;
-        p += sz; left_in -= sz;
-        if (left_in >= 2 && p[0] == '\r' && p[1] == '\n') { p += 2; left_in -= 2; }
+    assert(strstr(h, "POST /ipp/print HTTP/1.1") == h);
+    const char *te = strstr(h, "Transfer-Encoding: chunked\r\n");
+    assert(te && te < end);
+    const char *cl = strstr(h, "Content-Length:");
+    assert(!cl || cl > end);
+
+    size_t pos = hlen, total = 0, copied = 0;
+    bool done = false;
+    while (pos < wire_len) {
+        size_t csz = 0, chlen = 0;
+        assert(parse_chunk_head((const char *)wire + pos, wire_len - pos, &csz, &chlen));
+        pos += chlen;
+        if (csz == 0) {
+            assert(pos + 2 == wire_len && wire[pos] == '\r' && wire[pos + 1] == '\n');
+            pos += 2;
+            done = true;
+            break;
+        }
+        assert(csz + 2 <= wire_len - pos);
+        if (copied < body_head_cap) {
+            size_t take = body_head_cap - copied;
+            if (take > csz) take = csz;
+            memcpy(body_head + copied, wire + pos, take);
+            copied += take;
+        }
+        pos += csz;
+        assert(wire[pos] == '\r' && wire[pos + 1] == '\n');
+        pos += 2;
+        total += csz;
     }
-    return used;
+    assert(done && pos == wire_len && total > 0);
+    *out_head_len = copied;
+    *out_body_total = total;
 }
 
 static void test(const char *r, size_t n, int dpi, bool ok)
 {
     const printer_driver_t *d = &hp_deskjet_2700_driver;
     printer_io_t io = {.write=write_cb, .sync=sync_cb};
-    sent = ms = total_streamed = 0;
-    discard_mode = false;
+    sent = ms = 0;
     left = n;
     reply = r;
     assert(!usb_ipp_open(0x03f0,0x1853,0,0,false));
@@ -111,16 +136,13 @@ static void test(const char *r, size_t n, int dpi, bool ok)
     assert(ms >= 3000 && !left);
     const char *h = (const char *)packet;
     const char *end = strstr(h, "\r\n\r\n");
-    assert(end && strstr(h, "Transfer-Encoding: chunked") && strstr(h,"POST /ipp/print HTTP/1.1"));
-    assert(chunked_complete(end + 4, sent - (size_t)(end + 4 - h)));
-    uint8_t *body = malloc(sent);
-    assert(body);
-    size_t blen = unchunk_packet(body, sent);
-    assert(blen >= 8 && !memcmp(body, "\2\0\0\2\0\0\0\1",8) && find_bytes(body, blen, "image/pwg-raster"));
-    const uint8_t *page = find_bytes(body, blen, "RaS2PwgRaster");
-    assert(page && page+4+1796 < body+blen && be32(page+4+276) == (unsigned)dpi);
+    const char *cl = strstr(h, "Content-Length: ");
+    assert(end && cl && !strstr(h, "Transfer-Encoding") && strstr(h,"POST /ipp/print HTTP/1.1"));
+    assert((size_t)atoi(cl+16) == sent - (size_t)(end+4-h));
+    assert(!memcmp(end+4, "\2\0\0\2\0\0\0\1",8) && find_bytes("image/pwg-raster"));
+    const uint8_t *page = find_bytes("RaS2PwgRaster");
+    assert(page && page+4+1796 < packet+sent && be32(page+4+276) == (unsigned)dpi);
     assert(be32(page+4+388) == 24 && be32(page+4+400) == 19);
-    free(body);
     usb_ipp_close();
     assert(!held);
 }
@@ -142,27 +164,23 @@ static void test_remote(void)
     uint8_t *bits = calloc(RP_MAX_PAGES,RP_PAGE), row[RP_WIDTH];
     assert(bits);
     for(size_t page=0;page<RP_MAX_PAGES;page++)memset(bits+page*RP_PAGE+310*900,0xff,310*40);
-    sent = ms = total_streamed = 0; discard_mode = false;
+    sent = ms = 0;
     assert(!usb_ipp_open(0x03f0,0x1853,0,0,false));
     assert(!rp_render(d,&io,bits,RP_MAX_PAGES*RP_PAGE,row,stop_requested));
-    assert(sent > 0); // streamed directly without multi-MB PSRAM spool
+    assert(!sent); // only commit a fully rendered job
     reply=FIXED "\2\0\0\0\0\0\0\1\3";
     left=sizeof(FIXED)-1+9;
     assert(!usb_ipp_sync() && sent && !left);
-    uint8_t *body = malloc(sent);
-    assert(body);
-    size_t blen = unchunk_packet(body, sent);
-    const uint8_t *page=find_bytes(body,blen,"RaS2PwgRaster");
+    const uint8_t *page=find_bytes("RaS2PwgRaster");
     assert(page && be32(page+4+276)==300 && be32(page+4+388)==8);
     unsigned pages=0;
-    for(size_t i=0;i+9<blen;i++)if(!memcmp(body+i,"PwgRaster",9))pages++;
+    for(size_t i=0;i+9<sent;i++)if(!memcmp(packet+i,"PwgRaster",9))pages++;
     assert(pages==RP_MAX_PAGES);
-    free(body);
     usb_ipp_close();
     stop=true;
-    sent=total_streamed=0;
+    sent=0;
     assert(!usb_ipp_open(0x03f0,0x1853,0,0,false));
-    assert(rp_render(d,&io,bits,RP_PAGE,row,stop_requested)<0);
+    assert(rp_render(d,&io,bits,RP_PAGE,row,stop_requested)<0 && !sent);
     usb_ipp_close();
     free(bits);
 
@@ -182,7 +200,7 @@ static void test_remote(void)
         opr300[p300++] = 0;
         rem300 -= r;
     }
-    stop = false; sent = ms = total_streamed = 0;
+    stop = false; sent = ms = 0;
     assert(!usb_ipp_open(0x03f0,0x1853,0,0,false));
     assert(!rp_render_mono600(d, &io, opr300, p300, row600, stop_requested));
     reply = FIXED "\2\0\0\0\0\0\0\1\3";
@@ -192,14 +210,14 @@ static void test_remote(void)
 
     uint8_t opr600_hdr[18] = {'O','P','R','1', RP600_WIDTH&255,(RP600_WIDTH>>8)&255,0,0,
                               RP600_HEIGHT&255,(RP600_HEIGHT>>8)&255,0,0, 600&255,(600>>8)&255, 1,0, 0,0};
-    sent = total_streamed = 0;
+    sent = 0;
     assert(!usb_ipp_open(0x03f0,0x1853,0,0,false));
     assert(rp_render_mono600(d, &io, opr600_hdr, sizeof opr600_hdr, row600, stop_requested) < 0 && !sent);
     usb_ipp_close();
     free(opr300);
     free(row600);
 
-    // 24-bit sRGB Color URF remote job on DeskJet 2700 -> streams 24-bit sRGB PWG Raster.
+    // 24-bit sRGB Color URF remote job on DeskJet 2700 -> spools 24-bit sRGB PWG Raster.
     assert(rp_color_supported(d));
     uint8_t curf[512];
     size_t curf_len = 0;
@@ -219,23 +237,24 @@ static void test_remote(void)
         curf[curf_len++] = 128;
         rem_y -= run;
     }
-    stop = false; sent = ms = total_streamed = 0;
+    stop = false; sent = ms = 0;
     assert(!usb_ipp_open(0x03f0, 0x1853, 0, 0, false));
     assert(!rp_render_raster_mem(d, &io, curf, curf_len, "color", stop_requested));
+    assert(!sent); // deferred commit until usb_ipp_sync()
     reply = FIXED "\2\0\0\0\0\0\0\1\3";
     left = sizeof(FIXED) - 1 + 9;
     assert(!usb_ipp_sync() && sent && !left);
-    body = malloc(sent);
-    assert(body);
-    blen = unchunk_packet(body, sent);
-    const uint8_t *cpage = find_bytes(body, blen, "RaS2PwgRaster");
-    assert(cpage && cpage + 4 + 1796 < body + blen);
+    const uint8_t *cpage = find_bytes("RaS2PwgRaster");
+    assert(cpage && cpage + 4 + 1796 < packet + sent);
     assert(be32(cpage + 4 + 276) == 300 && be32(cpage + 4 + 388) == 24 && be32(cpage + 4 + 400) == 19);
-    free(body);
     usb_ipp_close();
 
-    // Cancelled color URF before open fails cleanly with 0 bytes.
-    stop = true; sent = total_streamed = 0;
+    // Truncated or cancelled color URF must fail and send 0 bytes.
+    sent = 0;
+    assert(!usb_ipp_open(0x03f0, 0x1853, 0, 0, false));
+    assert(rp_render_raster_mem(d, &io, curf, curf_len - 4, "color", stop_requested) < 0 && !sent);
+    usb_ipp_close();
+    stop = true; sent = 0;
     assert(!usb_ipp_open(0x03f0, 0x1853, 0, 0, false));
     assert(rp_render_raster_mem(d, &io, curf, curf_len, "color", stop_requested) < 0 && !sent);
     usb_ipp_close();
@@ -243,6 +262,9 @@ static void test_remote(void)
 
 static void test_m30a_standard_ipp_usb(void)
 {
+    // HP LaserJet MFP M30a (03f0:bf2a) over standard 7/1/4 IPP-over-USB:
+    // verifies 3-second pre-first-byte wake patience across both Get-Printer-Attributes
+    // and Print-Job exchanges in one usb_ipp session.
     static const uint8_t caps_reply[] =
         "HTTP/1.1 200 OK\r\nContent-Length: 79\r\n\r\n"
         "\x02\x00\x00\x00\x00\x00\x00\x01\x04"
@@ -252,16 +274,16 @@ static void test_m30a_standard_ipp_usb(void)
         "\x03";
     static const char print_ok[] = FIXED "\2\0\0\0\0\0\0\1\3";
     s_sim_usb = (usb_printer_info_t){0x03f0, 0xbf2a, true, false};
-    assert(usb_ipp_open(0x03f0, 0xbf2a, 0, 0, false) < 0 && !held);
+    assert(usb_ipp_open(0x03f0, 0xbf2a, 0, 0, false) < 0 && !held); // must require standard 7/1/4
     assert(!usb_ipp_open(0x03f0, 0xbf2a, 0, 0, true) && held);
-    sent = ms = total_streamed = 0; discard_mode = false;
+    sent = ms = 0;
     reply = (const char *)caps_reply;
     left = sizeof(caps_reply) - 1;
     printer_io_t io = {.write = write_cb, .sync = sync_cb, .read = read_cb};
     const printer_driver_t *d = &generic_ipp_usb_driver;
     void *job = d->job_begin(d, &io, 600, 0);
     assert(job && ms >= 3000 && !left);
-    sent = ms = total_streamed = 0;
+    sent = ms = 0; // simulate a second 3-second laser wake/processing pause on Print-Job
     reply = print_ok;
     left = sizeof(print_ok) - 1;
     uint8_t row[16 * 3];
@@ -270,73 +292,235 @@ static void test_m30a_standard_ipp_usb(void)
     for (int y = 0; y < 4; y++) assert(!d->page_line(job, y, row));
     assert(!d->page_end(job));
     assert(!d->job_end(job) && ms >= 3000 && !left);
-    uint8_t *body = malloc(sent);
-    assert(body);
-    size_t blen = unchunk_packet(body, sent);
-    const uint8_t *urf = find_bytes(body, blen, "UNIRAST");
-    assert(urf && urf + 44 <= body + blen && urf[12] == 8 && urf[13] == 0 && be32(urf + 32) == 300);
-    free(body);
+    const uint8_t *urf = find_bytes("UNIRAST");
+    assert(urf && urf + 44 <= packet + sent && urf[12] == 8 && urf[13] == 0 && be32(urf + 32) == 300);
     usb_ipp_close();
     assert(!held);
     s_sim_usb = (usb_printer_info_t){0x03f0, 0x1853, true, true};
 }
 
-static void test_streaming_over_4mib(void)
+static void test_large_color_photo_streaming(void)
 {
-    // Verify DeskJet 2700 streaming effortlessly sends > 5 MiB without OOM or spool cap.
-    s_sim_usb = (usb_printer_info_t){0x03f0, 0x1853, true, true};
-    sent = ms = total_streamed = 0;
-    discard_mode = true;
-    static const char ok_hdr[] =
-        "POST /ipp/print HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/ipp\r\n"
-        "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    // Reproduces the 300 dpi A4 color photo (2478 x 3506) that previously hit
+    // the 4 MiB spool limit at line 1515/3506 (~4.19 MB). Fill 1300 rows with
+    // high-entropy RGB pixels so PackBits PWG output exceeds 8 MiB and streams
+    // via Transfer-Encoding: chunked with 0 spool blocks retained after spill.
+    const printer_driver_t *d = &hp_deskjet_2700_driver;
+    printer_io_t io = {.write = write_cb, .sync = sync_cb};
+    const int w = 2478, h = 3506;
+    uint8_t *row = malloc((size_t)w * 3u);
+    assert(row);
+
+    static const char chunked_ok[] =
+        "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "4\r\n\2\0\0\0\r\n5\r\n\0\0\0\1\3\r\n0\r\n\r\n";
+    sent = ms = 0;
+    reply = chunked_ok;
+    left = sizeof(chunked_ok) - 1;
     assert(!usb_ipp_open(0x03f0, 0x1853, 0, 0, false));
-    assert(!usb_ipp_write((const uint8_t *)ok_hdr, sizeof(ok_hdr) - 1));
-    uint8_t chunk_data[4096];
-    memset(chunk_data, 0x55, sizeof chunk_data);
-    for (int i = 0; i < 1300; i++) { // 1300 * 4096 = 5.08 MiB > old 4 MiB spool cap
+    void *job = d->job_begin(d, &io, 300, 0);
+    assert(job && !usb_ipp_wrote());
+    assert(!d->page_begin(job, w, h, 3));
+    uint32_t rng = 0x12345678u;
+    bool saw_spill = false;
+    for (int y = 0; y < h; y++) {
+        if (y < 1300) {
+            for (int x = 0; x < w * 3; x++) {
+                rng = rng * 1664525u + 1013904223u;
+                row[x] = (uint8_t)(rng >> 24);
+            }
+            assert(!d->page_line(job, y, row));
+        } else {
+            assert(!d->page_line(job, y, NULL));
+        }
+        if (usb_ipp_wrote()) {
+            saw_spill = true;
+            assert(s.nblocks == 0 && s.streaming);
+        }
+    }
+    assert(saw_spill && sent > 8u * 1024u * 1024u);
+    assert(!d->page_end(job));
+    assert(!d->job_end(job));
+    assert(ms >= 3000 && !left && s.nblocks == 0 && !s.streaming);
+
+    uint8_t head_buf[4096];
+    size_t head_len = 0, body_total = 0;
+    verify_chunked_wire(packet, sent, head_buf, sizeof(head_buf), &head_len, &body_total);
+    assert(body_total > 8u * 1024u * 1024u);
+    assert(!memcmp(head_buf, "\2\0\0\2\0\0\0\1", 8));
+    assert(find_bytes_in(head_buf, head_len, "image/pwg-raster"));
+    const uint8_t *page = find_bytes_in(head_buf, head_len, "RaS2PwgRaster");
+    assert(page && page + 4 + 1796 <= head_buf + head_len);
+    assert(be32(page + 4 + 276) == 300 && be32(page + 4 + 388) == 24 && be32(page + 4 + 400) == 19);
+    usb_ipp_close();
+    assert(!held && !usb_ipp_wrote());
+
+    // Streamed DeskJet job must still fail when the printer returns an IPP error.
+    static const char ipp_err[] = FIXED "\2\0\4\0\0\0\0\1\3";
+    sent = ms = 0;
+    reply = ipp_err;
+    left = sizeof(ipp_err) - 1;
+    assert(!usb_ipp_open(0x03f0, 0x1853, 0, 0, false));
+    job = d->job_begin(d, &io, 300, 0);
+    assert(job && !d->page_begin(job, w, 120, 3));
+    for (int y = 0; y < 120; y++) {
+        for (int x = 0; x < w * 3; x++) {
+            rng = rng * 1664525u + 1013904223u;
+            row[x] = (uint8_t)(rng >> 24);
+        }
+        assert(!d->page_line(job, y, row));
+    }
+    assert(usb_ipp_wrote() && !d->page_end(job));
+    assert(d->job_end(job) < 0 && !left);
+    usb_ipp_close();
+    free(row);
+}
+
+static void test_standard_ipp_usb_streaming(void)
+{
+    // Two-phase standard 7/1/4 session: small spooled Get-Printer-Attributes
+    // followed by a >5 MiB streamed chunked color Print-Job.
+    static const uint8_t caps_reply[] =
+        "HTTP/1.1 200 OK\r\nContent-Length: 83\r\n\r\n"
+        "\x02\x00\x00\x00\x00\x00\x00\x01\x04"
+        "\x49\x00\x19" "document-format-supported" "\x00\x09" "image/urf"
+        "\x44\x00\x0d" "urf-supported" "\x00\x06" "SRGB24"
+        "\x44\x00\x00\x00\x05" "RS300"
+        "\x03";
+    static const char print_ok[] = FIXED "\2\0\0\0\0\0\0\1\3";
+    s_sim_usb = (usb_printer_info_t){0x03f0, 0xbf2a, true, false};
+    assert(!usb_ipp_open(0x03f0, 0xbf2a, 0, 0, true) && held);
+    sent = ms = 0;
+    reply = (const char *)caps_reply;
+    left = sizeof(caps_reply) - 1;
+    printer_io_t io = {.write = write_cb, .sync = sync_cb, .read = read_cb};
+    const printer_driver_t *d = &generic_ipp_usb_driver;
+    void *job = d->job_begin(d, &io, 300, 0);
+    assert(job && ms >= 3000 && !left);
+    // Reset wire capture buffer for Exchange 2 (Print-Job).
+    sent = ms = 0;
+    reply = print_ok;
+    left = sizeof(print_ok) - 1;
+    const int w = 2480, h = 750;
+    uint8_t *row = malloc((size_t)w * 3u);
+    assert(row);
+    uint32_t rng = 0x87654321u;
+    assert(!d->page_begin(job, w, h, 3));
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w * 3; x++) {
+            rng = rng * 1664525u + 1013904223u;
+            row[x] = (uint8_t)(rng >> 24);
+        }
+        assert(!d->page_line(job, y, row));
+    }
+    assert(s.streaming && s.nblocks == 0 && sent > 5u * 1024u * 1024u);
+    assert(!d->page_end(job));
+    assert(!d->job_end(job) && ms >= 3000 && !left);
+    uint8_t head_buf[2048];
+    size_t head_len = 0, body_total = 0;
+    verify_chunked_wire(packet, sent, head_buf, sizeof(head_buf), &head_len, &body_total);
+    assert(body_total > 5u * 1024u * 1024u);
+    const uint8_t *urf = find_bytes_in(head_buf, head_len, "UNIRAST");
+    assert(urf && urf + 44 <= head_buf + head_len && urf[12] == 24 && urf[13] == 1 && be32(urf + 32) == 300);
+    free(row);
+    usb_ipp_close();
+    assert(!held);
+    s_sim_usb = (usb_printer_info_t){0x03f0, 0x1853, true, true};
+}
+
+static void test_stream_abort_clean_close(void)
+{
+    // Abort a streamed chunked request mid-stream without 0\r\n\r\n or sync():
+    // usb_ipp_close() must terminate the HTTP chunk framing and drain the
+    // printer's reply so the next job starts on a clean HTTP boundary.
+    static const char hdr[] =
+        "POST /ipp/print HTTP/1.1\r\nHost: localhost\r\n"
+        "Content-Type: application/ipp\r\nTransfer-Encoding: chunked\r\n"
+        "Connection: close\r\n\r\n";
+    static const char abort_reply[] = FIXED "\2\0\4\0\0\0\0\1\3";
+    uint8_t chunk[4096];
+    memset(chunk, 0x5a, sizeof(chunk));
+
+    sent = ms = 0;
+    assert(!usb_ipp_open(0x03f0, 0x1853, 0, 0, false));
+    assert(!usb_ipp_write((const uint8_t *)hdr, sizeof(hdr) - 1));
+    for (int i = 0; i < 160; i++) {
         assert(!usb_ipp_write((const uint8_t *)"1000\r\n", 6));
-        assert(!usb_ipp_write(chunk_data, sizeof chunk_data));
+        assert(!usb_ipp_write(chunk, sizeof(chunk)));
         assert(!usb_ipp_write((const uint8_t *)"\r\n", 2));
     }
-    assert(!usb_ipp_write((const uint8_t *)"0\r\n\r\n", 5));
-    assert(total_streamed > 5u * 1024u * 1024u);
-    reply = FIXED "\2\0\0\0\0\0\0\1\3";
-    left = sizeof(FIXED) - 1 + 9;
-    assert(!usb_ipp_sync() && !left);
+    assert(s.streaming && s.nblocks == 0 && usb_ipp_wrote() && sent > USB_IPP_SPOOL_MAX);
+    reply = abort_reply;
+    left = sizeof(abort_reply) - 1;
     usb_ipp_close();
-    discard_mode = false;
-    assert(!held);
+    assert(!held && !left);
+    assert(sent >= 5 && !memcmp(packet + sent - 5, "0\r\n\r\n", 5));
+
+    // Next job must succeed cleanly after the drained abort.
+    RUN(FIXED "\2\0\0\0\0\0\0\1\3", 150, true);
 }
 
-static void test_urf_ippusb_streaming(void)
+static void test_m15w_streaming_usb_ipp(void)
 {
-    // Verify hp-m15w (multipage) and generic-urf-ippusb (single-page) stream chunked UNIRAST.
-    s_sim_usb = (usb_printer_info_t){0x03f0, 0x8f2a, true, false};
+    // HP LaserJet Pro M15w (03f0:8f2a) over standard 7/1/4 usb_ipp:
+    // 1. Small 3-page remote mono print stays in the 512 KiB reversible spool (!sent before sync).
+    // 2. Large >1.5 MiB multi-page 600 dpi job spills cleanly into live chunked USB streaming.
+    const printer_driver_t *d = &hp_m15w_driver;
     static const char print_ok[] = FIXED "\2\0\0\0\0\0\0\1\3";
-    printer_io_t io = {.write = write_cb, .sync = sync_cb};
-    uint8_t row[16];
-    memset(row, 0x40, sizeof row);
+    s_sim_usb = (usb_printer_info_t){0x03f0, 0x8f2a, true, false};
 
-    sent = total_streamed = 0; ms = 3000; discard_mode = false;
-    reply = print_ok; left = sizeof(print_ok) - 1;
+    bool stop = false;
+    printer_io_t io_nosync = {.write = write_cb, .ctx = &stop};
+    uint8_t *bits = calloc(RP_MAX_PAGES, RP_PAGE), row[RP_WIDTH];
+    assert(bits);
+    for (size_t pg = 0; pg < RP_MAX_PAGES; pg++)
+        memset(bits + pg * RP_PAGE + 310 * 800, 0xff, 310 * 16);
+    sent = ms = 0;
     assert(!usb_ipp_open(0x03f0, 0x8f2a, 0, 0, true));
-    void *job = hp_m15w_driver.job_begin(&hp_m15w_driver, &io, 300, 0);
+    assert(!rp_render(d, &io_nosync, bits, RP_MAX_PAGES * RP_PAGE, row, stop_requested));
+    assert(!sent && !usb_ipp_wrote());
+    reply = print_ok;
+    left = sizeof(print_ok) - 1;
+    ms = 3000;
+    assert(!usb_ipp_sync() && sent && !left);
+    assert(find_bytes("Content-Length: ") && find_bytes("UNIRAST"));
+    usb_ipp_close();
+    free(bits);
+
+    // Multi-page >1.5 MiB 600 dpi noisy mono stream -> spills past 512 KiB spool.
+    printer_io_t io = {.write = write_cb, .sync = sync_cb};
+    const int w = 4960, h = 200;
+    uint8_t *row600 = malloc((size_t)w);
+    assert(row600);
+    sent = 0;
+    ms = 3000;
+    reply = print_ok;
+    left = sizeof(print_ok) - 1;
+    assert(!usb_ipp_open(0x03f0, 0x8f2a, 0, 0, true));
+    void *job = d->job_begin(d, &io, 600, 0);
     assert(job);
-    assert(!hp_m15w_driver.page_begin(job, 16, 4, 1));
-    assert(sent > 0); // streaming started immediately on page_begin
-    for (int y = 0; y < 4; y++) assert(!hp_m15w_driver.page_line(job, y, row));
-    assert(!hp_m15w_driver.page_end(job));
-    assert(!hp_m15w_driver.page_begin(job, 16, 4, 1));
-    for (int y = 0; y < 4; y++) assert(!hp_m15w_driver.page_line(job, y, row));
-    assert(!hp_m15w_driver.page_end(job));
-    assert(!hp_m15w_driver.job_end(job) && !left);
-    uint8_t *body = malloc(sent);
-    assert(body);
-    size_t blen = unchunk_packet(body, sent);
-    const uint8_t *urf = find_bytes(body, blen, "UNIRAST");
-    assert(urf && be32(urf + 8) == 0); // streaming page count = 0
-    free(body);
+    uint32_t rng = 0xdeadbeefu;
+    for (int pg = 0; pg < 2; pg++) {
+        assert(!d->page_begin(job, w, h, 1));
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                rng = rng * 1664525u + 1013904223u;
+                row600[x] = (uint8_t)(rng >> 24);
+            }
+            assert(!d->page_line(job, y, row600));
+        }
+        assert(!d->page_end(job));
+    }
+    assert(s.streaming && s.nblocks == 0 && usb_ipp_wrote() && sent > 1500u * 1024u);
+    assert(!d->job_end(job) && !left && !s.streaming);
+    uint8_t head_buf[2048];
+    size_t head_len = 0, body_total = 0;
+    verify_chunked_wire(packet, sent, head_buf, sizeof(head_buf), &head_len, &body_total);
+    assert(body_total > 1500u * 1024u);
+    const uint8_t *urf = find_bytes_in(head_buf, head_len, "UNIRAST");
+    assert(urf && urf + 44 <= head_buf + head_len);
+    assert(be32(urf + 8) == 0 && urf[12] == 8 && urf[13] == 0 && be32(urf + 32) == 600);
+    free(row600);
     usb_ipp_close();
     assert(!held);
     s_sim_usb = (usb_printer_info_t){0x03f0, 0x1853, true, true};
@@ -346,13 +530,22 @@ int main(void)
 {
     test_remote();
     test_m30a_standard_ipp_usb();
-    test_streaming_over_4mib();
-    test_urf_ippusb_streaming();
+    test_large_color_photo_streaming();
+    test_standard_ipp_usb_streaming();
+    test_stream_abort_clean_close();
+    test_m15w_streaming_usb_ipp();
     RUN(FIXED "\2\0\0\0\0\0\0\1\3",300,true);
     RUN("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
         "4\r\n\2\0\0\0\r\n5\r\n\0\0\0\1\3\r\n0\r\n\r\n",150,true);
     RUN(FIXED "\2\0\4\0\0\0\0\1\3",150,false);
     RUN(FIXED "\2\0\0\0\0\0\0\2\3",150,false);
     RUN(FIXED "\2\0\0\0\0\0\0\1",150,false);
-    puts("DeskJet 2722 + LaserJet M30a + M15w streaming USB IPP replay OK");
+    // Non-chunked requests remain bounded by USB_IPP_SPOOL_MAX (512 KiB) and
+    // must fail without sending any USB bytes.
+    sent = 0;
+    assert(!usb_ipp_open(0x03f0,0x1853,0,0,false));
+    assert(!usb_ipp_write(packet,USB_IPP_SPOOL_MAX));
+    assert(usb_ipp_write(packet,1) < 0 && !sent && !usb_ipp_wrote());
+    usb_ipp_close();
+    puts("DeskJet 2722 + LaserJet M30a USB IPP replay + streaming OK");
 }

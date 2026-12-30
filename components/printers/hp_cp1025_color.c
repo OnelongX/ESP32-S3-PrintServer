@@ -407,6 +407,8 @@ static int test_page(const printer_driver_t *d, const printer_io_t *io, int dpi,
             row[x * 3] = rgb[0]; row[x * 3 + 1] = rgb[1]; row[x * 3 + 2] = rgb[2];
         }
         rc = page_line(j, y, row);
+        if (io->progress && (y & 63) == 63)
+            io->progress(io->ctx, y, h);
     }
     if (!rc) rc = page_end(j);
     int end = job_end(j);

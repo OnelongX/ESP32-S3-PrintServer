@@ -245,8 +245,10 @@ static uint8_t *cs_string(cs_t *cs, size_t *out_len)
                 hi = -1;
             }
         }
-        if (hi >= 0 && !pdf_buf_put(&b, (uint8_t)(hi << 4)))
+        if (hi >= 0 && !pdf_buf_put(&b, (uint8_t)(hi << 4))) {
+            free(b.p);
             return NULL;
+        }
     }
     size_t n = 0;
     uint8_t *p = pdf_buf_finish(&b, &n);
@@ -488,8 +490,12 @@ static void set_colour(pdf_render_t *r, const operand_t *ops, int n, bool stroke
 
 static void path_move(pdf_render_t *r, float x, float y)
 {
+    if (!isfinite(x) || !isfinite(y))
+        return;
     float dx, dy;
     pdf_mat_apply(r->gs.ctm, x, y, &dx, &dy);
+    if (!isfinite(dx) || !isfinite(dy))
+        return;
     pdf_path_subpath(&r->cur);
     pdf_path_point(&r->cur, dx, dy);
     r->start.x = r->last.x = dx;
@@ -499,8 +505,12 @@ static void path_move(pdf_render_t *r, float x, float y)
 
 static void path_line(pdf_render_t *r, float x, float y)
 {
+    if (!isfinite(x) || !isfinite(y))
+        return;
     float dx, dy;
     pdf_mat_apply(r->gs.ctm, x, y, &dx, &dy);
+    if (!isfinite(dx) || !isfinite(dy))
+        return;
     if (!r->open) {
         path_move(r, x, y);
         return;
@@ -512,12 +522,17 @@ static void path_line(pdf_render_t *r, float x, float y)
 
 static void path_curve(pdf_render_t *r, float x1, float y1, float x2, float y2, float x3, float y3)
 {
+    if (!isfinite(x1) || !isfinite(y1) || !isfinite(x2) || !isfinite(y2) || !isfinite(x3) || !isfinite(y3))
+        return;
     float ax, ay, bx, by, cx, cy, p0x, p0y;
     pdf_mat_apply(r->gs.ctm, x1, y1, &ax, &ay);
     pdf_mat_apply(r->gs.ctm, x2, y2, &bx, &by);
     pdf_mat_apply(r->gs.ctm, x3, y3, &cx, &cy);
     p0x = r->last.x;
     p0y = r->last.y;
+    if (!isfinite(ax) || !isfinite(ay) || !isfinite(bx) || !isfinite(by) ||
+        !isfinite(cx) || !isfinite(cy) || !isfinite(p0x) || !isfinite(p0y))
+        return;
 
     float len = fabsf(ax - p0x) + fabsf(ay - p0y) + fabsf(bx - ax) + fabsf(by - ay) +
                 fabsf(cx - bx) + fabsf(cy - by);
@@ -806,6 +821,8 @@ static int do_xobject(pdf_render_t *r, const operand_t *name, int depth)
         float p0x, p0y, p1x, p1y;
         pdf_mat_apply(dev, 0, 0, &p0x, &p0y);
         pdf_mat_apply(dev, (float)iw, (float)ih, &p1x, &p1y);
+        if (!isfinite(p0x) || !isfinite(p0y) || !isfinite(p1x) || !isfinite(p1y))
+            return PDF_OK;
         float bbox[4] = {p0x < p1x ? p0x : p1x, p0y < p1y ? p0y : p1y,
                          p0x > p1x ? p0x : p1x, p0y > p1y ? p0y : p1y};
 
@@ -818,8 +835,9 @@ static int do_xobject(pdf_render_t *r, const operand_t *name, int depth)
         op->b = r->gs.fill[2];
         op->stencil = mask;
 
-        int need_w = (int)(bbox[2] - bbox[0]) + 1;
-        int need_h = (int)(bbox[3] - bbox[1]) + 1;
+        float span_w = bbox[2] - bbox[0], span_h = bbox[3] - bbox[1];
+        int need_w = (span_w > 0.0f && span_w < 1e6f) ? (int)span_w + 1 : 1000000;
+        int need_h = (span_h > 0.0f && span_h < 1e6f) ? (int)span_h + 1 : 1000000;
         int st = pdf_image_prepare(r, obj, dev, need_w, need_h, op);
         if (st != PDF_OK) {
             r->nops--;                  // never turn an unreadable image into a white page
@@ -1017,6 +1035,8 @@ static int do_inline_image(pdf_render_t *r, cs_t *cs, int depth)
     float p0x, p0y, p1x, p1y;
     pdf_mat_apply(dev, 0, 0, &p0x, &p0y);
     pdf_mat_apply(dev, (float)width, (float)height, &p1x, &p1y);
+    if (!isfinite(p0x) || !isfinite(p0y) || !isfinite(p1x) || !isfinite(p1y))
+        return PDF_OK;
     float bbox[4] = {p0x < p1x ? p0x : p1x, p0y < p1y ? p0y : p1y,
                      p0x > p1x ? p0x : p1x, p0y > p1y ? p0y : p1y};
 
@@ -1029,8 +1049,9 @@ static int do_inline_image(pdf_render_t *r, cs_t *cs, int depth)
     op->b = r->gs.fill[2];
     op->stencil = mask;
 
-    int need_w = (int)(bbox[2] - bbox[0]) + 1;
-    int need_h = (int)(bbox[3] - bbox[1]) + 1;
+    float span_w = bbox[2] - bbox[0], span_h = bbox[3] - bbox[1];
+    int need_w = (span_w > 0.0f && span_w < 1e6f) ? (int)span_w + 1 : 1000000;
+    int need_h = (span_h > 0.0f && span_h < 1e6f) ? (int)span_h + 1 : 1000000;
 
     int st;
     if (jpeg) {
@@ -1181,9 +1202,21 @@ static int interpret(pdf_render_t *r, const uint8_t *buf, size_t len, int depth)
         } else if (IS("cm")) {
             if (nops >= 6) {
                 float m[6];
-                for (int i = 0; i < 6; i++)
+                bool ok = true;
+                for (int i = 0; i < 6; i++) {
                     m[i] = (float)op_num(ops, nops, nops - 6 + i, i == 0 || i == 3 ? 1 : 0);
-                mat_mul(r->gs.ctm, m, r->gs.ctm);
+                    if (!isfinite(m[i]))
+                        ok = false;
+                }
+                if (ok) {
+                    float next[6];
+                    mat_mul(r->gs.ctm, m, next);
+                    for (int i = 0; i < 6; i++)
+                        if (!isfinite(next[i]))
+                            ok = false;
+                    if (ok)
+                        memcpy(r->gs.ctm, next, sizeof(next));
+                }
             }
         } else if (IS("w")) {
             r->gs.line_width = (float)op_num(ops, nops, 0, 1);

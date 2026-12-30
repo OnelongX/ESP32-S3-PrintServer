@@ -18,7 +18,7 @@ try {
   page.setDefaultTimeout(9000);
   const unexpected=[];
   let diagFail=false;
-  let fwPosts=0, autoPosts=0, retryPosts=0;
+  let fwPosts=0, autoPosts=0, retryPosts=0, downloadPosts=0;
   let fwStatus={auto_enabled:false,auto_attempts:0,download_state:'idle',download_received:0,download_total:0,download_error:'',supported:true,stored:true,vid:0x03f0,pid:0,name:'legacy.dl',size:129143,crc32:'12345678',usb_needs_fw:false,last_upload:'idle',last_error:'',busy:false,eligible:false,model:'',blocked_reason:'legacy wildcard firmware blocked; re-upload with an explicit model'};
   let pollReply=null, polls=0, ippState=7, printPosts=0, cancelStatus=503, cancelPosts=0;
   let remotePrint=false, cloudOnline=false, cloudFlags=7;
@@ -76,6 +76,9 @@ try {
           fwStatus={...fwStatus,pid:0x4117,eligible:true,model:'HP LaserJet 1018',name:'reviewed.dl',blocked_reason:''};
           return route.fulfill({status:200,json:{...fwStatus,busy:true}});
         }
+        if(fwStatus.download_state==='downloading') {
+          fwStatus={...fwStatus,pid:0x4117,eligible:true,model:'HP LaserJet 1018',name:'oneprint-online.dl',size:129143,blocked_reason:'',download_state:'cached',download_received:129143,download_total:129143,download_error:''};
+        }
         return route.fulfill({status:200,json:fwStatus});
     }
     if (u.origin==='http://workbench.test' && path==='/api/settings/cloud') {
@@ -128,12 +131,22 @@ try {
         assert.equal(route.request().headers()['content-type'],'application/x-espprint-settings');
         return route.fulfill({status:200,json:{enrollment_id:'ab'.repeat(32)}});
       }
+      if (path==='/api/printer-fw/download') {
+        assert.equal(req.headers()['content-type'],'application/x-espprint-settings');
+        assert.equal(u.searchParams.get('pid'),'4117');
+        downloadPosts++;
+        fwStatus={...fwStatus,download_state:'downloading',download_received:65536,download_total:129143,download_error:''};
+        return route.fulfill({status:200,json:fwStatus});
+      }
       if (path==='/api/printer-fw/auto'||path==='/api/printer-fw/retry') {
         assert.equal(req.headers()['content-type'],'application/x-espprint-settings');
         if(path.endsWith('/auto')) {
           autoPosts++;
           fwStatus={...fwStatus,download_enabled:u.searchParams.get('enabled')==='1',download_state:'idle'};
         } else { retryPosts++; fwStatus={...fwStatus,download_state:'downloading'}; }
+        if(fwStatus.download_state==='downloading') {
+          fwStatus={...fwStatus,pid:0x4117,eligible:true,model:'HP LaserJet 1018',name:'oneprint-online.dl',size:129143,blocked_reason:'',download_state:'cached',download_received:129143,download_total:129143,download_error:''};
+        }
         return route.fulfill({status:200,json:fwStatus});
       }
       if (path==='/api/settings/network' || path==='/api/settings/access') {
@@ -680,6 +693,11 @@ try {
       await noVirtualUsb();
       assert.equal(await fwSection.getByRole('button',{name:/在线匹配/}).count(),0);
       assert.equal(autoPosts+retryPosts,0);
+      await fwSection.getByRole('button',{name:'在线下载固件 (.dl)'}).click();
+      await fwSection.getByText(/在线固件已下载并校验入槽/).waitFor();
+      assert.equal(downloadPosts,1);
+      assert.equal(autoPosts+retryPosts,0);
+      assert.ok(await page.evaluate(()=>document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth));
       fwStatus={...fwStatus,connected_vid:0x03f0,connected_pid:0x4117,connected_model:'HP LaserJet 1018',usb_needs_fw:true,busy:false,last_upload:'sent_unconfirmed'};
       await fwSection.getByText(/当前 USB：HP LaserJet 1018/).waitFor();
       await fwSection.getByText(/已下发，待确认/).waitFor();

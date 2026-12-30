@@ -233,8 +233,11 @@ static int test_page(const printer_driver_t *d, const printer_io_t *io, int dpi,
     q3_job_t *j = job_begin(d, io, dpi, 0);
     if (!j) { free(row); return -1; }
     int rc = page_begin(j, w, h, 1);
-    for (int y = 0; !rc && y < h; y++)
+    for (int y = 0; !rc && y < h; y++) {
         rc = page_line(j, y, (y >= h / 4 && y < 3 * h / 4) ? row : NULL);
+        if (io->progress && (y & 63) == 63)
+            io->progress(io->ctx, y, h);
+    }
     if (!rc) rc = page_end(j);
     int end = job_end(j);
     free(row);

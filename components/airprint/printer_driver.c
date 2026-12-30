@@ -173,6 +173,8 @@ void printer_driver_urf(const printer_driver_t *d, int duplex, char *buf, size_t
 
 bool printer_driver_has_dpi(const printer_driver_t *d, int dpi)
 {
+    if (!d)
+        return false;
     for (int i = 0; i < d->nresolutions; i++)
         if (d->resolutions[i] == dpi)
             return true;

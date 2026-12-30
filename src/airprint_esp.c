@@ -202,7 +202,8 @@ static int usb_job_open(const printer_driver_t *expected, airprint_stop_fn stop,
     bool use_ipp = before && before->usb_ipp;
     if (use_ipp) {
         usb_printer_info_t info;
-        if (!usb_printer_get_info(&info) || usb_ipp_open(info.vid, info.pid, 0, 0, !info.ipp_usb_vendor) != 0) {
+        if (!usb_printer_get_info(&info) ||
+            usb_ipp_open_wait(info.vid, info.pid, 0, 0, !info.ipp_usb_vendor, stop, stop_ctx) != 0) {
             ESP_LOGW(TAG, "printer not available: IPP-over-USB open failed");
             return -1;
         }
@@ -835,6 +836,11 @@ static bool web_http(airprint_http_t *h, const char *method, const char *path)
     if (!internal) {
         bool write = strcmp(method, "GET") != 0 && strcmp(method, "HEAD") != 0;
         internal = write && http_touches_flash(path);
+        if (internal && plen == 15 && !memcmp(path, "/api/cups-print", 15)) {
+            const char *ct = airprint_http_content_type(h);
+            if (ct && !strcmp(ct, "application/x-oneprint-cups-pdf"))
+                internal = false; // PDF upload reads NVS readonly and runs TLS (needs 16 KB stack)
+        }
     }
     if (!internal)
         return web_dispatch(h, method, path);

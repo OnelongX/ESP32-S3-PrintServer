@@ -423,7 +423,7 @@ static pdf_obj_t *parse_literal_string(pdf_lex_t *lx)
         return NULL;
     pdf_obj_t *o = pdf_obj_new(lx->doc, PDF_T_STRING);
     if (!o) {
-        free(p);
+        pdf_free(lx->doc, p, len);
         return NULL;
     }
     o->u.str.p = p;
@@ -452,15 +452,17 @@ static pdf_obj_t *parse_hex_string(pdf_lex_t *lx)
             hi = -1;
         }
     }
-    if (hi >= 0 && !pdf_buf_put(&b, (uint8_t)(hi << 4)))
+    if (hi >= 0 && !pdf_buf_put(&b, (uint8_t)(hi << 4))) {
+        free(b.p);
         return NULL;
+    }
     size_t len = 0;
     uint8_t *p = take_buf(lx->doc, &b, &len);
     if (!p)
         return NULL;
     pdf_obj_t *o = pdf_obj_new(lx->doc, PDF_T_STRING);
     if (!o) {
-        free(p);
+        pdf_free(lx->doc, p, len);
         return NULL;
     }
     o->u.str.p = p;

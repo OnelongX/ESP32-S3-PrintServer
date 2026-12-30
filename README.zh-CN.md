@@ -116,7 +116,7 @@ OnePrint 优先由 **ESP32-S3 在本地转换**打印协议；匹配内置驱动
 | **oneprint/lite 迁移：JBIG 主机驱动型激光（foo2zjs 血统）** | `ricoh-ddst`、`xerox-hbpl2`、`xerox-hbpl2-color`、`hp-clj2600`、`km-lavaflow`、`km-opl`、`hp-cp1025-color`；600 dpi | 分帧与边距沿用 CUPS foo2zjs 驱动；整页平面缓冲（见内存说明）；无实机出纸 |
 | **oneprint/lite 迁移：Kyocera KPSL / Pantum PL / OKI HIPERC** | `kyocera-kpsl`（双面）、`pantum-pl`、`oki-hiperc`（彩色，双面） | `oki-hiperc` 仍宣告 300/600 dpi 彩色；彩色页所需 CMY 平面放不进当前空闲 PSRAM 时，会在产生任何页面数据之前拒绝该作业（`color-out-of-memory`），黑白不受影响；无实机出纸 |
 | **oneprint/lite 迁移：更多 Samsung QPDL 家族** | `samsung-qpdl1`、`samsung-qpdl3`、`samsung-m2020`、`samsung-scx4000`、`samsung-qpdl5` | 与既有 QPDL v3 驱动并存，既有驱动字节未改；无实机出纸 |
-| **IPP over USB** | `generic-ipp-usb` 使用 7/1/4 接口。Epson 和 HP 的 URF 档位使用打印机类端点 | 没有 7/1/4 时，`hp-m15w` 和 `hp-deskjet-2700` 可使用匹配的厂商接口。IPP 作业缓存上限为 4 MiB，超限时可试用 150 dpi 或拆分文档。这类驱动不用于 RAW 9100 队列 |
+| **IPP over USB** | `generic-ipp-usb` 使用 7/1/4 接口。Epson 和 HP 的 URF 档位使用打印机类端点 | 没有 7/1/4 时，`hp-m15w` 和 `hp-deskjet-2700` 可使用匹配的厂商接口。512 KiB 以内的请求先在 PSRAM 缓存并转成 `Content-Length` 发送；更大的彩色/多页 `Transfer-Encoding: chunked` 作业会自动切换为流式直出，不再受 4 MiB 上限限制。这类驱动不用于 RAW 9100 队列 |
 | **HP DeskJet 2700 / 2722** | `hp-deskjet-2700` 支持 A4 和 Letter，150 / 300 dpi 彩色 PWG Raster | 2722 可能上报为 2700 series。对 `03f0:1853`，厂商打印接口为 `ff/cc/00`，独立的 `ff/04/01` 用于 USB eSCL 平板扫描。需在 HP 管理页启用 WebScan。工作台支持 300 / 600 dpi 彩色或灰度 JPEG，600 dpi 需保持网页打开。[HP DeskJet 2722 本地打印和扫描已通过真机验收](docs/physical-validation-status.md)。0.5.12 远程扫码打印支持 A4 黑白 300 dpi，每次最多 3 页，仍待真机出纸验证。其他 2700 系列型号需分别验证。 |
 | **参考协议档位（仅手动选择）** | `samsung-m2070-ref`、`samsung-ml2160-ref`、`samsung-scx3400-ref`、`brother-dcp7080-jbig1`、`hp-qpdl3-jbig1` | 任何自动匹配路径都不可达，主机测试对该不变量有断言；`brother-dcp-l2548dw` 会发送 PCL-XL 双面页属性，并对自身设备 ID 宣告双面（实机出纸未验证） |
 

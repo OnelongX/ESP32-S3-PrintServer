@@ -505,15 +505,18 @@ static void diag_upload(const char *id) {
     int64_t now=esp_timer_get_time();
     if(!enabled(0)||is_busy()||now-last<10LL*1000000)return;
     last=now;
-    char log[2049];
-    size_t ln=log_capture_snapshot(log,sizeof log);
+    char *log=malloc(2049);
+    if(!log)return;
+    size_t ln=log_capture_snapshot(log,2049);
     char *esc=malloc(ln*6+1), *diag=usb_diag_json();
     if(!esc||!diag) {
+        free(log);
         free(esc);
         free(diag);
         return;
     }
     json_escape(esc,ln*6+1,log);
+    free(log);
     usb_printer_info_t i= {
         0
     };
@@ -891,7 +894,8 @@ static bool is_idle_poll_reply(const char *s) {
     return !strcmp(s,"none") || !strcmp(s,"cups-ready") || !strcmp(s,"cups-ready-ipp") ||
            !strcmp(s,"cups-ready-mismatch") || !strcmp(s,"cups-ready-mismatch-ipp");
 }
-static void cloud_poll(void) {
+static void cloud_poll(char *cmd_out,size_t cmd_cap) {
+    if(cmd_out&&cmd_cap)cmd_out[0]=0;
     // Keep the last acknowledged state visible until this poll has a result.
     unsigned start_mode=atomic_load(&mode), link=LINK_LOCAL_ERROR;
     if(!(start_mode&1))return;
@@ -1057,7 +1061,7 @@ static void cloud_poll(void) {
             diag=NULL;
             free(body);
             body=NULL;
-            if(!atomic_load(&cups_busy))command(response);
+            if(!atomic_load(&cups_busy)&&cmd_out&&cmd_cap)snprintf(cmd_out,cmd_cap,"%s",response);
         }
     }
 done:
@@ -1097,7 +1101,11 @@ static void poll_if_enabled(void) {
         if((m!=CLOUD_READY&&atomic_load(&online)&&bound_id[0])||register_cloud(m)) {
             if(!is_busy()&&!web_ota_busy()&&!management_restarting()) {
                 atomic_store(&sync_print_consent,false);
-                cloud_poll();
+                char cmd[400]="";
+                cloud_poll(cmd,sizeof cmd);
+                // Execute commands after cloud_poll() returns so its ~3 KB stack
+                // frame is reclaimed before TLS/driver/flash command handlers run.
+                if(cmd[0]&&!atomic_load(&cups_busy))command(cmd);
             }
         }
         xSemaphoreTake(settings_lock,portMAX_DELAY);

@@ -30,10 +30,13 @@ static bool remote_stop(void *ctx) {
 static int remote_write(void *ctx,const uint8_t *b,size_t n) {
     remote_transfer_t *t=ctx;
     if (remote_stop(t)) return -1;
-    // Streaming IPP-over-USB writes straight to bulk OUT after the header boundary.
+    // Spooling is reversible on small IPP requests; once large chunked jobs spill
+    // onto USB bulk OUT, mark wrote so failures become uncertain, never replayed.
     if (t->ipp) {
-        if (usb_ipp_write(b,n)!=0) return -1;
-        if (n) { t->ipp_dirty=true; t->wrote=true; }
+        int rc = usb_ipp_write(b,n);
+        if (usb_ipp_wrote()) t->wrote=true;
+        if (rc!=0) return -1;
+        if (n) t->ipp_dirty=true;
         return 0;
     }
     if (n) t->wrote=true;

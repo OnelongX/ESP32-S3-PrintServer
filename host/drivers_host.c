@@ -1060,6 +1060,184 @@ static void check_remote_print(void)
 
     // Multi-block (>70 KiB, 3-block) sha256-32k-v1 streaming verification.
     check_remote_blocks();
+
+    // Defensive NULL guard on printer_driver_has_dpi.
+    if (printer_driver_has_dpi(NULL, 300) || printer_driver_has_dpi(NULL, 600))
+        fail(NULL, "printer_driver_has_dpi(NULL) must return false");
+
+    // HP DeskJet 1110/1200 Mode10 sentinel edge case:
+    // rightmost white (#FFFFFF -> 0x00FFFFFE) over pure blue (#0000FF -> 0x000000FE)
+    // and horizontally adjacent pure blue -> white must never read/write OOB.
+    {
+        const printer_driver_t *dj = printer_driver_find("hp-deskjet1110");
+        const int w = 4960, h = 4;
+        uint8_t *r0 = malloc((size_t)w * 3u), *r1 = malloc((size_t)w * 3u);
+        if (dj && r0 && r1) {
+            memset(r0, 0xff, (size_t)w * 3u);
+            memset(r1, 0xff, (size_t)w * 3u);
+            // Printable region ends at x = HP1110_LEFT (70) + 4822 - 1 = 4891.
+            const int last_x = 70 + 4822 - 1;
+            r0[last_x * 3 + 0] = 0x00; r0[last_x * 3 + 1] = 0x00; r0[last_x * 3 + 2] = 0xff;
+            r1[(last_x - 1) * 3 + 0] = 0x00; r1[(last_x - 1) * 3 + 1] = 0x00; r1[(last_x - 1) * 3 + 2] = 0xff;
+            remote_test_t s = {0};
+            printer_io_t io = {.ctx = &s, .write = rp_write};
+            void *job = dj->job_begin(dj, &io, 600, 0);
+            int rc = job ? dj->page_begin(job, w, h, 3) : -1;
+            if (!rc) rc = dj->page_line(job, 0, r0);
+            if (!rc) rc = dj->page_line(job, 1, r1);
+            if (!rc) rc = dj->page_line(job, 2, r0);
+            if (!rc) rc = dj->page_line(job, 3, r1);
+            if (!rc) rc = dj->page_end(job);
+            int end = job ? dj->job_end(job) : -1;
+            if (rc || end || s.sent < 64)
+                fail(dj, "hp-deskjet1110 Mode10 sentinel blue/white edge case");
+        }
+        free(r0);
+        free(r1);
+    }
+
+    // Samsung QPDL color v5 (heap j->ink + j->p[i].enc) smoke check.
+    {
+        const printer_driver_t *sc = printer_driver_find("samsung-qpdl-color5");
+        if (sc) {
+            uint8_t urf600[512];
+            size_t u6_len = 0;
+            memcpy(urf600, "UNIRAST\0\0\0\0\1", 12); u6_len = 12;
+            uint8_t ph6[32] = {0};
+            ph6[0] = 24; ph6[1] = 1; ph6[3] = 4;
+            ph6[14] = (4960 >> 8) & 255; ph6[15] = 4960 & 255;
+            ph6[18] = (256 >> 8) & 255;  ph6[19] = 256 & 255;
+            ph6[22] = (600 >> 8) & 255;  ph6[23] = 600 & 255;
+            memcpy(urf600 + u6_len, ph6, 32); u6_len += 32;
+            urf600[u6_len++] = 15;
+            urf600[u6_len++] = 63; urf600[u6_len++] = 0x10; urf600[u6_len++] = 0x80; urf600[u6_len++] = 0xe0;
+            urf600[u6_len++] = 128;
+            urf600[u6_len++] = 239;
+            urf600[u6_len++] = 128;
+            remote_test_t s = {0};
+            printer_io_t io = {.ctx = &s, .write = rp_write};
+            if (rp_render_raster_mem(sc, &io, urf600, u6_len, "color", rp_stop) || s.sent < 100)
+                fail(sc, "samsung-qpdl-color5 heap ink/jbig1 color URF");
+        }
+    }
+}
+
+typedef struct {
+    size_t bytes, posts, ends, syncs;
+    bool stop;
+    uint8_t tail[5];
+    uint8_t head[512];
+    size_t head_len;
+} urf_stream_t;
+
+static int urf_stream_write(void *ctx, const uint8_t *data, size_t n)
+{
+    urf_stream_t *u = ctx;
+    for (size_t i = 0; i < n; i++) {
+        if (u->head_len < sizeof(u->head)) u->head[u->head_len++] = data[i];
+        memmove(u->tail, u->tail + 1, 4);
+        u->tail[4] = data[i];
+        u->bytes++;
+        if (u->bytes >= 5 && !memcmp(u->tail, "0\r\n\r\n", 5)) u->ends++;
+    }
+    if (n >= 5 && !memcmp(data, "POST ", 5)) u->posts++;
+    return 0;
+}
+
+static int urf_stream_sync(void *ctx, const char *what)
+{
+    urf_stream_t *u = ctx;
+    if (!what || strcmp(what, "UNIRAST")) return -1;
+    u->syncs++;
+    return 0;
+}
+
+static bool urf_stream_stop(void *ctx)
+{
+    return ((urf_stream_t *)ctx)->stop;
+}
+
+static void check_urf_ippusb_streaming(void)
+{
+    // 1. epson-l3110-urf (.usb_ipp = false): 2-page 600 dpi color streams during page_line().
+    const printer_driver_t *ep = printer_driver_find("epson-l3110-urf");
+    if (!ep) {
+        fail(NULL, "epson-l3110-urf missing");
+    } else {
+        urf_stream_t u = {0};
+        printer_io_t io = {.ctx = &u, .write = urf_stream_write, .sync = urf_stream_sync, .stopped = urf_stream_stop};
+        void *job = ep->job_begin(ep, &io, 600, 0);
+        uint8_t row[256 * 3];
+        for (int i = 0; i < (int)sizeof(row); i++) row[i] = (uint8_t)((i * 37 + 11) & 255);
+        bool streamed_mid_page = false;
+        if (!job) {
+            fail(ep, "job_begin failed");
+        } else {
+            for (int pg = 0; pg < 2; pg++) {
+                size_t before = u.bytes;
+                if (ep->page_begin(job, 256, 32, 3)) { fail(ep, "page_begin"); break; }
+                for (int y = 0; y < 32; y++) {
+                    if (ep->page_line(job, y, row)) { fail(ep, "page_line"); break; }
+                    if (u.bytes > before + 4096) streamed_mid_page = true;
+                }
+                if (ep->page_end(job)) { fail(ep, "page_end"); break; }
+            }
+            if (ep->job_end(job)) fail(ep, "job_end");
+            if (!streamed_mid_page || u.posts != 2 || u.ends != 2 || u.syncs != 2)
+                fail(ep, "expected streaming per-page HTTP chunked UNIRAST");
+        }
+
+        // Mid-page cancel must stop immediately without calling sync.
+        memset(&u, 0, sizeof(u));
+        job = ep->job_begin(ep, &io, 300, 0);
+        if (!job || ep->page_begin(job, 256, 16, 3)) {
+            fail(ep, "cancel setup");
+        } else {
+            u.stop = true;
+            if (ep->page_line(job, 0, row) >= 0) fail(ep, "cancel did not abort page_line");
+            if (ep->job_end(job) >= 0 || u.syncs != 0) fail(ep, "cancel called sync or succeeded");
+        }
+    }
+
+    // 2. hp-m15w (.usb_ipp = true): 2-page 600 dpi mono streams as one UNIRAST page_count=0 job.
+    const printer_driver_t *m15 = printer_driver_find("hp-m15w");
+    if (!m15) {
+        fail(NULL, "hp-m15w missing");
+    } else {
+        urf_stream_t u = {0};
+        printer_io_t io = {.ctx = &u, .write = urf_stream_write, .sync = urf_stream_sync, .stopped = urf_stream_stop};
+        void *job = m15->job_begin(m15, &io, 600, 0);
+        uint8_t row[256];
+        for (int i = 0; i < (int)sizeof(row); i++) row[i] = (uint8_t)((i * 53 + 7) & 255);
+        bool streamed_mid_page = false;
+        if (!job) {
+            fail(m15, "job_begin failed");
+        } else {
+            for (int pg = 0; pg < 2; pg++) {
+                if (m15->page_begin(job, 256, 32, 1)) { fail(m15, "page_begin"); break; }
+                for (int y = 0; y < 32; y++) {
+                    if (m15->page_line(job, y, row)) { fail(m15, "page_line"); break; }
+                    if (u.bytes > 4096) streamed_mid_page = true;
+                }
+                if (m15->page_end(job)) { fail(m15, "page_end"); break; }
+            }
+            if (m15->job_end(job)) fail(m15, "job_end");
+            int urf_at = find_seq(u.head, u.head_len, (const uint8_t *)"UNIRAST\0\0\0\0\0", 12);
+            if (!streamed_mid_page || u.posts != 1 || u.ends != 1 || u.syncs != 1 || urf_at < 0)
+                fail(m15, "expected single streaming UNIRAST page_count=0 request");
+        }
+
+        // Mid-page cancel on hp-m15w must abort immediately without sync.
+        memset(&u, 0, sizeof(u));
+        job = m15->job_begin(m15, &io, 600, 0);
+        if (!job || m15->page_begin(job, 256, 16, 1)) {
+            fail(m15, "cancel setup");
+        } else {
+            u.stop = true;
+            if (m15->page_line(job, 0, row) >= 0) fail(m15, "cancel did not abort page_line");
+            if (m15->job_end(job) >= 0 || u.syncs != 0) fail(m15, "cancel called sync or succeeded");
+        }
+    }
 }
 
 int main(void)
@@ -1139,6 +1317,7 @@ int main(void)
     check_l1110_raster(300, 1);
     check_l1110_raster(360, 3);
     check_reference_matches();
+    check_urf_ippusb_streaming();
 
     printf("%d drivers, %d failures\n", n, failures);
     return failures ? 1 : 0;

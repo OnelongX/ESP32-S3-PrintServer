@@ -8,7 +8,8 @@
 //      the screen is off, a press only turns it on.
 // User button (GPIO5): wired and debounced, but does nothing yet: a free
 //      button for your own feature (on_user_button below).
-// While idle, release BOOT after 3-6 s for OTA or after 6 s for Wi-Fi setup.
+// While idle, release BOOT after 3-6 s for OTA or 6-10 s for Wi-Fi setup;
+// hold 10 s for full factory reset (white fast blink, release to restart).
 // AirPrint: uses provisioned Wi-Fi and serves IPP on port 631; the web UI
 //      is at http://<host>/ (port 80, and 631).
 // Screen: an optional I2C OLED shows the IP address, the printer and what it
@@ -60,6 +61,7 @@ static const char *TAG = "main";
 #define LONG_PRESS_MS 2000
 #define OTA_PRESS_MS 3000
 #define SETUP_PRESS_MS 6000
+#define FACTORY_PRESS_MS 10000
 #define DOUBLE_PRESS_MS 400     // a second press within this is a double press
 static atomic_bool s_restart_requested;
 static atomic_bool s_busy;           // local test page task running
@@ -116,6 +118,7 @@ static void led_state_task(void *arg)
         if (web) scan_service_get_info(&scan);
         bool scan_failed = web && scan.ended_ago >= 0 && scan.ended_ago < 3 && !strcmp(scan.state, "failed");
         status_led_set(led_state_choose((led_inputs_t){
+            .resetting = recovery_factory_active(),
             .updating = web_ota_busy() || s_confirming,
             .armed = web_ota_armed(),
             .scanning = usb_scanner_active() || (web && !strcmp(scan.state, "scanning")),
@@ -253,6 +256,7 @@ static void button_task(void *arg)
     int same = 0;
     TickType_t pressed_at = 0, released_at = 0;
     bool long_fired = false;
+    bool factory_fired = false;
     bool setup_blocked = false;  // a cancellation press never enters Wi-Fi setup
     bool pending = false;       // a press waiting to see whether a second one follows
     bool waking = false;        // this press turned the screen on: it does nothing else
@@ -265,6 +269,7 @@ static void button_task(void *arg)
             if (down) {
                 pressed_at = xTaskGetTickCount();
                 long_fired = false;
+                factory_fired = false;
                 setup_blocked = web_ota_busy() || s_confirming;
                 waking = oled_wake();
                 if (waking)
@@ -317,6 +322,23 @@ static void button_task(void *arg)
                 net_printer_cancel();
                 scan_service_cancel();
             }
+        }
+        if (down && !factory_fired && !setup_blocked && !s_confirming && !web_ota_busy() &&
+            xTaskGetTickCount() - pressed_at >= pdMS_TO_TICKS(FACTORY_PRESS_MS)) {
+            factory_fired = true;
+            setup_blocked = true; // release after 10 s must not run the 3 s / 6 s handler
+            pending = false;
+            if (!jobs_active() && device_maintenance_begin()) {
+                if (!jobs_active() && printer_fw_claim_wipe()) {
+                    ESP_LOGW(TAG, "button: 10 s hold -> factory reset (keeping prn_fw)");
+                    if (recovery_factory_trigger(false))
+                        continue;
+                    printer_fw_release_wipe();
+                }
+                device_maintenance_end();
+            }
+            ESP_LOGW(TAG, "button: factory reset unavailable while busy");
+            status_led_report_error();
         }
 
         if (debounce(is_down(CONFIG_USER_BUTTON_GPIO), &user_down, &user_same) && user_down && !oled_wake())

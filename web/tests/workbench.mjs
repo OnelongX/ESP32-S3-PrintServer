@@ -30,6 +30,8 @@ try {
   const accessSettings = { token:settingsToken, enabled:false, currentMac: name === 'mobile' ? '' : '02:12:34:56:78:9A', devices:[] };
   let networkWrites = 0, allowlistWrites = 0, lightWrites = 0;
   let lightEnabled = true, loseLightWrite = false, rejectLightOnce = false;
+  const factoryResets = [];
+  let rejectFactoryOnce = false;
   const lightState = () => ({token:settingsToken,enabled:lightEnabled});
   const transientSettings = new Set(['/api/settings/admin', '/api/settings/network', '/api/settings/access', '/api/settings/led']);
   let accessUnavailable = false, networkMissing = false, setupOnly = false;
@@ -103,6 +105,21 @@ try {
       return route.fulfill({json:{ok:true}});
     }
     if (u.origin==='http://workbench.test' && req.method()==='POST') {
+      if (path==='/api/settings/factory-reset') {
+        assert.ok(adminAuthenticated);
+        assert.equal(req.headers()['content-type'],'application/x-espprint-settings');
+        const fields=new URLSearchParams(req.postData());
+        assert.equal(fields.get('token'),settingsToken);
+        assert.equal(fields.get('confirm'),'FACTORY-RESET');
+        const clearFw=fields.get('clear_printer_fw');
+        assert.ok(clearFw==='0'||clearFw==='1');
+        factoryResets.push(clearFw);
+        if (rejectFactoryOnce) {
+          rejectFactoryOnce=false;
+          return route.fulfill({status:409,json:{error:'busy'}});
+        }
+        return route.fulfill({status:200,json:{ok:true}});
+      }
       if (path===qualityPath) {
         assert.ok(adminAuthenticated);
         assert.equal(req.headers()['content-type'],'application/x-espprint-settings');
@@ -879,8 +896,30 @@ try {
   await goto('maintenance');
   await main.getByText('固件更新').waitFor();
   await main.getByRole('heading',{name:'恢复设置'}).waitFor();
+  await main.getByRole('heading',{name:'恢复出厂设置（交付清机）'}).waitFor();
+  await main.getByText(/长按板载 BOOT 键满 10 秒/).waitFor();
   if(process.env.PREVIEW_DIR) await page.getByRole('button',{name:'关闭提示'}).evaluateAll(buttons=>buttons.forEach(b=>b.click()));
   await shot('maintenance');
+  const clearFwCheck=main.getByRole('checkbox',{name:/同时清空已预置的 HP 冷启动打印机固件槽/});
+  assert.equal(await clearFwCheck.isChecked(),false);
+  await main.getByRole('button',{name:'准备恢复出厂设置'}).click();
+  await main.getByRole('region',{name:'确认恢复出厂设置'}).waitFor();
+  await main.getByRole('button',{name:'取消'}).click();
+  assert.equal(factoryResets.length,0);
+  rejectFactoryOnce=true;
+  await main.getByRole('button',{name:'准备恢复出厂设置'}).click();
+  await main.getByRole('button',{name:'确认清机并重启'}).click();
+  await main.getByText(/设备正在工作或更新固件/).waitFor();
+  assert.deepEqual(factoryResets,['0']);
+  await main.getByRole('button',{name:'确认清机并重启'}).click();
+  await main.getByText(/断电装箱交付/).waitFor();
+  assert.deepEqual(factoryResets,['0','0']);
+  await clearFwCheck.check();
+  await main.getByRole('button',{name:'准备恢复出厂设置'}).click();
+  await main.getByRole('button',{name:'确认清机并重启'}).click();
+  await main.getByText(/断电装箱交付/).waitFor();
+  assert.deepEqual(factoryResets,['0','0','1']);
+  await clearFwCheck.uncheck();
   page.once('dialog',d=>d.accept());
   await main.getByRole('button',{name:'开启远程打印'}).click();
   await main.getByText(/正在校时/).waitFor();

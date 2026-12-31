@@ -923,6 +923,11 @@ static void recovery_selftest(void)
         nvs_commit(h);
         nvs_close(h);
     }
+    if (nvs_open("oneprint", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "cloud_v1", one);
+        nvs_commit(h);
+        nvs_close(h);
+    }
     recovery_clear_settings();
     if (nvs_open("net_setup", NVS_READWRITE, &h) == ESP_OK) {
         ok = ok && nvs_get_u8(h, "wifi_v2", &value) == ESP_ERR_NVS_NOT_FOUND;
@@ -962,6 +967,39 @@ static void recovery_selftest(void)
     } else {
         ok = false;
     }
+    if (nvs_open("oneprint", NVS_READONLY, &h) == ESP_OK) {
+        ok = ok && nvs_get_u8(h, "cloud_v1", &value) == ESP_ERR_NVS_NOT_FOUND;
+        nvs_close(h);
+    } else {
+        ok = false;
+    }
+    // Factory reset must wipe every namespace, including ap_pass_v1 and lan_admin.
+    if (nvs_open("net_setup", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "ap_pass_v1", one);
+        nvs_set_u8(h, "setup_once", one);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    if (nvs_open("lan_admin", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "password_v1", one);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    if (nvs_open("oneprint", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "cloud_v1", one);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    if (nvs_open("recovery", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "boots", 2);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    ok = ok && recovery_factory_clear_nvs();
+    ok = ok && nvs_open("net_setup", NVS_READONLY, &h) == ESP_ERR_NVS_NOT_FOUND;
+    ok = ok && nvs_open("lan_admin", NVS_READONLY, &h) == ESP_ERR_NVS_NOT_FOUND;
+    ok = ok && nvs_open("oneprint", NVS_READONLY, &h) == ESP_ERR_NVS_NOT_FOUND;
+    ok = ok && nvs_open("recovery", NVS_READONLY, &h) == ESP_ERR_NVS_NOT_FOUND;
     recovery_clear_crash_count();
     ok = ok && !recovery_due(0) && !recovery_due(2);
     ok = ok && recovery_note_boot() == 1;

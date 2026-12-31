@@ -668,4 +668,34 @@ static void stall_recovery_tests(void) {
  reset();
 }
 
-int main(int argc,char **argv) { reset();policy_tests();stall_recovery_tests();fwver_gate_tests();format_gate_tests();digest_tests();http_tests();manual_safety_tests();coldboot_wait_and_readiness_tests();hp1020_coldboot_test();usb_tests();cache_only_tests();enrollment_tests();replacement_tests();if(argc==3)reviewed_file_test(argv[1],argv[2]);printf("printer firmware: %u checks, %u failures\n",checks,failures);return failures?1:0; }
+static void factory_wipe_tests(void) {
+ reset();digest_mode=1;fixture_digest_pid=0x2b17;seed(0x2b17);
+ pfw_bank_t bank;
+ CHECK(select_bank(&slot,&bank) && bank.image);
+ // Cannot claim while another owner or a queued manual download is active.
+ atomic_store(&s_owner,PFW_USB);
+ CHECK(!printer_fw_claim_wipe());
+ atomic_store(&s_owner,PFW_IDLE);
+ atomic_store(&s_manual_pending,true);
+ CHECK(!printer_fw_claim_wipe() && atomic_load(&s_owner)==PFW_IDLE);
+ atomic_store(&s_manual_pending,false);
+ // Unclaimed erase must be refused without touching flash.
+ size_t erases_before=erase_calls;
+ CHECK(!printer_fw_erase_claimed() && erase_calls==erases_before);
+ // Claim + full erase wipes all 512 KiB of prn_fw to 0xFF.
+ CHECK(printer_fw_claim_wipe() && atomic_load(&s_owner)==PFW_FLASH);
+ CHECK(printer_fw_erase_claimed());
+ bool all_ff=true;
+ for (size_t i=0;i<sizeof flash;i++) if (flash[i]!=0xff) { all_ff=false; break; }
+ CHECK(all_ff && select_bank(&slot,&bank) && !bank.image && !bank.sequence);
+ // Missing prn_fw partition succeeds cleanly without touching flash.
+ partition_missing=true;
+ erases_before=erase_calls;
+ CHECK(printer_fw_erase_claimed() && erase_calls==erases_before);
+ partition_missing=false;
+ printer_fw_release_wipe();
+ CHECK(atomic_load(&s_owner)==PFW_IDLE);
+ reset();
+}
+
+int main(int argc,char **argv) { reset();policy_tests();stall_recovery_tests();factory_wipe_tests();fwver_gate_tests();format_gate_tests();digest_tests();http_tests();manual_safety_tests();coldboot_wait_and_readiness_tests();hp1020_coldboot_test();usb_tests();cache_only_tests();enrollment_tests();replacement_tests();if(argc==3)reviewed_file_test(argv[1],argv[2]);printf("printer firmware: %u checks, %u failures\n",checks,failures);return failures?1:0; }

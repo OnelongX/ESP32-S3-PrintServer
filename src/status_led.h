@@ -11,6 +11,9 @@ esp_err_t status_led_init(void);
 void status_led_set(led_state_t state);
 bool status_led_enabled(void);
 esp_err_t status_led_set_enabled(bool enabled);
+// Re-enables LED output in RAM (no NVS write) for critical visual feedback
+// such as factory-reset completion.
+void status_led_force_on(void);
 // Flashes white while idle (IPP Identify-Printer).
 void status_led_identify(void);
 // Recent local, RAW or OTA failure (visible once idle).

@@ -85,7 +85,8 @@ int main(void) {
     assert(create_scan_worker() == 0);
 
     const char *writes[] = {"/setup/connect", "/setup/connect?x=1", "/api/settings/network", "/api/settings/led", "/api/settings/print",
-        "/api/settings/access", "/api/printer-target", "/api/scan-target", "/api/printer-fw",
+        "/api/settings/access", "/api/settings/recovery", "/api/settings/factory-reset",
+        "/api/printer-target", "/api/scan-target", "/api/printer-fw",
         "/api/printer-fw/upload", "/api/cups-print", "/api/cups-print?job=1", NULL};
     for (int i = 0; writes[i]; i++) assert(http_touches_flash(writes[i]));
     assert(!http_touches_flash("/scan/last") && !http_touches_flash("/setup/scan"));

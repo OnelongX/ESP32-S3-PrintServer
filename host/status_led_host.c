@@ -15,6 +15,8 @@ int main(void)
     assert(led_state_choose((led_inputs_t){.scanning = true, .printing = true}) == LED_SCANNING);
     assert(led_state_choose((led_inputs_t){.updating = true, .armed = true, .scanning = true,
                                          .printing = true, .error = true, .setup = true}) == LED_UPDATING);
+    assert(led_state_choose((led_inputs_t){.resetting = true, .updating = true, .error = true,
+                                         .setup = true, .online = true}) == LED_IDENTIFY);
     assert(led_state_choose((led_inputs_t){.armed = true}) == LED_CONNECTING);
 
     const led_pattern_t expected[] = {

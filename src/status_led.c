@@ -157,6 +157,13 @@ esp_err_t status_led_set_enabled(bool enabled)
     return ESP_OK;
 }
 
+void status_led_force_on(void)
+{
+    atomic_store(&s_enabled, true);
+    if (s_task)
+        xTaskNotifyGive(s_task);
+}
+
 void status_led_report_error(void)
 {
     // Store whole seconds plus one (zero means no error since boot).

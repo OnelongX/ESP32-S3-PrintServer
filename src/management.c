@@ -5,6 +5,7 @@
 #include "cloud_control.h"
 #include "admin_auth.h"
 #include "recovery.h"
+#include "printer_fw_store.h"
 #include "usbip_server.h"
 #include "status_led.h"
 #include "nvs.h"
@@ -34,6 +35,7 @@
 #define LED_PATH "/api/settings/led"
 #define ACCESS_PATH "/api/settings/access"
 #define HEALTH_PATH "/api/settings/health"
+#define FACTORY_RESET_PATH "/api/settings/factory-reset"
 #define REBOOT_PATH "/api/reboot"
 #define SETTINGS_TYPE "application/x-espprint-settings"
 #define JSON_HEADERS "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
@@ -422,6 +424,7 @@ static bool admin_route(const char *method, const char *path)
     if (path_eq(path, n, PRINT_PATH) || path_eq(path, n, HEALTH_PATH) || path_eq(path, n, NETWORK_PATH) ||
         path_eq(path, n, USBIP_PATH) || path_eq(path, n, LED_PATH) || path_eq(path, n, ACCESS_PATH) ||
         path_eq(path, n, "/api/settings/cloud") || path_eq(path, n, "/api/settings/recovery") ||
+        path_eq(path, n, FACTORY_RESET_PATH) ||
         path_eq(path, n, "/api/usb-diagnostics")) return true;
     if (read) return false;
     return path_eq(path, n, REBOOT_PATH) || path_eq(path, n, "/api/settings/printer-queues") ||
@@ -539,6 +542,67 @@ static bool recovery_http(airprint_http_t *h, const char *method, const char *cs
     return true;
 }
 
+// Local, CSRF-protected factory reset for customer delivery: erases the entire
+// NVS partition (including custom AP and LAN admin passwords), coredump, and
+// optionally the prn_fw HP cold-boot firmware slot, then restarts into factory setup AP.
+static bool factory_reset_http(airprint_http_t *h, const char *method, const char *csrf)
+{
+    if (!local_authority(h)) {
+        airprint_http_close_after_response(h);
+        json(h, "403 Forbidden", "{\"error\":\"invalid_host\"}");
+        return true;
+    }
+    if (strcmp(method, "POST")) {
+        json(h, "405 Method Not Allowed", "{\"error\":\"invalid_request\"}");
+        return true;
+    }
+    int64_t len = airprint_http_body_length(h);
+    char body[192], confirm[16] = {0}, clear_pfw[4] = {0};
+    const wifi_setup_field_t fields[] = {
+        {"confirm", confirm, sizeof(confirm)},
+        {"clear_printer_fw", clear_pfw, sizeof(clear_pfw)},
+    };
+    bool ok = len > 0 && len <= (int64_t)sizeof(body) &&
+              !strcmp(airprint_http_content_type(h), SETTINGS_TYPE) &&
+              airprint_http_read_body(h, body, len) == len &&
+              wifi_setup_parse_fields(body, (size_t)len, sizeof(body), csrf, fields, 2) &&
+              !strcmp(confirm, "FACTORY-RESET") &&
+              (!strcmp(clear_pfw, "0") || !strcmp(clear_pfw, "1"));
+    wifi_setup_clear(body, sizeof(body));
+    if (!ok) {
+        airprint_http_close_after_response(h);
+        json(h, "400 Bad Request", "{\"error\":\"invalid_request\"}");
+        return true;
+    }
+    if (!s_hooks || atomic_exchange(&s_restarting, true)) {
+        json(h, "409 Conflict", "{\"error\":\"busy\"}");
+        return true;
+    }
+    if (!s_hooks->enter_restart()) {
+        atomic_store(&s_restarting, false);
+        json(h, "409 Conflict", "{\"error\":\"busy\"}");
+        return true;
+    }
+    if (!printer_fw_claim_wipe()) {
+        s_hooks->leave_restart();
+        atomic_store(&s_restarting, false);
+        json(h, "409 Conflict", "{\"error\":\"busy\"}");
+        return true;
+    }
+    if (!recovery_factory_trigger(clear_pfw[0] == '1')) {
+        printer_fw_release_wipe();
+        s_hooks->leave_restart();
+        atomic_store(&s_restarting, false);
+        json(h, "503 Service Unavailable", "{\"error\":\"unavailable\"}");
+        return true;
+    }
+    admin_logout(airprint_http_admin_session(h));
+    rotate_csrf();
+    airprint_http_close_after_response(h);
+    admin_reply(h, NULL);
+    return true;
+}
+
 bool management_http(airprint_http_t *h, const char *method, const char *path)
 {
     if (s_hooks && admin_http(h, method, path)) return true;
@@ -566,6 +630,7 @@ bool management_http(airprint_http_t *h, const char *method, const char *path)
     char csrf[WIFI_SETUP_TOKEN_BYTES + 1];
     copy_csrf(csrf);
     if (path_eq(path, n, "/api/settings/recovery")) return recovery_http(h, method, csrf);
+    if (path_eq(path, n, FACTORY_RESET_PATH)) return factory_reset_http(h, method, csrf);
     if (path_eq(path, n, HEALTH_PATH) && !strcmp(method, "GET")) {
         get_health(h);
         return true;

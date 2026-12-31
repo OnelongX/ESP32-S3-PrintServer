@@ -17,9 +17,17 @@ void recovery_healthy(void);
 // Local, CSRF-protected trigger from the device's own settings page.
 bool recovery_trigger(void);
 
+// Authenticated factory reset for pre-delivery wipe: erases the entire NVS
+// partition (including custom AP and LAN admin passwords), erases coredump,
+// optionally erases the prn_fw HP cold-boot firmware partition (caller must
+// claim printer_fw_claim_wipe() first), and restarts into factory setup AP.
+bool recovery_factory_trigger(bool clear_printer_fw);
+bool recovery_factory_active(void);
+
 // Test hooks (QEMU self test). They perform the same NVS operations without
 // restarting the device.
 void recovery_clear_settings(void);
+bool recovery_factory_clear_nvs(void);
 void recovery_clear_crash_count(void);
 uint8_t recovery_note_boot(void);
 bool recovery_due(uint8_t boots);

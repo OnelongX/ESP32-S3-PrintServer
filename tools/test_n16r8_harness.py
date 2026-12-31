@@ -137,6 +137,8 @@ class HardwareRules(unittest.TestCase):
              '#define PFW_SUPERVISOR_STACK (8 * 1024)', 'PFW_SUPERVISOR_STACK'),
             ('pb_remote_esp32.c', r'#define\s+ESP_WSS_TASK_STACK\s+\d+u?',
              '#define ESP_WSS_TASK_STACK 6144u', 'ESP_WSS_TASK_STACK'),
+            ('recovery.c', r'MALLOC_CAP_INTERNAL\s*\|\s*MALLOC_CAP_8BIT',
+             'MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT', 'recovery/factory-reset'),
         ):
             def fake_read(path_self, *args, _rel=rel, _pat=pattern, _bad=bad, **kwargs):
                 text = real_read(path_self, *args, **kwargs)

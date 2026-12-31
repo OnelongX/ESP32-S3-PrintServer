@@ -97,6 +97,13 @@ def source_rules():
     for key in ('ESP_WSS_TASK_STACK', 'ESP_JOB_TASK_STACK'):
         m = re.search(r'^#define\s+' + key + r'\s+(\d+)u?\b', remote_pal, re.M)
         require(m and int(m[1]) >= 16384, f'{key} below 16384 bytes (mbedTLS handshake requires >= 16 KiB)')
+    rec = (ROOT / 'src/recovery.c').read_text('utf8')
+    rec_calls = re.findall(r'xTaskCreate\w*\([^;]+', rec)
+    require(len(rec_calls) >= 2 and all('MALLOC_CAP_INTERNAL' in c for c in rec_calls),
+            'every recovery/factory-reset task must use an internal stack')
+    fr_call = re.search(r'xTaskCreateWithCaps\(\s*factory_reset_task\s*,\s*"[^"]+"\s*,\s*(\d+)', rec)
+    require(fr_call and int(fr_call[1]) >= 8192,
+            'factory_reset_task stack must be >= 8192 bytes (NVS + partition erase)')
     for src, key, minimum in ((air, 'PDF_STACK_SIZE', 64), (esp, 'PSRAM_RESERVE', 768)):
         value = re.search(r'^#define\s+' + key + r'\s+\((\d+)\s*\*\s*1024\)', src, re.M)
         require(value and int(value[1]) >= minimum, f'{key} below {minimum} KiB or missing')

@@ -1561,3 +1561,33 @@ bool printer_fw_http(airprint_http_t *h,const char *method,const char *path)
     else airprint_http_send_ex(h,"405 Method Not Allowed","text/plain","Allow: GET, HEAD, POST, DELETE\r\n","",0);
     return true;
 }
+
+bool printer_fw_claim_wipe(void)
+{
+    if (atomic_load(&s_manual_pending) || !claim(PFW_FLASH))
+        return false;
+    portENTER_CRITICAL(&s_status_mux);
+    bool busy = s_preference_pending || s_download_committing;
+    portEXIT_CRITICAL(&s_status_mux);
+    if (busy || atomic_load(&s_manual_pending)) {
+        atomic_store(&s_owner, PFW_IDLE);
+        return false;
+    }
+    return true;
+}
+
+void printer_fw_release_wipe(void)
+{
+    int expected = PFW_FLASH;
+    atomic_compare_exchange_strong(&s_owner, &expected, PFW_IDLE);
+}
+
+bool printer_fw_erase_claimed(void)
+{
+    if (atomic_load(&s_owner) != PFW_FLASH)
+        return false;
+    const esp_partition_t *part = find_slot();
+    if (!slot_available(part))
+        return true;
+    return esp_partition_erase_range(part, 0, part->size) == ESP_OK;
+}

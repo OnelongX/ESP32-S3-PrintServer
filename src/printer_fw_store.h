@@ -34,3 +34,11 @@ void printer_fw_poll(void);
 // For pinned HP models require FWVER or a complete transfer and stable port readiness on this attachment.
 bool printer_fw_ready_for_jobs(void);
 void printer_fw_cloud_json(const usb_printer_info_t *info,char *out,size_t cap);
+
+// Atomically claim printer-firmware flash ownership before a factory reset so
+// background downloads/uploads cannot race NVS or prn_fw erases.
+bool printer_fw_claim_wipe(void);
+void printer_fw_release_wipe(void);
+// Erase the entire prn_fw partition after printer_fw_claim_wipe() succeeded.
+// Returns true when erased or when the board has no prn_fw partition.
+bool printer_fw_erase_claimed(void);

@@ -1,8 +1,11 @@
 #include "recovery.h"
+#include <stdatomic.h>
 #include <stdint.h>
 #include "driver/gpio.h"
+#include "esp_core_dump.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_partition.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -10,11 +13,15 @@
 #include "freertos/idf_additions.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "printer_fw_store.h"
 #include "sdkconfig.h"
+#include "status_led.h"
 
 static const char *TAG = "recovery";
+static atomic_bool s_factory_active;
 #define NS_SETUP "net_setup"
 #define NS_CLOUD "cloud_v1"
+#define NS_ONEPRINT "oneprint"
 #define NS_PFW_AUTO "printer_fw_auto"
 #define NS_PFW_AUTH "printer_fw_auth"
 #define NS_RECOVERY "recovery"
@@ -106,6 +113,21 @@ void recovery_clear_settings(void)
         nvs_commit(h);
         nvs_close(h);
     }
+    if (nvs_open(NS_ONEPRINT, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_erase_all(h);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+bool recovery_factory_clear_nvs(void)
+{
+    esp_err_t deinit = nvs_flash_deinit();
+    if (deinit != ESP_OK && deinit != ESP_ERR_NVS_NOT_INITIALIZED)
+        ESP_LOGW(TAG, "nvs_flash_deinit: %s", esp_err_to_name(deinit));
+    if (nvs_flash_erase() != ESP_OK)
+        return false;
+    return nvs_flash_init() == ESP_OK;
 }
 
 void recovery_clear_crash_count(void)
@@ -179,6 +201,86 @@ bool recovery_trigger(void)
     if (xTaskCreateWithCaps(recovery_task, "recovery", 4096, NULL, 5, NULL,
                             MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
         ESP_LOGE(TAG, "cannot start the recovery task");
+        return false;
+    }
+    return true;
+}
+
+static void erase_coredump_partition(void)
+{
+    (void)esp_core_dump_image_erase();
+    const esp_partition_t *cd = esp_partition_find_first(
+        ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP, "coredump");
+    if (cd && cd->size > 0 && (cd->size % 4096u) == 0)
+        (void)esp_partition_erase_range(cd, 0, cd->size);
+}
+
+static bool print_buttons_held(void)
+{
+    bool held = false;
+#if CONFIG_PRINT_BUTTON_GPIO >= 0
+    if (gpio_get_level(CONFIG_PRINT_BUTTON_GPIO) == 0)
+        held = true;
+#endif
+#if CONFIG_PRINT_BUTTON2_GPIO >= 0
+    if (gpio_get_level(CONFIG_PRINT_BUTTON2_GPIO) == 0)
+        held = true;
+#endif
+    return held;
+}
+
+// Holding GPIO0 (BOOT) across esp_restart() enters ROM serial-download mode,
+// and holding GPIO4 re-triggers recovery_boot(). Wait until buttons are released.
+static void wait_buttons_released(void)
+{
+    if (!print_buttons_held())
+        return;
+    ESP_LOGI(TAG, "factory reset complete: release button to restart");
+    int64_t deadline = esp_timer_get_time() + 30LL * 1000 * 1000;
+    int high_samples = 0;
+    while (esp_timer_get_time() < deadline) {
+        if (!print_buttons_held()) {
+            if (++high_samples >= 3)
+                return;
+        } else {
+            high_samples = 0;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+static void factory_reset_task(void *arg)
+{
+    bool clear_pfw = (uintptr_t)arg != 0;
+    vTaskDelay(pdMS_TO_TICKS(300)); // let the HTTP response leave first
+    ESP_LOGW(TAG, "factory reset: wiping NVS, coredump%s",
+             clear_pfw ? " and prn_fw" : " (keeping prn_fw)");
+    if (!recovery_factory_clear_nvs())
+        ESP_LOGE(TAG, "factory NVS erase failed");
+    erase_coredump_partition();
+    if (clear_pfw && !printer_fw_erase_claimed())
+        ESP_LOGE(TAG, "prn_fw factory erase failed");
+    wait_buttons_released();
+    vTaskDelay(pdMS_TO_TICKS(100));
+    esp_restart();
+}
+
+bool recovery_factory_active(void)
+{
+    return atomic_load(&s_factory_active);
+}
+
+bool recovery_factory_trigger(bool clear_printer_fw)
+{
+    atomic_store(&s_factory_active, true);
+    status_led_force_on();
+    status_led_set(LED_IDENTIFY);
+    // Factory reset erases NVS, coredump and optionally prn_fw while flash cache is disabled.
+    if (xTaskCreateWithCaps(factory_reset_task, "factory_rst", 8192,
+                            (void *)(uintptr_t)(clear_printer_fw ? 1u : 0u), 5, NULL,
+                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+        atomic_store(&s_factory_active, false);
+        ESP_LOGE(TAG, "cannot start the factory reset task");
         return false;
     }
     return true;

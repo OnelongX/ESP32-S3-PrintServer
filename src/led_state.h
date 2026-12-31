@@ -11,11 +11,12 @@ typedef enum {
 } led_state_t;
 
 typedef struct {
-    bool updating, armed, scanning, printing, error, setup, online, printer;
+    bool resetting, updating, armed, scanning, printing, error, setup, online, printer;
 } led_inputs_t;
 
 static inline led_state_t led_state_choose(led_inputs_t in)
 {
+    if (in.resetting) return LED_IDENTIFY;
     if (in.updating) return LED_UPDATING;
     if (in.scanning) return LED_SCANNING;
     if (in.printing) return LED_PRINTING;

@@ -1,5 +1,16 @@
 # USB/IP optimization worktree
 
+## OnePrint 0.5.19 OPD1, dual-anchor OTA & Cloud CUPS fallback (2027-01-01)
+
+- Firmware `0.5.19` (`439ae55`): completed `OPD1` local parameterized driver & enhanced matching pack (`OPD_ENG_ZJSTREAM`, `OPD_ENG_PANTUM_PL`, `OPD_DRV_SCANNER`, `opd <uuid> clear`, `DriverPackCard.svelte`) and added dual-anchor ECDSA P-256 OTA verification (`K1` + exportable `K2` in `src/ota_next_public_key.inc`, `tools/sign_ota.py`, `tools/verify_ota.py`, `tools/test_ota_dual_anchor.py`). Verified via `pwsh tools/preflight.ps1 -SkipBuild -SkipSign -SkipQemu`: 9 passed, 0 failed (21 C + 12 Python + 53 Web tests); full ESP32-S3 N16R8 firmware build, QEMU run, and physical board flash/paper acceptance were not run on this machine.
+- Signed cloud artifacts published to `oneprint.cloud` / `api.oneprint.cloud`:
+  - `OPC1` catalog `v7` (50 entries, 1,640 bytes, SHA-256 `1d03abf2aac398b30f93fb50cec16429e5c225ef77067cfdb5275f911f240219`) — active on existing field devices without OTA.
+  - `OPD1` fleet driver pack `v1` (3 drivers, 11 rules, 1,087 bytes, SHA-256 `b7aeac86adef21b798a729eb64595ef6912d5e8ce192e3f39b0b28e64a8a05be`) — active for `0.5.19+` devices.
+- Backend `OnePrintServer` (`eed7261`) deployed live on `47.237.208.39`:
+  - `oneprint-cups-worker` upgraded to `oneprint-cups:fallback-v1` (11,806 PPD entries indexed at build time including 55 Canon `cnijfilter2` IVEC PPDs; all 26 static `driver-reference.json` pins unchanged; isolated smoke tests passed for `canong4010.ppd`, `Epson-L805`, and `/dynamic`).
+  - `oneprint-control` upgraded to `oneprint-control:fallback-eed7261` (dynamic `cups_fallback_rule` table, `/api/v1/control/admin/cups-ppds`, `/api/v1/control/admin/cups-fallback`, dual-anchor OTA `K1+K2` with `409 ota_bridge_required` for `<= 0.5.18`, and `OPD1` composer/clear UI; 64/64 local Node tests and 38/38 container tests passed).
+- Pending / unverified: physical board flash/OTA bridge (`0.5.19.espota` signed with `K1` on the original Windows CNG host for `<= 0.5.18` fleet upgrade) and physical paper output for dynamic Cloud CUPS fallback rules.
+
 ## OnePrint 0.5.17 stable OTA (2026-12-30)
 
 - Published the ESP32-S3 N16R8 normal image from 5a914a7 with the 0.5.17 version bump. HP DeskJet 1200 series and DeskJet Ink Advantage 1200 series select the PCL3GUI driver when the USB identity and command set match. The legacy DeskJet 1200C retains its PCL5 route.

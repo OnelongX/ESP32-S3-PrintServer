@@ -160,7 +160,11 @@ def check_build(build, variant, package=None, full=None):
     if package:
         require(package.read_bytes()[140:] == app, f'{package.name} payload differs from {variant} build')
         import subprocess
-        subprocess.run([sys.executable, ROOT / 'tools/verify_ota.py', package, ROOT / 'src/ota_public_key.inc'], check=True)
+        anchors = [ROOT / 'src/ota_public_key.inc']
+        next_anchor = ROOT / 'src/ota_next_public_key.inc'
+        if next_anchor.exists():
+            anchors.append(next_anchor)
+        subprocess.run([sys.executable, ROOT / 'tools/verify_ota.py', package, *anchors], check=True)
     if full:
         require(variant == 'normal', 'the public full image must use the normal build')
         expected = bytearray(b'\xff') * FLASH

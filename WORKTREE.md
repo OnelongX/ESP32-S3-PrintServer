@@ -1,5 +1,12 @@
 # USB/IP optimization worktree
 
+## OnePrint 0.5.22 forced-OTA K2 package (2027-01-01)
+
+- Built the clean-room ESP32-S3 N16R8 normal (`3,084,176` B, app SHA-256 `4a249b5f4192d02e45d61802f8a6307f7594f482edc8c288bb65585afdcb335a`) and USB/IP (`3,084,176` B, app SHA-256 `85f5c645eace526afa3c56529afe2cd54ea0001d7ffa241fdd2059de9a0931fe`) images from `14ba8d0` + `PROJECT_VER "0.5.22"` in `espressif/idf:v6.1.1` (`.env.example` defaults only; no local secrets). Both passed `tools/n16r8_harness.py`.
+- Signed `OnePrint-0.5.22.espota` (`3,084,316` B, SHA-256 `c00f090e61771f059955859e8d102f5c95e1fee812f5a573b8a73d2a425e5208`) offline with `K2` (`ota_next_public_key.inc`). Confirmed `K1` + `K2` embedded, `qemu_signing_key.inc` absent, and `tools/n16r8_harness.py --variant normal --package` PASS.
+- Published `c00f090e...espota` to `oneprint.cloud` while keeping `stable.json` on the `K1`-signed `0.5.21` bridge (`7e213c3a...`) so `<= 0.5.19` local `/update` clients stay compatible; activated cloud `ota_policy` (`esp32s3-n16r8 -> 0.5.22`) with automatic two-hop `K1 (0.5.21) -> K2 (0.5.22)` bridging in `oneprint-control`.
+- Pending / unverified: physical board flash, paper output, and live hardware OTA reboot acceptance.
+
 ## OnePrint 0.5.21 stable OTA (2027-01-01)
 
 - Published the normal ESP32-S3 N16R8 image from b12c7bf with PROJECT_VER set to 0.5.21. The K1 signature supports older devices, including the original single-anchor 0.5.19. The payload embeds both production anchors and excludes the QEMU fixture.

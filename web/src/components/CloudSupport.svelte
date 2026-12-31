@@ -18,13 +18,12 @@
     rejected: '本次云请求未被接受，设备会自动重试。',
     local_error: '设备暂未能完成本次云同步，稍后自动重试。',
   };
-  let enableProfile = $state(false);
   let code = $state('');
   let method = $state<'signed' | 'physical'>('signed');
   let request = $state('');
   let grant = $state('');
   let rotate = $state(false);
-  const permissions = $derived(3 | (enableProfile ? 4 : 0));
+  const permissions = 7;
   const scope = $derived(permissions | (rotate ? 8 : 0));
   const requestMatches = $derived(request.startsWith(`OPCLD001:${scope}:`));
   const canAuthorize = $derived(method === 'physical'
@@ -55,9 +54,6 @@
         if (!response.ok) throw new Error('设备暂时无法访问云支持设置');
         const data = await response.json();
         if (!live || busy || startedAt !== revision) return;
-        if (!available || autoManaged !== !!data.autoManaged) {
-          enableProfile = !!(data.flags & 4);
-        }
         enabled = typeof data.enabled === 'boolean' ? data.enabled : !!(data.flags & 1);
         flags = data.flags;
         online = data.online === true;
@@ -118,23 +114,6 @@
     }
   }
 
-  async function savePermissions() {
-    revision++;
-    busy = true;
-    note = '';
-    try {
-      const response = await post(`permissions\n${permissions}`);
-      if (!response.ok) throw new Error('未能保存权限，请核对管理口令后重试。');
-      flags = permissions;
-      token = '';
-      note = '远程权限已保存。';
-    } catch (error) {
-      note = error instanceof Error ? error.message : '未能保存权限。';
-    } finally {
-      busy = false;
-    }
-  }
-
   async function change(action: 'on' | 'off' | 'authorize') {
     if (action === 'authorize' && rotate && !confirm('换发后旧登记码失效，设备需在云管理重新绑定。确定换发？')) return;
     revision++;
@@ -159,7 +138,6 @@
       token = '';
       enabled = action !== 'off';
       flags = action === 'authorize' ? data.flags : 0;
-      enableProfile = !!(flags & 4);
       online = false;
       autoManaged = false;
       registration = enabled ? 'waiting' : 'off';
@@ -214,18 +192,13 @@
       {/if}
     </div>
     {#if enabled && autoManaged}
-    <label><input type="checkbox" bind:checked={enableProfile} disabled={busy} /> 允许下发经过签名的打印机适配配置</label>
-    <div><button class="btn" onclick={savePermissions} disabled={busy || !reachable || flags === permissions}>保存远程权限</button></div>
+    <p class="muted small">云连接开启期间，设备空闲时将自动接收经官方密钥签名的固件更新与打印机适配驱动包。</p>
     {/if}
     {#if enabled}
     <details open={!automatic} class="advanced">
     <summary>旧版手动授权与换发登记码</summary>
     <div class="cloud legacy">
-    <p class="muted small">设备空闲时可由管理员下发签名固件。</p>
-    <label>
-      <input type="checkbox" bind:checked={enableProfile} disabled={busy} />
-      允许下发经过签名且匹配设备身份的打印机适配配置
-    </label>
+    <p class="muted small">云连接开启期间，设备空闲时将自动接收经官方密钥签名的固件更新与打印机适配驱动包。</p>
     <label>
       授权方式
       <select class="input" bind:value={method} disabled={busy} onchange={() => { rotate = false; request = ''; grant = ''; }}>

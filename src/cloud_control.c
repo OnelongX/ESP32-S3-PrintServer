@@ -257,10 +257,10 @@ static bool has_bearer(const cloud_config_t *c) {
 static bool valid_mode(unsigned m) {
     return m==0||m==CLOUD_READY||((m&~(CLOUD_AUTO|7u))==0&&(m&1));
 }
-// Auto-enrolled devices support signed updates whenever cloud management
-// is enabled. Preserve explicit cloud-off and exact legacy signed grants.
+// Cloud-connected devices unconditionally accept cryptographically signed
+// firmware updates (bit 2) and signed printer driver/profile packs (bit 4).
 static unsigned managed_mode(unsigned m) {
-    return (m&CLOUD_AUTO)&&(m&1u) ? m|2u : m;
+    return (m&1u) ? (m|6u) : m;
 }
 static void load_config(void) {
     config=(cloud_config_t){.mode=CLOUD_READY};
@@ -274,7 +274,7 @@ static void load_config(void) {
     unsigned f;
     cloud_config_t legacy={.mode=CLOUD_READY};
     load("token",legacy.bearer,sizeof legacy.bearer);
-    if(load("flags",&f,sizeof f))legacy.mode=f<=7&&valid_mode(f)&&(!(f&1)||has_bearer(&legacy))?f:0;
+    if(load("flags",&f,sizeof f))legacy.mode=f<=7&&valid_mode(f)&&(!(f&1)||has_bearer(&legacy))?managed_mode(f):0;
     config=legacy;
 }
 static bool token(char out[65]) {
@@ -613,7 +613,7 @@ static bool apply_opd_blob(opd_scope_t scope,const uint8_t *src,size_t n,bool re
     return ok;
 }
 static void opd_fetch(opd_scope_t scope,const char *task_id,const char *vers,const char *hash,const char *sizes) {
-    if(scope==OPD_SCOPE_DEVICE&&!enabled(4))return;
+    if(scope==OPD_SCOPE_DEVICE&&!enabled(0))return;
     size_t cap=(scope==OPD_SCOPE_DEVICE)?OPD_MAX_DEV_BLOB_SIZE:OPD_MAX_BLOB_SIZE;
     size_t hl=strlen(hash),sl=strlen(sizes);
     if(hl!=64||sl<1||sl>7) {
@@ -682,7 +682,7 @@ static void opd_fetch(opd_scope_t scope,const char *task_id,const char *vers,con
     }
 }
 static void opd_clear_remote(const char *task_id) {
-    if(!enabled(4))return;
+    if(!enabled(0))return;
     if(!enter_gate())return; // retry cleanly on next idle poll
     if(is_busy()||airprint_jobs_pending()||atomic_load(&cups_busy)||
        xSemaphoreTake(settings_lock,pdMS_TO_TICKS(500))!=pdTRUE) {
@@ -876,7 +876,7 @@ typedef struct {
 } transfer_t;
 static bool ota_read(void *v,void *b,size_t n,int64_t deadline) {
     transfer_t *t=v;
-    if(!exact(t->h,b,n,deadline,2)){
+    if(!exact(t->h,b,n,deadline,0)){
         t->read_failed=true;
         int64_t ms=(esp_timer_get_time()-t->started)/1000;
         ESP_LOGW("cloud","ota read failed after %u bytes in %lld ms",(unsigned)t->received,(long long)ms);
@@ -908,7 +908,7 @@ static bool ota_finish(void *v) {
     // Serialize the final consent check and boot-slot commit with local disable.
     if(xSemaphoreTake(settings_lock,0)!=pdTRUE)return false;
     t->consent_held=true;
-    return enabled(2)&&save("pending",&p,sizeof p);
+    return enabled(0)&&save("pending",&p,sizeof p);
 }
 static void ota_watchdog(void *arg) {
     (void)arg;
@@ -916,7 +916,7 @@ static void ota_watchdog(void *arg) {
     web_ota_force_release();
 }
 static void ota(const char *id,const char *hash,unsigned n,const char *ver) {
-    if(!enabled(2)||is_busy()||n<OTA_SIGNED_PREFIX+4096||n>OTA_SIGNED_PREFIX+4*1024*1024)return;
+    if(!enabled(0)||is_busy()||n<OTA_SIGNED_PREFIX+4096||n>OTA_SIGNED_PREFIX+4*1024*1024)return;
     transfer_t t= {
         .hash=PSA_HASH_OPERATION_INIT
     };
@@ -953,7 +953,7 @@ static void ota(const char *id,const char *hash,unsigned n,const char *ver) {
 }
 static void apply(const char *id,const char *wire) {
     uint8_t p[PROFILE_SIZE];
-    if(!enabled(4)||is_busy())return;
+    if(!enabled(0)||is_busy())return;
     if(!unhex(wire,p,sizeof p)||!verify_profile(p)) {
         result(id,"failed");
         return;
@@ -961,7 +961,7 @@ static void apply(const char *id,const char *wire) {
     if(!enter_gate())return;
     if(is_busy()||xSemaphoreTake(settings_lock,0)!=pdTRUE){leave_gate();return;}
     usb_printer_info_t i;
-    bool ok=enabled(4)&&usb_printer_get_info(&i)&&profile_target(&i,printer_driver_match_usb(i.vid,i.pid,i.device_id,i.product),p);
+    bool ok=enabled(0)&&usb_printer_get_info(&i)&&profile_target(&i,printer_driver_match_usb(i.vid,i.pid,i.device_id,i.product),p);
     if(ok) {
         uint8_t old[PROFILE_SIZE];
         portENTER_CRITICAL(&lock);
@@ -1182,7 +1182,7 @@ static void cloud_poll(char *cmd_out,size_t cmd_cap) {
     }
     char r[100]="null";
     if(result_id[0])snprintf(r,sizeof r,"{\"id\":\"%s\",\"state\":\"%s\"}",result_id,result_state);
-    int n=snprintf(body,CAP,"{\"cupsFallback\":%s,\"version\":\"%s\",\"uptime\":%u,\"heap\":%u,\"rssi\":%d,\"otaValid\":%s,\"allowOta\":%s,\"allowProfile\":%s,\"printer\":{\"vid\":%u,\"pid\":%u,\"mfg\":\"%s\",\"mdl\":\"%s\",\"cmd\":\"%s\",\"driver\":\"%s\",\"identity\":\"%s\"}%s,\"print\":\"%s\",\"scan\":\"%s\",\"diagnostics\":%s,\"result\":%s,\"scanner\":%s,\"boot\":\"%s\",\"usbGeneration\":%u,\"catalog\":%u,\"probe\":%s}",atomic_load(&usbip_mode)?"false":"true",esp_app_get_description()->version,(unsigned)(esp_timer_get_time()/1000000),(unsigned)esp_get_free_heap_size(),wifi_rssi(),valid?"true":"false",enabled(2)?"true":"false",enabled(4)?"true":"false",i.vid,i.pid,em,ed,ec,drv?drv->id:"",hx,fw,state(a.job.state),state(scan.state),diag,r,print_job_usb_scan_model()?"true":"false",boot_id,(unsigned)usb_generation,(unsigned)catalog_version,probe);
+    int n=snprintf(body,CAP,"{\"cupsFallback\":%s,\"version\":\"%s\",\"uptime\":%u,\"heap\":%u,\"rssi\":%d,\"otaValid\":%s,\"allowOta\":%s,\"allowProfile\":%s,\"printer\":{\"vid\":%u,\"pid\":%u,\"mfg\":\"%s\",\"mdl\":\"%s\",\"cmd\":\"%s\",\"driver\":\"%s\",\"identity\":\"%s\"}%s,\"print\":\"%s\",\"scan\":\"%s\",\"diagnostics\":%s,\"result\":%s,\"scanner\":%s,\"boot\":\"%s\",\"usbGeneration\":%u,\"catalog\":%u,\"probe\":%s}",atomic_load(&usbip_mode)?"false":"true",esp_app_get_description()->version,(unsigned)(esp_timer_get_time()/1000000),(unsigned)esp_get_free_heap_size(),wifi_rssi(),valid?"true":"false",enabled(0)?"true":"false",enabled(0)?"true":"false",i.vid,i.pid,em,ed,ec,drv?drv->id:"",hx,fw,state(a.job.state),state(scan.state),diag,r,print_job_usb_scan_model()?"true":"false",boot_id,(unsigned)usb_generation,(unsigned)catalog_version,probe);
     // The signed result remains compatible with older servers. If the
     // optional detail is rejected, the next poll carries the basic receipt.
     bool detail=!simple_receipt&&result_id[0]&&!strcmp(result_state,"failed")&&
@@ -1608,7 +1608,7 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
     }
     if(!strcmp(v,"ota-on")||!strcmp(v,"ota-off")) {
         unsigned m=atomic_load(&mode);
-        if(!(m&CLOUD_AUTO)||(LAN_TOKEN[0]&&!airprint_token_matches(LAN_TOKEN,airprint_http_auth_token(h)))) {
+        if(!(m&1u)||(LAN_TOKEN[0]&&!airprint_token_matches(LAN_TOKEN,airprint_http_auth_token(h)))) {
             reply(h,"403 Forbidden","{}");return true;
         }
         // Cached clients may still submit the retired toggle.
@@ -1680,7 +1680,7 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
         return true;
     }
     cloud_config_t next=config;
-    next.mode=f;
+    next.mode=managed_mode(f);
     if(rotate) {
         uint8_t denied=0;
         atomic_store(&remote_enabled,false);
@@ -1699,6 +1699,7 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
         config=next;
         if(rotate){bound_id[0]=0;server_offset=0;}
     }
+    unsigned saved_mode=next.mode;
     erase(&next,sizeof next);
     if(!ok) {
         reply(h,"500 Internal Server Error","{}");
@@ -1709,8 +1710,8 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
     atomic_store(&cups_ready_until,0);
     atomic_store(&registration,REG_NONE);
     cloud_reset_contact();
-    atomic_store(&mode,f);
-    snprintf(s,sizeof s,"{\"enabled\":true,\"flags\":%u,\"enrollment\":\"%s\"}",f,enroll);
+    atomic_store(&mode,saved_mode);
+    snprintf(s,sizeof s,"{\"enabled\":true,\"flags\":%u,\"enrollment\":\"%s\"}",saved_mode&7u,enroll);
     reply(h,"200 OK",s);
     return true;
 }

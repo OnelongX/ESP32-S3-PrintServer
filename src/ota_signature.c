@@ -4,15 +4,24 @@
 #include <string.h>
 #include "psa/crypto.h"
 
-static const uint8_t pub[] = {
+static const uint8_t pub_anchors[][65] = {
 #ifdef PRINTSERVER_QEMU_SELFTEST
     // Known test key; never selected by a real-hardware build.
+    {
 #include "qemu_signing_key.inc"
+    },
 #else
+    // K1: legacy Windows CNG trust anchor (<= 0.5.18 compatibility & bridge signing).
+    {
 #include "ota_public_key.inc"
+    },
+    // K2: portable exportable PEM trust anchor (>= 0.5.19 releases).
+    {
+#include "ota_next_public_key.inc"
+    },
 #endif
 };
-_Static_assert(sizeof(pub)==65, "P-256 uncompressed public key required");
+_Static_assert(sizeof(pub_anchors[0])==65, "P-256 uncompressed public key required");
 
 // Three bounded numeric release components. Suffixes describe the build,
 // never order releases. No replay of a different same-number build.
@@ -32,21 +41,24 @@ static bool version(const uint8_t *s, unsigned *v)
 static bool verify_release_signature(const uint8_t *message, size_t len, const uint8_t signature[64])
 {
     if(psa_crypto_init()!=PSA_SUCCESS) return false;
-    psa_key_attributes_t attr=PSA_KEY_ATTRIBUTES_INIT;
-    psa_set_key_type(&attr,PSA_KEY_TYPE_ECC_PUBLIC_KEY(PSA_ECC_FAMILY_SECP_R1));
-    psa_set_key_bits(&attr,256);
-    psa_set_key_usage_flags(&attr,PSA_KEY_USAGE_VERIFY_HASH);
-    psa_set_key_algorithm(&attr,PSA_ALG_ECDSA(PSA_ALG_SHA_256));
-    psa_key_id_t key=0;
-    psa_status_t rc=psa_import_key(&attr,pub,sizeof(pub),&key);
-    psa_reset_key_attributes(&attr);
-    if(rc!=PSA_SUCCESS) return false;
     uint8_t hash[32]; size_t n=0;
-    rc=psa_hash_compute(PSA_ALG_SHA_256,message,len,hash,sizeof(hash),&n);
-    if(rc==PSA_SUCCESS && n==32) rc=psa_verify_hash(key,PSA_ALG_ECDSA(PSA_ALG_SHA_256),hash,32,signature,64);
-    else rc=PSA_ERROR_INVALID_ARGUMENT;
-    psa_destroy_key(key);
-    return rc==PSA_SUCCESS;
+    if(psa_hash_compute(PSA_ALG_SHA_256,message,len,hash,sizeof(hash),&n)!=PSA_SUCCESS || n!=32)
+        return false;
+    for(size_t i=0; i<sizeof(pub_anchors)/sizeof(pub_anchors[0]); ++i) {
+        psa_key_attributes_t attr=PSA_KEY_ATTRIBUTES_INIT;
+        psa_set_key_type(&attr,PSA_KEY_TYPE_ECC_PUBLIC_KEY(PSA_ECC_FAMILY_SECP_R1));
+        psa_set_key_bits(&attr,256);
+        psa_set_key_usage_flags(&attr,PSA_KEY_USAGE_VERIFY_HASH);
+        psa_set_key_algorithm(&attr,PSA_ALG_ECDSA(PSA_ALG_SHA_256));
+        psa_key_id_t key=0;
+        psa_status_t rc=psa_import_key(&attr,pub_anchors[i],sizeof(pub_anchors[i]),&key);
+        psa_reset_key_attributes(&attr);
+        if(rc!=PSA_SUCCESS) continue;
+        rc=psa_verify_hash(key,PSA_ALG_ECDSA(PSA_ALG_SHA_256),hash,32,signature,64);
+        psa_destroy_key(key);
+        if(rc==PSA_SUCCESS) return true;
+    }
+    return false;
 }
 
 // Domain and length are fixed, distinct from an OTA manifest.

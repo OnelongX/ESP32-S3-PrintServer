@@ -131,6 +131,7 @@ try {
         'test_capt_evidence.py',
         'test_printer_catalog.py',
         'test_driver_pack.py',
+        'test_ota_dual_anchor.py',
         'test_branding.py'
     )
     $prevBjlHost = $env:BJL_HOST

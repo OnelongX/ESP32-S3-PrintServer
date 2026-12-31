@@ -1,8 +1,26 @@
-# Sign an ESPPrint hardware image using a non-exportable Windows current-user CNG key.
-param([switch]$Initialize, [string]$Image, [string]$Out)
+# Sign an ESPPrint hardware image using either the legacy Windows CNG key (K1)
+# or the portable exportable PEM key (~/.oneprint/ota.pem, K2).
+param([switch]$Initialize, [string]$Image, [string]$Out, [string]$Pem = '')
 $ErrorActionPreference = 'Stop'
 $name = 'Esp32PrintBridge.OTA.P256.v1'
 $pubFile = Join-Path $PSScriptRoot '../src/ota_public_key.inc'
+
+if (-not $Initialize -and ($Pem -or -not [Security.Cryptography.CngKey]::Exists($name))) {
+    if (-not $Image) { throw 'Specify -Image' }
+    if (-not $Pem) { $Pem = Join-Path $env:USERPROFILE '.oneprint\ota.pem' }
+    if (-not (Test-Path -LiteralPath $Pem)) {
+        throw "Neither CNG key '$name' nor exportable PEM key '$Pem' is available."
+    }
+    $py = @($env:IDF_PYTHON, $env:PYTHON, (Join-Path $env:LOCALAPPDATA 'Python\pythoncore-3.12-64\python.exe'), (Get-Command python -ErrorAction SilentlyContinue).Source) |
+        Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    if (-not $py) { throw 'python not found; set IDF_PYTHON or PYTHON' }
+    $signArgs = @((Join-Path $PSScriptRoot 'sign_ota.py'), '--image', $Image, '--key', $Pem)
+    if ($Out) { $signArgs += @('--out', $Out) }
+    & $py @signArgs
+    if ($LASTEXITCODE -ne 0) { throw "sign_ota.py failed ($LASTEXITCODE)" }
+    return
+}
+
 if (-not [Security.Cryptography.CngKey]::Exists($name)) {
     if (-not $Initialize -or (Test-Path -LiteralPath $pubFile)) { throw 'Signing key unavailable. Do not overwrite an existing board trust anchor.' }
     $opts = [Security.Cryptography.CngKeyCreationParameters]::new()

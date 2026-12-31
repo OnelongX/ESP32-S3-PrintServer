@@ -1,0 +1,15 @@
+{
+  "version": 2,
+  "drivers": [],
+  "rules": [
+    {
+      "vid": "0x132b",
+      "pid": "0x20a4",
+      "flags": ["override_builtin", "mdl_substr"],
+      "target": "ricoh-ddst",
+      "mfg": "Generic",
+      "mdl": "18BW-6",
+      "cmd_any": "GDI"
+    }
+  ]
+}

@@ -20,6 +20,8 @@ extern const printer_driver_t brother_dcp7080_ref_driver;
 extern const printer_driver_t epson_escp2_driver;
 extern const printer_driver_t samsung_qpdl1_driver;
 extern const printer_driver_t ricoh_ddst_driver;
+extern const printer_driver_t hp_zjstream_driver;
+extern const printer_driver_t pantum_pl_driver;
 
 static const printer_paper_t opd_paper_table[5] = {
     {"A4",     "iso_a4_210x297mm",    21000, 29700},
@@ -46,6 +48,8 @@ typedef struct {
         escp2_profile_t escp2;
         qpdl_model_t qpdl;
         opd_gdi_jbig_t gdi;
+        opd_zjstream_t zjstream;
+        opd_pantum_pl_t pantum_pl;
     } cfg;
 } opd_driver_slot_t;
 
@@ -400,7 +404,7 @@ static bool parse_pack(const uint8_t *blob, size_t len, opd_pack_t *out)
         uint8_t paper_mask = blob[pos++];
         uint8_t nres = blob[pos++];
 
-        if ((drv_flags & ~0x1fu) != 0)
+        if ((drv_flags & ~0x3fu) != 0)
             return false;
         if ((drv_flags & OPD_DRV_DUPLEX_NORMAL) && (drv_flags & OPD_DRV_DUPLEX_ROTATED))
             return false;
@@ -416,7 +420,7 @@ static bool parse_pack(const uint8_t *blob, size_t len, opd_pack_t *out)
                   : (drv_flags & OPD_DRV_DUPLEX_ROTATED) ? DUPLEX_ROTATED : DUPLEX_NONE;
         d->landscape_raster = (drv_flags & OPD_DRV_LANDSCAPE) != 0;
         d->usb_ipp = (drv_flags & OPD_DRV_USB_IPP) != 0;
-        d->scanner = false;
+        d->scanner = (drv_flags & OPD_DRV_SCANNER) != 0;
 
         int np = 0;
         for (int b = 0; b < 5; b++) {
@@ -658,6 +662,70 @@ static bool parse_pack(const uint8_t *blob, size_t len, opd_pack_t *out)
             d->page_end = ricoh_ddst_driver.page_end;
             d->job_end = ricoh_ddst_driver.job_end;
             d->test_page = ricoh_ddst_driver.test_page;
+            break;
+        }
+        case OPD_ENG_ZJSTREAM: {
+            if (param_len != 6 || (paper_mask & ~0x0fu) != 0)
+                return false;
+            uint8_t pro = p[0];
+            uint8_t allow_hd = p[1];
+            uint16_t hd_clip = rd_le16(p + 2);
+            uint16_t l0 = rd_le16(p + 4);
+            if (pro > 1 || allow_hd > 1 || hd_clip > 512 || l0 < 16 || l0 > 512)
+                return false;
+            for (int r = 0; r < d->nresolutions; r++) {
+                int dpi = d->resolutions[r];
+                if (dpi != 300 && dpi != 600 && dpi != 1200)
+                    return false;
+                if (dpi == 1200 && !allow_hd)
+                    return false;
+            }
+            slot->cfg.zjstream = (opd_zjstream_t){
+                .pro = pro,
+                .allow_hd = allow_hd,
+                .hd_clip = hd_clip,
+                .l0 = l0,
+            };
+            d->model = &slot->cfg.zjstream;
+            d->job_begin = hp_zjstream_driver.job_begin;
+            d->page_begin = hp_zjstream_driver.page_begin;
+            d->page_line = hp_zjstream_driver.page_line;
+            d->page_end = hp_zjstream_driver.page_end;
+            d->job_end = hp_zjstream_driver.job_end;
+            d->test_page = hp_zjstream_driver.test_page;
+            break;
+        }
+        case OPD_ENG_PANTUM_PL: {
+            if (param_len != 17 || paper_mask != (OPD_PAPER_A4 | OPD_PAPER_LETTER))
+                return false;
+            for (int r = 0; r < d->nresolutions; r++)
+                if (d->resolutions[r] != 300 && d->resolutions[r] != 600)
+                    return false;
+            uint8_t density = p[0];
+            uint16_t left0 = rd_le16(p + 1), left1 = rd_le16(p + 3);
+            uint16_t top0 = rd_le16(p + 5), top1 = rd_le16(p + 7);
+            uint16_t w0 = rd_le16(p + 9), w1 = rd_le16(p + 11);
+            uint16_t h0 = rd_le16(p + 13), h1 = rd_le16(p + 15);
+            if (density < 1 || density > 5 ||
+                left0 > 1024 || left1 > 1024 || top0 > 1024 || top1 > 1024 ||
+                w0 < 64 || w0 > 5120 || (w0 & 7u) != 0 ||
+                w1 < 64 || w1 > 5120 || (w1 & 7u) != 0 ||
+                h0 < 64 || h0 > 8192 || h1 < 64 || h1 > 8192)
+                return false;
+            slot->cfg.pantum_pl = (opd_pantum_pl_t){
+                .density = density,
+                .left = {left0, left1},
+                .top = {top0, top1},
+                .width = {w0, w1},
+                .height = {h0, h1},
+            };
+            d->model = &slot->cfg.pantum_pl;
+            d->job_begin = pantum_pl_driver.job_begin;
+            d->page_begin = pantum_pl_driver.page_begin;
+            d->page_line = pantum_pl_driver.page_line;
+            d->page_end = pantum_pl_driver.page_end;
+            d->job_end = pantum_pl_driver.job_end;
+            d->test_page = pantum_pl_driver.test_page;
             break;
         }
         default:
@@ -1016,6 +1084,35 @@ const printer_driver_t *opd_find_driver(const char *id)
         }
     }
     return NULL;
+}
+
+size_t opd_list_active_drivers(const printer_driver_t **out, size_t cap)
+{
+    const printer_driver_t *seen[OPD_MAX_DRIVERS * 2];
+    size_t count = 0;
+    const opd_scope_t order[2] = {OPD_SCOPE_DEVICE, OPD_SCOPE_FLEET};
+    for (int s = 0; s < 2; s++) {
+        const opd_pack_t *p = active_pack(order[s]);
+        if (!p)
+            continue;
+        for (uint8_t i = 0; i < p->info.driver_count; i++) {
+            const printer_driver_t *d = &p->drivers[i].drv;
+            bool dup = false;
+            for (size_t k = 0; k < count; k++) {
+                if (!strcmp(seen[k]->id, d->id)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup)
+                continue;
+            seen[count] = d;
+            if (out && count < cap)
+                out[count] = d;
+            count++;
+        }
+    }
+    return count;
 }
 
 bool opd_is_pack_driver(const printer_driver_t *d)

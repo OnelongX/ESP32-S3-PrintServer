@@ -1216,13 +1216,22 @@ static void handle_get_target(airprint_http_t *h)
         send_json_error(h, "503 Service Unavailable", "status too large");
         return;
     }
-    // The driver table grows with every ported family: size the buffer from the table
-    // instead of a fixed cap, otherwise /target truncates and answers 503.
+    // The driver table grows with every ported family and active OPD1 packs:
+    // size the buffer from the table instead of a fixed cap.
+    const printer_driver_t *dyn[24];
+    size_t ndyn = opd_list_active_drivers(dyn, sizeof(dyn) / sizeof(dyn[0]));
+    if (ndyn > sizeof(dyn) / sizeof(dyn[0]))
+        ndyn = sizeof(dyn) / sizeof(dyn[0]);
     size_t need = (size_t)n + 256;
     for (int i = 0; printer_drivers[i]; i++) {
         const char *did = printer_drivers[i]->id;
         const char *dmm = printer_drivers[i]->make_model;
         need += 2 * ((did ? strlen(did) : 0) + (dmm ? strlen(dmm) : 0)) + 64; // JSON escaping headroom
+    }
+    for (size_t i = 0; i < ndyn; i++) {
+        const char *did = dyn[i]->id;
+        const char *dmm = dyn[i]->make_model;
+        need += 2 * ((did ? strlen(did) : 0) + (dmm ? strlen(dmm) : 0)) + 64;
     }
     if (need > cap) {
         free(buf);
@@ -1263,6 +1272,15 @@ static void handle_get_target(airprint_http_t *h)
                 seen = true;
         if (seen)
             continue;
+        PUT("%s{\"id\":", first ? "" : ",");
+        first = false;
+        STR(d->id);
+        PUT(",\"model\":");
+        STR(d->make_model);
+        PUT(",\"color\":%s}", d->color ? "true" : "false");
+    }
+    for (size_t i = 0; i < ndyn && p < cap - 160; i++) {
+        const printer_driver_t *d = dyn[i];
         PUT("%s{\"id\":", first ? "" : ",");
         first = false;
         STR(d->id);

@@ -9,6 +9,12 @@ const messages: Record<string, string> = {
   busy: '设备正在工作或更新固件，请空闲后再保存。',
   save_failed: '设备未能保存设置，请稍后重试。',
   network_unavailable: '暂时无法读取网络配置，请稍后重试。',
+  bad_signature: '驱动包签名校验失败，请使用官方签名的 OPD1 文件。',
+  invalid_pack: '驱动包格式无效或包含不受支持的引擎参数。',
+  invalid_pack_size: '驱动包大小超出限制。',
+  stale_version: '驱动包版本不高于当前已安装版本。',
+  not_ready: '驱动包服务尚未就绪，请稍后重试。',
+  activate_failed: '驱动包已写入但激活失败，请检查日志。',
 };
 
 export class SettingsError extends Error {

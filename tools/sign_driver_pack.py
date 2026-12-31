@@ -38,6 +38,8 @@ ENGINES = {
     "escp2": 3,
     "qpdl": 4,
     "gdi_jbig": 5,
+    "zjstream": 6,
+    "pantum_pl": 7,
 }
 ENGINE_NAMES = {v: k for k, v in ENGINES.items()}
 
@@ -130,6 +132,8 @@ def encode_driver(drv, seen_ids):
         if eng != ENGINES["alias"]:
             raise PackError(f"driver {did}: usb_ipp only allowed on alias engine")
         drv_flags |= 0x10
+    if drv.get("scanner", False):
+        drv_flags |= 0x20
 
     paper_mask = 0
     for p in drv.get("papers", ["A4", "Letter"]):
@@ -216,6 +220,35 @@ def encode_driver(drv, seen_ids):
         left = int(params_obj.get("left", 0))
         top = int(params_obj.get("top", 0))
         params = struct.pack("<BBB", framing, left, top)
+    elif eng == ENGINES["zjstream"]:
+        if paper_mask & ~0x0F:
+            raise PackError(f"driver {did}: zjstream only supports A4/Letter/A5/B5")
+        pro = 1 if params_obj.get("pro", False) else 0
+        allow_hd = 1 if params_obj.get("allow_hd", False) else 0
+        hd_clip = int(params_obj.get("hd_clip", 96))
+        l0 = int(params_obj.get("l0", 128))
+        if not 0 <= hd_clip <= 512 or not 16 <= l0 <= 512:
+            raise PackError(f"driver {did}: invalid zjstream hd_clip/l0")
+        for r in res:
+            if r not in (300, 600, 1200) or (r == 1200 and not allow_hd):
+                raise PackError(f"driver {did}: invalid zjstream resolution {r}")
+        params = struct.pack("<BBHH", pro, allow_hd, hd_clip, l0)
+    elif eng == ENGINES["pantum_pl"]:
+        if paper_mask != (PAPERS["A4"] | PAPERS["Letter"]):
+            raise PackError(f"driver {did}: pantum_pl requires papers=['A4','Letter']")
+        if any(r not in (300, 600) for r in res):
+            raise PackError(f"driver {did}: pantum_pl only supports 300/600 dpi")
+        density = int(params_obj.get("density", 2))
+        left = params_obj.get("left", [112, 118])
+        top = params_obj.get("top", [118, 118])
+        w = params_obj.get("width", [4736, 4864])
+        h = params_obj.get("height", [6780, 6364])
+        if (not 1 <= density <= 5 or len(left) != 2 or len(top) != 2 or len(w) != 2 or len(h) != 2 or
+            any(not 0 <= x <= 1024 for x in left + top) or
+            any(not 64 <= x <= 5120 or (x & 7) != 0 for x in w) or
+            any(not 64 <= x <= 8192 for x in h)):
+            raise PackError(f"driver {did}: invalid pantum_pl params")
+        params = struct.pack("<BHHHHHHHH", density, left[0], left[1], top[0], top[1], w[0], w[1], h[0], h[1])
     else:
         raise PackError(f"driver {did}: unhandled engine {eng}")
 
@@ -393,6 +426,7 @@ def inspect_blob(blob):
         drivers.append({
             "id": did, "make_model": mm, "engine": ENGINE_NAMES.get(eng, eng),
             "vid": f"{vid:04x}", "pid": f"{pid:04x}", "resolutions": res,
+            "scanner": bool(dflags & 0x20),
         })
 
     rules = []
@@ -468,6 +502,29 @@ def self_test():
                 "margins": [300, 300, 300, 300],
                 "params": {"channels": 6, "microweave": True, "dot_size": 0, "esc_k_mode": 0, "d4_exit": True, "margin_hmm": 300},
             },
+            {
+                "id": "opd-hp-zj-hd",
+                "make_model": "HP LaserJet Custom ZjStream",
+                "usb_mfg": "Hewlett-Packard",
+                "usb_mdl": "LaserJet Custom",
+                "engine": "zjstream",
+                "scanner": True,
+                "papers": ["A4", "Letter", "A5", "B5"],
+                "resolutions": [300, 600, 1200],
+                "margins": [423, 423, 423, 423],
+                "params": {"pro": False, "allow_hd": True, "hd_clip": 96, "l0": 128},
+            },
+            {
+                "id": "opd-pantum-pl-custom",
+                "make_model": "Pantum Custom PL",
+                "usb_mfg": "Pantum",
+                "usb_mdl": "P2506W",
+                "engine": "pantum_pl",
+                "papers": ["A4", "Letter"],
+                "resolutions": [300, 600],
+                "margins": [474, 474, 500, 500],
+                "params": {"density": 3, "left": [112, 118], "top": [118, 118], "width": [4736, 4864], "height": [6780, 6364]},
+            },
         ],
         "rules": [
             {
@@ -490,7 +547,8 @@ def self_test():
     unsigned_blob = body + (b"\x00" * SIG_SIZE)
     info = inspect_blob(unsigned_blob)
     assert info["version"] == 1
-    assert len(info["drivers"]) == 3
+    assert len(info["drivers"]) == 5
+    assert info["drivers"][3]["scanner"] is True
     assert len(info["rules"]) == 2
 
     # Negative validation checks

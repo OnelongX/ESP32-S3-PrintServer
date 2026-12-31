@@ -365,6 +365,84 @@ static void test_all_engines(void) {
     assert(c1.len > 100 && c1.len == c2.len && memcmp(c1.data, c2.data, c1.len) == 0);
     cap_free(&c1); cap_free(&c2);
 
+    // opd_list_active_drivers() returns DEVICE drivers before FLEET, deduplicated
+    const printer_driver_t *listed[24];
+    size_t nlisted = opd_list_active_drivers(listed, 24);
+    assert(nlisted == 9);
+    assert(!strcmp(listed[0]->id, "opd-hbpl2"));
+
+    // New engines: OPD_ENG_ZJSTREAM (classic parity, Pro parity, 1200 dpi HD + OPD_DRV_SCANNER)
+    // and OPD_ENG_PANTUM_PL (600 dpi parity + 300->600 scaling)
+    static wbuf_t ext_pack;
+    w_begin(&ext_pack, 3, 3, 0);
+    {
+        const uint16_t res[] = {300, 600, 1200};
+        w_drv_hdr(&ext_pack, "opd-zj-classic", "HP Custom 1020 MFP", "Hewlett-Packard", "LaserJet 1020 MFP",
+                  0x03f0, 0x2b17, OPD_ENG_ZJSTREAM, OPD_DRV_SCANNER, OPD_PAPER_A4 | OPD_PAPER_LETTER,
+                  res, 3, 423, 423, 423, 423);
+        w_u8(&ext_pack, 6);
+        w_u8(&ext_pack, 0); w_u8(&ext_pack, 1); w_u16(&ext_pack, 96); w_u16(&ext_pack, 128);
+    }
+    {
+        const uint16_t res[] = {600};
+        w_drv_hdr(&ext_pack, "opd-zj-pro", "HP Custom Pro", "Hewlett-Packard", "LaserJet Pro",
+                  0x03f0, 0x002a, OPD_ENG_ZJSTREAM, 0, OPD_PAPER_A4 | OPD_PAPER_LETTER,
+                  res, 1, 423, 423, 423, 423);
+        w_u8(&ext_pack, 6);
+        w_u8(&ext_pack, 1); w_u8(&ext_pack, 0); w_u16(&ext_pack, 96); w_u16(&ext_pack, 128);
+    }
+    {
+        const uint16_t res[] = {300, 600};
+        w_drv_hdr(&ext_pack, "opd-pantum-pl", "Pantum Custom PL", "Pantum", "P2506W",
+                  0, 0, OPD_ENG_PANTUM_PL, 0, OPD_PAPER_A4 | OPD_PAPER_LETTER,
+                  res, 2, 474, 474, 500, 500);
+        w_u8(&ext_pack, 17);
+        w_u8(&ext_pack, 2);
+        w_u16(&ext_pack, 112); w_u16(&ext_pack, 118);
+        w_u16(&ext_pack, 118); w_u16(&ext_pack, 118);
+        w_u16(&ext_pack, 4736); w_u16(&ext_pack, 4864);
+        w_u16(&ext_pack, 6780); w_u16(&ext_pack, 6364);
+    }
+    w_finish(&ext_pack);
+    assert(opd_set_active_pack(OPD_SCOPE_DEVICE, ext_pack.buf, ext_pack.len));
+    assert(opd_list_active_drivers(listed, 24) == 11);
+
+    // OPD_DRV_SCANNER unlocks printer_usb_scan_model()
+    const printer_driver_t *d_zjc = printer_driver_find("opd-zj-classic");
+    const printer_driver_t *b_zjc = printer_driver_find("hp-zjstream");
+    assert(d_zjc && b_zjc && d_zjc->scanner);
+    const char *scan_mdl = printer_usb_scan_model(d_zjc, 0x03f0, 0x2b17, "", NULL);
+    assert(scan_mdl && !strcmp(scan_mdl, "HP Custom 1020 MFP"));
+
+    // ZjStream classic 600 dpi byte-for-byte parity with hp-zjstream
+    render_small_page(d_zjc, 600, 0, 1, &c1);
+    render_small_page(b_zjc, 600, 0, 1, &c2);
+    assert(c1.len > 100 && c1.len == c2.len && memcmp(c1.data, c2.data, c1.len) == 0);
+    cap_free(&c1); cap_free(&c2);
+
+    // ZjStream Pro 600 dpi byte-for-byte parity with hp-zjstream-pro
+    const printer_driver_t *d_zjp = printer_driver_find("opd-zj-pro");
+    const printer_driver_t *b_zjp = printer_driver_find("hp-zjstream-pro");
+    assert(d_zjp && b_zjp && !d_zjp->scanner);
+    render_small_page(d_zjp, 600, 0, 1, &c1);
+    render_small_page(b_zjp, 600, 0, 1, &c2);
+    assert(c1.len > 100 && c1.len == c2.len && memcmp(c1.data, c2.data, c1.len) == 0);
+    cap_free(&c1); cap_free(&c2);
+
+    // Pantum PL 600 dpi byte-for-byte parity with pantum-pl
+    const printer_driver_t *d_pl = printer_driver_find("opd-pantum-pl");
+    const printer_driver_t *b_pl = printer_driver_find("pantum-pl");
+    assert(d_pl && b_pl);
+    render_small_page(d_pl, 600, 0, 1, &c1);
+    render_small_page(b_pl, 600, 0, 1, &c2);
+    assert(c1.len > 100 && c1.len == c2.len && memcmp(c1.data, c2.data, c1.len) == 0);
+    cap_free(&c1); cap_free(&c2);
+
+    // Pantum PL 300 dpi -> 600 dpi 2x scaling
+    render_small_page(d_pl, 300, 0, 1, &c1);
+    assert(c1.len > 100 && has_subseq(&c1, "@PJL ENTER LANGUAGE=PL\r\n"));
+    cap_free(&c1);
+
     opd_clear_active_pack(OPD_SCOPE_DEVICE);
     opd_clear_active_pack(OPD_SCOPE_FLEET);
 }

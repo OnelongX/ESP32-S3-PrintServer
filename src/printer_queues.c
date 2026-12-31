@@ -6,6 +6,7 @@
 #include <string.h>
 #include <strings.h>
 
+#include "driver_pack.h"
 #include "events.h"
 #include "management.h"
 #include "nvs.h"
@@ -225,7 +226,7 @@ void printer_queues_list(airprint_http_t *h, const char *token)
     pthread_mutex_lock(&s_lock);
     table = s_table;
     pthread_mutex_unlock(&s_lock);
-    const size_t cap = 4096;
+    const size_t cap = 4096 + 2 * OPD_MAX_DRIVERS * 40;
     char *buf = malloc(cap);
     if (!buf) {
         json_result(h, "503 Service Unavailable", "unavailable");
@@ -243,6 +244,8 @@ void printer_queues_list(airprint_http_t *h, const char *token)
         const queue_entry_t *e = i < 0 ? NULL : &table.entry[i];
         if (e ? !e->id : !usb_ready) continue;
         const printer_driver_t *drv = e ? printer_driver_find(e->target.driver_id) : usb;
+        if (!drv) drv = printer_driver_find(PRINTER_TARGET_DEFAULT_DRIVER);
+        if (!drv) continue;
         p += snprintf(buf + p, cap - p, "%s{\"id\":%lu,\"mode\":\"%s\",\"name\":", comma ? "," : "",
                       (unsigned long)(e ? e->id : PRINTER_QUEUE_USB), e ? "net" : "usb");
         comma = true;
@@ -257,6 +260,20 @@ void printer_queues_list(airprint_http_t *h, const char *token)
         const printer_driver_t *drv = printer_drivers[i];
         if (!raw_driver(drv)) continue;
         // IDs are bounded build-time constants. Stop rather than return invalid JSON.
+        int n = snprintf(buf + p, cap - p, "%s\"%s\"", comma ? "," : "", drv->id);
+        if (n < 0 || (size_t)n >= cap - p - 3) {
+            free(buf);
+            json_result(h, "500 Internal Server Error", "encode_error");
+            return;
+        }
+        comma = true;
+        p += (size_t)n;
+    }
+    const printer_driver_t *dyn[2 * OPD_MAX_DRIVERS];
+    size_t ndyn = opd_list_active_drivers(dyn, 2 * OPD_MAX_DRIVERS);
+    for (size_t i = 0; i < ndyn; ++i) {
+        const printer_driver_t *drv = dyn[i];
+        if (!raw_driver(drv)) continue;
         int n = snprintf(buf + p, cap - p, "%s\"%s\"", comma ? "," : "", drv->id);
         if (n < 0 || (size_t)n >= cap - p - 3) {
             free(buf);

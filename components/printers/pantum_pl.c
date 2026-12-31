@@ -3,6 +3,7 @@
 // (0x1f/0x11/0x15/0x12/0x13/0x19/0x0c/0x1a/0x18/0x17) and 256-row JBIG1 bands at 600 dpi.
 #include "printer_driver.h"
 #include "jbig1_enc.h"
+#include "opd_engines.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,7 +29,7 @@ static const struct {
 
 typedef struct {
     printer_io_t io;
-    int paper, width, height, left, top, stride;
+    int paper, scale, width, height, left, top, stride;
     int src_w, src_h, bpp, next_y, y, pages;
     uint64_t black_pixels;
     bool open, failed;
@@ -117,15 +118,27 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
 {
     if (!io || !io->write || !printer_driver_has_dpi(d, dpi) || paper < 0 || paper > 1)
         return NULL;
+    int scale = dpi == 600 ? 1 : (dpi == 300 ? 2 : 0);
+    if (!scale)
+        return NULL;
     pl_job_t *j = calloc(1, sizeof(*j));
     if (!j)
         return NULL;
+    const opd_pantum_pl_t *m = d->model;
     j->io = *io;
     j->paper = paper;
-    j->width = pl_geom[paper].width;
-    j->height = pl_geom[paper].height;
-    j->left = pl_geom[paper].left;
-    j->top = pl_geom[paper].top;
+    j->scale = scale;
+    if (m) {
+        j->width = m->width[paper];
+        j->height = m->height[paper];
+        j->left = m->left[paper];
+        j->top = m->top[paper];
+    } else {
+        j->width = pl_geom[paper].width;
+        j->height = pl_geom[paper].height;
+        j->left = pl_geom[paper].left;
+        j->top = pl_geom[paper].top;
+    }
     j->stride = j->width / 8;
     j->bitmap = malloc((size_t)j->stride * (size_t)j->height);
     j->err = calloc((size_t)j->width + 2, sizeof(int16_t));
@@ -150,7 +163,7 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     pl_checksum(job, sizeof(job));
 
     pl_init_rec(dens, sizeof(dens), 0x15);
-    dens[3] = 2; // Normal density
+    dens[3] = m ? m->density : 2; // Normal density
     pl_checksum(dens, sizeof(dens));
 
     if (send_raw(j, pjl, sizeof(pjl) - 1) ||
@@ -179,27 +192,21 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
     return 0;
 }
 
-static int page_line(void *job, int y, const uint8_t *px)
+static void pl_dither_row(pl_job_t *j, int py, const uint8_t *px)
 {
-    pl_job_t *j = job;
-    if (!j->open || j->failed || y != j->next_y || y >= j->src_h)
-        return -1;
-    j->next_y++;
-    int py = y - j->top;
-    if (py < 0 || py >= j->height)
-        return 0;
     if (!px) {
         memset(j->err, 0, (size_t)(j->width + 2) * sizeof(int16_t));
         j->y = py + 1;
-        return 0;
+        return;
     }
 
     uint8_t *dst = j->bitmap + (size_t)py * (size_t)j->stride;
     memset(j->next, 0, (size_t)(j->width + 2) * sizeof(int16_t));
     for (int x = 0; x < j->width; x++) {
         int g = 255;
-        if (x + j->left < j->src_w) {
-            const uint8_t *s = px + (size_t)(x + j->left) * (size_t)j->bpp;
+        int sx = j->scale == 1 ? (x + j->left) : ((x + j->left) >> 1);
+        if (sx < j->src_w) {
+            const uint8_t *s = px + (size_t)sx * (size_t)j->bpp;
             g = j->bpp == 1 ? s[0] : (int)((77u * s[0] + 150u * s[1] + 29u * s[2] + 128u) >> 8);
         }
         int v = g + j->err[x + 1];
@@ -219,6 +226,20 @@ static int page_line(void *job, int y, const uint8_t *px)
     j->err = j->next;
     j->next = t;
     j->y = py + 1;
+}
+
+static int page_line(void *job, int y, const uint8_t *px)
+{
+    pl_job_t *j = job;
+    if (!j->open || j->failed || y != j->next_y || y >= j->src_h)
+        return -1;
+    j->next_y++;
+    for (int sub = 0; sub < j->scale; sub++) {
+        int py = y * j->scale + sub - j->top;
+        if (py < 0 || py >= j->height)
+            continue;
+        pl_dither_row(j, py, px);
+    }
     return 0;
 }
 
@@ -328,7 +349,7 @@ static int test_page(const printer_driver_t *d, const printer_io_t *io, int dpi,
     (void)label;
     if (!printer_driver_has_dpi(d, dpi))
         return -1;
-    const int w = 4960, h = 7016;
+    const int w = dpi == 300 ? 2480 : 4960, h = dpi == 300 ? 3508 : 7016;
     uint8_t *row = malloc((size_t)w);
     void *j = row ? job_begin(d, io, dpi, 0) : NULL;
     int r = j ? page_begin(j, w, h, 1) : -1;

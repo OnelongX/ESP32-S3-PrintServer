@@ -30,6 +30,8 @@ enum {
     OPD_ENG_ESCP2     = 3,
     OPD_ENG_QPDL      = 4,
     OPD_ENG_GDI_JBIG  = 5,
+    OPD_ENG_ZJSTREAM  = 6,
+    OPD_ENG_PANTUM_PL = 7,
 };
 
 enum {
@@ -38,6 +40,7 @@ enum {
     OPD_DRV_DUPLEX_ROTATED = 0x04u,
     OPD_DRV_LANDSCAPE      = 0x08u,
     OPD_DRV_USB_IPP        = 0x10u,
+    OPD_DRV_SCANNER        = 0x20u,
 };
 
 enum {

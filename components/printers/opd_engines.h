@@ -49,3 +49,16 @@ typedef struct {
     uint8_t framing;            // OPD_GDI_* (0..4)
     uint8_t left, top;          // unprintable dots at 600 dpi
 } opd_gdi_jbig_t;
+
+typedef struct {
+    uint8_t pro;                // 1 = Pro framing (2 doc items, ZJI_RET), 0 = Classic
+    uint8_t allow_hd;           // 1 = allow 1200 dpi half-dot modulation (ZJI_VIDEO_BPP=2)
+    uint16_t hd_clip;           // unprintable border at 600 dpi for HD mode (0..512)
+    uint16_t l0;                // JBIG1 stripe height L0 (16..512, default 128)
+} opd_zjstream_t;
+
+typedef struct {
+    uint8_t density;            // 0x15 record density byte (1..5, default 2)
+    uint16_t left[2], top[2];   // unprintable left/top dots at 600 dpi: A4, Letter
+    uint16_t width[2], height[2]; // raster size at 600 dpi: A4, Letter (width multiple of 8)
+} opd_pantum_pl_t;

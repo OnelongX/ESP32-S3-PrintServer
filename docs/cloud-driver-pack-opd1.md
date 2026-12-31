@@ -46,6 +46,16 @@ Strings use zero-copy NUL-terminated framing: `[uint8_t len][ASCII bytes[len]][0
 | `3` | `escp2` | `epson_escp2.c` | `channels (1/4/6 CcMmYK)`, `microweave`, `dot_size`, `esc_k_mode`, `d4_exit`, `margin_hmm` |
 | `4` | `qpdl` | `generic_spl2.c` | `version (1..5)`, `planes`, `comp (0x11/0x0d/0x15)`, `left`, `top`, `bytes[2]` |
 | `5` | `gdi_jbig` | `gdi_jbig.c` | `framing (0=DDST..4=OPL)`, `left`, `top` |
+| `6` | `zjstream` | `hp_zjstream.c` | `pro (0/1)`, `allow_hd (0/1)`, `hd_clip (0..512)`, `l0 (16..512)`; papers subset of A4/Letter/A5/B5 |
+| `7` | `pantum_pl` | `pantum_pl.c` | `density (1..5)`, `left[2]`, `top[2]`, `width[2]` (multiple of 8), `height[2]`; 300/600 dpi |
+
+### Driver Flags (`drv_flags`)
+
+- `0x01` (`color`): color rendering.
+- `0x02` (`duplex = "normal"`) / `0x04` (`duplex = "rotated"`): mutually exclusive two-sided modes.
+- `0x08` (`landscape_raster`): rotate landscape input onto portrait media.
+- `0x10` (`usb_ipp`): IPP-over-USB transport (allowed only on `alias` engine matching a `usb_ipp` base).
+- `0x20` (`scanner`): sets `printer_driver_t.scanner = true` so `printer_usb_scan_model()` exposes local flatbed scanning on MFP devices.
 
 ### Enhanced Rule Flags
 
@@ -64,6 +74,7 @@ Strings use zero-copy NUL-terminated framing: `[uint8_t len][ASCII bytes[len]][0
 2. **Poll Response Commands**:
    - Fleet auto-update: `drvpack <version> <sha256> <size>`
    - Targeted per-device task: `opd <task_uuid> <sha256> <size>` (reports `applied` / `failed` in `result`)
+   - Remote per-device clear: `opd <task_uuid> clear` (erases `opd_dev` from NVS, clears `OPD_SCOPE_DEVICE`, and reports `applied`)
 3. **Download Endpoint**:
    - `GET /catalog/v1/drvpack/<sha256>.bin` (static content-addressed signed blob).
 

@@ -123,6 +123,9 @@ const char *printer_usb_scan_model(const printer_driver_t *print_driver, uint16_
                                   const char *device_id, const char *usb_product);
 // Every driver, NULL-terminated.
 extern const printer_driver_t *const printer_drivers[];
+// List active dynamic OPD1 drivers (DEVICE scope before FLEET, deduplicated by id).
+// Returns total distinct count; writes up to `cap` entries if `out` is non-NULL.
+size_t opd_list_active_drivers(const printer_driver_t **out, size_t cap);
 
 // Only a driver that rotates incoming raster rows may infer paper from the long edge.
 int printer_driver_paper_for(const printer_driver_t *d, int width_px, int height_px, int dpi);

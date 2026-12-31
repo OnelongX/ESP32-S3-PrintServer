@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import HealthCard from '../components/HealthCard.svelte';
+  import DriverPackCard from '../components/DriverPackCard.svelte';
   import Sliders from '@lucide/svelte/icons/sliders-horizontal';
   import Wifi from '@lucide/svelte/icons/wifi';
   import Shield from '@lucide/svelte/icons/shield-check';
@@ -337,6 +338,7 @@
     {/if}
     {#if maintenance && unlocked}
     <HealthCard />
+    <DriverPackCard />
     <section class="card card-pad" aria-labelledby="reboot-heading">
       <h2 id="reboot-heading">重启设备</h2>
       <p class="muted small">设置保存后若未自动生效，可在此重启。重启期间打印、扫描和网页会短暂中断。</p>

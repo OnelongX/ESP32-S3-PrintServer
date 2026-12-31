@@ -4,6 +4,7 @@
 // with Floyd-Steinberg dithering and Big-Endian ZjStream framing.
 #include "printer_driver.h"
 #include "jbig1_enc.h"
+#include "opd_engines.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,10 +48,10 @@ typedef struct {
     printer_io_t io;
     int dpi, src_dpi, paper, video_x, video_bpp, raw_w, width, height, row_bytes;
     int src_w, src_h, bpp, next_y, lines, pages;
-    int hd_clip;
+    int hd_clip, l0;
+    uint32_t dm_paper;
     bool pro, hd, open, failed, jbig_init;
     bool hd_have_top, hd_have_pair, hd_top_blank, hd_bot_blank;
-    const uint32_t *paper_codes;
     jbig1_enc_t jbig;
     uint8_t *cur_row;
     int16_t *err_cur, *err_nxt;
@@ -118,9 +119,25 @@ static void zj_free_buffers(zj_job_t *j)
     free(j->hd_cur);
 }
 
+static uint32_t zj_dm_paper_for_name(const char *name)
+{
+    if (!name)
+        return 9;
+    if (!strcmp(name, "Letter"))
+        return 1;
+    if (!strcmp(name, "A5"))
+        return 11;
+    if (!strcmp(name, "B5"))
+        return 13;
+    return 9; // A4
+}
+
 static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dpi, int paper)
 {
     if (!io || !io->write || !printer_driver_has_dpi(d, dpi) || paper < 0 || paper >= d->npapers)
+        return NULL;
+    const opd_zjstream_t *m = d->model;
+    if (m && dpi == 1200 && !m->allow_hd)
         return NULL;
     zj_job_t *j = calloc(1, sizeof(*j));
     if (!j)
@@ -129,23 +146,30 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     j->src_dpi = dpi;
     j->dpi = 600;
     j->paper = paper;
-    j->pro = d && !strcmp(d->id, "hp-zjstream-pro");
+    j->pro = m ? (m->pro != 0) : (d && !strcmp(d->id, "hp-zjstream-pro"));
     j->hd = (dpi == 1200);
-    j->paper_codes = j->pro ? dm_paper_codes : family_paper_codes;
+    j->l0 = (m && m->l0) ? (int)m->l0 : STRIPE_L0;
+    int hd_clip_600 = m ? (int)m->hd_clip : HD_CLIP_600;
+    if (m) {
+        j->dm_paper = zj_dm_paper_for_name(d->papers[paper].name);
+    } else {
+        const uint32_t *paper_codes = j->pro ? dm_paper_codes : family_paper_codes;
+        j->dm_paper = paper_codes[paper];
+    }
 
     if (j->hd) {
         int full_w600 = dots(d->papers[paper].width, 600) & ~1;
         int full_h600 = dots(d->papers[paper].height, 600);
-        if (full_w600 <= 2 * HD_CLIP_600 + 64 || full_h600 <= 2 * HD_CLIP_600 + 64) {
+        if (full_w600 <= 2 * hd_clip_600 + 64 || full_h600 <= 2 * hd_clip_600 + 64) {
             free(j);
             return NULL;
         }
         j->video_bpp = 2;
-        j->video_x = full_w600 - 2 * HD_CLIP_600;
+        j->video_x = full_w600 - 2 * hd_clip_600;
         j->raw_w = 2 * j->video_x;
         j->width = (j->raw_w + 127) & ~127;
-        j->height = full_h600 - 2 * HD_CLIP_600;
-        j->hd_clip = 2 * HD_CLIP_600;
+        j->height = full_h600 - 2 * hd_clip_600;
+        j->hd_clip = 2 * hd_clip_600;
     } else {
         j->video_bpp = 1;
         j->raw_w = dots(d->papers[paper].width, j->dpi);
@@ -183,7 +207,7 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
             "@PJL SET RET=MEDIUM\n";
     static const char pjl_envelope[] = "@PJL SET MEDIATYPE=ENVELOPE\n";
     static const char pjl_tail[] = "\x00" UEL "JZJZ";
-    bool envelope = !j->pro && j->paper >= 0 &&
+    bool envelope = !m && !j->pro && j->paper >= 0 &&
                     j->paper < (int)(sizeof family_envelope / sizeof family_envelope[0]) &&
                     family_envelope[j->paper];
     uint8_t sdoc[3 * 12];
@@ -215,7 +239,7 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
         jbig1_enc_free(&j->jbig);
         j->jbig_init = false;
     }
-    if (jbig1_enc_init(&j->jbig, j->width, j->height, STRIPE_L0, zj_emit_bid, j) != 0)
+    if (jbig1_enc_init(&j->jbig, j->width, j->height, (uint32_t)j->l0, zj_emit_bid, j) != 0)
         return -1;
     j->jbig_init = true;
 
@@ -235,7 +259,7 @@ static int page_begin(void *job, int src_w, int src_h, int bpp)
         put_item_u32(spg + (idx++) * 12, 22 /* ZJI_RET */, 1);
     put_item_u32(spg + (idx++) * 12, 5 /* ZJI_DMDEFAULTSOURCE */, 7);
     put_item_u32(spg + (idx++) * 12, 4 /* ZJI_DMCOPIES */, 1);
-    put_item_u32(spg + (idx++) * 12, 3 /* ZJI_DMPAPER */, j->paper_codes[j->paper]);
+    put_item_u32(spg + (idx++) * 12, 3 /* ZJI_DMPAPER */, j->dm_paper);
     put_item_u32(spg + (idx++) * 12, 6 /* ZJI_DMMEDIATYPE */, 1);
 
     uint8_t bih[20];

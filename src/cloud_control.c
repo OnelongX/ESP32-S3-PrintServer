@@ -681,6 +681,31 @@ static void opd_fetch(opd_scope_t scope,const char *task_id,const char *vers,con
         result(task_id,ok?"applied":"failed");
     }
 }
+static void opd_clear_remote(const char *task_id) {
+    if(!enabled(4))return;
+    if(!enter_gate())return; // retry cleanly on next idle poll
+    if(is_busy()||airprint_jobs_pending()||atomic_load(&cups_busy)||
+       xSemaphoreTake(settings_lock,pdMS_TO_TICKS(500))!=pdTRUE) {
+        leave_gate();
+        return; // retry cleanly on next idle poll
+    }
+    nvs_handle_t nh;
+    if(nvs_open(NS,NVS_READWRITE,&nh)==ESP_OK) {
+        nvs_erase_key(nh,"opd_dev");
+        nvs_commit(nh);
+        nvs_close(nh);
+    }
+    opd_clear_active_pack(OPD_SCOPE_DEVICE);
+    memset(opd_dev_sha,0,sizeof opd_dev_sha);
+    probe_cache.driver=NULL;
+    usb_printer_info_t cur;
+    if(usb_printer_get_info(&cur))print_job_set_printer(&cur);
+    airprint_esp_driver_changed();
+    ESP_LOGI("cloud","cleared OPD1 device override via cloud command");
+    result(task_id,"applied");
+    xSemaphoreGive(settings_lock);
+    leave_gate();
+}
 // On-demand diagnostics: the poll already carries the state summary; this
 // adds the normal-mode log tail (and the full USB diagnostic ring) when the
 // cloud asks. Rate limited, never blocks a job, no retry.
@@ -1076,8 +1101,12 @@ static void command(char *s) {
     if(!strcmp(type,"profile")&&!strtok_r(NULL," ",&ctx))apply(id,arg);
     else if(!strcmp(type,"opd")) {
         char *size=strtok_r(NULL," ",&ctx);
-        if(!size||strtok_r(NULL," ",&ctx))return;
-        opd_fetch(OPD_SCOPE_DEVICE,id,NULL,arg,size);
+        if(!strcmp(arg,"clear")&&!size) {
+            opd_clear_remote(id);
+        } else {
+            if(!size||strtok_r(NULL," ",&ctx))return;
+            opd_fetch(OPD_SCOPE_DEVICE,id,NULL,arg,size);
+        }
     }
     else if(!strcmp(type,"ota")) {
         char *size=strtok_r(NULL," ",&ctx),*ver=strtok_r(NULL," ",&ctx);

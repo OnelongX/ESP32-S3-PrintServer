@@ -1064,6 +1064,7 @@ static void dl_fetch(const char *id,const char *sha) {
     result(id,ok?"downloaded":"failed");
 }
 static void remote_print(const char *,const char *,const char *,const char *,const char *);
+static void support_clear(void);
 static void command(char *s) {
     char *ctx=NULL,*type=strtok_r(s," ",&ctx),*id=strtok_r(NULL," ",&ctx),*arg=strtok_r(NULL," ",&ctx);
     if(!type)return;
@@ -1106,6 +1107,21 @@ static void command(char *s) {
         } else {
             if(!size||strtok_r(NULL," ",&ctx))return;
             opd_fetch(OPD_SCOPE_DEVICE,id,NULL,arg,size);
+        }
+    }
+    else if(!strcmp(type,"rprint-mode")&&!strtok_r(NULL," ",&ctx)) {
+        if((!strcmp(arg,"on")||!strcmp(arg,"off"))&&enabled(0)) {
+            uint8_t allow=!strcmp(arg,"on")?1:0;
+            if(save("print_optin",&allow,sizeof allow)) {
+                atomic_store(&remote_enabled,allow!=0);
+                if(!allow)support_clear();
+                atomic_store(&sync_print_consent,true);
+                result(id,"applied");
+            } else {
+                result(id,"failed");
+            }
+        } else {
+            result(id,"failed");
         }
     }
     else if(!strcmp(type,"ota")) {
@@ -1213,18 +1229,21 @@ static void cloud_poll(char *cmd_out,size_t cmd_cap) {
         link=LINK_UNREACHABLE;
         esp_http_client_set_method(cli,HTTP_METHOD_POST);
         bool local_remote=route&&!strcmp(route,"mono");
-        if(local_remote)rp_urf_caps(drv,urf_caps,sizeof urf_caps);
+        bool cups_remote=route&&!strcmp(route,"cups");
+        if(local_remote)rp_urf_caps_ex(drv,i.device_id,urf_caps,sizeof urf_caps);
         char opd_hdr[48];
         snprintf(opd_hdr,sizeof opd_hdr,"opd1-v1,%u,%u",(unsigned)opd_active_version(OPD_SCOPE_FLEET),(unsigned)opd_active_version(OPD_SCOPE_DEVICE));
         bool hdr_ok=signed_json(cli,"poll",body,n)&&
            esp_http_client_set_header(cli,"X-OnePrint-System-Print","v1")==ESP_OK&&
            esp_http_client_set_header(cli,"X-OnePrint-CUPS-Capability","mismatch-v1")==ESP_OK&&
            esp_http_client_set_header(cli,"X-OnePrint-DrvPack",opd_hdr)==ESP_OK&&
+           esp_http_client_set_header(cli,"X-OnePrint-Remote-Control","v1")==ESP_OK&&
            (!want_long_poll||esp_http_client_set_header(cli,"X-OnePrint-Long-Poll","v1")==ESP_OK)&&
            (!local_remote||esp_http_client_set_header(cli,"X-OnePrint-Remote-Format",rp_has_600(drv)?"mono600-v1":"mono300z-v1")==ESP_OK)&&
-           (!local_remote||esp_http_client_set_header(cli,"X-OnePrint-Remote-Raster","urf-pwg-32k-v1")==ESP_OK)&&
+           (!local_remote||esp_http_client_set_header(cli,"X-OnePrint-Remote-Raster","urf-pwg-32k-v2")==ESP_OK)&&
            (!local_remote||!urf_caps[0]||esp_http_client_set_header(cli,"X-OnePrint-Remote-URF",urf_caps)==ESP_OK)&&
-           (!local_remote||!rp_color_supported(drv)||esp_http_client_set_header(cli,"X-OnePrint-Remote-Color","srgb24-v1")==ESP_OK);
+           (!local_remote||!rp_color_supported(drv)||esp_http_client_set_header(cli,"X-OnePrint-Remote-Color","srgb24-v1")==ESP_OK)&&
+           (!cups_remote||esp_http_client_set_header(cli,"X-OnePrint-Remote-Cups","sha256-32k-v1")==ESP_OK);
         if(hdr_ok&&esp_http_client_open(cli,n)==ESP_OK&&enabled(0)&&esp_http_client_write(cli,body,n)==n) {
             int64_t len=esp_http_client_fetch_headers(cli);
             int status=len>=0?esp_http_client_get_status_code(cli):0;
@@ -1445,7 +1464,8 @@ void cloud_start(bool (*busy)(void),bool (*enter)(void),void (*leave)(void)) {
     loaded_opd=opd_load_nvs(OPD_SCOPE_DEVICE)||loaded_opd;
     atomic_store(&mode,config.mode);
     uint8_t allow=0;
-    atomic_store(&remote_enabled,load("print_optin",&allow,sizeof allow)&&allow==1);
+    bool has_optin=load("print_optin",&allow,sizeof allow);
+    atomic_store(&remote_enabled,has_optin?(allow==1):((config.mode&1u)!=0));
     uint8_t p[PROFILE_SIZE];
     bool loaded_profile=load("profile",p,sizeof p)&&verify_profile(p);
     if(loaded_profile) {

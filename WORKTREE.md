@@ -1,5 +1,12 @@
 # USB/IP optimization worktree
 
+## OnePrint 0.5.23 remote-print v2 K2 package (2027-01-01)
+
+- Built the clean-room ESP32-S3 N16R8 normal (`3,085,632` B, app SHA-256 `4b55a857cf538fd4b172f29f06a8fe0438cfa888c14220f920245b24da37f462`) and USB/IP (`3,085,632` B, `26%` free, app SHA-256 `4ee414a8d1da925140a53d856bbda3b1fd184d8a83fcac69aea1ef34a4d3bef6`) images in `espressif/idf:v6.1.1` (`.env.example` defaults only; no local secrets). Both passed `tools/n16r8_harness.py`.
+- Added remote-print v2 upgrades: default `remote_enabled` on when `print_optin` is unset and cloud is enabled (preserving explicit off), signed cloud `rprint-mode <uuid> <on|off>` control (`X-OnePrint-Remote-Control: v1`), 32 KB `sha256-32k-v1` streaming CUPS up to `30 MiB` (`X-OnePrint-Remote-Cups: sha256-32k-v1`), Canon CAPT v2/v3 remote printing (`canon-capt`, `canon-capt-lbp3000`, `canon-capt-v3`, `canon-capt-lbp6000`), 50-page streaming raster ceiling (`urf-pwg-32k-v2`), hardware duplex advertisement (`DM1`/`DM3` + `pwg-2s`/`pwg-2t`/`color-2s`/`color-2t`), and live page progress + driver `note` failure reason reporting.
+- Signed `OnePrint-0.5.23.espota` (`3,085,772` B, SHA-256 `ddbfe753c5dbfe51fcaffb8ee14f7819f11a900aaec82e4b14d9ae31e5fe14b2`) offline with `K2` (`ota_next_public_key.inc`); verified by `tools/verify_ota.py`. Uploaded to `oneprint.cloud` while keeping `stable.json` on the `K1`-signed `0.5.21` bridge (`7e213c3a...`), and updated cloud `ota_policy` (`esp32s3-n16r8 -> 0.5.23`).
+- Verified: N16R8 static/negative harness 11/11 OK, C host `remote_print.h` assertions OK, web unit tests 53/53 + `svelte-check` 0 errors/warnings. Pending / unverified: physical board flash, paper output, and live hardware OTA reboot acceptance.
+
 ## OnePrint 0.5.22 forced-OTA K2 package (2027-01-01)
 
 - Built the clean-room ESP32-S3 N16R8 normal (`3,084,176` B, app SHA-256 `4a249b5f4192d02e45d61802f8a6307f7594f482edc8c288bb65585afdcb335a`) and USB/IP (`3,084,176` B, app SHA-256 `85f5c645eace526afa3c56529afe2cd54ea0001d7ffa241fdd2059de9a0931fe`) images from `14ba8d0` + `PROJECT_VER "0.5.22"` in `espressif/idf:v6.1.1` (`.env.example` defaults only; no local secrets). Both passed `tools/n16r8_harness.py`.

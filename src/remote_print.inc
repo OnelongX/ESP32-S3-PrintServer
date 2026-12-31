@@ -6,6 +6,10 @@ typedef struct {
     bool wrote, ipp, ipp_dirty;
     unsigned ipp_exchanges;
     esp_http_client_handle_t cli;
+    char id[37];
+    char reason[32];
+    int page_cur;
+    int64_t last_progress_us;
 } remote_transfer_t;
 
 typedef struct {
@@ -116,11 +120,66 @@ static bool remote_stream_total_finish(void *ctx,uint8_t out[32]) {
     return psa_hash_finish(s->whole,out,32,&sz)==PSA_SUCCESS && sz==32;
 }
 
+static void remote_io_note(void *ctx, const char *what, int cmd, int status) {
+    (void)cmd; (void)status;
+    remote_transfer_t *t = ctx;
+    if (!t || !what || !*what || t->reason[0]) return;
+    size_t j = 0;
+    for (size_t i = 0; what[i] && j + 1 < sizeof t->reason; ++i) {
+        unsigned char c = (unsigned char)what[i];
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_')
+            t->reason[j++] = (char)c;
+        else if (c >= 'A' && c <= 'Z')
+            t->reason[j++] = (char)(c + ('a' - 'A'));
+        else if (c == ' ')
+            t->reason[j++] = '-';
+    }
+    t->reason[j] = 0;
+}
+
+static void remote_on_page(void *ctx, int page) {
+    remote_transfer_t *t = ctx;
+    if (!t || page < 1) return;
+    t->page_cur = page;
+    int64_t now_us = esp_timer_get_time();
+    t->deadline = now_us + 180000000LL;
+    if (page <= 1 || !t->id[0] || !enabled(0) || now_us - t->last_progress_us < 2500000LL) return;
+    t->last_progress_us = now_us;
+    char body[224];
+    int n = snprintf(body, sizeof body,
+                     "{\"id\":\"%s\",\"op\":\"progress\",\"boot\":\"%s\",\"generation\":%u,\"page\":%d}",
+                     t->id, boot_id, t->generation, page);
+    if (n < 1 || n >= (int)sizeof body) return;
+    esp_http_client_handle_t c = client_sized_keepalive(HOST "/api/v1/control/remote", 512, 1500, false);
+    if (!c) return;
+    esp_http_client_set_method(c, HTTP_METHOD_POST);
+    if (signed_json(c, "remote", body, (size_t)n) &&
+        esp_http_client_open(c, n) == ESP_OK &&
+        esp_http_client_write(c, body, n) == n) {
+        esp_http_client_fetch_headers(c);
+    }
+    esp_http_client_cleanup(c);
+}
+
 static bool remote_request(const char *id, const char *op, uint8_t *out, size_t len, remote_transfer_t *t) {
-    char body[176];
-    int n=snprintf(body,sizeof body,"{\"id\":\"%s\",\"op\":\"%s\",\"boot\":\"%s\",\"generation\":%u}",
-                   id,op,boot_id,t->generation);
-    if(n<1 || n>=sizeof body || !enabled(0)) return false;
+    char body[256];
+    int n = snprintf(body, sizeof body, "{\"id\":\"%s\",\"op\":\"%s\",\"boot\":\"%s\",\"generation\":%u",
+                     id, op, boot_id, t->generation);
+    if (n < 1 || n >= (int)sizeof body || !enabled(0)) return false;
+    bool is_final = !strcmp(op, "sent") || !strcmp(op, "failed") || !strcmp(op, "uncertain");
+    if (is_final && t->page_cur > 0) {
+        int extra = snprintf(body + n, sizeof body - (size_t)n, ",\"page\":%d", t->page_cur);
+        if (extra < 1 || n + extra >= (int)sizeof body) return false;
+        n += extra;
+    }
+    if (is_final && t->reason[0]) {
+        int extra = snprintf(body + n, sizeof body - (size_t)n, ",\"reason\":\"%s\"", t->reason);
+        if (extra < 1 || n + extra >= (int)sizeof body) return false;
+        n += extra;
+    }
+    if (n + 2 > (int)sizeof body) return false;
+    body[n++] = '}';
+    body[n] = 0;
     // Reuse a single keep-alive TLS session across fetch/start/receipt; retry once if stale.
     for(int attempt=0; attempt<2; ++attempt) {
         bool reused=t->cli!=NULL;
@@ -175,6 +234,7 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
        strspn(bytes,"0123456789")!=strlen(bytes)||!generation||!type||!atomic_load(&remote_enabled))return;
     size_t n=strtoul(bytes,NULL,10);
     remote_transfer_t t={.generation=usb_printer_generation(),.deadline=esp_timer_get_time()+75000000};
+    snprintf(t.id, sizeof t.id, "%s", id);
     char gen[12];
     snprintf(gen,sizeof gen,"%u",t.generation);
     if(strcmp(gen,generation)||remote_stop(&t)||is_busy()||!printer_fw_ready_for_jobs())return;
@@ -194,7 +254,7 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
         if(!rp_supported(drv)||n<RP600_HDR_BYTES+1||n>RP600_MAX_BYTES)return;
     } else if(mono) {
         if(!rp_supported(drv)||!rp_valid_size(n))return;
-    } else if(strcmp(type,"cups")||drv||n<100||n>CUPS_RESULT_MAX) {
+    } else if(strcmp(type,"cups")||drv||n<100||n>RP_RASTER_MAX_BYTES) {
         return;
     }
     size_t cap=0;
@@ -209,7 +269,8 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
     rp_block_reader_t blk={0};
     remote_stream_ctx_t sctx={0};
 
-    if(raster) {
+    bool is_cups = !strcmp(type, "cups");
+    if(raster || is_cups) {
         // Advertise sha256-32k-v1 streaming blocks; also accept unframed payloads <= 4 MiB.
         remote_fetch_hdr_t hdr={0};
         char fbody[176];
@@ -244,7 +305,7 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
                 .sha256=digest,.total_update=remote_stream_total_update,.total_finish=remote_stream_total_finish
             };
             if(!rp_block_init(&blk,payload,n,root_hash,expected)||
-               !rp_raster_magic_ok(type,payload+32,blk.cur_len)||remote_stop(&t))goto cleanup;
+               (raster && !rp_raster_magic_ok(type,payload+32,blk.cur_len))||remote_stop(&t))goto cleanup;
             if(!blk.total_left) {
                 esp_http_client_cleanup(stream_cli);
                 stream_cli=NULL;
@@ -262,7 +323,7 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
             }
             if(!esp_http_client_is_complete_data_received(stream_cli)||
                !digest(payload,n,actual)||memcmp(expected,actual,32)||
-               !rp_raster_magic_ok(type,payload,n)||remote_stop(&t))goto cleanup;
+               (raster && !rp_raster_magic_ok(type,payload,n))||remote_stop(&t))goto cleanup;
             esp_http_client_cleanup(stream_cli);
             stream_cli=NULL;
         }
@@ -297,16 +358,42 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
     } else {
         if(!remote_request(id,"start",ack,2,&t)||memcmp(ack,"OK",2)||remote_stop(&t))goto cleanup;
     }
-    t.deadline=esp_timer_get_time()+(raster?180000000LL:120000000LL);
+    t.deadline=esp_timer_get_time()+((raster||is_cups)?180000000LL:120000000LL);
     if(local) {
-        printer_io_t io={.ctx=&t,.write=remote_write,.sync=remote_sync,.read=remote_read,.stopped=remote_stop};
+        int want_sides = rp_type_sides(type);
+        printer_io_t io={
+            .ctx=&t,.write=remote_write,.sync=remote_sync,.read=remote_read,
+            .stopped=remote_stop,.note=remote_io_note,
+            .sides=(want_sides && printer_driver_duplex(drv, info.device_id)) ? want_sides : 0,
+        };
         if(raster) {
-            ok=(framed ? rp_render_raster(drv,&io,rp_block_read,&blk,rp_type_requires_color(type),remote_stop)
-                       : rp_render_raster_mem(drv,&io,payload,n,type,remote_stop))==0;
+            if (framed) {
+                ok=rp_render_raster_ex(drv,&io,rp_block_read,&blk,rp_type_requires_color(type),remote_stop,remote_on_page,&t)==0;
+            } else {
+                rp_mem_cursor_t cur={.buf=payload,.len=n,.pos=0};
+                ok=rp_raster_magic_ok(type,payload,n) &&
+                   rp_render_raster_ex(drv,&io,rp_mem_read,&cur,rp_type_requires_color(type),remote_stop,remote_on_page,&t)==0;
+            }
         } else if(mono600) {
             ok=rp_render_mono600(drv,&io,payload,n,row,remote_stop)==0;
         } else {
             ok=rp_render(drv,&io,payload,n,row,remote_stop)==0;
+        }
+    } else if (framed) {
+        uint8_t *chunk = rp_alloc_psram(4096);
+        if (!chunk) { ok = false; }
+        else {
+            ok = true;
+            for (;;) {
+                int got = rp_block_read(&blk, chunk, 4096);
+                if (got < 0) { ok = false; break; }
+                if (got == 0) break;
+                if (remote_write(&t, chunk, (size_t)got) < 0) { ok = false; break; }
+                t.deadline = esp_timer_get_time() + 180000000LL;
+            }
+            if (blk.failed) ok = false;
+            erase(chunk, 4096);
+            free(chunk);
         }
     } else {
         ok=true;

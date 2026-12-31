@@ -33,7 +33,7 @@ static inline void *rp_alloc_psram(size_t n) {
 #define RP600_HDR_BYTES 16
 #define RP600_MAX_BYTES (8u * 1024u * 1024u)
 
-#define RP_RASTER_MAX_PAGES 8
+#define RP_RASTER_MAX_PAGES 50
 #define RP_RASTER_MAX_BYTES (30u * 1024u * 1024u)
 #define RP_BLOCK_DATA_MAX 32768u
 #define RP_BLOCK_WIRE_MAX (RP_BLOCK_DATA_MAX + 32u)
@@ -65,7 +65,7 @@ static inline bool rp_supported(const printer_driver_t *d) {
     return d && d->id && rp_has_a4(d) && !rp_is_bench(d) &&
            strcmp(d->id, "generic-ps") != 0 &&
            strcmp(d->id, "epson-lq630k") != 0 &&
-           strncmp(d->id, "canon-capt", 10) != 0;
+           strcmp(d->id, "canon-capt-v1") != 0;
 }
 
 static inline bool rp_color_supported(const printer_driver_t *d) {
@@ -87,15 +87,21 @@ static inline const char *rp_route(const printer_driver_t *d, unsigned vid, unsi
     return !d->usb_ipp && rp_supported(d) ? "mono" : NULL;
 }
 
-static inline void rp_urf_caps(const printer_driver_t *d, char *buf, size_t cap) {
+static inline void rp_urf_caps_ex(const printer_driver_t *d, const char *device_id, char *buf, size_t cap) {
     if (!cap) return;
     if (!d) { buf[0] = 0; return; }
+    int duplex = device_id ? printer_driver_duplex(d, device_id) : 0;
     // OKI Hi-PER C 600-dpi colour needs ~17 MB heap; keep remote colour at 300 dpi.
     if (d->id && !strcmp(d->id, "oki-hiperc")) {
-        snprintf(buf, cap, "V1.4,CP1,W8,SRGB24,RS300,MT1,PQ3-4-5");
+        snprintf(buf, cap, "V1.4,CP1,W8,SRGB24,RS300,MT1,PQ3-4-5%s",
+                 duplex == DUPLEX_ROTATED ? ",DM3" : duplex ? ",DM1" : "");
         return;
     }
-    printer_driver_urf(d, 0, buf, cap);
+    printer_driver_urf(d, duplex, buf, cap);
+}
+
+static inline void rp_urf_caps(const printer_driver_t *d, char *buf, size_t cap) {
+    rp_urf_caps_ex(d, NULL, buf, cap);
 }
 
 static inline bool rp_has_600(const printer_driver_t *d) {
@@ -247,11 +253,20 @@ static inline int rp_render_mono600(const printer_driver_t *d, const printer_io_
 
 static inline bool rp_is_raster_type(const char *type) {
     return type && (!strcmp(type, "urf") || !strcmp(type, "pwg") ||
-                    !strcmp(type, "raster") || !strcmp(type, "color"));
+                    !strcmp(type, "raster") || !strcmp(type, "color") ||
+                    !strcmp(type, "pwg-2s") || !strcmp(type, "pwg-2t") ||
+                    !strcmp(type, "color-2s") || !strcmp(type, "color-2t"));
 }
 
 static inline bool rp_type_requires_color(const char *type) {
-    return type && !strcmp(type, "color");
+    return type && (!strcmp(type, "color") || !strcmp(type, "color-2s") || !strcmp(type, "color-2t"));
+}
+
+static inline int rp_type_sides(const char *type) {
+    if (!type) return 0;
+    if (!strcmp(type, "pwg-2s") || !strcmp(type, "color-2s")) return 1;
+    if (!strcmp(type, "pwg-2t") || !strcmp(type, "color-2t")) return 2;
+    return 0;
 }
 
 static inline bool rp_raster_magic_ok(const char *type, const uint8_t *hdr, size_t len) {
@@ -259,7 +274,7 @@ static inline bool rp_raster_magic_ok(const char *type, const uint8_t *hdr, size
     bool is_urf = !memcmp(hdr, "UNIRAST\0", 8);
     bool is_pwg = !memcmp(hdr, "RaS2", 4);
     if (!strcmp(type, "urf")) return is_urf;
-    if (!strcmp(type, "pwg")) return is_pwg;
+    if (!strcmp(type, "pwg") || !strcmp(type, "pwg-2s") || !strcmp(type, "pwg-2t")) return is_pwg;
     return is_urf || is_pwg;
 }
 
@@ -271,6 +286,8 @@ typedef struct {
     const printer_driver_t *drv;
     printer_io_t io;
     bool (*stop)(void *);
+    void (*on_page)(void *ctx, int page);
+    void *page_ctx;
     void *drv_job;
     int dpi;
     int pages_done;
@@ -292,6 +309,7 @@ static inline int rp_raster_page_begin(void *user, const raster_page_t *pg) {
         p->cb_err = true;
         return 2;
     }
+    if (p->on_page) p->on_page(p->page_ctx, pg->page);
     if (!p->drv_job) {
         int paper = printer_driver_paper_for(d, pg->width, pg->height, pg->dpi);
         p->dpi = pg->dpi;
@@ -351,9 +369,10 @@ static inline int rp_raster_page_end(void *user, const raster_page_t *pg) {
     return 0;
 }
 
-static inline int rp_render_raster(const printer_driver_t *d, const printer_io_t *io,
-                                   raster_read_fn read_fn, void *read_ctx,
-                                   bool require_color, bool (*stop)(void *)) {
+static inline int rp_render_raster_ex(const printer_driver_t *d, const printer_io_t *io,
+                                      raster_read_fn read_fn, void *read_ctx,
+                                      bool require_color, bool (*stop)(void *),
+                                      void (*on_page)(void *ctx, int page), void *page_ctx) {
     if (!rp_supported(d) || !io || !io->write || !read_fn || !stop ||
         (require_color && !d->color) || stop(io->ctx))
         return -1;
@@ -361,6 +380,8 @@ static inline int rp_render_raster(const printer_driver_t *d, const printer_io_t
         .drv = d,
         .io = *io,
         .stop = stop,
+        .on_page = on_page,
+        .page_ctx = page_ctx,
     };
     const raster_cb_t cb = {rp_raster_page_begin, rp_raster_line, rp_raster_page_end};
     int r = raster_decode(read_fn, read_ctx, &cb, &p);
@@ -368,6 +389,12 @@ static inline int rp_render_raster(const printer_driver_t *d, const printer_io_t
     int end = p.drv_job ? d->job_end(p.drv_job) : -1;
     free(p.gray_row);
     return (decode_ok && end == 0) ? 0 : -1;
+}
+
+static inline int rp_render_raster(const printer_driver_t *d, const printer_io_t *io,
+                                   raster_read_fn read_fn, void *read_ctx,
+                                   bool require_color, bool (*stop)(void *)) {
+    return rp_render_raster_ex(d, io, read_fn, read_ctx, require_color, stop, NULL, NULL);
 }
 
 typedef struct {

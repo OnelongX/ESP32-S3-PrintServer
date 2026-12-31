@@ -116,6 +116,64 @@
       "mdl": "M7655",
       "cmd_all": "PJL,HBP",
       "cmd_none": "PCLXL,PCL6,PS"
+    },
+    {
+      "vid": "0x04b8",
+      "pid": "0x0000",
+      "flags": ["override_builtin", "mdl_substr"],
+      "target": "epson-escp2",
+      "mfg": "EPSON",
+      "mdl": "L300",
+      "cmd_any": "ESCPL2",
+      "cmd_none": "ESCPR,ESC/P-R,URF"
+    },
+    {
+      "vid": "0x04b8",
+      "pid": "0x0000",
+      "flags": ["override_builtin", "mdl_substr"],
+      "target": "epson-escp2",
+      "mfg": "EPSON",
+      "mdl": "L310",
+      "cmd_any": "ESCPL2",
+      "cmd_none": "ESCPR,ESC/P-R,URF"
+    },
+    {
+      "vid": "0x04b8",
+      "pid": "0x0000",
+      "flags": ["override_builtin", "mdl_substr"],
+      "target": "epson-escp2",
+      "mfg": "EPSON",
+      "mdl": "L360",
+      "cmd_any": "ESCPL2",
+      "cmd_none": "ESCPR,ESC/P-R,URF"
+    },
+    {
+      "vid": "0x04b8",
+      "pid": "0x0000",
+      "flags": ["override_builtin", "mdl_substr"],
+      "target": "epson-escp2",
+      "mfg": "EPSON",
+      "mdl": "L380",
+      "cmd_any": "ESCPL2",
+      "cmd_none": "ESCPR,ESC/P-R,URF"
+    },
+    {
+      "vid": "0x353d",
+      "pid": "0x121a",
+      "flags": ["mdl_substr"],
+      "target": "thermal-tspl",
+      "mfg": "AiYin",
+      "mdl": "T300",
+      "cmd_any": "TSP,TSPL,TSPL2"
+    },
+    {
+      "vid": "0x0482",
+      "pid": "0x0d44",
+      "flags": ["mdl_substr"],
+      "target": "kyocera-kpsl",
+      "mfg": "Kyocera",
+      "mdl": "TASKalfa 2020",
+      "cmd_any": "KPSL"
     }
   ]
 }

@@ -15,6 +15,8 @@ typedef struct {
 typedef struct {
     size_t output;
     char root[65];
+    uint16_t first_block;
+    bool z1;
     bool invalid;
 } remote_fetch_hdr_t;
 
@@ -93,8 +95,67 @@ static esp_err_t remote_fetch_header(esp_http_client_event_t *e) {
     } else if (!strcasecmp(e->header_key,"X-OnePrint-Block-Root")) {
         if (h->root[0]||strlen(v)!=64) h->invalid=true;
         else memcpy(h->root,v,65);
+    } else if (!strcasecmp(e->header_key,"X-OnePrint-Block-Format")) {
+        if (!strcmp(v,"sha256-32k-z1")) h->z1=true;
+        else if (strcmp(v,"sha256-32k-v1")!=0) h->invalid=true;
+    } else if (!strcasecmp(e->header_key,"X-OnePrint-First-Block")) {
+        if (h->first_block||!*v||*v=='0'||strlen(v)>5||strspn(v,"0123456789")!=strlen(v)) h->invalid=true;
+        else {
+            unsigned long fw=strtoul(v,NULL,10);
+            if (fw<37ul||fw>RP_BLOCK_Z1_WIRE_MAX) h->invalid=true;
+            else h->first_block=(uint16_t)fw;
+        }
     }
     return ESP_OK;
+}
+
+static int rp_pdf_page_begin(void *user, const pdf_page_raster_t *pg) {
+    raster_page_t r={.page=pg->page,.width=pg->width,.height=pg->height,.dpi=pg->dpi,.bytes_pp=pg->bytes_pp};
+    return rp_raster_page_begin(user, &r);
+}
+static int rp_pdf_line(void *user, int y, const uint8_t *px) {
+    return rp_raster_line(user, y, px);
+}
+static int rp_pdf_page_end(void *user, const pdf_page_raster_t *pg) {
+    raster_page_t r={.page=pg->page,.width=pg->width,.height=pg->height,.dpi=pg->dpi,.bytes_pp=pg->bytes_pp};
+    return rp_raster_page_end(user, &r);
+}
+static int rp_pdf_tick(void *user) {
+    rp_raster_pipe_t *p=(rp_raster_pipe_t *)user;
+#ifdef ESP_PLATFORM
+    vTaskDelay(1);
+#endif
+    return p->stop(p->io.ctx) ? 1 : 0;
+}
+
+static int rp_render_pdf_doc(const printer_driver_t *d, const printer_io_t *io, pdf_doc_t *doc,
+                             bool (*stop)(void *), void (*on_page)(void *ctx, int page), void *page_ctx) {
+    if (!rp_supported(d) || !io || !io->write || !doc || !stop || stop(io->ctx)) return -1;
+    int pages = pdf_page_count(doc);
+    if (pages < 1 || pages > RP_RASTER_MAX_PAGES) return -1;
+    int dpi = 300;
+    if (!d->color) {
+        dpi = printer_driver_has_dpi(d, 600) ? 600 : (printer_driver_has_dpi(d, 300) ? 300 : printer_driver_default_dpi(d));
+    } else {
+        if (d->id && !strcmp(d->id, "oki-hiperc")) dpi = 300;
+        else dpi = printer_driver_has_dpi(d, 300) ? 300 : printer_driver_default_dpi(d);
+    }
+    rp_raster_pipe_t p = {
+        .drv = d,
+        .io = *io,
+        .stop = stop,
+        .on_page = on_page,
+        .page_ctx = page_ctx,
+    };
+    const pdf_sink_t sink = {rp_pdf_page_begin, rp_pdf_line, rp_pdf_page_end, rp_pdf_tick};
+    int st = PDF_OK;
+    for (int i = 0; i < pages && st == PDF_OK; ++i) {
+        st = pdf_render_page(doc, i, dpi, d->color, &sink, &p);
+    }
+    bool render_ok = (st == PDF_OK && !p.cb_err && p.pages_done == pages);
+    int end = p.drv_job ? d->job_end(p.drv_job) : -1;
+    free(p.gray_row);
+    return (render_ok && end == 0) ? 0 : -1;
 }
 
 static int remote_stream_wire_read(void *ctx,uint8_t *dst,size_t len) {
@@ -243,13 +304,16 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
     const printer_driver_t *drv=print_job_match_usb(&info);
     const char *route=rp_route(drv,info.vid,info.pid,info.ipp_usb);
     bool raster=rp_is_raster_type(type);
+    bool is_pdf=rp_is_pdf_type(type);
     bool mono600=!strcmp(type,"mono600");
     bool mono=!strcmp(type,"mono");
-    bool local=raster||mono600||mono;
+    bool local=raster||is_pdf||mono600||mono;
     if(!route||(local?strcmp(route,"mono"):strcmp(type,route)))return;
     t.ipp=info.ipp_usb;
     if(raster) {
         if(!rp_supported(drv)||(rp_type_requires_color(type)&&!drv->color)||n<44||n>RP_RASTER_MAX_BYTES)return;
+    } else if(is_pdf) {
+        if(!rp_supported(drv)||n<64||n>RP_PDF_MAX_BYTES)return;
     } else if(mono600) {
         if(!rp_supported(drv)||n<RP600_HDR_BYTES+1||n>RP600_MAX_BYTES)return;
     } else if(mono) {
@@ -263,15 +327,16 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
     else if(mono) row_bytes=(!printer_driver_has_dpi(drv,300)&&printer_driver_has_dpi(drv,600))?RP600_WIDTH:RP_WIDTH;
     bool owns=false, ok=false, framed=false;
     const char *status="failed";
-    uint8_t *row=NULL, *payload=NULL;
+    uint8_t *row=NULL, *payload=NULL, *zscratch=NULL;
+    pdf_doc_t *pdf_doc=NULL;
     esp_http_client_handle_t stream_cli=NULL;
     psa_hash_operation_t whole=PSA_HASH_OPERATION_INIT;
     rp_block_reader_t blk={0};
     remote_stream_ctx_t sctx={0};
 
     bool is_cups = !strcmp(type, "cups");
-    if(raster || is_cups) {
-        // Advertise sha256-32k-v1 streaming blocks; also accept unframed payloads <= 4 MiB.
+    if(raster || is_pdf || is_cups) {
+        // Advertise sha256-32k-z1 (lossless per-block raw DEFLATE) with v1 fallback.
         remote_fetch_hdr_t hdr={0};
         char fbody[176];
         int fn=snprintf(fbody,sizeof fbody,"{\"id\":\"%s\",\"op\":\"fetch\",\"boot\":\"%s\",\"generation\":%u}",
@@ -286,27 +351,53 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
         if(!stream_cli)goto cleanup;
         esp_http_client_set_method(stream_cli,HTTP_METHOD_POST);
         if(!signed_json(stream_cli,"remote",fbody,(size_t)fn)||
-           esp_http_client_set_header(stream_cli,"X-OnePrint-Blocks","sha256-32k-v1")!=ESP_OK||
+           esp_http_client_set_header(stream_cli,"X-OnePrint-Blocks","sha256-32k-z1,sha256-32k-v1")!=ESP_OK||
            esp_http_client_open(stream_cli,fn)!=ESP_OK||
            esp_http_client_write(stream_cli,fbody,fn)!=fn)goto cleanup;
         int64_t flen=esp_http_client_fetch_headers(stream_cli);
         if(esp_http_client_get_status_code(stream_cli)!=200||esp_http_client_is_chunked_response(stream_cli))goto cleanup;
-        framed=hdr.output||hdr.root[0];
+        framed=hdr.output||hdr.root[0]||hdr.z1;
         if(framed) {
             uint8_t root_hash[32];
-            if(hdr.invalid||hdr.output!=n||flen!=(int64_t)rp_framed_wire_size(n)||!unhex(hdr.root,root_hash,32))
+            bool wire_len_ok = hdr.z1
+                ? (hdr.first_block>=37u && flen>=(int64_t)hdr.first_block && flen<=(int64_t)(n + 36u*((n+RP_BLOCK_DATA_MAX-1u)/RP_BLOCK_DATA_MAX)))
+                : (flen==(int64_t)rp_framed_wire_size(n));
+            if(hdr.invalid||hdr.output!=n||!wire_len_ok||!unhex(hdr.root,root_hash,32))
                 goto cleanup;
-            size_t need=(n>RP_BLOCK_DATA_MAX?RP_BLOCK_DATA_MAX:n)+32u;
-            payload=sbuf_acquire_sized(SBUF_PRINT,need,&cap);
-            if(!payload||cap<need||psa_hash_setup(&whole,PSA_ALG_SHA_256)!=PSA_SUCCESS)goto cleanup;
+            size_t spool_need = hdr.z1 ? RP_BLOCK_Z1_SPOOL_BYTES : ((n>RP_BLOCK_DATA_MAX?RP_BLOCK_DATA_MAX:n)+32u);
+            uint8_t *blk_mem = NULL;
+            if (is_pdf) {
+                payload = sbuf_acquire_sized(SBUF_PRINT, n, &cap);
+                zscratch = (uint8_t *)rp_alloc_psram(spool_need);
+                blk_mem = zscratch;
+                if (!payload || cap < n || !zscratch) goto cleanup;
+            } else {
+                payload = sbuf_acquire_sized(SBUF_PRINT, spool_need, &cap);
+                blk_mem = payload;
+                if (!payload || cap < spool_need) goto cleanup;
+            }
+            if(psa_hash_setup(&whole,PSA_ALG_SHA_256)!=PSA_SUCCESS)goto cleanup;
             sctx=(remote_stream_ctx_t){.cli=stream_cli,.t=&t,.whole=&whole};
             blk=(rp_block_reader_t){
                 .ctx=&sctx,.read_wire=remote_stream_wire_read,.is_complete=remote_stream_complete,
                 .sha256=digest,.total_update=remote_stream_total_update,.total_finish=remote_stream_total_finish
             };
-            if(!rp_block_init(&blk,payload,n,root_hash,expected)||
-               (raster && !rp_raster_magic_ok(type,payload+32,blk.cur_len))||remote_stop(&t))goto cleanup;
-            if(!blk.total_left) {
+            bool init_ok = hdr.z1
+                ? rp_block_init_z1(&blk, blk_mem, n, hdr.first_block, root_hash, expected, pdf_inflate_raw_bound)
+                : rp_block_init(&blk, blk_mem, n, root_hash, expected);
+            if(!init_ok || remote_stop(&t)) goto cleanup;
+            if(raster && !rp_raster_magic_ok(type, blk.plain_buf, blk.cur_len)) goto cleanup;
+            if(is_pdf) {
+                size_t got_total = 0;
+                while(got_total < n) {
+                    int got = rp_block_read(&blk, payload + got_total, n - got_total > 4096u ? 4096u : n - got_total);
+                    if(got <= 0) goto cleanup;
+                    got_total += (size_t)got;
+                }
+                if(blk.failed || got_total != n || memcmp(payload, "%PDF-", 5) != 0) goto cleanup;
+                free(zscratch); zscratch = NULL;
+                esp_http_client_cleanup(stream_cli); stream_cli = NULL;
+            } else if(!blk.total_left) {
                 esp_http_client_cleanup(stream_cli);
                 stream_cli=NULL;
             }
@@ -323,9 +414,19 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
             }
             if(!esp_http_client_is_complete_data_received(stream_cli)||
                !digest(payload,n,actual)||memcmp(expected,actual,32)||
-               (raster && !rp_raster_magic_ok(type,payload,n))||remote_stop(&t))goto cleanup;
+               (raster && !rp_raster_magic_ok(type,payload,n))||
+               (is_pdf && memcmp(payload,"%PDF-",5)!=0)||remote_stop(&t))goto cleanup;
             esp_http_client_cleanup(stream_cli);
             stream_cli=NULL;
+        }
+        if(is_pdf) {
+            // Pre-open PDF before claiming USB or sending "start", so unsupported
+            // or encrypted PDFs fail cleanly with t.wrote == false.
+            pdf_limits_t lim = {.max_memory = 3u * 1024u * 1024u, .max_pages = RP_RASTER_MAX_PAGES};
+            if(pdf_open(&pdf_doc, payload, n, &lim) != PDF_OK || pdf_page_count(pdf_doc) < 1) {
+                remote_io_note(&t, "pdf-unsupported", 0, 0);
+                goto cleanup;
+            }
         }
     } else {
         payload=sbuf_acquire_sized(SBUF_PRINT,n,&cap);
@@ -358,7 +459,7 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
     } else {
         if(!remote_request(id,"start",ack,2,&t)||memcmp(ack,"OK",2)||remote_stop(&t))goto cleanup;
     }
-    t.deadline=esp_timer_get_time()+((raster||is_cups)?180000000LL:120000000LL);
+    t.deadline=esp_timer_get_time()+((raster||is_pdf||is_cups)?180000000LL:120000000LL);
     if(local) {
         int want_sides = rp_type_sides(type);
         printer_io_t io={
@@ -374,6 +475,8 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
                 ok=rp_raster_magic_ok(type,payload,n) &&
                    rp_render_raster_ex(drv,&io,rp_mem_read,&cur,rp_type_requires_color(type),remote_stop,remote_on_page,&t)==0;
             }
+        } else if(is_pdf) {
+            ok=rp_render_pdf_doc(drv,&io,pdf_doc,remote_stop,remote_on_page,&t)==0;
         } else if(mono600) {
             ok=rp_render_mono600(drv,&io,payload,n,row,remote_stop)==0;
         } else {
@@ -417,6 +520,8 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
     } else ok=ok&&t.wrote&&!remote_stop(&t)&&cups_sink_flush()==ESP_OK&&!remote_stop(&t);
     status=ok?"sent":t.wrote?"uncertain":"failed";
 cleanup:
+    if(pdf_doc)pdf_close(pdf_doc);
+    if(zscratch)free(zscratch);
     psa_hash_abort(&whole);
     if(stream_cli)esp_http_client_cleanup(stream_cli);
     if(owns) {
@@ -428,4 +533,319 @@ cleanup:
     // Lost acknowledgements become uncertain on the server, never a replay.
     if(!remote_request(id,status,ack,2,&t))ESP_LOGW("cloud","remote print receipt pending review");
     remote_close_client(&t);
+}
+
+// ===========================================================================
+// WebRTC DataChannel P2P Print Session (0 cloud document bytes)
+
+#define RP_P2P_MAX_BYTES (4u * 1024u * 1024u)
+
+static bool p2p_http_post(const char *body, size_t body_len, char *out, size_t out_cap, size_t *out_len) {
+    if (!enabled(0)) return false;
+    esp_http_client_handle_t c = client_sized_keepalive(HOST "/api/v1/control/p2p", 1024, 5000, false);
+    if (!c) return false;
+    esp_http_client_set_method(c, HTTP_METHOD_POST);
+    bool ok = signed_json(c, "p2p", body, body_len) &&
+              esp_http_client_open(c, (int)body_len) == ESP_OK &&
+              esp_http_client_write(c, body, (int)body_len) == (int)body_len;
+    int64_t rlen = ok ? esp_http_client_fetch_headers(c) : -1;
+    ok = ok && esp_http_client_get_status_code(c) == 200 && !esp_http_client_is_chunked_response(c) && rlen >= 0;
+    size_t got_total = 0;
+    if (ok && out && out_cap > 0) {
+        if ((size_t)rlen >= out_cap) ok = false;
+        while (ok && got_total < (size_t)rlen) {
+            int k = esp_http_client_read(c, out + got_total, (int)((size_t)rlen - got_total));
+            if (k <= 0) { ok = false; break; }
+            got_total += (size_t)k;
+        }
+        if (ok) out[got_total] = 0;
+    }
+    if (ok && out_len) *out_len = got_total;
+    esp_http_client_cleanup(c);
+    return ok;
+}
+
+typedef struct {
+    remote_transfer_t *t;
+    const printer_driver_t *drv;
+    usb_printer_info_t info;
+    const char *session;
+    webrtc_p2p_t *p2p;
+    uint8_t *payload;
+    size_t cap;
+    size_t expected_bytes;
+    size_t got_bytes;
+    uint8_t expected_sha[32];
+    char type[16];
+    bool begun;
+    bool started_on_server;
+    const char *status;
+} p2p_job_ctx_t;
+
+static bool p2p_stop(void *ctx) {
+    return remote_stop(((p2p_job_ctx_t *)ctx)->t);
+}
+
+static void p2p_on_page(void *ctx, int page) {
+    p2p_job_ctx_t *jc = (p2p_job_ctx_t *)ctx;
+    if (!jc || page < 1) return;
+    jc->t->page_cur = page;
+    jc->t->deadline = esp_timer_get_time() + 180000000LL;
+    char msg[64];
+    int n = snprintf(msg, sizeof msg, "{\"op\":\"progress\",\"page\":%d}", page);
+    if (n > 0 && n < (int)sizeof msg) webrtc_p2p_send_text(jc->p2p, msg, (size_t)n);
+}
+
+static bool p2p_parse_str_field(const char *json, const char *key, char *out, size_t cap) {
+    char pat[32];
+    int pn = snprintf(pat, sizeof pat, "\"%s\":\"", key);
+    if (pn <= 0 || pn >= (int)sizeof pat) return false;
+    const char *p = strstr(json, pat);
+    if (!p) return false;
+    p += pn;
+    const char *e = strchr(p, '"');
+    if (!e || (size_t)(e - p) >= cap) return false;
+    memcpy(out, p, (size_t)(e - p));
+    out[e - p] = 0;
+    return true;
+}
+
+static void p2p_on_text(void *ctx, webrtc_p2p_t *p, const char *text, size_t len) {
+    (void)len;
+    p2p_job_ctx_t *jc = (p2p_job_ctx_t *)ctx;
+    if (jc->begun || !strstr(text, "\"op\":\"begin\"")) return;
+    char jid[40] = "", jtype[16] = "", jsha[68] = "";
+    const char *bp = strstr(text, "\"bytes\":");
+    if (!bp || !p2p_parse_str_field(text, "id", jid, sizeof jid) ||
+        !p2p_parse_str_field(text, "type", jtype, sizeof jtype) ||
+        !p2p_parse_str_field(text, "sha256", jsha, sizeof jsha) ||
+        strcmp(jid, jc->t->id) != 0 || !unhex(jsha, jc->expected_sha, 32)) {
+        const char *fb = "{\"op\":\"fallback\",\"reason\":\"invalid\"}";
+        webrtc_p2p_send_text(p, fb, strlen(fb));
+        webrtc_p2p_request_close(p);
+        return;
+    }
+    size_t n = (size_t)strtoul(bp + 8, NULL, 10);
+    bool raster = rp_is_raster_type(jtype);
+    bool is_pdf = rp_is_pdf_type(jtype);
+    bool mono600 = !strcmp(jtype, "mono600");
+    bool mono = !strcmp(jtype, "mono");
+    bool ok_type = (raster && (!rp_type_requires_color(jtype) || jc->drv->color) && n >= 44 && n <= RP_P2P_MAX_BYTES) ||
+                   (is_pdf && n >= 64 && n <= RP_PDF_MAX_BYTES) ||
+                   (mono600 && n >= RP600_HDR_BYTES + 1 && n <= RP_P2P_MAX_BYTES) ||
+                   (mono && rp_valid_size(n) && n <= RP_P2P_MAX_BYTES);
+    if (!ok_type) {
+        const char *fb = "{\"op\":\"fallback\",\"reason\":\"size\"}";
+        webrtc_p2p_send_text(p, fb, strlen(fb));
+        webrtc_p2p_request_close(p);
+        return;
+    }
+    jc->payload = sbuf_acquire_sized(SBUF_PRINT, n, &jc->cap);
+    if (!jc->payload || jc->cap < n) {
+        if (jc->payload) { sbuf_release(SBUF_PRINT, 0); jc->payload = NULL; }
+        const char *fb = "{\"op\":\"fallback\",\"reason\":\"oom\"}";
+        webrtc_p2p_send_text(p, fb, strlen(fb));
+        webrtc_p2p_request_close(p);
+        return;
+    }
+    snprintf(jc->type, sizeof jc->type, "%s", jtype);
+    jc->expected_bytes = n;
+    jc->got_bytes = 0;
+    jc->begun = true;
+    const char *ready = "{\"op\":\"ready\"}";
+    webrtc_p2p_send_text(p, ready, strlen(ready));
+}
+
+static int p2p_on_binary(void *ctx, webrtc_p2p_t *p, const uint8_t *data, size_t len) {
+    p2p_job_ctx_t *jc = (p2p_job_ctx_t *)ctx;
+    if (!jc->begun || !jc->payload || jc->got_bytes + len > jc->expected_bytes) return -1;
+    memcpy(jc->payload + jc->got_bytes, data, len);
+    jc->got_bytes += len;
+    if (jc->got_bytes < jc->expected_bytes) return 0;
+
+    // Full payload received over P2P: verify SHA-256 & pre-open PDF BEFORE touching USB!
+    uint8_t actual[32];
+    bool raster = rp_is_raster_type(jc->type);
+    bool is_pdf = rp_is_pdf_type(jc->type);
+    bool mono600 = !strcmp(jc->type, "mono600");
+    bool ok = digest(jc->payload, jc->expected_bytes, actual) &&
+              memcmp(actual, jc->expected_sha, 32) == 0 && !remote_stop(jc->t);
+    if (ok && raster && !rp_raster_magic_ok(jc->type, jc->payload, jc->expected_bytes)) ok = false;
+    if (ok && is_pdf && memcmp(jc->payload, "%PDF-", 5) != 0) ok = false;
+    if (ok && mono600) {
+        uint16_t pack_dpi = 0;
+        if (!rp_mono_pack_parse(jc->payload, jc->expected_bytes, NULL, NULL, &pack_dpi, NULL) ||
+            (!printer_driver_has_dpi(jc->drv, (int)pack_dpi) && !(pack_dpi == 300 && printer_driver_has_dpi(jc->drv, 600))))
+            ok = false;
+    }
+    pdf_doc_t *pdf_doc = NULL;
+    if (ok && is_pdf) {
+        pdf_limits_t lim = {.max_memory = 3u * 1024u * 1024u, .max_pages = RP_RASTER_MAX_PAGES};
+        if (pdf_open(&pdf_doc, jc->payload, jc->expected_bytes, &lim) != PDF_OK || pdf_page_count(pdf_doc) < 1) {
+            remote_io_note(jc->t, "pdf-unsupported", 0, 0);
+            ok = false;
+        }
+    }
+    uint8_t *row = NULL;
+    size_t row_bytes = 0;
+    if (ok && (mono600 || !strcmp(jc->type, "mono"))) {
+        row_bytes = mono600 ? RP600_WIDTH : ((!printer_driver_has_dpi(jc->drv, 300) && printer_driver_has_dpi(jc->drv, 600)) ? RP600_WIDTH : RP_WIDTH);
+        row = (uint8_t *)rp_alloc_psram(row_bytes);
+        if (!row) ok = false;
+    }
+    if (!ok) {
+        if (pdf_doc) pdf_close(pdf_doc);
+        if (row) free(row);
+        const char *fb = "{\"op\":\"fallback\",\"reason\":\"verify\"}";
+        webrtc_p2p_send_text(p, fb, strlen(fb));
+        webrtc_p2p_request_close(p);
+        return 0;
+    }
+
+    // Acquire USB gate and notify server "start" (metadata only)
+    bool owns = false;
+    if (jc->t->ipp) {
+        owns = (usb_ipp_open(jc->info.vid, jc->info.pid, 0, 0, !jc->info.ipp_usb_vendor) == 0);
+    } else {
+        owns = (cups_sink_begin(remote_stop, jc->t) == ESP_OK);
+#ifndef PRINTSERVER_QEMU_CLOUD_TEST
+        if (owns) print_job_reset_sync();
+#endif
+    }
+    if (!owns || remote_stop(jc->t) || print_job_usb_driver() != jc->drv || !printer_fw_ready_for_jobs()) {
+        ok = false;
+    } else {
+        char sbody[256], ack[8] = "";
+        int sn = snprintf(sbody, sizeof sbody,
+                          "{\"op\":\"start\",\"session\":\"%s\",\"id\":\"%s\",\"boot\":\"%s\",\"generation\":%u,\"format\":\"%s\",\"bytes\":%u}",
+                          jc->session, jc->t->id, boot_id, jc->t->generation, jc->type, (unsigned)jc->expected_bytes);
+        if (sn < 1 || sn >= (int)sizeof sbody || !p2p_http_post(sbody, (size_t)sn, ack, sizeof ack, NULL) || strcmp(ack, "OK") != 0) {
+            ok = false;
+        } else {
+            jc->started_on_server = true;
+            jc->t->deadline = esp_timer_get_time() + 180000000LL;
+            int want_sides = rp_type_sides(jc->type);
+            printer_io_t io = {
+                .ctx = jc->t, .write = remote_write, .sync = remote_sync, .read = remote_read,
+                .stopped = remote_stop, .note = remote_io_note,
+                .sides = (want_sides && printer_driver_duplex(jc->drv, jc->info.device_id)) ? want_sides : 0,
+            };
+            if (is_pdf) {
+                ok = rp_render_pdf_doc(jc->drv, &io, pdf_doc, remote_stop, p2p_on_page, jc) == 0;
+            } else if (raster) {
+                rp_mem_cursor_t cur = {.buf = jc->payload, .len = jc->expected_bytes, .pos = 0};
+                ok = rp_render_raster_ex(jc->drv, &io, rp_mem_read, &cur, rp_type_requires_color(jc->type), remote_stop, p2p_on_page, jc) == 0;
+            } else if (mono600) {
+                ok = rp_render_mono600(jc->drv, &io, jc->payload, jc->expected_bytes, row, remote_stop) == 0;
+            } else {
+                ok = rp_render(jc->drv, &io, jc->payload, jc->expected_bytes, row, remote_stop) == 0;
+            }
+            if (jc->t->ipp) {
+                if (ok && !remote_stop(jc->t)) {
+                    if (jc->t->ipp_dirty) {
+                        jc->t->wrote = true;
+                        jc->t->ipp_dirty = false;
+                        ok = usb_ipp_sync() == 0 && !remote_stop(jc->t);
+                    }
+                } else ok = false;
+            } else {
+                ok = ok && jc->t->wrote && !remote_stop(jc->t) && cups_sink_flush() == ESP_OK && !remote_stop(jc->t);
+            }
+        }
+    }
+    if (owns) {
+        if (jc->t->ipp) usb_ipp_close();
+        else cups_sink_end(jc->t->wrote && !ok);
+    }
+    if (pdf_doc) pdf_close(pdf_doc);
+    if (row) { erase(row, row_bytes); free(row); }
+    jc->status = ok ? "sent" : jc->t->wrote ? "uncertain" : "failed";
+    char done_msg[160];
+    int dn = snprintf(done_msg, sizeof done_msg,
+                      "{\"op\":\"done\",\"state\":\"%s\",\"page\":%d,\"reason\":\"%s\"}",
+                      jc->status, jc->t->page_cur, jc->t->reason);
+    if (dn > 0 && dn < (int)sizeof done_msg) webrtc_p2p_send_text(p, done_msg, (size_t)dn);
+    webrtc_p2p_request_close(p);
+    return 0;
+}
+
+static void remote_p2p(const char *session, const char *id, const char *generation) {
+    if (!session || !uuid(session) || !id || !uuid(id) || !generation || !atomic_load(&remote_enabled)) return;
+    remote_transfer_t t = {.generation = usb_printer_generation(), .deadline = esp_timer_get_time() + 90000000LL};
+    snprintf(t.id, sizeof t.id, "%s", id);
+    char gen[12];
+    snprintf(gen, sizeof gen, "%u", t.generation);
+    if (strcmp(gen, generation) || remote_stop(&t) || is_busy() || !printer_fw_ready_for_jobs()) return;
+    usb_printer_info_t info;
+    if (!usb_printer_get_info(&info)) return;
+    const printer_driver_t *drv = print_job_match_usb(&info);
+    const char *route = rp_route(drv, info.vid, info.pid, info.ipp_usb);
+    if (!route || strcmp(route, "mono") != 0 || !rp_supported(drv)) return;
+    t.ipp = info.ipp_usb;
+
+    char *offer_sdp = (char *)rp_alloc_psram(6145);
+    char *answer_sdp = (char *)rp_alloc_psram(2048);
+    char *ans_json = (char *)rp_alloc_psram(4608);
+    webrtc_p2p_t *p2p = NULL;
+    p2p_job_ctx_t jc = {.t = &t, .drv = drv, .info = info, .session = session, .status = "failed"};
+    if (!offer_sdp || !answer_sdp || !ans_json) goto cleanup;
+
+    char req[224];
+    int rn = snprintf(req, sizeof req, "{\"op\":\"accept\",\"session\":\"%s\",\"id\":\"%s\",\"boot\":\"%s\",\"generation\":%u}",
+                      session, id, boot_id, t.generation);
+    size_t offer_len = 0;
+    if (rn < 1 || rn >= (int)sizeof req || !p2p_http_post(req, (size_t)rn, offer_sdp, 6145, &offer_len) || offer_len < 32)
+        goto cleanup;
+
+    webrtc_p2p_cfg_t cfg = {
+        .ctx = &jc,
+        .on_text = p2p_on_text,
+        .on_binary = p2p_on_binary,
+        .stop = p2p_stop,
+#ifdef PRINTSERVER_QEMU_CLOUD_TEST
+        .disable_stun = true,
+#else
+        .disable_stun = false,
+#endif
+    };
+    p2p = webrtc_p2p_create(&cfg, offer_sdp, answer_sdp, 2048);
+    free(offer_sdp); offer_sdp = NULL;
+    if (!p2p) goto cleanup;
+    jc.p2p = p2p;
+
+    // JSON-escape answer_sdp (including \r\n) and post back to signaling server
+    int pos = snprintf(ans_json, 4608, "{\"op\":\"answer\",\"session\":\"%s\",\"id\":\"%s\",\"boot\":\"%s\",\"generation\":%u,\"sdp\":\"",
+                       session, id, boot_id, t.generation);
+    for (size_t i = 0; answer_sdp[i] && pos < 4580; ++i) {
+        char c = answer_sdp[i];
+        if (c == '\r') { ans_json[pos++] = '\\'; ans_json[pos++] = 'r'; }
+        else if (c == '\n') { ans_json[pos++] = '\\'; ans_json[pos++] = 'n'; }
+        else if (c == '"' || c == '\\') { ans_json[pos++] = '\\'; ans_json[pos++] = c; }
+        else if ((unsigned char)c >= 0x20) ans_json[pos++] = c;
+    }
+    ans_json[pos++] = '"';
+    ans_json[pos++] = '}';
+    ans_json[pos] = 0;
+    free(answer_sdp); answer_sdp = NULL;
+    if (!p2p_http_post(ans_json, (size_t)pos, NULL, 0, NULL)) goto cleanup;
+    free(ans_json); ans_json = NULL;
+
+    webrtc_p2p_run(p2p, 6500, 15000);
+
+cleanup:
+    if (p2p) webrtc_p2p_destroy(p2p);
+    if (jc.payload) { erase(jc.payload, jc.cap); sbuf_release(SBUF_PRINT, 0); }
+    free(offer_sdp);
+    free(answer_sdp);
+    free(ans_json);
+    uint8_t ack[2];
+    if (jc.started_on_server) {
+        if (!remote_request(id, jc.status, ack, 2, &t)) ESP_LOGW("cloud", "p2p receipt pending review");
+        remote_close_client(&t);
+    } else {
+        char cbody[224];
+        int cn = snprintf(cbody, sizeof cbody, "{\"op\":\"cancel\",\"session\":\"%s\",\"id\":\"%s\",\"boot\":\"%s\",\"generation\":%u}",
+                          session, id, boot_id, t.generation);
+        if (cn > 0 && cn < (int)sizeof cbody) p2p_http_post(cbody, (size_t)cn, NULL, 0, NULL);
+    }
 }

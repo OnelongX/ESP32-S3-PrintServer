@@ -77,6 +77,10 @@ typedef int (*pdf_write_fn)(void *ctx, const uint8_t *data, size_t len);
 // Writes the whole document as one PWG raster (RaS2) stream.
 int pdf_render_pwg(pdf_doc_t *doc, int dpi, bool color, pdf_write_fn write, void *ctx);
 
+// Zero-allocation bounded RFC 1951 raw DEFLATE decoder into a caller buffer.
+// Returns PDF_OK iff the stream decodes cleanly to exactly expected_len bytes.
+int pdf_inflate_raw_bound(const uint8_t *in, size_t in_len, uint8_t *out, size_t expected_len);
+
 #ifdef __cplusplus
 }
 #endif

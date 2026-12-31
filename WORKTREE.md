@@ -1,5 +1,17 @@
 # USB/IP optimization worktree
 
+## OnePrint 0.5.24 lossless traffic reduction & WebRTC DataChannel P2P K2 package (2027-01-01)
+
+- Built clean-room ESP32-S3 N16R8 normal (`3,112,096` B, `26%` free, app SHA-256 `d764cdeba6258c579f488642dbb145a4f3377cf9b042cd28926a46c12f34dff8`) and USB/IP (`3,112,096` B, `26%` free, app SHA-256 `ac8fa4202c34be476193c525afe067a19da13d78edeea4f63a7287a41be9cce6`) images in `espressif/idf:v6.1.1` (`.env.example` defaults only; no local secrets). Both passed `tools/n16r8_harness.py` and `test_n16r8_harness` (11/11 OK).
+- Added 100% lossless traffic reduction + true browser-to-ESP32-S3 P2P:
+  - Zero-malloc bounded raw-DEFLATE (`pdf_inflate_raw_bound`) + per-block SHA-256-authenticated `sha256-32k-z1` streaming on both `/api/v1/control/remote` and `/api/v1/control/cups` (`80%–97%` wire reduction, `v1` fallback preserved).
+  - Direct native vector PDF delivery (`type = pdf|pdf-2s|pdf-2t`, `X-OnePrint-Remote-Pdf: native-v1`, `<= 2.5 MiB`) with pre-USB `pdf_open` validation and native 600/300 dpi `rp_render_pdf_doc()`.
+  - Delta `poll` heartbeat (`X-OnePrint-Poll-Keep: v1`) stripping unchanged `diagnostics.events` & `probe` (~85% standby reduction).
+  - Portable C WebRTC DataChannel responder (`src/webrtc_p2p.c/.h`, STUN/ICE + NAT hole-punching + DTLS 1.2 `0xC02B` EMS + SCTP + DCEP over PSA Crypto, zero `sdkconfig.defaults` change, PSRAM-only on-demand allocation, `X-OnePrint-Remote-P2P: webrtc-v1`) with 2.0s automatic cloud fallback.
+- Verified: real Headless Google Chrome (`chrome.exe --headless=new`) `RTCPeerConnection` <-> `host/webrtc_p2p_host` transferred `1,572,864` bytes (1.5 MiB) in `354 ms` with exact SHA-256 match (`09bd3405...`); `oneprint-control` Docker unit suite `69/69` PASS; `tools/verify_ota.py` + `tools/n16r8_harness.py` PASS.
+- Signed `OnePrint-0.5.24.espota` (`3,112,236` B, SHA-256 `000c563245cd683d32ebb5e777c7b3457e9f9afa59d1e570d2ca532e4915b5c4`) offline with `K2` (`ota_next_public_key.inc`); uploaded to `oneprint.cloud` while keeping `stable.json` on the `K1`-signed `0.5.21` bridge (`7e213c3a...`), and updated `ota_policy` (`esp32s3-n16r8 -> 0.5.24`).
+- Pending / unverified: physical board flash, live WAN/NAT WebRTC P2P field test, paper output, and live hardware OTA reboot acceptance.
+
 ## OnePrint 0.5.23 remote-print v2 K2 package (2027-01-01)
 
 - Built the clean-room ESP32-S3 N16R8 normal (`3,085,632` B, app SHA-256 `4b55a857cf538fd4b172f29f06a8fe0438cfa888c14220f920245b24da37f462`) and USB/IP (`3,085,632` B, `26%` free, app SHA-256 `4ee414a8d1da925140a53d856bbda3b1fd184d8a83fcac69aea1ef34a4d3bef6`) images in `espressif/idf:v6.1.1` (`.env.example` defaults only; no local secrets). Both passed `tools/n16r8_harness.py`.

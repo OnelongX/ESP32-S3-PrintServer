@@ -22,6 +22,7 @@ typedef struct {
     uint8_t *out;
     size_t out_len, out_cap;
     size_t limit;
+    bool fixed;
     pdf_inflate_sink_t sink;
     void *sink_ctx;
     int status;
@@ -128,6 +129,10 @@ static int inf_put(inf_state_t *s, uint8_t b)
         return 0;
     }
     if (s->out_len == s->out_cap) {
+        if (s->fixed) {
+            s->status = PDF_ERR_FORMAT;
+            return -1;
+        }
         size_t cap = s->out_cap ? s->out_cap * 2 : 1024;
         if (cap > s->limit)
             cap = s->limit;
@@ -373,6 +378,24 @@ int pdf_inflate_raw(const uint8_t *in, size_t in_len, uint8_t **out, size_t *out
     }
     *out = s.out;
     *out_len = s.out_len;
+    return PDF_OK;
+}
+
+int pdf_inflate_raw_bound(const uint8_t *in, size_t in_len, uint8_t *out, size_t expected_len)
+{
+    if (!in || !in_len || !out || !expected_len)
+        return PDF_ERR_FORMAT;
+    inf_state_t s = {
+        .in = in,
+        .in_len = in_len,
+        .out = out,
+        .out_cap = expected_len,
+        .limit = expected_len,
+        .fixed = true,
+    };
+    int status = inf_run(&s);
+    if (status != PDF_OK || s.out_len != expected_len)
+        return status != PDF_OK ? status : PDF_ERR_FORMAT;
     return PDF_OK;
 }
 

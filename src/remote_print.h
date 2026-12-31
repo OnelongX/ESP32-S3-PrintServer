@@ -35,8 +35,11 @@ static inline void *rp_alloc_psram(size_t n) {
 
 #define RP_RASTER_MAX_PAGES 50
 #define RP_RASTER_MAX_BYTES (30u * 1024u * 1024u)
+#define RP_PDF_MAX_BYTES (2560u * 1024u)
 #define RP_BLOCK_DATA_MAX 32768u
 #define RP_BLOCK_WIRE_MAX (RP_BLOCK_DATA_MAX + 32u)
+#define RP_BLOCK_Z1_WIRE_MAX (RP_BLOCK_DATA_MAX + 36u)
+#define RP_BLOCK_Z1_SPOOL_BYTES (RP_BLOCK_Z1_WIRE_MAX + RP_BLOCK_DATA_MAX)
 
 static inline bool rp_valid_size(size_t n) {
     return n && n <= RP_PAGE * RP_MAX_PAGES && n % RP_PAGE == 0;
@@ -252,10 +255,14 @@ static inline int rp_render_mono600(const printer_driver_t *d, const printer_io_
 // Streaming 24-bit sRGB Colour / 8-bit Grayscale URF & PWG Raster support
 
 static inline bool rp_is_raster_type(const char *type) {
-    return type && (!strcmp(type, "urf") || !strcmp(type, "pwg") ||
-                    !strcmp(type, "raster") || !strcmp(type, "color") ||
+    return type && (!strcmp(type, "urf") || !strcmp(type, "urf-2s") || !strcmp(type, "urf-2t") ||
+                    !strcmp(type, "pwg") || !strcmp(type, "raster") || !strcmp(type, "color") ||
                     !strcmp(type, "pwg-2s") || !strcmp(type, "pwg-2t") ||
                     !strcmp(type, "color-2s") || !strcmp(type, "color-2t"));
+}
+
+static inline bool rp_is_pdf_type(const char *type) {
+    return type && (!strcmp(type, "pdf") || !strcmp(type, "pdf-2s") || !strcmp(type, "pdf-2t"));
 }
 
 static inline bool rp_type_requires_color(const char *type) {
@@ -264,8 +271,10 @@ static inline bool rp_type_requires_color(const char *type) {
 
 static inline int rp_type_sides(const char *type) {
     if (!type) return 0;
-    if (!strcmp(type, "pwg-2s") || !strcmp(type, "color-2s")) return 1;
-    if (!strcmp(type, "pwg-2t") || !strcmp(type, "color-2t")) return 2;
+    if (!strcmp(type, "pwg-2s") || !strcmp(type, "color-2s") ||
+        !strcmp(type, "urf-2s") || !strcmp(type, "pdf-2s")) return 1;
+    if (!strcmp(type, "pwg-2t") || !strcmp(type, "color-2t") ||
+        !strcmp(type, "urf-2t") || !strcmp(type, "pdf-2t")) return 2;
     return 0;
 }
 
@@ -273,7 +282,7 @@ static inline bool rp_raster_magic_ok(const char *type, const uint8_t *hdr, size
     if (!type || !hdr || len < 12 || !rp_is_raster_type(type)) return false;
     bool is_urf = !memcmp(hdr, "UNIRAST\0", 8);
     bool is_pwg = !memcmp(hdr, "RaS2", 4);
-    if (!strcmp(type, "urf")) return is_urf;
+    if (!strcmp(type, "urf") || !strcmp(type, "urf-2s") || !strcmp(type, "urf-2t")) return is_urf;
     if (!strcmp(type, "pwg") || !strcmp(type, "pwg-2s") || !strcmp(type, "pwg-2t")) return is_pwg;
     return is_urf || is_pwg;
 }
@@ -421,7 +430,8 @@ static inline int rp_render_raster_mem(const printer_driver_t *d, const printer_
 }
 
 // ===========================================================================
-// sha256-32k-v1 authenticated block-chain streaming reader (up to 30 MiB in 32 KiB RAM)
+// sha256-32k-v1 / sha256-32k-z1 authenticated block-chain streaming reader
+// (up to 30 MiB in 32-64 KiB PSRAM, 100% lossless per-block raw DEFLATE in z1)
 
 typedef struct {
     void *ctx;
@@ -430,35 +440,74 @@ typedef struct {
     bool (*sha256)(const void *data, size_t len, uint8_t out[32]);
     bool (*total_update)(void *ctx, const uint8_t *data, size_t len);
     bool (*total_finish)(void *ctx, uint8_t out[32]);
-    uint8_t *spool; // caller buffer >= RP_BLOCK_WIRE_MAX
+    int (*inflate_raw)(const uint8_t *in, size_t in_len, uint8_t *out, size_t expected_len);
+    uint8_t *spool;     // v1: >= RP_BLOCK_WIRE_MAX; z1: >= RP_BLOCK_Z1_WIRE_MAX
+    uint8_t *plain_buf; // v1: aliases spool + 32; z1: separate RP_BLOCK_DATA_MAX buffer
     size_t total_left, cur_off, cur_len;
+    uint16_t next_wire_len;
     uint8_t next_hash[32], expected_total[32];
+    bool z1;
     bool failed;
 } rp_block_reader_t;
 
 static inline bool rp_block_fetch_one(rp_block_reader_t *b) {
     if (b->failed || !b->total_left) return false;
     size_t count = b->total_left > RP_BLOCK_DATA_MAX ? RP_BLOCK_DATA_MAX : b->total_left;
-    size_t need = count + 32u;
-    for (size_t at = 0; at < need; ) {
-        size_t take = need - at;
-        int got = b->read_wire(b->ctx, b->spool + at, take > 4096u ? 4096u : take);
-        if (got <= 0 || (size_t)got > take) { b->failed = true; return false; }
-        at += (size_t)got;
-    }
     uint8_t actual[32];
-    if (!b->sha256(b->spool, need, actual) || memcmp(actual, b->next_hash, 32) != 0 ||
-        !b->total_update(b->ctx, b->spool + 32, count)) {
-        b->failed = true;
-        return false;
+    if (b->z1) {
+        size_t need = b->next_wire_len;
+        if (need < 37u || need > RP_BLOCK_Z1_WIRE_MAX) { b->failed = true; return false; }
+        for (size_t at = 0; at < need; ) {
+            size_t take = need - at;
+            int got = b->read_wire(b->ctx, b->spool + at, take > 4096u ? 4096u : take);
+            if (got <= 0 || (size_t)got > take) { b->failed = true; return false; }
+            at += (size_t)got;
+        }
+        if (!b->sha256(b->spool, need, actual) || memcmp(actual, b->next_hash, 32) != 0) {
+            b->failed = true;
+            return false;
+        }
+        uint16_t next_w = ((uint16_t)b->spool[32] << 8) | b->spool[33];
+        uint16_t meta = ((uint16_t)b->spool[34] << 8) | b->spool[35];
+        bool is_deflated = (meta & 0x8000u) != 0;
+        size_t plain_len = (size_t)(meta & 0x7FFFu) + 1u;
+        size_t data_len = need - 36u;
+        if (plain_len != count) { b->failed = true; return false; }
+        if (is_deflated) {
+            if (data_len >= plain_len || !b->inflate_raw ||
+                b->inflate_raw(b->spool + 36u, data_len, b->plain_buf, plain_len) != 0) {
+                b->failed = true;
+                return false;
+            }
+        } else {
+            if (data_len != plain_len) { b->failed = true; return false; }
+            memcpy(b->plain_buf, b->spool + 36u, plain_len);
+        }
+        if (!b->total_update(b->ctx, b->plain_buf, count)) { b->failed = true; return false; }
+        memcpy(b->next_hash, b->spool, 32);
+        b->next_wire_len = next_w;
+    } else {
+        size_t need = count + 32u;
+        for (size_t at = 0; at < need; ) {
+            size_t take = need - at;
+            int got = b->read_wire(b->ctx, b->spool + at, take > 4096u ? 4096u : take);
+            if (got <= 0 || (size_t)got > take) { b->failed = true; return false; }
+            at += (size_t)got;
+        }
+        if (!b->sha256(b->spool, need, actual) || memcmp(actual, b->next_hash, 32) != 0 ||
+            !b->total_update(b->ctx, b->spool + 32, count)) {
+            b->failed = true;
+            return false;
+        }
+        memcpy(b->next_hash, b->spool, 32);
     }
-    memcpy(b->next_hash, b->spool, 32);
     b->total_left -= count;
     b->cur_off = 0;
     b->cur_len = count;
     if (b->total_left == 0) {
         static const uint8_t zero32[32] = {0};
-        if (memcmp(b->next_hash, zero32, 32) != 0 ||
+        if ((b->z1 && b->next_wire_len != 0) ||
+            memcmp(b->next_hash, zero32, 32) != 0 ||
             (b->is_complete && !b->is_complete(b->ctx)) ||
             !b->total_finish(b->ctx, actual) ||
             memcmp(actual, b->expected_total, 32) != 0) {
@@ -471,13 +520,38 @@ static inline bool rp_block_fetch_one(rp_block_reader_t *b) {
 
 static inline bool rp_block_init(rp_block_reader_t *b, uint8_t *spool, size_t total_bytes,
                                  const uint8_t root_hash[32], const uint8_t expected_total[32]) {
-    if (!b || !spool || total_bytes < 44u || total_bytes > RP_RASTER_MAX_BYTES ||
+    if (!b || !spool || total_bytes < 16u || total_bytes > RP_RASTER_MAX_BYTES ||
         !b->read_wire || !b->sha256 || !b->total_update || !b->total_finish)
         return false;
     b->spool = spool;
+    b->plain_buf = spool + 32u;
     b->total_left = total_bytes;
     b->cur_off = 0;
     b->cur_len = 0;
+    b->next_wire_len = 0;
+    b->z1 = false;
+    b->failed = false;
+    memcpy(b->next_hash, root_hash, 32);
+    memcpy(b->expected_total, expected_total, 32);
+    return rp_block_fetch_one(b);
+}
+
+static inline bool rp_block_init_z1(rp_block_reader_t *b, uint8_t *spool_and_plain, size_t total_bytes,
+                                    uint16_t first_wire_len, const uint8_t root_hash[32],
+                                    const uint8_t expected_total[32],
+                                    int (*inflate_fn)(const uint8_t *, size_t, uint8_t *, size_t)) {
+    if (!b || !spool_and_plain || total_bytes < 16u || total_bytes > RP_RASTER_MAX_BYTES ||
+        first_wire_len < 37u || first_wire_len > RP_BLOCK_Z1_WIRE_MAX ||
+        !b->read_wire || !b->sha256 || !b->total_update || !b->total_finish || !inflate_fn)
+        return false;
+    b->spool = spool_and_plain;
+    b->plain_buf = spool_and_plain + RP_BLOCK_Z1_WIRE_MAX;
+    b->inflate_raw = inflate_fn;
+    b->total_left = total_bytes;
+    b->cur_off = 0;
+    b->cur_len = 0;
+    b->next_wire_len = first_wire_len;
+    b->z1 = true;
     b->failed = false;
     memcpy(b->next_hash, root_hash, 32);
     memcpy(b->expected_total, expected_total, 32);
@@ -493,7 +567,7 @@ static inline int rp_block_read(void *ctx, uint8_t *dst, size_t cap) {
     }
     size_t avail = b->cur_len - b->cur_off;
     if (cap > avail) cap = avail;
-    memcpy(dst, b->spool + 32u + b->cur_off, cap);
+    memcpy(dst, b->plain_buf + b->cur_off, cap);
     b->cur_off += cap;
     return (int)cap;
 }

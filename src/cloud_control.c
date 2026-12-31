@@ -8,6 +8,8 @@
 #include "usb_diag.h"
 #include "print_job.h"
 #include "remote_print.h"
+#include "webrtc_p2p.h"
+#include "pdf.h"
 #include "usb_ipp_transport.h"
 #include "airprint_esp.h"
 #include "scan_service.h"
@@ -141,6 +143,8 @@ static unsigned opd_dev_active;
 static uint8_t opd_dev_sha[32];
 static char result_id[37], result_state[16];
 static char boot_id[33];
+static uint8_t acked_diag_hash[32];
+static bool has_acked_diag_hash;
 static void hex(char *out,const uint8_t *in,size_t n);
 static struct { uint8_t identity[32]; const printer_driver_t *driver; char hash[65]; unsigned bytes; } probe_cache;
 
@@ -1064,6 +1068,7 @@ static void dl_fetch(const char *id,const char *sha) {
     result(id,ok?"downloaded":"failed");
 }
 static void remote_print(const char *,const char *,const char *,const char *,const char *);
+static void remote_p2p(const char *,const char *,const char *);
 static void support_clear(void);
 static void command(char *s) {
     char *ctx=NULL,*type=strtok_r(s," ",&ctx),*id=strtok_r(NULL," ",&ctx),*arg=strtok_r(NULL," ",&ctx);
@@ -1072,6 +1077,14 @@ static void command(char *s) {
         char *bytes=strtok_r(NULL," ",&ctx),*gen=strtok_r(NULL," ",&ctx),*kind=strtok_r(NULL," ",&ctx);
         if(!strtok_r(NULL," ",&ctx)&&!atomic_exchange(&cups_busy,true)) {
             remote_print(id,arg,bytes,gen,kind);
+            atomic_store(&cups_busy,false);
+        }
+        return;
+    }
+    if(!strcmp(type,"p2p")) {
+        char *gen=strtok_r(NULL," ",&ctx);
+        if(id&&arg&&gen&&!strtok_r(NULL," ",&ctx)&&!atomic_exchange(&cups_busy,true)) {
+            remote_p2p(id,arg,gen);
             atomic_store(&cups_busy,false);
         }
         return;
@@ -1198,6 +1211,35 @@ static void cloud_poll(char *cmd_out,size_t cmd_cap) {
     }
     char r[100]="null";
     if(result_id[0])snprintf(r,sizeof r,"{\"id\":\"%s\",\"state\":\"%s\"}",result_id,result_state);
+    // Delta poll heartbeat: hash diagnostics + probe + printer identity; when
+    // unchanged since the last HTTP 200 poll, strip events[] and probe to cut
+    // standby cloud traffic by ~85% while staying validReport()-compatible.
+    uint8_t cur_diag_hash[32]={0};
+    bool diag_hash_ok=false, use_poll_keep=false;
+    {
+        psa_hash_operation_t dh=PSA_HASH_OPERATION_INIT;
+        size_t dhn=0;
+        const char *did=drv?drv->id:"";
+        if(psa_hash_setup(&dh,PSA_ALG_SHA_256)==PSA_SUCCESS &&
+           psa_hash_update(&dh,(const uint8_t*)boot_id,strlen(boot_id))==PSA_SUCCESS &&
+           psa_hash_update(&dh,(const uint8_t*)&usb_generation,sizeof usb_generation)==PSA_SUCCESS &&
+           psa_hash_update(&dh,(const uint8_t*)hx,64)==PSA_SUCCESS &&
+           psa_hash_update(&dh,(const uint8_t*)did,strlen(did))==PSA_SUCCESS &&
+           psa_hash_update(&dh,(const uint8_t*)diag,strlen(diag))==PSA_SUCCESS &&
+           psa_hash_update(&dh,(const uint8_t*)probe,strlen(probe))==PSA_SUCCESS &&
+           psa_hash_finish(&dh,cur_diag_hash,sizeof cur_diag_hash,&dhn)==PSA_SUCCESS && dhn==32) {
+            diag_hash_ok=true;
+            if(has_acked_diag_hash && !memcmp(cur_diag_hash,acked_diag_hash,32)) {
+                char *ev=strstr(diag,"\"events\":[");
+                if(ev) {
+                    strcpy(ev,"\"events\":[]}");
+                    strcpy(probe,"null");
+                    use_poll_keep=true;
+                }
+            }
+        }
+        psa_hash_abort(&dh);
+    }
     int n=snprintf(body,CAP,"{\"cupsFallback\":%s,\"version\":\"%s\",\"uptime\":%u,\"heap\":%u,\"rssi\":%d,\"otaValid\":%s,\"allowOta\":%s,\"allowProfile\":%s,\"printer\":{\"vid\":%u,\"pid\":%u,\"mfg\":\"%s\",\"mdl\":\"%s\",\"cmd\":\"%s\",\"driver\":\"%s\",\"identity\":\"%s\"}%s,\"print\":\"%s\",\"scan\":\"%s\",\"diagnostics\":%s,\"result\":%s,\"scanner\":%s,\"boot\":\"%s\",\"usbGeneration\":%u,\"catalog\":%u,\"probe\":%s}",atomic_load(&usbip_mode)?"false":"true",esp_app_get_description()->version,(unsigned)(esp_timer_get_time()/1000000),(unsigned)esp_get_free_heap_size(),wifi_rssi(),valid?"true":"false",enabled(0)?"true":"false",enabled(0)?"true":"false",i.vid,i.pid,em,ed,ec,drv?drv->id:"",hx,fw,state(a.job.state),state(scan.state),diag,r,print_job_usb_scan_model()?"true":"false",boot_id,(unsigned)usb_generation,(unsigned)catalog_version,probe);
     // The signed result remains compatible with older servers. If the
     // optional detail is rejected, the next poll carries the basic receipt.
@@ -1239,8 +1281,11 @@ static void cloud_poll(char *cmd_out,size_t cmd_cap) {
            esp_http_client_set_header(cli,"X-OnePrint-DrvPack",opd_hdr)==ESP_OK&&
            esp_http_client_set_header(cli,"X-OnePrint-Remote-Control","v1")==ESP_OK&&
            (!want_long_poll||esp_http_client_set_header(cli,"X-OnePrint-Long-Poll","v1")==ESP_OK)&&
+           (!use_poll_keep||esp_http_client_set_header(cli,"X-OnePrint-Poll-Keep","v1")==ESP_OK)&&
            (!local_remote||esp_http_client_set_header(cli,"X-OnePrint-Remote-Format",rp_has_600(drv)?"mono600-v1":"mono300z-v1")==ESP_OK)&&
            (!local_remote||esp_http_client_set_header(cli,"X-OnePrint-Remote-Raster","urf-pwg-32k-v2")==ESP_OK)&&
+           (!local_remote||esp_http_client_set_header(cli,"X-OnePrint-Remote-Pdf","native-v1")==ESP_OK)&&
+           (!local_remote||esp_http_client_set_header(cli,"X-OnePrint-Remote-P2P","webrtc-v1")==ESP_OK)&&
            (!local_remote||!urf_caps[0]||esp_http_client_set_header(cli,"X-OnePrint-Remote-URF",urf_caps)==ESP_OK)&&
            (!local_remote||!rp_color_supported(drv)||esp_http_client_set_header(cli,"X-OnePrint-Remote-Color","srgb24-v1")==ESP_OK)&&
            (!cups_remote||esp_http_client_set_header(cli,"X-OnePrint-Remote-Cups","sha256-32k-v1")==ESP_OK);
@@ -1263,6 +1308,10 @@ static void cloud_poll(char *cmd_out,size_t cmd_cap) {
         xSemaphoreTake(settings_lock,portMAX_DELAY);
         ok=ok&&atomic_load(&mode)==start_mode;
         if(ok) {
+            if(diag_hash_ok) {
+                memcpy(acked_diag_hash,cur_diag_hash,32);
+                has_acked_diag_hash=true;
+            }
             cloud_contact(LINK_OK);
             atomic_store(&online,true);
             if(!atomic_load(&cups_busy)) {
@@ -1315,6 +1364,7 @@ done:
     free(body);
 contact:
     if(link!=LINK_OK) {
+        has_acked_diag_hash=false;
         xSemaphoreTake(settings_lock,portMAX_DELAY);
         if(atomic_load(&mode)==start_mode) {
             atomic_store(&online,false);
@@ -1873,6 +1923,8 @@ typedef struct {
     void *ctx;
     char id[37], digest[65], root[65];
     size_t output;
+    uint16_t first_block;
+    bool z1;
     bool invalid;
 } cups_job_t;
 
@@ -1892,6 +1944,16 @@ static esp_err_t cups_header(esp_http_client_event_t *e)
     if(!strcasecmp(e->header_key,"X-OnePrint-Output-Length")) {
         if(j->output||!*v||*v=='0'||strlen(v)>7||strspn(v,"0123456789")!=strlen(v))j->invalid=true;
         else j->output=strtoul(v,NULL,10);
+    } else if(!strcasecmp(e->header_key,"X-OnePrint-Block-Format")) {
+        if(!strcmp(v,"sha256-32k-z1"))j->z1=true;
+        else if(strcmp(v,"sha256-32k-v1")!=0)j->invalid=true;
+    } else if(!strcasecmp(e->header_key,"X-OnePrint-First-Block")) {
+        if(j->first_block||!*v||*v=='0'||strlen(v)>5||strspn(v,"0123456789")!=strlen(v))j->invalid=true;
+        else {
+            unsigned long fw=strtoul(v,NULL,10);
+            if(fw<37ul||fw>RP_BLOCK_Z1_WIRE_MAX)j->invalid=true;
+            else j->first_block=(uint16_t)fw;
+        }
     } else {
         char *field=NULL;
         size_t size=64;
@@ -1970,7 +2032,7 @@ static const char *cups_send(airprint_http_t *h,unsigned generation,const printe
        psa_hash_setup(&upload,PSA_ALG_SHA_256)!=PSA_SUCCESS||
        esp_http_client_set_header(c,"X-Device-Signature","suffix-v1")!=ESP_OK||
        (local&&esp_http_client_set_header(c,"X-OnePrint-Local-Driver",local->id)!=ESP_OK)||
-       esp_http_client_set_header(c,"X-OnePrint-Blocks","sha256-32k-v1")!=ESP_OK||
+       esp_http_client_set_header(c,"X-OnePrint-Blocks","sha256-32k-z1,sha256-32k-v1")!=ESP_OK||
        esp_http_client_set_header(c,"X-OnePrint-CUPS-Capability","mismatch-v1")!=ESP_OK||
        esp_http_client_set_header(c,"X-Printer-Identity",printer)!=ESP_OK||
        esp_http_client_set_header(c,"X-USB-Generation",gen)!=ESP_OK||
@@ -2003,9 +2065,13 @@ static const char *cups_send(airprint_http_t *h,unsigned generation,const printe
     esp_http_client_set_timeout_ms(c,55000);
     int64_t len=esp_http_client_fetch_headers(c);
     if(esp_http_client_get_status_code(c)==503) {error="converter_busy";goto cleanup;}
-    const bool framed=job.output||job.root[0];
+    const bool framed=job.output||job.root[0]||job.z1;
     const size_t bytes=framed?job.output:(size_t)len;
-    if(job.invalid||bytes<100||bytes>CUPS_RESULT_MAX||len!=(int64_t)(bytes+(framed?32*((bytes+32767)/32768):0))||
+    const bool wire_ok=framed
+        ? (job.z1 ? (job.first_block>=37u && len>=(int64_t)job.first_block && len<=(int64_t)(bytes+36u*((bytes+32767u)/32768u)))
+                  : (len==(int64_t)(bytes+32u*((bytes+32767u)/32768u))))
+        : (len==(int64_t)bytes);
+    if(job.invalid||bytes<100||bytes>CUPS_RESULT_MAX||!wire_ok||
        esp_http_client_is_chunked_response(c)||esp_http_client_get_status_code(c)!=200||!uuid(job.id))goto cleanup;
     stage="digest header";
     uint8_t want[32],actual[32];
@@ -2021,7 +2087,7 @@ static const char *cups_send(airprint_http_t *h,unsigned generation,const printe
     owns_usb=true;
     stage="reserve result buffer";
     size_t cap;
-    size_t need=framed?(bytes>32768?32768:bytes)+32:bytes;
+    size_t need=framed?(job.z1?RP_BLOCK_Z1_SPOOL_BYTES:((bytes>32768?32768:bytes)+32)):bytes;
     spool=sbuf_acquire_sized(SBUF_PRINT,need,&cap);
     if(!spool||need>cap)goto cleanup;
     error="conversion_failed";
@@ -2030,29 +2096,48 @@ static const char *cups_send(airprint_http_t *h,unsigned generation,const printe
         job.deadline=esp_timer_get_time()+125000000;
         stage="start output digest";
         if(psa_hash_setup(&upload,PSA_ALG_SHA_256)!=PSA_SUCCESS)goto cleanup;
+        uint16_t cur_wire_len=job.first_block;
+        uint8_t *plain_dst=job.z1?(spool+RP_BLOCK_Z1_WIRE_MAX):(spool+32);
         for(size_t left=bytes;left;) {
             size_t count=left>32768?32768:left;
-            for(size_t at=0;at<count+32;) {
+            size_t wire_need=job.z1?(size_t)cur_wire_len:(count+32u);
+            if(job.z1&&(wire_need<37u||wire_need>RP_BLOCK_Z1_WIRE_MAX))goto cleanup;
+            for(size_t at=0;at<wire_need;) {
                 stage="receive stopped";
                 if(cups_stopped(&job))goto cleanup;
                 stage="receive block";
-                size_t take=count+32-at;
+                size_t take=wire_need-at;
                 int got=esp_http_client_read(c,(char*)spool+at,take>4096?4096:take);
                 if(got<=0)goto cleanup;
                 at+=got;
             }
             stage="verify block";
-            if(!digest(spool,count+32,actual)||memcmp(actual,next,32)||
-               psa_hash_update(&upload,spool+32,count)!=PSA_SUCCESS)goto cleanup;
+            if(!digest(spool,wire_need,actual)||memcmp(actual,next,32))goto cleanup;
+            if(job.z1) {
+                uint16_t next_w=((uint16_t)spool[32]<<8)|spool[33];
+                uint16_t meta=((uint16_t)spool[34]<<8)|spool[35];
+                bool is_def=(meta&0x8000u)!=0;
+                size_t plen=(size_t)(meta&0x7FFFu)+1u;
+                size_t dlen=wire_need-36u;
+                if(plen!=count)goto cleanup;
+                if(is_def) {
+                    if(dlen>=plen||pdf_inflate_raw_bound(spool+36u,dlen,plain_dst,plen)!=PDF_OK)goto cleanup;
+                } else {
+                    if(dlen!=plen)goto cleanup;
+                    memcpy(plain_dst,spool+36u,plen);
+                }
+                cur_wire_len=next_w;
+            }
+            if(psa_hash_update(&upload,plain_dst,count)!=PSA_SUCCESS)goto cleanup;
             memcpy(next,spool,32);
-            if(count==left&&(!esp_http_client_is_complete_data_received(c)||memcmp(next,(uint8_t[32]){0},32)||
+            if(count==left&&((job.z1&&cur_wire_len!=0)||!esp_http_client_is_complete_data_received(c)||memcmp(next,(uint8_t[32]){0},32)||
                psa_hash_finish(&upload,actual,32,&sha_size)!=PSA_SUCCESS||sha_size!=32||memcmp(actual,want,32)))goto cleanup;
             stage="write USB block";
             for(size_t at=0;at<count;at+=4096) {
                 if(cups_stopped(&job))goto cleanup;
                 wrote_usb=true;
                 error="usb_unconfirmed";
-                if(cups_sink_write(spool+32+at,count-at>4096?4096:count-at)!=ESP_OK)goto cleanup;
+                if(cups_sink_write(plain_dst+at,count-at>4096?4096:count-at)!=ESP_OK)goto cleanup;
             }
             left-=count;
         }

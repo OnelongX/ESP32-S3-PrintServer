@@ -1,5 +1,13 @@
 # USB/IP optimization worktree
 
+## OnePrint 0.5.19 P0-P3 Cloud & HP Firmware Optimization (2027-01-01)
+
+- Fixed 4 transcribed HP cold-start `.dl` SHA-256 pins (`1005`, `P1005/P1007`, `P1006/P1008`, `P1505`) across `src/printer_fw_policy.c`, `tools/oneprint_adapter.py`, `oneprint-api/{server.js,publish.js}`, and `oneprint-control/hp-targets.js` to match the real verified `.dl` binaries (`ab3c50a`, `366b120`).
+- Signed and deployed all 16 renewed 1-year HP cold-start adapter manifests (`revision = 3`, 8 public + 8 private, valid until 2028-01-01) plus all 6 unique verified `.dl` binaries (including the 128,999-byte `9a6d03c8...dl` HP 1020 `FWVER:20080222` payload) and cut over `oneprint-api:20270101` (`https://api.oneprint.cloud/firmware/v1/9a6d03c8...dl` verified `200`, 128,999 B).
+- Published `OPC1 v8` (51 entries, adding `04b8:0038 EPSON L300 Series -> epson-escp2`, `sha256: 56b1ca8d...`) and `OPD1 v2` (`docs/driver-packs/fleet-v2.json`, 3 drivers + 13 rules, `sha256: c48fef3e...`).
+- Deployed `oneprint-cups:fallback-v2` (11,812 PPDs: `libc6:i386` + official Brother DCP-J100 / DCP-J105 / DCP-T300 `.deb` drivers + 55 Canon `cnijfilter2` PPDs + auto-resolution `< 4 MiB` fallback `BRResolution=PlainFast` / `Resolution=360dpi`) and `oneprint-control:fallback2-f22df99` (multi-stage `--target test` passed 83/83 tests in Docker; added Overview signed-manifest expiry alerts monitoring `/data/adapters` + `/hp/private-adapters`).
+- Pre-seeded 3 live verified Cloud CUPS fallback rules: `04f9:02fc Brother DCP-J100` (`2.15 MiB`, `BRResolution=PlainFast`), `17ef:5629 Lenovo M7206` (`49 KiB`, `br7055.ppd`), and `04b8:002a EPSON L800` (`1.10 MiB`, `Resolution=360dpi`). Physical paper verification remains pending.
+
 ## OnePrint 0.5.19 OPD1, dual-anchor OTA & Cloud CUPS fallback (2027-01-01)
 
 - Firmware `0.5.19` (`439ae55`): completed `OPD1` local parameterized driver & enhanced matching pack (`OPD_ENG_ZJSTREAM`, `OPD_ENG_PANTUM_PL`, `OPD_DRV_SCANNER`, `opd <uuid> clear`, `DriverPackCard.svelte`) and added dual-anchor ECDSA P-256 OTA verification (`K1` + exportable `K2` in `src/ota_next_public_key.inc`, `tools/sign_ota.py`, `tools/verify_ota.py`, `tools/test_ota_dual_anchor.py`). Verified via `pwsh tools/preflight.ps1 -SkipBuild -SkipSign -SkipQemu`: 9 passed, 0 failed (21 C + 12 Python + 53 Web tests); full ESP32-S3 N16R8 firmware build, QEMU run, and physical board flash/paper acceptance were not run on this machine.

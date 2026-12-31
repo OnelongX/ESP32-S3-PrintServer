@@ -1,5 +1,21 @@
 # USB/IP optimization worktree
 
+## OnePrint 0.5.21 stable OTA (2027-01-01)
+
+- Published the normal ESP32-S3 N16R8 image from b12c7bf with PROJECT_VER set to 0.5.21. The K1 signature supports older devices, including the original single-anchor 0.5.19. The payload embeds both production anchors and excludes the QEMU fixture.
+- `release-0.5.21/ota/OnePrint-0.5.21.espota` is 3,084,556 bytes, SHA-256 `7e213c3aaa7defe5166afdbe0bd38221bc9f6167c57632f02b138b3ad1c053df`. The previous manifest and package were retained. Both stable endpoints returned 0.5.21 and the CDN download matched the signed file byte for byte.
+- `pwsh tools/preflight.ps1` passed 15 checks, including both hardware profiles and QEMU boot and MFC-7470D simulations. Browser E2E and full POSIX host tests were skipped. `tools/ota-release.ps1`, `tools/n16r8_harness.py`, the 5b0cc0d single-anchor verifier and server checkOta all accepted this package.
+- Updated the P1007 test case and ran `python tools/test_oneprint_adapter.py` (3 passed). Checked all eight HP model pins against both the compiled image and six distinct device firmware files. Server checkAdapter validated eight public and eight private manifests. Compiled and inspected the unsigned OPD1 v2 specification (3 drivers, 13 rules).
+- No device dispatch or physical OTA, reboot, HP cold-start or paper acceptance tests.
+
+## OnePrint 0.5.20 stable OTA (2027-01-01)
+
+- Published the normal ESP32-S3 N16R8 build from 1e52464 with the local PROJECT_VER bump to 0.5.20. The original stable 0.5.19 artifact only trusts K1, so 0.5.20 is the K1-signed bridge for OPD1 and dual-anchor verification. Keep this bridge available for devices through 0.5.19 before adopting K2 signatures.
+- `release-0.5.20/ota/OnePrint-0.5.20.espota` has 3,084,556 bytes, SHA-256 `78ebc97380522b187914ac656e050e2653123f5738195f672a68737e1324b4f2`. The 3,084,416-byte image includes K1 and K2 and excludes the QEMU fixture key.
+- `pwsh tools/preflight.ps1` passed 15 checks with zero failures and two optional skips (browser E2E and full POSIX host tests). QEMU boot and MFC-7470D simulations passed. The missing ESP_ROM_ELF_DIR affected debugger setup. Both hardware builds completed.
+- `tools/ota-release.ps1`, `tools/n16r8_harness.py --build build --variant normal --package` and the 5b0cc0d single-anchor verifier passed for the release artifact. Server-side checkOta confirmed key slot 1. Published via publish.js over SSH, retaining the previous manifest. Both public stable manifests returned 0.5.20 and the complete CDN download matched the signed package byte for byte.
+- No device dispatch, physical OTA, reboot, or paper testing. The control service at eed7261 still treats 0.5.19 as K2-capable. See docs/ota-key-rotation.md.
+
 ## OnePrint 0.5.19 P0-P3 Cloud & HP Firmware Optimization (2027-01-01)
 
 - Fixed 4 transcribed HP cold-start `.dl` SHA-256 pins (`1005`, `P1005/P1007`, `P1006/P1008`, `P1505`) across `src/printer_fw_policy.c`, `tools/oneprint_adapter.py`, `oneprint-api/{server.js,publish.js}`, and `oneprint-control/hp-targets.js` to match the real verified `.dl` binaries (`ab3c50a`, `366b120`).

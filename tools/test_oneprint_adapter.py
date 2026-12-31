@@ -24,7 +24,7 @@ class AdapterIssuer(unittest.TestCase):
             serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
 
     def test_signed_no_artifact_for_exact_models(self):
-        for pid in ('4117', '2b17'):
+        for pid in ('4117', '2b17', '1317', '3d17', '3e17', '4817', '4917', '3f17'):
             wire = self.module.issue(self.pem, pid, 7, 1770000000, 1770600000)
             envelope = json.loads(wire)
             self.assertLessEqual(len(wire),4096)
@@ -51,7 +51,7 @@ class AdapterIssuer(unittest.TestCase):
 
     def test_ineligible_and_unapproved_payloads_are_rejected(self):
         bad=self.path/'sihp1020.dl'; bad.write_bytes(b'not the pinned payload')
-        for args in [('4817',1,1,2), ('2b17',0,1,2), ('2b17',1,2,1),
+        for args in [('ffff',1,1,2), ('2b17',0,1,2), ('2b17',1,2,1),
                      ('2b17',1,1,2,bad), ('2b17',1,1,2,bad,True)]:
             with self.assertRaises(ValueError):
                 self.module.issue(self.pem,*args)

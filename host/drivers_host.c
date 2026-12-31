@@ -1240,6 +1240,113 @@ static void check_urf_ippusb_streaming(void)
     }
 }
 
+static void check_epson_escp2(void)
+{
+    const printer_driver_t *d = printer_driver_find("epson-escp2");
+    if (!d) {
+        fail(NULL, "epson-escp2 missing");
+        return;
+    }
+    if (printer_driver_match_usb(0x04b8, 0x08d1,
+            "MFG:EPSON;MDL:L360 Series;CMD:ESCPL2,BDC,D4,D4PX,END4;", "USB2.0 MFP(Hi-Speed)") != d)
+        fail(d, "04b8:08d1 L360 Series did not match epson-escp2");
+    if (printer_driver_match_usb(0x04b8, 0x08d1, "", "USB2.0 MFP(Hi-Speed)") != d)
+        fail(d, "04b8:08d1 without GET_DEVICE_ID did not match epson-escp2");
+    if (printer_driver_match_usb(0x04b8, 0x08d2, "", "USB2.0 MFP(Hi-Speed)") != d)
+        fail(d, "04b8:08d2 L365 without GET_DEVICE_ID did not match epson-escp2");
+    if (printer_driver_match_usb(0x04b8, 0x0099,
+            "MFG:EPSON;MDL:L380 Series;CMD:ESCPL2,BDC,D4,D4PX;", NULL) != d)
+        fail(d, "Epson L380 ESCPL2 did not match epson-escp2");
+    const printer_driver_t *escpr = printer_driver_match_usb(0x04b8, 0x0099,
+            "MFG:EPSON;MDL:L380 Series;CMD:ESCPL2,BDC,D4,D4PX,ESCPR1;", NULL);
+    if (!escpr || strcmp(escpr->id, "epson-escpr"))
+        fail(escpr, "Epson ESCPR1 model must still prefer epson-escpr");
+
+    if (!printer_driver_has_dpi(d, 300) || !printer_driver_has_dpi(d, 360) ||
+        !printer_driver_has_dpi(d, 600) || !printer_driver_has_dpi(d, 720) ||
+        printer_driver_default_dpi(d) != 600)
+        fail(d, "epson-escp2 resolutions must advertise {300,360,600,720} with default 600");
+    char urf[96];
+    printer_driver_urf(d, 0, urf, sizeof(urf));
+    if (!strstr(urf, "RS300-360-600-720") || !strstr(urf, "SRGB24"))
+        fail(d, "epson-escp2 URF string missing RS300-360-600-720 / SRGB24");
+
+    // Verify 300->360, 360, 600->720, and 720 dpi streaming jobs produce valid
+    // ESC/P2 headers (ESC (U unit divisor 4 at 300/360, 2 at 600/720) and ESC i planes.
+    static const int dpis[] = {300, 360, 600, 720};
+    for (size_t i = 0; i < sizeof(dpis) / sizeof(dpis[0]); i++) {
+        int dpi = dpis[i];
+        uint8_t expect_unit = (dpi == 300 || dpi == 360) ? 4 : 2;
+        for (int bpp = 1; bpp <= 3; bpp += 2) {
+            sink_t s;
+            memset(&s, 0, sizeof(s));
+            printer_io_t io = {.write = sink_write, .ctx = &s};
+            void *job = d->job_begin(d, &io, dpi, 0);
+            if (!job) { fail(d, "escp2 job_begin failed"); continue; }
+            int w = 400, h = 120;
+            uint8_t row[400 * 3];
+            memset(row, 0xff, sizeof(row));
+            for (int x = 100; x < 300; x++) {
+                if (bpp == 3) { row[x * 3] = 0x20; row[x * 3 + 1] = 0x80; row[x * 3 + 2] = 0xe0; }
+                else row[x] = 0x40;
+            }
+            if (d->page_begin(job, w, h, bpp)) { fail(d, "escp2 page_begin failed"); d->job_end(job); continue; }
+            int rc = 0;
+            for (int y = 0; y < h && !rc; y++)
+                rc = d->page_line(job, y, (y >= 40 && y < 100) ? row : NULL);
+            if (rc || d->page_end(job) || d->job_end(job))
+                fail(d, "escp2 page/job failed");
+            uint8_t unit_seq[8] = {0x1b, '(', 'U', 5, 0, expect_unit, expect_unit, expect_unit};
+            const uint8_t esc_i[2] = {0x1b, 'i'};
+            if (find_seq(s.buf, s.len, (const uint8_t *)"@EJL 1284.4", 11) < 0 ||
+                find_seq(s.buf, s.len, unit_seq, sizeof(unit_seq)) < 0 ||
+                find_seq(s.buf, s.len, esc_i, sizeof(esc_i)) < 0 ||
+                s.len < 3 || s.buf[s.len - 3] != 0x0c)
+                fail(d, "escp2 output missing EJL, ESC (U unit, ESC i plane or FF");
+        }
+    }
+
+    // Remote print monochrome (300 dpi) and color URF (300 & 600 dpi) must succeed.
+    if (!rp_supported(d) || !rp_color_supported(d))
+        fail(d, "epson-escp2 must be eligible for remote mono and color print");
+    uint8_t *bits = calloc(1, RP_PAGE);
+    uint8_t *row = malloc(RP_WIDTH);
+    if (bits && row) {
+        memset(bits + 500 * (RP_WIDTH / 8) + 40, 0xaa, 64);
+        remote_test_t rt = {0};
+        printer_io_t io = {.ctx = &rt, .write = rp_write};
+        if (rp_render(d, &io, bits, RP_PAGE, row, rp_stop) || rt.sent < 100)
+            fail(d, "epson-escp2 remote 300 dpi mono render failed");
+    }
+    free(bits);
+    free(row);
+
+    static const uint16_t rdpis[] = {300, 600};
+    for (size_t i = 0; i < 2; i++) {
+        uint8_t urf_doc[512];
+        size_t ulen = 0;
+        memcpy(urf_doc, "UNIRAST\0\0\0\0\1", 12); ulen = 12;
+        uint8_t ph[32] = {0};
+        uint16_t w = rdpis[i] == 300 ? 2480 : 4960;
+        ph[0] = 24; ph[1] = 1; ph[3] = 4;
+        ph[14] = (uint8_t)(w >> 8); ph[15] = (uint8_t)(w & 255);
+        ph[18] = 1; ph[19] = 0; // height 256
+        ph[22] = (uint8_t)(rdpis[i] >> 8); ph[23] = (uint8_t)(rdpis[i] & 255);
+        memcpy(urf_doc + ulen, ph, 32); ulen += 32;
+        urf_doc[ulen++] = 63; // 64 white lines
+        urf_doc[ulen++] = 128;
+        urf_doc[ulen++] = 15; // 16 colored lines
+        urf_doc[ulen++] = 63; urf_doc[ulen++] = 0x10; urf_doc[ulen++] = 0x80; urf_doc[ulen++] = 0xe0;
+        urf_doc[ulen++] = 128;
+        urf_doc[ulen++] = 175; // remaining 176 white lines
+        urf_doc[ulen++] = 128;
+        remote_test_t rt = {0};
+        printer_io_t io = {.ctx = &rt, .write = rp_write};
+        if (rp_render_raster_mem(d, &io, urf_doc, ulen, "color", rp_stop) || rt.sent < 100)
+            fail(d, "epson-escp2 remote color URF render failed");
+    }
+}
+
 int main(void)
 {
     check_remote_print();
@@ -1316,6 +1423,7 @@ int main(void)
     check_l1110_raster(300, 3);
     check_l1110_raster(300, 1);
     check_l1110_raster(360, 3);
+    check_epson_escp2();
     check_reference_matches();
     check_urf_ippusb_streaming();
 

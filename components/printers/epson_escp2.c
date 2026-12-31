@@ -36,7 +36,7 @@ static const uint8_t plane_color[4] = {
 
 typedef struct {
     printer_io_t io;
-    int dpi, paper, paper_w, paper_h, margin, print_w, print_h;
+    int in_dpi, dpi, paper, paper_w, paper_h, margin, print_w, print_h;
     int src_w, src_h, bpp, next_y, last_emitted_y, page_no;
     size_t row_bytes, rle_cap;
     bool open, failed;
@@ -187,12 +187,17 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     escp2_job_t *j = calloc(1, sizeof(*j));
     if (!j)
         return NULL;
+    // ESC/P2 base unit is 1440 dpi (360 = /4, 720 = /2). Resample 300 -> 360
+    // and 600 -> 720 (exact 6:5 ratio) so AirPrint, Mopria, Workbench and
+    // remote print clients that require 300/600 dpi work natively.
+    int hw_dpi = dpi == 300 ? 360 : dpi == 600 ? 720 : dpi;
     j->io = *io;
-    j->dpi = dpi;
+    j->in_dpi = dpi;
+    j->dpi = hw_dpi;
     j->paper = paper;
-    j->paper_w = (d->papers[paper].width * dpi + 2539) / 2540;
-    j->paper_h = (d->papers[paper].height * dpi + 2539) / 2540;
-    j->margin = (MARGIN_HMM * dpi) / 2540;
+    j->paper_w = (d->papers[paper].width * hw_dpi + 2539) / 2540;
+    j->paper_h = (d->papers[paper].height * hw_dpi + 2539) / 2540;
+    j->margin = (MARGIN_HMM * hw_dpi) / 2540;
     j->print_w = j->paper_w - 2 * j->margin;
     j->print_h = j->paper_h - 2 * j->margin;
     if (j->print_w < 1 || j->print_h < 1 || j->print_w > 16384) {
@@ -265,73 +270,90 @@ static int page_line(void *job, int y, const uint8_t *px)
     if (!j->open || j->failed || y != j->next_y || y >= j->src_h)
         return -1;
     j->next_y++;
-    if (!px || y < j->margin || y >= j->margin + j->print_h)
+    bool scale65 = j->in_dpi != j->dpi;
+    int first = scale65 ? (y * 6 + 4) / 5 : y;
+    int end = scale65 ? ((y + 1) * 6 + 4) / 5 : y + 1;
+    if (!px || end <= j->margin || first >= j->margin + j->print_h)
         return 0;
+    if (first < j->margin)
+        first = j->margin;
+    if (end > j->margin + j->print_h)
+        end = j->margin + j->print_h;
 
-    int copy_w = j->src_w > j->margin ? j->src_w - j->margin : 0;
-    if (copy_w > j->print_w)
+    int copy_w;
+    if (scale65) {
         copy_w = j->print_w;
+    } else {
+        copy_w = j->src_w > j->margin ? j->src_w - j->margin : 0;
+        if (copy_w > j->print_w)
+            copy_w = j->print_w;
+    }
     if (copy_w <= 0)
         return 0;
 
-    for (int p = 0; p < 4; p++)
-        memset(j->planes[p], 0, j->row_bytes);
+    for (int hy = first; hy < end; hy++) {
+        for (int p = 0; p < 4; p++)
+            memset(j->planes[p], 0, j->row_bytes);
 
-    int py = y - j->margin;
-    const uint8_t *bayer_row = bayer4[py & 3];
-    bool any_ink = false;
+        int py = hy - j->margin;
+        const uint8_t *bayer_row = bayer4[py & 3];
+        bool any_ink = false;
 
-    for (int x = 0; x < copy_w; x++) {
-        uint8_t r, g, b;
-        if (j->bpp == 3) {
-            const uint8_t *s = px + (size_t)(j->margin + x) * 3u;
-            r = s[0];
-            g = s[1];
-            b = s[2];
-        } else {
-            r = g = b = px[j->margin + x];
+        for (int x = 0; x < copy_w; x++) {
+            int sx = scale65 ? ((x + j->margin) * 5) / 6 : (j->margin + x);
+            if (sx >= j->src_w)
+                break;
+            uint8_t r, g, b;
+            if (j->bpp == 3) {
+                const uint8_t *s = px + (size_t)sx * 3u;
+                r = s[0];
+                g = s[1];
+                b = s[2];
+            } else {
+                r = g = b = px[sx];
+            }
+            if ((r & g & b) == 0xffu)
+                continue;
+
+            // Convert RGB -> CMYK with full GCR under-color removal.
+            uint8_t c = (uint8_t)(255u - r);
+            uint8_t m = (uint8_t)(255u - g);
+            uint8_t yv = (uint8_t)(255u - b);
+            uint8_t k = c < m ? c : m;
+            if (yv < k)
+                k = yv;
+            c = (uint8_t)(c - k);
+            m = (uint8_t)(m - k);
+            yv = (uint8_t)(yv - k);
+
+            uint8_t thr = bayer_row[x & 3];
+            uint8_t mask = (uint8_t)(0x80u >> (x & 7));
+            size_t idx = (size_t)x >> 3;
+
+            if (k >= thr)  { j->planes[0][idx] |= mask; any_ink = true; }
+            if (m >= thr)  { j->planes[1][idx] |= mask; any_ink = true; }
+            if (c >= thr)  { j->planes[2][idx] |= mask; any_ink = true; }
+            if (yv >= thr) { j->planes[3][idx] |= mask; any_ink = true; }
         }
-        if ((r & g & b) == 0xffu)
+
+        if (!any_ink)
             continue;
 
-        // Convert RGB -> CMYK with full GCR under-color removal.
-        uint8_t c = (uint8_t)(255u - r);
-        uint8_t m = (uint8_t)(255u - g);
-        uint8_t yv = (uint8_t)(255u - b);
-        uint8_t k = c < m ? c : m;
-        if (yv < k)
-            k = yv;
-        c = (uint8_t)(c - k);
-        m = (uint8_t)(m - k);
-        yv = (uint8_t)(yv - k);
+        int skip = py - j->last_emitted_y;
+        if (skip > 0) {
+            uint8_t adv[4];
+            put_le32(adv, (uint32_t)skip);
+            if (esc_paren(j, 'v', adv, sizeof(adv)))
+                return -1;
+            j->last_emitted_y = py;
+        }
 
-        uint8_t thr = bayer_row[x & 3];
-        uint8_t mask = (uint8_t)(0x80u >> (x & 7));
-        size_t idx = (size_t)x >> 3;
-
-        if (k >= thr)  { j->planes[0][idx] |= mask; any_ink = true; }
-        if (m >= thr)  { j->planes[1][idx] |= mask; any_ink = true; }
-        if (c >= thr)  { j->planes[2][idx] |= mask; any_ink = true; }
-        if (yv >= thr) { j->planes[3][idx] |= mask; any_ink = true; }
-    }
-
-    if (!any_ink)
-        return 0;
-
-    int skip = py - j->last_emitted_y;
-    if (skip > 0) {
-        uint8_t adv[4];
-        put_le32(adv, (uint32_t)skip);
-        if (esc_paren(j, 'v', adv, sizeof(adv)))
-            return -1;
-        j->last_emitted_y = py;
-    }
-
-    for (int p = 0; p < 4; p++) {
-        if (plane_empty(j->planes[p], j->row_bytes))
-            continue;
-        if (emit_esc_i_plane(j, plane_color[p], j->planes[p]))
-            return -1;
+        for (int p = 0; p < 4; p++) {
+            if (plane_empty(j->planes[p], j->row_bytes))
+                continue;
+            if (emit_esc_i_plane(j, plane_color[p], j->planes[p]))
+                return -1;
+        }
     }
     return 0;
 }
@@ -421,8 +443,8 @@ const printer_driver_t epson_escp2_driver = {
     .color = true,
     .scanner = false,
     .duplex = DUPLEX_NONE,
-    .resolutions = {360, 720},
-    .nresolutions = 2,
+    .resolutions = {300, 360, 600, 720},
+    .nresolutions = 4,
     .papers = papers,
     .npapers = 3,
     .margin_left = MARGIN_HMM,

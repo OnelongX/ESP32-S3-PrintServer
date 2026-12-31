@@ -423,6 +423,17 @@ static bool is_pcl5_tok(const char *t, size_t len)
            tok_eq(t, len, "PCL5C") || tok_eq(t, len, "PCL5CE") || tok_eq(t, len, "PCL 5 Emulation");
 }
 
+static bool is_dwpcl_tok(const char *t, size_t len)
+{
+    return tok_eq(t, len, "DW-PCL");
+}
+
+static bool hp_lj1010_model(const char *name)
+{
+    name = without_prefix(without_prefix(name, "HP "), "Hewlett-Packard ");
+    return same_model(name, "LaserJet 1010");
+}
+
 static bool is_escpl2k_tok(const char *t, size_t len)
 {
     return tok_eq(t, len, "ESCPL2K");
@@ -858,7 +869,8 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
             return !strcasecmp(mfg, "AiYin") && !strcasecmp(mdl, "T300") &&
                    (!strcasecmp(cmd, "TSP") || !strcasecmp(cmd, "TSPL") || !strcasecmp(cmd, "TSPL2"))
                        ? &aiyin_t300_driver : NULL;
-        if (same_model(without_prefix(mdl, "Canon "), "MF4700"))
+        const char *mf4700 = without_prefix(mdl, "Canon ");
+        if (same_model(mf4700, "MF4700") || !strcasecmp(mf4700, "MF4700 Series XPS"))
             return !strcasecmp(mfg, "Canon") && cmd_has_token(cmd, is_lipslx_tok) && cmd_has_token(cmd, is_cpca_tok)
                        ? &canon_ufrii_jbig600_driver : NULL;
         // Individual MF47xx model names retain their existing match below.
@@ -903,14 +915,15 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
     }
     // Shared Epson USB IDs alone cannot distinguish dot matrix from inkjet.
     const printer_driver_t *lq = &epson_lq630k_driver;
-    if (vid == lq->usb_vid && pid == lq->usb_pid) {
+    if (vid == lq->usb_vid && (pid == lq->usb_pid || pid == 0x006a)) {
         char mfg[32], mdl[64], cmd[128];
         if (!device_id_field(device_id, "MFG", "MANUFACTURER", mfg, sizeof mfg) ||
             !device_id_field(device_id, "MDL", "MODEL", mdl, sizeof mdl) ||
             !device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof cmd))
             return NULL;
         const char *name = mdl[0] ? mdl : usb_product ? usb_product : "";
-        if (same_model(without_prefix(name, "EPSON "), lq->usb_mdl))
+        const char *want_lq = pid == 0x006a ? "LQ-730KII" : lq->usb_mdl;
+        if (same_model(without_prefix(name, "EPSON "), want_lq))
             return (!mfg[0] || !strcasecmp(mfg, "EPSON")) && cmd_has_token(cmd, is_escpl2k_tok) ? lq : NULL;
     }
     const printer_driver_t *brother = &brother_7360_driver;
@@ -1002,13 +1015,13 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
             return &epson_l4168_urf_driver;
         if (pid == 0x118e)
             return &epson_l4268_urf_driver;
-        if (pid == 0x08d1)
-            return &epson_escp2_driver;                      // L220/L360 Series
+        if (pid == 0x08d1 || pid == 0x08d2)
+            return &epson_escp2_driver;                      // L220/L360, L365 Series
     }
     if (vid == 0x03f0) {
         if (pid == 0x6417 || pid == 0x6617) // HP LaserJet 5200 / 5200L, PCL-XL
             return &generic_pclxl_driver;
-        if (pid == 0x0b2a || pid == 0x122a)                  // CP1025 / CP1025nw
+        if (pid == 0x0b2a || pid == 0x112a || pid == 0x122a) // CP 1025 / CP1025 / CP1025nw
             return &hp_cp1025_color_driver;
         if (pid == 0x3a17 || pid == 0x2e17 || pid == 0x4717) // CLJ 1600, 2600n, CP1215
             return &hp_clj2600_driver;
@@ -1125,6 +1138,13 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
              (lenovo_mfg && same_model(name, "LJ2650DN")))) {
             char cmd[128];
             if (!device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof cmd))
+                return NULL;
+            return &generic_brlaser_driver;
+        }
+        if (lenovo_mfg && (!vid || vid == 0x17ef || vid == 0x04f9) && same_model(name, "LJ2205")) {
+            char cmd[128];
+            if (!device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof cmd) ||
+                !cmd_has_token(cmd, is_hbp_tok))
                 return NULL;
             return &generic_brlaser_driver;
         }
@@ -1321,10 +1341,12 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
         "DeskJet Ink Advantage 2130", "DeskJet Ink Advantage 2131", "DeskJet Ink Advantage 2132",
         "DeskJet Ink Advantage 2135", "DeskJet Ink Advantage 2136", "DeskJet Ink Advantage 2138",
     };
+    bool hp_dj1110_pid = vid == hp_deskjet1110_driver.usb_vid && pid == hp_deskjet1110_driver.usb_pid;
     if ((vid == 0x03f0 && (!mfg[0] || hp_mfg)) || (!vid && !pid && hp_mfg)) {
         const char *name = mdl[0] ? mdl : vid == 0x03f0 && usb_product ? usb_product : "";
         name = without_prefix(without_prefix(name, "HP "), "Hewlett-Packard ");
-        if (!name[0] || same_model_list(name, hp1110_models, sizeof(hp1110_models) / sizeof(*hp1110_models))) {
+        if ((hp_dj1110_pid && !name[0]) ||
+            same_model_list(name, hp1110_models, sizeof(hp1110_models) / sizeof(*hp1110_models))) {
             char cmd[128];
             if (!device_id_field(device_id, "CMD", "COMMAND SET", cmd, sizeof(cmd)))
                 return NULL;
@@ -1343,7 +1365,8 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
             const char *ename = mdl[0] ? mdl : vid == 0x04b8 && usb_product ? usb_product : "";
             static const char *const escp2_l[] = {
                 "L110", "L111", "L120", "L130", "L132", "L210", "L211", "L220", "L222",
-                "L300", "L301", "L310", "L312", "L313", "L350", "L355", "L360", "L365", NULL,
+                "L300", "L301", "L310", "L312", "L313", "L350", "L355", "L360", "L362", "L365", "L366",
+                "L380", "L382", "L383", "L385", "L455", "L456", "L550", "L555", "L565", "L566", NULL,
             };
             if (any_exact_model(ename, escp2_l))
                 return &epson_escp2_driver;
@@ -1353,13 +1376,27 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
     // MAIN did not already ship.
     if ((vid == 0x03f0 && (!mfg[0] || hp_mfg)) || (!vid && hp_mfg)) {
         const char *name = mdl[0] ? mdl : vid == 0x03f0 && usb_product ? usb_product : "";
-        if (has_substr_ci(name, "CP1025"))
+        if (has_substr_ci(name, "CP1025") || has_substr_ci(name, "CP 1025"))
             return &hp_cp1025_color_driver;
         if (has_substr_ci(name, "Color LaserJet 1600") || has_substr_ci(name, "Color LaserJet 2600") ||
             has_substr_ci(name, "CP1215") || has_substr_ci(name, "CP1217"))
             return &hp_clj2600_driver;
         if (has_substr_ci(name, "LaserJet Tank MFP 260"))
             return &hp_laserjet_tank_260x_driver;
+    }
+    if ((vid == 0x03f0 && pid == 0x0c17 && (!mfg[0] || hp_mfg)) ||
+        (((vid == 0x03f0 && (!mfg[0] || hp_mfg)) || (!vid && !pid && hp_mfg)) &&
+         hp_lj1010_model(mdl[0] ? mdl : (vid == 0x03f0 && usb_product ? usb_product : "")))) {
+        const char *lj_name = mdl[0] ? mdl : (vid == 0x03f0 && usb_product ? usb_product : "");
+        if ((!lj_name[0] && vid == 0x03f0 && pid == 0x0c17) || hp_lj1010_model(lj_name)) {
+            char lj_cmd[128];
+            if (!device_id_field(device_id, "CMD", "COMMAND SET", lj_cmd, sizeof(lj_cmd)))
+                return NULL;
+            if ((!lj_cmd[0] && vid == 0x03f0 && pid == 0x0c17) ||
+                ((cmd_has_token(lj_cmd, is_dwpcl_tok) || cmd_has_token(lj_cmd, is_pclxl_tok)) &&
+                 !cmd_has_token(lj_cmd, is_pcl3gui_tok)))
+                return &generic_pclxl_driver;
+        }
     }
     for (int i = 0; printer_drivers[i] && mdl[0]; i++) {
         const printer_driver_t *d = printer_drivers[i];

@@ -962,6 +962,23 @@ static int cmd_selftest(void)
             {0x03f0, 0x4445, "MFG:HP;CMD:PCL3,DYN;MDL:DeskJet 930C;", NULL},
             {0x04f9, 0x5555, "MFG:Brother;CMD:XPS;MDL:Some XPS Printer;", NULL},
             {0x04b8, 0x0800, "MFG:EPSON;CMD:ESCPL2,BDC,D4;MDL:L3110 Series;", NULL},
+            // Fleet compatibility & mismatch regression cases
+            {0x03f0, 0x112a, "MFG:Hewlett-Packard;MDL:HP LaserJet CP 1025;CMD:ZJS,URF,PCLm,PJL,ACL,HTTP;", "hp-cp1025-color"},
+            {0, 0, "MFG:Hewlett-Packard;MDL:HP LaserJet CP 1025;CMD:ZJS,URF,PCLm;", "hp-cp1025-color"},
+            {0x03f0, 0x0c17, "", "generic-pclxl"},
+            {0x03f0, 0x9999, "", NULL},
+            {0x03f0, 0x0c17, "MFG:Hewlett-Packard;MDL:hp LaserJet 1010;CMD:PJL,MLC,BIDI-ECP,DW-PCL;", "generic-pclxl"},
+            {0, 0, "MFG:Hewlett-Packard;MDL:hp LaserJet 1010;CMD:PJL,MLC,BIDI-ECP,DW-PCL;", "generic-pclxl"},
+            {0x03f0, 0x4448, "MFG:HP;MDL:DeskJet 930C;CMD:PCL3GUI,DW-PCL;", NULL},
+            {0x17ef, 0x5423, "MFG:Lenovo;MDL:LJ2205;CMD:PJL,HBP;", "generic-brlaser"},
+            {0x17ef, 0x561e, "MFG:Lenovo;MDL:M7655DHF;CMD:PJL,HBP;", NULL},
+            {0x17ef, 0x560a, "MFG:Lenovo;MDL:M7650DF;CMD:PJL,PCL,PCLXL,HBP;", "generic-pclxl"},
+            {0x17ef, 0x5629, "MFG:Lenovo;MDL:M7206;CMD:PJL,XL2HB;", NULL},
+            {0x04b8, 0x006a, "MFG:EPSON;MDL:LQ-730KII;CMD:ESCPL2K,PRPXL24,OKI5530SC,BDC,D4;", "epson-lq630k"},
+            {0x04b8, 0x006a, "", NULL},
+            {0x04b8, 0x006a, "MFG:EPSON;MDL:LQ-730KII;CMD:ESCPR;", NULL},
+            {0x04b8, 0x08d2, "MFG:EPSON;MDL:L360 Series;CMD:ESCPL2,BDC,D4,D4PX;", "epson-escp2"},
+            {0x04a9, 0x2774, "MFG:Canon;MDL:MF4700 Series XPS;CMD:LIPSLX,CPCA;", "canon-ufrii-jbig600"},
         };
         for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
             const printer_driver_t *d = printer_driver_match(cases[i].vid, cases[i].pid, cases[i].device_id);

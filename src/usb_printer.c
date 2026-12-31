@@ -1050,7 +1050,8 @@ static void open_device(uint8_t addr)
     }
 
     uint8_t st;
-    if (s_p.protocol != 4 && usb_printer_port_status(&st) == ESP_OK)
+    if (s_p.protocol != 4 && !printer_fw_needs_upload(info.vid, info.pid, info.device_id) &&
+        usb_printer_port_status(&st) == ESP_OK)
         ESP_LOGI(TAG, "port status 0x%02x (%s%s%s)", st, (st & 0x20) ? "paper empty " : "",
                  (st & 0x10) ? "selected " : "", (st & 0x08) ? "no error" : "ERROR");
 
@@ -1650,7 +1651,7 @@ static void log_stall(TickType_t since)
 {
     uint32_t secs = (xTaskGetTickCount() - since) / configTICK_RATE_HZ;
     uint8_t st = 0;
-    if (usb_printer_port_status(&st) == ESP_OK)
+    if (!s_p.firmware_job && usb_printer_port_status(&st) == ESP_OK)
         ESP_LOGW(TAG, "printer not accepting data for %lus, port status 0x%02x%s", (unsigned long)secs, st,
                  (st & 0x20) ? " (PAPER EMPTY?)" : "");
     else

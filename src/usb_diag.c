@@ -23,7 +23,7 @@ static struct {
     // device may already have been closed; it belongs in history, not here.
     bool claimed;
     unsigned vid, pid;
-    const char *driver;
+    char driver[32];
 } logbuf;
 
 static void store(entry_t e)
@@ -35,9 +35,10 @@ static void store(entry_t e)
     logbuf.write = (logbuf.write + 1) % CAP;
     if (logbuf.count < CAP) logbuf.count++; else logbuf.overwritten++;
     if (e.kind == UD_DRIVER) {
-        logbuf.claimed = true; logbuf.vid = e.a; logbuf.pid = e.b; logbuf.driver = e.label;
+        logbuf.claimed = true; logbuf.vid = e.a; logbuf.pid = e.b;
+        snprintf(logbuf.driver, sizeof(logbuf.driver), "%s", e.label ? e.label : "");
     } else if (e.kind == UD_DETACH) {
-        logbuf.claimed = false; logbuf.vid = logbuf.pid = 0; logbuf.driver = NULL;
+        logbuf.claimed = false; logbuf.vid = logbuf.pid = 0; logbuf.driver[0] = 0;
     }
     portEXIT_CRITICAL(&lock);
 }
@@ -108,10 +109,22 @@ void usb_diag_capt_event(int stage, int a, int b)
 }
 void usb_diag_driver(uint16_t vid, uint16_t pid, const printer_driver_t *driver)
 {
-    const char *id = NULL;
+    const char *ring_label = NULL;
     for (int i = 0; printer_drivers[i]; i++)
-        if (printer_drivers[i] == driver) id = printer_drivers[i]->id; // built-in static identifier only
-    record(UD_DRIVER, vid, pid, id);
+        if (printer_drivers[i] == driver) ring_label = printer_drivers[i]->id; // built-in static identifier
+    if (driver && !ring_label)
+        ring_label = "opd1"; // static label for dynamic OPD1 driver pack entries
+    entry_t e = {.kind = UD_DRIVER, .a = vid, .b = pid, .label = ring_label};
+    portENTER_CRITICAL(&lock);
+    e.sec = (unsigned)(esp_timer_get_time()/1000000);
+    logbuf.ring[logbuf.write] = e;
+    logbuf.write = (logbuf.write + 1) % CAP;
+    if (logbuf.count < CAP) logbuf.count++; else logbuf.overwritten++;
+    logbuf.claimed = true;
+    logbuf.vid = vid;
+    logbuf.pid = pid;
+    snprintf(logbuf.driver, sizeof(logbuf.driver), "%s", (driver && driver->id) ? driver->id : "");
+    portEXIT_CRITICAL(&lock);
 }
 void usb_diag_scan_failed(const char *phase, int error, unsigned ep)
 {
@@ -128,10 +141,10 @@ char *usb_diag_json(void)
 {
     // Snapshot under lock. Format and send with no lock held; one bounded
     // response per reader, never call USB from an HTTP request.
-    entry_t entries[CAP]; unsigned n, overwritten, vid, pid; bool claimed; const char *driver;
+    entry_t entries[CAP]; unsigned n, overwritten, vid, pid; bool claimed; char driver[32];
     portENTER_CRITICAL(&lock);
     n=logbuf.count; overwritten=logbuf.overwritten; vid=logbuf.vid; pid=logbuf.pid;
-    claimed=logbuf.claimed; driver=logbuf.driver;
+    claimed=logbuf.claimed; memcpy(driver, logbuf.driver, sizeof(driver));
     for(unsigned i=0;i<n;i++) entries[i]=logbuf.ring[(logbuf.write+CAP-1-i)%CAP];
     portEXIT_CRITICAL(&lock);
     size_t cap=256+n*256, used=0;
@@ -139,7 +152,7 @@ char *usb_diag_json(void)
     if (!buf) goto unavailable;
 #define ADD(...) do { int z=snprintf(buf+used,cap-used,__VA_ARGS__); if(z<0 || (size_t)z>=cap-used) goto unavailable; used+=(size_t)z; } while(0)
     ADD("{\"capacity\":%d,\"overwritten\":%u,\"claimed\":%s,\"vid\":%u,\"pid\":%u,\"driver\":\"%s\",\"events\":[",
-        CAP,overwritten,claimed?"true":"false",vid,pid,driver?driver:"");
+        CAP,overwritten,claimed?"true":"false",vid,pid,driver);
     for(unsigned i=0;i<n;i++) {
         const entry_t *e=&entries[i];
         ADD("%s{\"s\":%u,\"kind\":\"%s\",\"a\":%d,\"b\":%d,\"label\":\"%s\"", i?",":"",e->sec,kinds[e->kind],e->a,e->b,e->label?e->label:"");

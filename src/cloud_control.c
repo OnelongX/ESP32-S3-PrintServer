@@ -3,6 +3,7 @@
 #include "web_ota.h"
 #include "ota_signature.h"
 #include "catalog.h"
+#include "driver_pack.h"
 #include "log_capture.h"
 #include "usb_diag.h"
 #include "print_job.h"
@@ -130,6 +131,14 @@ static uint8_t *catalog_buf[2];
 static unsigned catalog_len[2];
 static unsigned catalog_active;
 static uint32_t catalog_version;
+// OPD1 signed driver & enhanced matching packs: double-buffered per scope
+// (fleet "drvpack" <= 4096 B, device "opd_dev" <= 2048 B) in PSRAM with heap fallback.
+static uint8_t *drvpack_buf[2];
+static unsigned drvpack_active;
+static uint8_t drvpack_sha[32];
+static uint8_t *opd_dev_buf[2];
+static unsigned opd_dev_active;
+static uint8_t opd_dev_sha[32];
 static char result_id[37], result_state[16];
 static char boot_id[33];
 static void hex(char *out,const uint8_t *in,size_t n);
@@ -387,6 +396,17 @@ static const printer_driver_t *catalog_driver(const usb_printer_info_t *i) {
 }
 const printer_driver_t *cloud_profile_driver(const usb_printer_info_t *i,const printer_driver_t *base) {
     if(!i)return base;
+    char m[96],d[96],c[96];
+    uint8_t h[32];
+    bool has_id=identity(i,m,d,c,h);
+    const printer_driver_t *matched=NULL;
+    // 1. Per-device OPD1 override (highest priority, may override or block with "none").
+    if(opd_match_scope(OPD_SCOPE_DEVICE,i->vid,i->pid,i->device_id,i->product,
+                       has_id?h:NULL,base,&matched)) {
+        if(matched&&matched->usb_ipp!=i->ipp_usb)return base;
+        return matched;
+    }
+    // 2. Legacy OPP1 108-byte per-device profile.
     uint8_t p[PROFILE_SIZE];
     portENTER_CRITICAL(&lock);
     memcpy(p,profile,sizeof p);
@@ -396,9 +416,13 @@ const printer_driver_t *cloud_profile_driver(const usb_printer_info_t *i,const p
         const printer_driver_t *drv=printer_driver_find(selector==2?"canon-g3010-ivec":"samsung-ml191x-252x");
         if(drv)return drv;
     }
-    // The catalog fills a gap: it never overrides a driver the firmware
-    // already matched. A wrong catalog entry can therefore cost a model its
-    // cloud match, but cannot break a working printer.
+    // 3. Fleet OPD1 driver & matching pack.
+    if(opd_match_scope(OPD_SCOPE_FLEET,i->vid,i->pid,i->device_id,i->product,
+                       has_id?h:NULL,base,&matched)) {
+        if(matched&&matched->usb_ipp!=i->ipp_usb)return base;
+        return matched;
+    }
+    // 4. Built-in firmware match; legacy OPC1 catalog only fills gaps.
     if(base)return base;
     const printer_driver_t *cat=catalog_driver(i);
     return cat;
@@ -496,6 +520,166 @@ static void catalog_fetch(const char *vers,const char *hash,const char *sizes) {
     catalog_active=(unsigned)slot;
     catalog_version=v;
     portEXIT_CRITICAL(&lock);
+}
+static bool opd_load_nvs(opd_scope_t scope) {
+    uint8_t **bufs=(scope==OPD_SCOPE_DEVICE)?opd_dev_buf:drvpack_buf;
+    const char *key=(scope==OPD_SCOPE_DEVICE)?"opd_dev":"drvpack";
+    size_t cap=(scope==OPD_SCOPE_DEVICE)?OPD_MAX_DEV_BLOB_SIZE:OPD_MAX_BLOB_SIZE;
+    if(!bufs[0])return false;
+    nvs_handle_t h;
+    if(nvs_open(NS,NVS_READONLY,&h)!=ESP_OK)return false;
+    size_t len=cap;
+    bool ok=nvs_get_blob(h,key,bufs[0],&len)==ESP_OK;
+    nvs_close(h);
+    opd_pack_info_t info;
+    if(!ok||len<OPD_HEADER_SIZE+OPD_SIGNATURE_SIZE||len>cap||
+       !verify_signature(bufs[0],len-OPD_SIGNATURE_SIZE,bufs[0]+len-OPD_SIGNATURE_SIZE)||
+       !opd_pack_validate(bufs[0],len,&info)||
+       !opd_set_active_pack(scope,bufs[0],len))return false;
+    uint8_t sha[32]={0};
+    digest(bufs[0],len,sha);
+    if(scope==OPD_SCOPE_DEVICE){opd_dev_active=0;memcpy(opd_dev_sha,sha,32);}
+    else{drvpack_active=0;memcpy(drvpack_sha,sha,32);}
+    ESP_LOGI("cloud","loaded OPD1 %s pack v%u (%u drivers, %u rules, %u B)",
+             key,(unsigned)info.version,(unsigned)info.driver_count,(unsigned)info.rule_count,(unsigned)len);
+    return true;
+}
+static bool apply_opd_blob(opd_scope_t scope,const uint8_t *src,size_t n,bool require_newer,const char **err_out) {
+    uint8_t **bufs=(scope==OPD_SCOPE_DEVICE)?opd_dev_buf:drvpack_buf;
+    unsigned *active=(scope==OPD_SCOPE_DEVICE)?&opd_dev_active:&drvpack_active;
+    uint8_t *sha_dst=(scope==OPD_SCOPE_DEVICE)?opd_dev_sha:drvpack_sha;
+    const char *key=(scope==OPD_SCOPE_DEVICE)?"opd_dev":"drvpack";
+    size_t cap=(scope==OPD_SCOPE_DEVICE)?OPD_MAX_DEV_BLOB_SIZE:OPD_MAX_BLOB_SIZE;
+    if(err_out)*err_out="invalid";
+    if(!src||!bufs[0]||!bufs[1]||n<OPD_HEADER_SIZE+OPD_SIGNATURE_SIZE||n>cap)return false;
+    if(!verify_signature(src,n-OPD_SIGNATURE_SIZE,src+n-OPD_SIGNATURE_SIZE)) {
+        if(err_out)*err_out="bad_signature";
+        return false;
+    }
+    opd_pack_info_t info;
+    if(!opd_pack_validate(src,n,&info)) {
+        if(err_out)*err_out="invalid_pack";
+        return false;
+    }
+    if(require_newer&&info.version<=opd_active_version(scope)) {
+        if(err_out)*err_out="stale_version";
+        return false;
+    }
+    uint8_t sha[32]={0};
+    if(!digest(src,n,sha))return false;
+    bool got_gate=false;
+    for(int tries=0;tries<60;tries++) {
+        if(enter_gate()) { got_gate=true; break; }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    if(!got_gate) {
+        if(err_out)*err_out="busy";
+        return false;
+    }
+    if(is_busy()||airprint_jobs_pending()||atomic_load(&cups_busy)||
+       xSemaphoreTake(settings_lock,pdMS_TO_TICKS(500))!=pdTRUE) {
+        leave_gate();
+        if(err_out)*err_out="busy";
+        return false;
+    }
+    bool ok=false;
+    if(!is_busy()&&!airprint_jobs_pending()&&!atomic_load(&cups_busy)) {
+        unsigned slot=1u-*active;
+        memcpy(bufs[slot],src,n);
+        nvs_handle_t h;
+        bool stored=false;
+        if(nvs_open(NS,NVS_READWRITE,&h)==ESP_OK) {
+            stored=nvs_set_blob(h,key,bufs[slot],n)==ESP_OK&&nvs_commit(h)==ESP_OK;
+            nvs_close(h);
+        }
+        if(stored&&opd_set_active_pack(scope,bufs[slot],n)) {
+            *active=slot;
+            memcpy(sha_dst,sha,32);
+            probe_cache.driver=NULL;
+            usb_printer_info_t cur;
+            if(usb_printer_get_info(&cur))print_job_set_printer(&cur);
+            airprint_esp_driver_changed();
+            ok=true;
+            ESP_LOGI("cloud","applied OPD1 %s pack v%u (%u drivers, %u rules, %u B)",
+                     key,(unsigned)info.version,(unsigned)info.driver_count,(unsigned)info.rule_count,(unsigned)n);
+        } else if(err_out) {
+            *err_out=stored?"activate_failed":"save_failed";
+        }
+    } else if(err_out) {
+        *err_out="busy";
+    }
+    xSemaphoreGive(settings_lock);
+    leave_gate();
+    return ok;
+}
+static void opd_fetch(opd_scope_t scope,const char *task_id,const char *vers,const char *hash,const char *sizes) {
+    if(scope==OPD_SCOPE_DEVICE&&!enabled(4))return;
+    size_t cap=(scope==OPD_SCOPE_DEVICE)?OPD_MAX_DEV_BLOB_SIZE:OPD_MAX_BLOB_SIZE;
+    size_t hl=strlen(hash),sl=strlen(sizes);
+    if(hl!=64||sl<1||sl>7) {
+        if(task_id)result(task_id,"failed");
+        return;
+    }
+    for(size_t i=0;i<sl;i++)if(sizes[i]<'0'||sizes[i]>'9') {
+        if(task_id)result(task_id,"failed");
+        return;
+    }
+    unsigned long n=strtoul(sizes,NULL,10),want_v=0;
+    if(vers) {
+        size_t vl=strlen(vers);
+        if(vl<1||vl>10)return;
+        for(size_t i=0;i<vl;i++)if(vers[i]<'0'||vers[i]>'9')return;
+        want_v=strtoul(vers,NULL,10);
+        if(want_v<=opd_active_version(scope))return;
+    }
+    uint8_t want[32];
+    if(n<OPD_HEADER_SIZE+OPD_SIGNATURE_SIZE||n>cap||!unhex(hash,want,32)) {
+        if(task_id)result(task_id,"failed");
+        return;
+    }
+    uint8_t *tmp=heap_caps_malloc(n,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if(!tmp)tmp=malloc(n);
+    if(!tmp) {
+        if(task_id)result(task_id,"failed");
+        return;
+    }
+    char url[200];
+    snprintf(url,sizeof url,HOST "/catalog/v1/drvpack/%s.bin",hash);
+    esp_http_client_handle_t c=client(url);
+    bool ok=false;
+    if(c) {
+        esp_http_client_set_method(c,HTTP_METHOD_GET);
+        if(esp_http_client_open(c,0)==ESP_OK&&esp_http_client_fetch_headers(c)==(int64_t)n&&
+           esp_http_client_get_status_code(c)==200&&!esp_http_client_is_chunked_response(c)) {
+            size_t at=0;
+            while(at<n) {
+                int got=esp_http_client_read(c,(char*)tmp+at,(n-at)>4096?4096:(n-at));
+                if(got<=0)break;
+                at+=(size_t)got;
+            }
+            ok=at==n&&esp_http_client_is_complete_data_received(c);
+        }
+        esp_http_client_cleanup(c);
+    }
+    const char *err="download";
+    if(ok) {
+        uint8_t got[32];
+        opd_pack_info_t info;
+        if(!digest(tmp,n,got)||memcmp(got,want,32)) {
+            ok=false;
+            err="sha256_mismatch";
+        } else if(vers&&(!opd_pack_validate(tmp,n,&info)||info.version!=want_v)) {
+            ok=false;
+            err="version_mismatch";
+        } else {
+            ok=apply_opd_blob(scope,tmp,n,vers!=NULL,&err);
+        }
+    }
+    free(tmp);
+    if(task_id) {
+        if(!ok&&err&&!strcmp(err,"busy"))return; // retry cleanly on next idle poll
+        result(task_id,ok?"applied":"failed");
+    }
 }
 // On-demand diagnostics: the poll already carries the state summary; this
 // adds the normal-mode log tail (and the full USB diagnostic ring) when the
@@ -872,6 +1056,12 @@ static void command(char *s) {
         catalog_fetch(id,arg,size);
         return;
     }
+    if(!strcmp(type,"drvpack")) {
+        char *size=strtok_r(NULL," ",&ctx);
+        if(!id||!arg||!size||strtok_r(NULL," ",&ctx))return;
+        opd_fetch(OPD_SCOPE_FLEET,NULL,id,arg,size);
+        return;
+    }
     if(!strcmp(type,"diag")) {
         if(!id||!uuid(id)||!strcmp(id,result_id)||strtok_r(NULL," ",&ctx))return;
         diag_upload(id);
@@ -884,6 +1074,11 @@ static void command(char *s) {
     }
     if(!id||!arg||!uuid(id)||!strcmp(id,result_id))return;
     if(!strcmp(type,"profile")&&!strtok_r(NULL," ",&ctx))apply(id,arg);
+    else if(!strcmp(type,"opd")) {
+        char *size=strtok_r(NULL," ",&ctx);
+        if(!size||strtok_r(NULL," ",&ctx))return;
+        opd_fetch(OPD_SCOPE_DEVICE,id,NULL,arg,size);
+    }
     else if(!strcmp(type,"ota")) {
         char *size=strtok_r(NULL," ",&ctx),*ver=strtok_r(NULL," ",&ctx);
         if(!size||!ver||strlen(ver)>=32||strtok_r(NULL," ",&ctx)||strlen(size)>7||strspn(size,"0123456789")!=strlen(size))return;
@@ -990,9 +1185,12 @@ static void cloud_poll(char *cmd_out,size_t cmd_cap) {
         esp_http_client_set_method(cli,HTTP_METHOD_POST);
         bool local_remote=route&&!strcmp(route,"mono");
         if(local_remote)rp_urf_caps(drv,urf_caps,sizeof urf_caps);
+        char opd_hdr[48];
+        snprintf(opd_hdr,sizeof opd_hdr,"opd1-v1,%u,%u",(unsigned)opd_active_version(OPD_SCOPE_FLEET),(unsigned)opd_active_version(OPD_SCOPE_DEVICE));
         bool hdr_ok=signed_json(cli,"poll",body,n)&&
            esp_http_client_set_header(cli,"X-OnePrint-System-Print","v1")==ESP_OK&&
            esp_http_client_set_header(cli,"X-OnePrint-CUPS-Capability","mismatch-v1")==ESP_OK&&
+           esp_http_client_set_header(cli,"X-OnePrint-DrvPack",opd_hdr)==ESP_OK&&
            (!want_long_poll||esp_http_client_set_header(cli,"X-OnePrint-Long-Poll","v1")==ESP_OK)&&
            (!local_remote||esp_http_client_set_header(cli,"X-OnePrint-Remote-Format",rp_has_600(drv)?"mono600-v1":"mono300z-v1")==ESP_OK)&&
            (!local_remote||esp_http_client_set_header(cli,"X-OnePrint-Remote-Raster","urf-pwg-32k-v1")==ESP_OK)&&
@@ -1203,15 +1401,30 @@ void cloud_start(bool (*busy)(void),bool (*enter)(void),void (*leave)(void)) {
         catalog_buf[k]=heap_caps_malloc(PRINTER_CATALOG_MAX_SIZE,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
         if(!catalog_buf[k])catalog_buf[k]=malloc(PRINTER_CATALOG_MAX_SIZE);
     }
+    for(int k=0;k<2;k++) {
+        if(!drvpack_buf[k]) {
+            drvpack_buf[k]=heap_caps_malloc(OPD_MAX_BLOB_SIZE,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+            if(!drvpack_buf[k])drvpack_buf[k]=malloc(OPD_MAX_BLOB_SIZE);
+        }
+        if(!opd_dev_buf[k]) {
+            opd_dev_buf[k]=heap_caps_malloc(OPD_MAX_DEV_BLOB_SIZE,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+            if(!opd_dev_buf[k])opd_dev_buf[k]=malloc(OPD_MAX_DEV_BLOB_SIZE);
+        }
+    }
     catalog_load();
+    bool loaded_opd=opd_load_nvs(OPD_SCOPE_FLEET);
+    loaded_opd=opd_load_nvs(OPD_SCOPE_DEVICE)||loaded_opd;
     atomic_store(&mode,config.mode);
     uint8_t allow=0;
     atomic_store(&remote_enabled,load("print_optin",&allow,sizeof allow)&&allow==1);
     uint8_t p[PROFILE_SIZE];
-    if(load("profile",p,sizeof p)&&verify_profile(p)) {
+    bool loaded_profile=load("profile",p,sizeof p)&&verify_profile(p);
+    if(loaded_profile) {
         portENTER_CRITICAL(&lock);
         memcpy(profile,p,sizeof p);
         portEXIT_CRITICAL(&lock);
+    }
+    if(loaded_profile||loaded_opd) {
         usb_printer_info_t i;
         if(enter_gate()) {
             if(usb_printer_get_info(&i)) {
@@ -1484,6 +1697,113 @@ bool cloud_http(airprint_http_t *h,const char *method,const char *path,const cha
     bool ret=cloud_settings(h,method,csrf);
     xSemaphoreGive(settings_lock);
     return ret;
+}
+static void reply_driver_pack_status(airprint_http_t *h) {
+    opd_pack_info_t fi={0}, di={0};
+    bool has_f=opd_get_active_info(OPD_SCOPE_FLEET,&fi);
+    bool has_d=opd_get_active_info(OPD_SCOPE_DEVICE,&di);
+    char fsha[65]="", dsha[65]="";
+    if(has_f)hex(fsha,drvpack_sha,32);
+    if(has_d)hex(dsha,opd_dev_sha,32);
+    const printer_driver_t *drv=print_job_usb_driver();
+    char s[512];
+    snprintf(s,sizeof s,
+             "{\"format\":\"opd1-v1\","
+             "\"fleet\":{\"active\":%s,\"version\":%u,\"drivers\":%u,\"rules\":%u,\"sha256\":\"%s\"},"
+             "\"device\":{\"active\":%s,\"version\":%u,\"drivers\":%u,\"rules\":%u,\"sha256\":\"%s\"},"
+             "\"activeDriver\":\"%s\",\"packDriver\":%s}",
+             has_f?"true":"false",(unsigned)fi.version,(unsigned)fi.driver_count,(unsigned)fi.rule_count,fsha,
+             has_d?"true":"false",(unsigned)di.version,(unsigned)di.driver_count,(unsigned)di.rule_count,dsha,
+             drv?drv->id:"",opd_is_pack_driver(drv)?"true":"false");
+    reply(h,"200 OK",s);
+}
+bool cloud_driver_pack_http(airprint_http_t *h,const char *method,const char *path) {
+    size_t plen=strcspn(path,"?#");
+    if(plen!=25||memcmp(path,"/api/settings/driver-pack",25))return false;
+    if(!atomic_load(&started)||!settings_lock) {
+        airprint_http_close_after_response(h);
+        reply(h,"503 Service Unavailable","{\"error\":\"not_ready\"}");
+        return true;
+    }
+    const char *q=strchr(path,'?');
+    opd_scope_t scope=(q&&strstr(q,"scope=fleet"))?OPD_SCOPE_FLEET:OPD_SCOPE_DEVICE;
+    if(!strcmp(method,"GET")) {
+        reply_driver_pack_status(h);
+        return true;
+    }
+    if(LAN_TOKEN[0]&&!airprint_token_matches(LAN_TOKEN,airprint_http_auth_token(h))) {
+        airprint_http_close_after_response(h);
+        reply(h,"403 Forbidden","{\"error\":\"forbidden\"}");
+        return true;
+    }
+    if(!strcmp(method,"POST")) {
+        size_t cap=(scope==OPD_SCOPE_DEVICE)?OPD_MAX_DEV_BLOB_SIZE:OPD_MAX_BLOB_SIZE;
+        int64_t len=airprint_http_body_length(h);
+        if(strcmp(airprint_http_content_type(h),"application/octet-stream")||
+           len<(int64_t)(OPD_HEADER_SIZE+OPD_SIGNATURE_SIZE)||len>(int64_t)cap) {
+            airprint_http_close_after_response(h);
+            reply(h,"400 Bad Request","{\"error\":\"invalid_pack_size\"}");
+            return true;
+        }
+        uint8_t *buf=heap_caps_malloc((size_t)len,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+        if(!buf)buf=malloc((size_t)len);
+        if(!buf) {
+            airprint_http_close_after_response(h);
+            reply(h,"503 Service Unavailable","{\"error\":\"oom\"}");
+            return true;
+        }
+        if(airprint_http_read_body(h,(char*)buf,(size_t)len)!=len) {
+            free(buf);
+            airprint_http_close_after_response(h);
+            reply(h,"400 Bad Request","{\"error\":\"incomplete_body\"}");
+            return true;
+        }
+        const char *err="invalid";
+        bool ok=apply_opd_blob(scope,buf,(size_t)len,false,&err);
+        free(buf);
+        if(!ok) {
+            char ebuf[96];
+            snprintf(ebuf,sizeof ebuf,"{\"error\":\"%s\"}",err);
+            const char *st=!strcmp(err,"busy")?"409 Conflict":!strcmp(err,"bad_signature")?"403 Forbidden":"400 Bad Request";
+            reply(h,st,ebuf);
+            return true;
+        }
+        reply_driver_pack_status(h);
+        return true;
+    }
+    if(!strcmp(method,"DELETE")) {
+        const char *key=(scope==OPD_SCOPE_DEVICE)?"opd_dev":"drvpack";
+        if(!enter_gate()) {
+            reply(h,"409 Conflict","{\"error\":\"busy\"}");
+            return true;
+        }
+        if(is_busy()||airprint_jobs_pending()||atomic_load(&cups_busy)||
+           xSemaphoreTake(settings_lock,pdMS_TO_TICKS(500))!=pdTRUE) {
+            leave_gate();
+            reply(h,"409 Conflict","{\"error\":\"busy\"}");
+            return true;
+        }
+        nvs_handle_t nh;
+        if(nvs_open(NS,NVS_READWRITE,&nh)==ESP_OK) {
+            nvs_erase_key(nh,key);
+            nvs_commit(nh);
+            nvs_close(nh);
+        }
+        opd_clear_active_pack(scope);
+        if(scope==OPD_SCOPE_DEVICE)memset(opd_dev_sha,0,sizeof opd_dev_sha);
+        else memset(drvpack_sha,0,sizeof drvpack_sha);
+        probe_cache.driver=NULL;
+        usb_printer_info_t cur;
+        if(usb_printer_get_info(&cur))print_job_set_printer(&cur);
+        airprint_esp_driver_changed();
+        xSemaphoreGive(settings_lock);
+        leave_gate();
+        reply_driver_pack_status(h);
+        return true;
+    }
+    airprint_http_send_ex(h,"405 Method Not Allowed","application/json",
+                          "Cache-Control: no-store\r\nAllow: GET, POST, DELETE\r\n","{}",2);
+    return true;
 }
 
 static bool cups_ready(unsigned generation)

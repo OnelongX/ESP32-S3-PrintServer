@@ -8,6 +8,7 @@
 // Bounded memory: one row plus its predecessor, and one output band.
 // Wire interoperability reference: see docs/brother-brlaser.md.
 #include "printer_driver.h"
+#include "opd_engines.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,13 +27,6 @@ static const printer_paper_t papers[] = {
 
 static const char uel[] = "\033%-12345X";
 static const char banner[] = "ESP32 Print Bridge";
-
-typedef struct {
-    unsigned wake;              // NUL bytes ahead of the job
-    bool pjl_paper;             // paper by PJL SET PAPER, else by PCL page size
-    int left;                   // dots left of the raster
-    int width[2], height[2];    // raster size: A4, Letter
-} brother_family_t;
 
 static const brother_family_t family_2010 = {128, true, 72, {4760, 4888}, {6815, 6400}};
 static const brother_family_t family_2014 = {0, false, 96, {4776, 4912}, {6816, 6400}};

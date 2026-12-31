@@ -36,6 +36,7 @@
 #define ACCESS_PATH "/api/settings/access"
 #define HEALTH_PATH "/api/settings/health"
 #define FACTORY_RESET_PATH "/api/settings/factory-reset"
+#define DRIVER_PACK_PATH "/api/settings/driver-pack"
 #define REBOOT_PATH "/api/reboot"
 #define SETTINGS_TYPE "application/x-espprint-settings"
 #define JSON_HEADERS "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
@@ -424,7 +425,7 @@ static bool admin_route(const char *method, const char *path)
     if (path_eq(path, n, PRINT_PATH) || path_eq(path, n, HEALTH_PATH) || path_eq(path, n, NETWORK_PATH) ||
         path_eq(path, n, USBIP_PATH) || path_eq(path, n, LED_PATH) || path_eq(path, n, ACCESS_PATH) ||
         path_eq(path, n, "/api/settings/cloud") || path_eq(path, n, "/api/settings/recovery") ||
-        path_eq(path, n, FACTORY_RESET_PATH) ||
+        path_eq(path, n, FACTORY_RESET_PATH) || path_eq(path, n, DRIVER_PACK_PATH) ||
         path_eq(path, n, "/api/usb-diagnostics")) return true;
     if (read) return false;
     return path_eq(path, n, REBOOT_PATH) || path_eq(path, n, "/api/settings/printer-queues") ||
@@ -637,6 +638,7 @@ bool management_http(airprint_http_t *h, const char *method, const char *path)
     }
     bool cups = path_eq(path, n, "/api/cups-print");
     bool cloud = path_eq(path, n, "/api/settings/cloud");
+    bool drvpack = path_eq(path, n, DRIVER_PACK_PATH);
     bool usbip = path_eq(path, n, USBIP_PATH);
     if (path_eq(path, n, REBOOT_PATH)) {
         if (strcmp(method, "POST"))
@@ -670,7 +672,7 @@ bool management_http(airprint_http_t *h, const char *method, const char *path)
     bool quality = path_eq(path, n, PRINT_PATH);
     bool led = path_eq(path, n, LED_PATH);
     bool access = path_eq(path, n, ACCESS_PATH);
-    if (!s_hooks || (!cups && !cloud && !usbip && !led && !quality && !network && !queues && !access)) return false;
+    if (!s_hooks || (!cups && !cloud && !drvpack && !usbip && !led && !quality && !network && !queues && !access)) return false;
     // Keep Host/CSRF and USB/IP setup restrictions even with administrator login.
     if (!local_authority(h)) {
         airprint_http_close_after_response(h);
@@ -679,6 +681,7 @@ bool management_http(airprint_http_t *h, const char *method, const char *path)
     }
     if (cups) return cloud_cups_http(h, method);
     if (cloud) return cloud_http(h, method, path, csrf);
+    if (drvpack) return cloud_driver_pack_http(h, method, path);
     if (!strcmp(method, "GET")) {
         if (usbip) get_usbip(h);
         else if (quality) get_print_quality(h);

@@ -1,0 +1,121 @@
+{
+  "version": 1,
+  "drivers": [
+    {
+      "id": "opd-epson-l800-6c",
+      "make_model": "EPSON L800 / L805 / L1800 (6-Color ESC/P2)",
+      "usb_mfg": "EPSON",
+      "usb_mdl": "L800 Series",
+      "usb_vid": "0x04b8",
+      "usb_pid": "0x002a",
+      "engine": "escp2",
+      "color": true,
+      "duplex": "none",
+      "papers": ["A4", "Letter", "4x6"],
+      "resolutions": [300, 360, 600, 720],
+      "margins": [300, 300, 300, 300],
+      "params": {
+        "channels": 6,
+        "microweave": true,
+        "dot_size": 0,
+        "esc_k_mode": 0,
+        "d4_exit": true,
+        "margin_hmm": 300
+      }
+    },
+    {
+      "id": "opd-lenovo-m76xx-delta",
+      "make_model": "Lenovo M7605D / M7655DHF (HBP Mode-1030 Delta)",
+      "usb_mfg": "Lenovo",
+      "usb_mdl": "M7605D",
+      "usb_vid": "0x17ef",
+      "usb_pid": "0x561c",
+      "engine": "hbp_delta",
+      "color": false,
+      "duplex": "rotated",
+      "papers": ["A4", "Letter"],
+      "resolutions": [300, 600],
+      "margins": [407, 377, 424, 424],
+      "params": {
+        "wake": 0,
+        "pjl_paper": false,
+        "left": 96,
+        "width": [4776, 4912],
+        "height": [6816, 6400]
+      }
+    },
+    {
+      "id": "opd-lenovo-m76xx-jbig1",
+      "make_model": "Lenovo M7605D / M7655DHF (HBP Mode-1030 JBIG1)",
+      "usb_mfg": "Lenovo",
+      "usb_mdl": "M7605D",
+      "usb_vid": "0x17ef",
+      "usb_pid": "0x561c",
+      "engine": "hbp_jbig1",
+      "color": false,
+      "duplex": "rotated",
+      "papers": ["A4", "Letter"],
+      "resolutions": [300, 600],
+      "margins": [407, 377, 424, 424],
+      "params": {
+        "wake": 64,
+        "enter_hbp": true,
+        "pjl_duplex": true,
+        "l0": 128,
+        "left_600": 96,
+        "top_600": 100,
+        "w_600": [4776, 4912],
+        "h_600": [6816, 6400]
+      }
+    }
+  ],
+  "rules": [
+    {
+      "vid": "0x04b8",
+      "pid": "0x002a",
+      "flags": ["override_builtin", "mdl_substr"],
+      "target": "opd-epson-l800-6c",
+      "mfg": "EPSON",
+      "mdl": "L800",
+      "cmd_any": "ESCPL2"
+    },
+    {
+      "vid": "0x04b8",
+      "pid": "0x0000",
+      "flags": ["override_builtin", "mdl_substr"],
+      "target": "opd-epson-l800-6c",
+      "mfg": "EPSON",
+      "mdl": "L805",
+      "cmd_any": "ESCPL2"
+    },
+    {
+      "vid": "0x04b8",
+      "pid": "0x0000",
+      "flags": ["override_builtin", "mdl_substr"],
+      "target": "opd-epson-l800-6c",
+      "mfg": "EPSON",
+      "mdl": "L1800",
+      "cmd_any": "ESCPL2"
+    },
+    {
+      "vid": "0x17ef",
+      "pid": "0x561c",
+      "flags": ["mdl_prefix"],
+      "target": "opd-lenovo-m76xx-delta",
+      "mfg": "Lenovo",
+      "mdl": "M7605",
+      "cmd_all": "PJL,HBP",
+      "cmd_none": "PCLXL,PCL6,PS"
+    },
+    {
+      "vid": "0x17ef",
+      "pid": "0x561e",
+      "flags": ["mdl_prefix"],
+      "target": "opd-lenovo-m76xx-delta",
+      "mfg": "Lenovo",
+      "mdl": "M7655",
+      "cmd_all": "PJL,HBP",
+      "cmd_none": "PCLXL,PCL6,PS"
+    }
+  ]
+}

@@ -1,6 +1,7 @@
 // Generic Samsung / Xerox / Dell SPL2 (QPDL v2) monochrome laser printer driver.
 // Streams @PJL ENTER LANGUAGE = QPDL + 128-row column-major bands compressed with algo 0x11.
 #include "printer_driver.h"
+#include "opd_engines.h"
 #include "jbig1_enc.h"
 
 #include <stdio.h>
@@ -41,7 +42,7 @@ static const uint16_t hp1136_band_w1200[] = {1216 * 8, 1248 * 8};
 
 typedef struct {
     printer_io_t io;
-    int dpi, paper, width, height, row_bytes, band_nr, band_y, pages;
+    int dpi, paper, paper_w_hmm, width, height, row_bytes, band_nr, band_y, pages;
     int src_w, src_h, bpp, next_y;
     bool open, failed, ml1915, dell, hp1136, band_has_ink;
     size_t band_bytes, out_cap;
@@ -650,13 +651,6 @@ const printer_driver_t generic_spl2_driver = {
 // samsung_scx4000). They use their own encoder helpers so the ML-1915 / HP
 // 1136 path above stays byte-for-byte unchanged.
 // ---------------------------------------------------------------------------
-typedef struct {
-    uint8_t version, planes;    // header bytes 14 and 15
-    uint8_t comp;               // band encoding: 0x11, 0x0D (with 0x0E for dense bands), 0x15
-    uint8_t left, top;          // unprintable dots at 600 dpi; left is a whole byte
-    uint16_t bytes[2];          // bytes per band row at 600 dpi: A4, Letter
-} qpdl_model_t;
-
 static const qpdl_model_t qpdl_m_v1 = {1, 0, 0x11, 96, 125, {620, 620}};
 static const qpdl_model_t qpdl_m_v3 = {3, 1, 0x11, 96, 125, {620, 638}};
 static const qpdl_model_t qpdl_m_v3_2020 = {3, 1, 0x11, 112, 105, {608, 640}};    // M2020 generation
@@ -672,7 +666,7 @@ typedef struct {
     const qpdl_model_t *model;
     int left, top;
     int band_h;
-    int dpi, paper, width, height, row_bytes, band_nr, band_y, pages;
+    int dpi, paper, paper_w_hmm, width, height, row_bytes, band_nr, band_y, pages;
     int src_w, src_h, bpp, next_y;
     bool open, failed, band_has_ink;
     bool bih_sent;
@@ -1005,6 +999,7 @@ static void *qpdl_job_begin(const printer_driver_t *d, const printer_io_t *io, i
     j->io = *io;
     j->dpi = dpi;
     j->paper = paper;
+    j->paper_w_hmm = d->papers[paper].width;
     j->model = d->model;
     j->band_h = BAND_H * dpi / 600;
     j->left = j->model->left * dpi / 600;
@@ -1126,7 +1121,7 @@ static int qpdl_page_line(void *job, int y, const uint8_t *px)
 
     if (px && j->src_w > left) {
         // Both margins are cut off; what is left may be wider than the band.
-        int limit = dots(papers[j->paper].width, j->dpi) - left;
+        int limit = dots(j->paper_w_hmm, j->dpi) - left;
         limit = (j->src_w < limit ? j->src_w : limit) - left;
         memset(j->err_nxt, 0, (size_t)(j->width + 2) * sizeof(int16_t));
         uint8_t acc = 0;

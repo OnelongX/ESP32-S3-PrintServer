@@ -61,8 +61,12 @@ const printer_driver_t *print_job_match_usb(const usb_printer_info_t *info)
         (printer_g3030_ipp(info->vid, info->pid, info->device_id) ||
          printer_hp_m28_m31_ipp(info->vid, info->pid, info->device_id, info->product)))
         return printer_driver_find("generic-ipp-usb");
-    if (info->ipp_usb)
+    if (info->ipp_usb) {
+        const printer_driver_t *cd = cloud_profile_driver(info, (d && d->usb_ipp) ? d : NULL);
+        if (cd && cd->usb_ipp)
+            return cd;
         return d && d->usb_ipp ? d : printer_driver_find("generic-ipp-pwg");
+    }
     d = cloud_profile_driver(info, (d && d->usb_ipp) ? NULL : d);
     return d && !d->usb_ipp ? d : NULL;
 }

@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "brother_models.h"
+#include "driver_pack.h"
 #include "printer_driver.h"
 
 extern const printer_driver_t canon_g3010_driver, canon_mg2500_driver, canon_mg2400_driver, canon_p200_driver, canon_mg2900_driver,
@@ -77,7 +78,7 @@ const printer_driver_t *printer_driver_find(const char *id)
     for (int i = 0; printer_drivers[i]; i++)
         if (id && !strcmp(printer_drivers[i]->id, id))
             return printer_drivers[i];
-    return NULL;
+    return opd_find_driver(id);
 }
 
 // The value of a Device ID key into out; false means malformed/oversized,

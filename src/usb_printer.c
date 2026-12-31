@@ -11,6 +11,7 @@
 #include "usb_share_test_hal.h"
 #else
 #include "usb_printer.h"
+#include "cloud_control.h"
 #include "printer_fw_store.h"
 #include "printer_fw_policy.h"
 #include "usb_diag.h"
@@ -884,7 +885,8 @@ static void open_device(uint8_t addr)
     // IPP-over-USB: an unmatched device keeps its interfaces untouched.
     bool vendor_ok = false;
     if (!has_std && has_vendor) {
-        const printer_driver_t *m = printer_driver_match_usb(info.vid, info.pid, info.device_id, info.product);
+        const printer_driver_t *m = cloud_profile_driver(
+            &info, printer_driver_match_usb(info.vid, info.pid, info.device_id, info.product));
         vendor_ok = m && m->usb_ipp;
     }
     if (!has_std && !has_ipp && !vendor_ok) {
@@ -932,7 +934,8 @@ static void open_device(uint8_t addr)
         } else {
             ESP_LOGW(TAG, "GET_DEVICE_ID failed or returned a truncated/malformed ID");
         }
-        const printer_driver_t *matched = printer_driver_match_usb(info.vid, info.pid, info.device_id, info.product);
+        const printer_driver_t *matched = cloud_profile_driver(
+            &info, printer_driver_match_usb(info.vid, info.pid, info.device_id, info.product));
         // IPP-over-USB first on the standard 7/1/4 interface, then on a vendor
         // interface, but the latter only for a driver that requires IPP-over-USB.
         if (!has_ipp && !deskjet && matched && !strcmp(matched->id, "hp-deskjet-2700"))

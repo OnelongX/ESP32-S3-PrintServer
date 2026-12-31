@@ -6,6 +6,7 @@
 //   OPL    Konica Minolta magicolor 2480 MF         (foo2lava -z1)
 // The framings and margins are those of the foo2zjs drivers in CUPS.
 #include "printer_driver.h"
+#include "opd_engines.h"
 #include "jbig1_enc.h"
 
 #include <stdio.h>
@@ -27,11 +28,8 @@ static const printer_paper_t papers[] = {
 };
 static const int sheet_w[] = {4960, 5100}, sheet_h[] = {7016, 6600};
 
-enum framing { DDST, HBPL2, CLJ, LAVA, OPL };
-typedef struct {
-    enum framing framing;
-    uint8_t left, top;
-} model_t;
+enum { DDST = OPD_GDI_DDST, HBPL2 = OPD_GDI_HBPL2, CLJ = OPD_GDI_CLJ, LAVA = OPD_GDI_LAVA, OPL = OPD_GDI_OPL };
+typedef opd_gdi_jbig_t model_t;
 
 static const model_t ddst = {DDST, 0, 0};
 static const model_t hbpl2 = {HBPL2, 72, 100};    // 75 in foo2zjs, which cuts whole bytes

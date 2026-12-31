@@ -109,8 +109,9 @@ try {
         "$root\components\printers\generic_pcl5e.c"
     ))
 
-    # 5. Full driver registry, BJL/ZjStream/XQX/QPDL/Brother CRCs, and Canon CAPT
+    # 5. Full driver registry, OPD1 driver packs, BJL/ZjStream/XQX/QPDL/Brother CRCs, and Canon CAPT
     $null = Build-And-Run 'drivers_host' ($inc + @("$hostDir\drivers_host.c") + $printers + @($jpegEnc) + $bjl + @("$root\components\airprint\printer_driver.c", "$root\components\airprint\raster.c", '-lm'))
+    $drvPackExe = Build-And-Run 'driver_pack_host' ($inc + @("-I$root\components\printers", "$hostDir\driver_pack_host.c") + $printers + @($jpegEnc) + $bjl + @("$root\components\airprint\printer_driver.c", "$root\components\airprint\raster.c", '-lm'))
     $bjlExe = Build-And-Run 'bjl_host' ($inc + @("$hostDir\bjl_host.c") + $bjl + $printers + @($jpegEnc, "$root\components\airprint\printer_driver.c", '-lm')) @('selftest')
     $captObj = Join-Path $tmp 'capt_alloc.o'
     & $CC @common @inc '-DCAPT_POLL_SLEEP_US=0' '-Dmalloc=capt_test_malloc' '-Dcalloc=capt_test_calloc' '-Dfree=capt_test_free' '-c' "$root\components\printers\canon_capt.c" '-o' $captObj
@@ -129,10 +130,13 @@ try {
         'test_gdi_zjstream_corrupt.py',
         'test_capt_evidence.py',
         'test_printer_catalog.py',
+        'test_driver_pack.py',
         'test_branding.py'
     )
     $prevBjlHost = $env:BJL_HOST
+    $prevDrvPackHost = $env:DRIVER_PACK_HOST
     $env:BJL_HOST = $bjlExe
+    $env:DRIVER_PACK_HOST = $drvPackExe
     Push-Location -LiteralPath $root
     try {
         foreach ($suite in $pySuites) {
@@ -144,9 +148,11 @@ try {
         Pop-Location
         if ($null -eq $prevBjlHost) { Remove-Item Env:BJL_HOST -ErrorAction SilentlyContinue }
         else { $env:BJL_HOST = $prevBjlHost }
+        if ($null -eq $prevDrvPackHost) { Remove-Item Env:DRIVER_PACK_HOST -ErrorAction SilentlyContinue }
+        else { $env:DRIVER_PACK_HOST = $prevDrvPackHost }
     }
 
-    Write-Output "Portable host suites passed: 20 C + $($pySuites.Count) Python (no hardware)"
+    Write-Output "Portable host suites passed: 21 C + $($pySuites.Count) Python (no hardware)"
 } finally {
     if (Test-Path -LiteralPath $tmp) {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue

@@ -5,6 +5,7 @@
 // (ESC (i 1), 4x4 Bayer ordered CMYK halftoning with GCR, and PackBits-RLE ESC i
 // color planes (0=K, 1=M, 2=C, 4=Y).
 #include "printer_driver.h"
+#include "opd_engines.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,21 +27,33 @@ static const uint8_t bayer4[4][4] = {
     {248, 120, 216,  88},
 };
 
-// Plane emission order matching Epson ESC i color indices.
-static const uint8_t plane_color[4] = {
-    0, // Black (K)
-    1, // Magenta (M)
-    2, // Cyan (C)
-    4, // Yellow (Y)
+// Plane emission order matching Epson ESC i color indices (1, 4, or 6 channels).
+static const uint8_t plane_color[6] = {
+    0x00, // Black (K)
+    0x01, // Magenta (M)
+    0x02, // Cyan (C)
+    0x04, // Yellow (Y)
+    0x11, // Light Magenta (m) - 6-color photo (L800/L805/L1800/R230)
+    0x12, // Light Cyan (c)
+};
+
+static const escp2_profile_t default_escp2_profile = {
+    .channels = 4,
+    .microweave = 1,
+    .dot_size = 0,
+    .esc_k_mode = 0,
+    .d4_exit = 1,
+    .margin_hmm = MARGIN_HMM,
 };
 
 typedef struct {
     printer_io_t io;
+    escp2_profile_t prof;
     int in_dpi, dpi, paper, paper_w, paper_h, margin, print_w, print_h;
     int src_w, src_h, bpp, next_y, last_emitted_y, page_no;
     size_t row_bytes, rle_cap;
     bool open, failed;
-    uint8_t *planes[4];
+    uint8_t *planes[6];
     uint8_t *rle_buf;
     uint8_t buf[4096];
     size_t used;
@@ -142,9 +155,9 @@ static int emit_page_setup(escp2_job_t *j)
     uint8_t units[5] = {unit_val, unit_val, unit_val, 0, 0};
     put_le16(units + 3, 1440);
 
-    const uint8_t color_mode[2] = {0x00, 0x00}; // 4-color CMYK
-    const uint8_t microweave[1] = {0x01};      // Printer interleave enabled
-    const uint8_t dotsize[2] = {0x00, 0x00};    // Default 1-bit fixed dot
+    const uint8_t color_mode[2] = {0x00, j->prof.channels == 1 && !j->prof.esc_k_mode ? 0x01 : j->prof.esc_k_mode};
+    const uint8_t microweave[1] = {j->prof.microweave};
+    const uint8_t dotsize[2] = {0x00, j->prof.dot_size};
 
     uint8_t page_len[4];
     put_le32(page_len, (uint32_t)j->paper_h);
@@ -184,6 +197,9 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
 {
     if (!io || !io->write || !printer_driver_has_dpi(d, dpi) || paper < 0 || paper >= d->npapers)
         return NULL;
+    const escp2_profile_t *prof = d->model ? (const escp2_profile_t *)d->model : &default_escp2_profile;
+    if (prof->channels != 1 && prof->channels != 4 && prof->channels != 6)
+        return NULL;
     escp2_job_t *j = calloc(1, sizeof(*j));
     if (!j)
         return NULL;
@@ -192,12 +208,13 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     // remote print clients that require 300/600 dpi work natively.
     int hw_dpi = dpi == 300 ? 360 : dpi == 600 ? 720 : dpi;
     j->io = *io;
+    j->prof = *prof;
     j->in_dpi = dpi;
     j->dpi = hw_dpi;
     j->paper = paper;
     j->paper_w = (d->papers[paper].width * hw_dpi + 2539) / 2540;
     j->paper_h = (d->papers[paper].height * hw_dpi + 2539) / 2540;
-    j->margin = (MARGIN_HMM * hw_dpi) / 2540;
+    j->margin = ((int)prof->margin_hmm * hw_dpi) / 2540;
     j->print_w = j->paper_w - 2 * j->margin;
     j->print_h = j->paper_h - 2 * j->margin;
     if (j->print_w < 1 || j->print_h < 1 || j->print_w > 16384) {
@@ -207,7 +224,7 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
 
     j->row_bytes = (size_t)(j->print_w + 7) / 8u;
     j->rle_cap = j->row_bytes + (j->row_bytes / 128u) + 8u;
-    for (int p = 0; p < 4; p++) {
+    for (int p = 0; p < (int)j->prof.channels; p++) {
         j->planes[p] = malloc(j->row_bytes);
         if (!j->planes[p])
             goto oom;
@@ -217,13 +234,15 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
         goto oom;
 
     // Exit IEEE 1284.4 (D4) packet mode before raw ESC/P2 commands.
-    static const char ejl_exit[] = "\x00\x00\x00\x1b\x01@EJL 1284.4\n@EJL     \n";
-    if (out_append(j, ejl_exit, sizeof(ejl_exit) - 1))
-        goto oom;
+    if (j->prof.d4_exit) {
+        static const char ejl_exit[] = "\x00\x00\x00\x1b\x01@EJL 1284.4\n@EJL     \n";
+        if (out_append(j, ejl_exit, sizeof(ejl_exit) - 1))
+            goto oom;
+    }
     return j;
 
 oom:
-    for (int p = 0; p < 4; p++)
+    for (int p = 0; p < 6; p++)
         free(j->planes[p]);
     free(j->rle_buf);
     free(j);
@@ -291,12 +310,14 @@ static int page_line(void *job, int y, const uint8_t *px)
     if (copy_w <= 0)
         return 0;
 
+    const int nch = (int)j->prof.channels;
     for (int hy = first; hy < end; hy++) {
-        for (int p = 0; p < 4; p++)
+        for (int p = 0; p < nch; p++)
             memset(j->planes[p], 0, j->row_bytes);
 
         int py = hy - j->margin;
         const uint8_t *bayer_row = bayer4[py & 3];
+        const uint8_t *bayer_row_l = bayer4[(py + 2) & 3];
         bool any_ink = false;
 
         for (int x = 0; x < copy_w; x++) {
@@ -315,6 +336,17 @@ static int page_line(void *job, int y, const uint8_t *px)
             if ((r & g & b) == 0xffu)
                 continue;
 
+            uint8_t thr = bayer_row[x & 3];
+            uint8_t mask = (uint8_t)(0x80u >> (x & 7));
+            size_t idx = (size_t)x >> 3;
+
+            if (nch == 1) {
+                uint8_t lum = j->bpp == 1 ? r : (uint8_t)((77u * r + 150u * g + 29u * b + 128u) >> 8);
+                uint8_t k = (uint8_t)(255u - lum);
+                if (k >= thr) { j->planes[0][idx] |= mask; any_ink = true; }
+                continue;
+            }
+
             // Convert RGB -> CMYK with full GCR under-color removal.
             uint8_t c = (uint8_t)(255u - r);
             uint8_t m = (uint8_t)(255u - g);
@@ -326,14 +358,26 @@ static int page_line(void *job, int y, const uint8_t *px)
             m = (uint8_t)(m - k);
             yv = (uint8_t)(yv - k);
 
-            uint8_t thr = bayer_row[x & 3];
-            uint8_t mask = (uint8_t)(0x80u >> (x & 7));
-            size_t idx = (size_t)x >> 3;
+            if (nch == 4) {
+                if (k >= thr)  { j->planes[0][idx] |= mask; any_ink = true; }
+                if (m >= thr)  { j->planes[1][idx] |= mask; any_ink = true; }
+                if (c >= thr)  { j->planes[2][idx] |= mask; any_ink = true; }
+                if (yv >= thr) { j->planes[3][idx] |= mask; any_ink = true; }
+            } else {
+                // 6-color CcMmYK split: highlights use Light C/M, deep tones transition to Dark C/M.
+                uint8_t dc = c <= 128u ? 0u : (c == 255u ? 255u : (uint8_t)((c - 128u) * 2u));
+                uint8_t lc = c <= 128u ? (c == 128u ? 255u : (uint8_t)(c * 2u)) : (uint8_t)((255u - c) * 2u);
+                uint8_t dm = m <= 128u ? 0u : (m == 255u ? 255u : (uint8_t)((m - 128u) * 2u));
+                uint8_t lm = m <= 128u ? (m == 128u ? 255u : (uint8_t)(m * 2u)) : (uint8_t)((255u - m) * 2u);
+                uint8_t thr_l = bayer_row_l[(x + 2) & 3];
 
-            if (k >= thr)  { j->planes[0][idx] |= mask; any_ink = true; }
-            if (m >= thr)  { j->planes[1][idx] |= mask; any_ink = true; }
-            if (c >= thr)  { j->planes[2][idx] |= mask; any_ink = true; }
-            if (yv >= thr) { j->planes[3][idx] |= mask; any_ink = true; }
+                if (k  >= thr)   { j->planes[0][idx] |= mask; any_ink = true; }
+                if (dm >= thr)   { j->planes[1][idx] |= mask; any_ink = true; }
+                if (dc >= thr)   { j->planes[2][idx] |= mask; any_ink = true; }
+                if (yv >= thr)   { j->planes[3][idx] |= mask; any_ink = true; }
+                if (lm >= thr_l) { j->planes[4][idx] |= mask; any_ink = true; }
+                if (lc >= thr_l) { j->planes[5][idx] |= mask; any_ink = true; }
+            }
         }
 
         if (!any_ink)
@@ -348,7 +392,7 @@ static int page_line(void *job, int y, const uint8_t *px)
             j->last_emitted_y = py;
         }
 
-        for (int p = 0; p < 4; p++) {
+        for (int p = 0; p < nch; p++) {
             if (plane_empty(j->planes[p], j->row_bytes))
                 continue;
             if (emit_esc_i_plane(j, plane_color[p], j->planes[p]))
@@ -380,7 +424,7 @@ static int job_end(void *job)
             j->failed = true;
     }
     int rc = j->failed ? -1 : 0;
-    for (int p = 0; p < 4; p++)
+    for (int p = 0; p < 6; p++)
         free(j->planes[p]);
     free(j->rle_buf);
     free(j);

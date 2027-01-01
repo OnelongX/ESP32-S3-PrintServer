@@ -1016,6 +1016,8 @@ static int cmd_selftest(void)
         const printer_driver_t *b = printer_driver_find("brother-mfc7360");
         CHECK(b && printer_driver_match_usb(0x04f9, 0, "", "Brother MFC-7360") == b, "Brother USB product fallback");
         CHECK(!printer_driver_match_usb(0x03f0, 0, "", "Brother MFC-7360"), "foreign VID is never a Brother");
+    CHECK(!printer_driver_match_usb(0x04f9, 0, "MFG:Brother;CMD:HBP;MDL:DCP-T226;", "Brother DCP-T226"),
+          "Brother T226 never inherits the laser encoder");
         CHECK(printer_driver_match_usb(0x04f9, 0, "MDL:MFC-7365DN;", "Brother MFC-7360") ==
                   printer_driver_find("brother-hl2240"),
               "conflicting USB product does not override the HBP model");

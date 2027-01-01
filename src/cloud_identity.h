@@ -1,5 +1,6 @@
 // Private to cloud_control.c. The factory MAC identifies the unit. The PSA
-// P-256 signing key is independent of the old enrollment credential.
+// P-256 signing key belongs to that hardware identity and is independent of
+// cloud bearer/enrollment credentials.
 #pragma once
 #include "esp_mac.h"
 
@@ -35,12 +36,19 @@ static bool registration_id(char out[65]) {
     return true;
 }
 
-// A deliberate local credential rotation also creates a new signing key.
-// Never replace a key on an NVS read failure or after a rejected request.
+static bool identity_owner(uint8_t owner[32]) {
+    char text[48];
+    int n=snprintf(text,sizeof text,"OnePrint signing identity v1:%s",factory_mac);
+    return factory_mac[0]&&n>0&&(size_t)n<sizeof text&&digest(text,n,owner);
+}
+
+// The signing key is hardware identity state. Cloud bearer rotation must not
+// rotate it. Legacy records owned by the old bearer are migrated in place by
+// changing only the owner marker while preserving the private key bytes.
 static bool open_signer(psa_key_id_t *key,bool creating) {
     signing_record_t rec={0};
-    uint8_t owner[32];
-    if(!has_bearer(&config)||!digest(config.bearer,sizeof config.bearer,owner))return false;
+    uint8_t owner[32],legacy_owner[32];
+    if(!identity_owner(owner))return false;
     nvs_handle_t h;
     if(nvs_open(NS,NVS_READONLY,&h)!=ESP_OK)return false;
     size_t len=sizeof rec;
@@ -54,7 +62,15 @@ static bool open_signer(psa_key_id_t *key,bool creating) {
     psa_set_key_usage_flags(&a,PSA_KEY_USAGE_SIGN_HASH);
     if(status==ESP_OK&&len==sizeof rec&&!memcmp(rec.owner,owner,32)){
         ok=psa_import_key(&a,rec.secret,32,key)==PSA_SUCCESS;
-    }else if(creating&&(status==ESP_ERR_NVS_NOT_FOUND||(status==ESP_OK&&len==sizeof rec))){
+    }else if(status==ESP_OK&&len==sizeof rec&&has_bearer(&config)&&
+             digest(config.bearer,sizeof config.bearer,legacy_owner)&&
+             !memcmp(rec.owner,legacy_owner,32)){
+        // Upgrade records created before the owner was made independent from
+        // the bearer. Do not generate a replacement key during this migration.
+        memcpy(rec.owner,owner,sizeof owner);
+        ok=psa_import_key(&a,rec.secret,32,key)==PSA_SUCCESS;
+        if(ok&&!save("sign_p256",&rec,sizeof rec))ok=false;
+    }else if(creating&&status==ESP_ERR_NVS_NOT_FOUND){
         psa_set_key_usage_flags(&a,PSA_KEY_USAGE_SIGN_HASH|PSA_KEY_USAGE_EXPORT);
         memcpy(rec.owner,owner,32);
         if(psa_generate_key(&a,key)==PSA_SUCCESS){
@@ -63,6 +79,8 @@ static bool open_signer(psa_key_id_t *key,bool creating) {
             if(!ok)psa_destroy_key(*key);
         }
     }
+    if(!ok&&status==ESP_OK&&len==sizeof rec)
+        ESP_LOGW("cloud","signing key ownership mismatch; explicit enrollment reset required");
     erase(&rec,sizeof rec);
     psa_reset_key_attributes(&a);
     return ok;

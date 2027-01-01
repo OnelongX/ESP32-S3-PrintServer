@@ -828,13 +828,20 @@ static bool register_cloud(unsigned start_mode) {
         esp_http_client_cleanup(c);
     }
     erase(auth,sizeof auth);
-    if(status!=200)ESP_LOGW("cloud","registration status=%d",status);
+    if(status==409)
+        ESP_LOGI("cloud","registration pending: server requires enrollment or key replacement");
+    else if(status!=200)
+        ESP_LOGW("cloud","registration status=%d",status);
     xSemaphoreTake(settings_lock,portMAX_DELAY);
     bool ok=atomic_load(&mode)==start_mode&&status==200;
     if(atomic_load(&mode)==start_mode) {
-        if(status==200||status==202||status==410) {
-            atomic_store(&registration,status==202?REG_PENDING:status==410?REG_REVOKED:REG_NONE);
-            cloud_contact(LINK_OK);
+        if(status==200||status==202||status==409||status==410) {
+            // A registration conflict is an expected authorization state. It
+            // is retryable after an administrator issues a new enrollment or
+            // replaces the device key, so keep the cloud link in waiting
+            // instead of reporting a transport or device fault.
+            atomic_store(&registration,status==202||status==409?REG_PENDING:status==410?REG_REVOKED:REG_NONE);
+            cloud_contact(status==409?LINK_WAITING:LINK_OK);
         } else cloud_contact(http_link(status));
         if(ok) {
             if(!known&&!save("sign_bound",fingerprint,sizeof fingerprint))

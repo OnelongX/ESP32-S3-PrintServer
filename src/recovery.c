@@ -41,6 +41,28 @@ static void ensure_nvs(void)
     }
 }
 
+// Keep the hardware identity and cloud enrollment across a recoverable reset.
+// The deviceRef and signing key are derived from or owned by the eFuse MAC.
+// Erasing cloud_v1 wholesale used to regenerate the signing key on the next
+// boot and made the server reject the same device with HTTP 409. A true factory
+// reset still erases the whole NVS in recovery_factory_clear_nvs().
+static void clear_cloud_runtime(void)
+{
+    static const char *const runtime_keys[] = {
+        // Keep config, token and flags. They carry the cloud enrollment and
+        // permissions needed to resume remote service after Wi-Fi is restored.
+        "receipt", "pending", "profile", "print_optin",
+    };
+    nvs_handle_t h;
+    if (nvs_open(NS_CLOUD, NVS_READWRITE, &h) != ESP_OK)
+        return;
+    for (size_t i = 0; i < sizeof(runtime_keys) / sizeof(runtime_keys[0]); ++i)
+        (void)nvs_erase_key(h, runtime_keys[i]);
+    nvs_commit(h);
+    nvs_close(h);
+    ESP_LOGI(TAG, "cloud runtime cleared; device signing identity preserved");
+}
+
 // Holding the second button (active low) through power-on is the deliberate
 // recovery path. A short press, or a floating pin, must not trigger it.
 static bool button_held(void)
@@ -108,11 +130,9 @@ void recovery_clear_settings(void)
         nvs_commit(h);
         nvs_close(h);
     }
-    if (nvs_open(NS_CLOUD, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_erase_all(h);
-        nvs_commit(h);
-        nvs_close(h);
-    }
+    // Preserve sign_p256 and sign_bound.  They are the device's durable cloud
+    // identity.  Only volatile cloud settings and old task state are reset.
+    clear_cloud_runtime();
     if (nvs_open(NS_ONEPRINT, NVS_READWRITE, &h) == ESP_OK) {
         nvs_erase_all(h);
         nvs_commit(h);
@@ -169,7 +189,7 @@ bool recovery_boot(void)
     if (!held && !recovery_due(boots))
         return false;
 
-    ESP_LOGW(TAG, "recovery mode (%s): clearing Wi-Fi, cloud and driver settings",
+    ESP_LOGW(TAG, "recovery mode (%s): clearing Wi-Fi, cloud runtime and driver settings",
              held ? "second button held at power-on" : "repeated crashes");
     recovery_clear_settings();
     recovery_clear_crash_count();

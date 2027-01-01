@@ -1442,7 +1442,10 @@ const printer_driver_t *printer_driver_match_usb(uint16_t vid, uint16_t pid, con
     if (d == &generic_brlaser_driver) {
         const char *name = without_prefix(mdl[0] ? mdl : usb_product ? usb_product : "", "Brother ");
         if ((vid == 0x04f9 && pid == 0x02fc) ||
-            !strncasecmp(name, "DCP-J", 5) || !strncasecmp(name, "MFC-J", 5))
+            !strncasecmp(name, "DCP-J", 5) || !strncasecmp(name, "MFC-J", 5) ||
+            // Brother DCP-T/MFC-T are host-rendered inkjets. They must stay
+            // unmatched here so the signed server CUPS route can render them.
+            !strncasecmp(name, "DCP-T", 5) || !strncasecmp(name, "MFC-T", 5))
             return NULL;
     }
     if (d == &generic_pclxl_driver) {

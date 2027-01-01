@@ -70,6 +70,12 @@ static atomic_bool s_services_up;
 static atomic_bool s_confirming;
 static bool s_dedicated_usbip;  // Set once at boot, before starting any task.
 
+// This task reads scanner and AirPrint status while selecting the RGB pattern.
+// Those helpers take mutexes and have a deeper call chain than the button task.
+// 3072 bytes overflowed on the real N16R8 after the device became online,
+// causing a reboot and eventually recovery-mode Wi-Fi clearing.
+#define LED_STATE_TASK_STACK 6144
+
 static bool print_jobs_active(void)
 {
     return s_busy || s_airprint_busy || airprint_jobs_pending() || usbip_active() ||
@@ -531,7 +537,7 @@ void app_main(void)
     esp_ota_img_states_t state;
     const esp_partition_t *run = esp_ota_get_running_partition();
     s_confirming = run && esp_ota_get_state_partition(run, &state) == ESP_OK && state == ESP_OTA_IMG_PENDING_VERIFY;
-    ESP_ERROR_CHECK(xTaskCreate(led_state_task, "led_state", 3072, NULL, 2, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTaskCreate(led_state_task, "led_state", LED_STATE_TASK_STACK, NULL, 2, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(xTaskCreate(button_task, "button", 3072, NULL, 5, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_LOGI(TAG, "ready: press BOOT (or GPIO%d) to scan, twice for a test page", CONFIG_PRINT_BUTTON2_GPIO);
 

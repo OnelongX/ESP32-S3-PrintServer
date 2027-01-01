@@ -895,3 +895,31 @@ effective.
 - Docker GCC ASan/UBSan passed usbip_session_host, usbip_wire_host, usb_share_host and raw9100_host. Python test_oneprint_usbip and test_usbip_airusb_harness passed 20 cases. GUTENPRINT=1 AIRPRINT=1 bash tools/run_tests.sh stopped at test_capt_evidence.py because origin/main canon_capt.c and its recorded digest differ.
 - Isolated PlatformIO ESP-IDF 5.5 builds used sample configuration and the CMake OTA embed step at configure time. pio run -e usbip (PRINTSERVER_USBIP=ON), gen_symbols.py check and esptool image-info passed. Unsigned application SHA-256 dfcdbd4b9bb630e716e6c5240957c20a21928eabf64175007a9c7df44a0be877. No signed package, deployment, flash or physical print.
 - pio run -e qemu passed. Espressif QEMU 9.0.0 reached QEMU_SELFTEST ipp ready. GET / and /api/state disconnected with pthread connection-task creation failures. No USB/IP hardware in the emulator. Full acceptance remains open.
+
+## 2027-01-01 LED stack fix and COM6 flash
+
+- Firmware version: `0.5.24`.
+- Source changes: `src/main.c` increases `led_state` task stack from 3072 to 6144 bytes. `src/remote_print.h` excludes all `canon-capt*` drivers from the remote-render channel because CAPT requires its dedicated handshake and printer back-channel.
+- Verification: portable host suites passed, including `drivers_host`, `driver_pack_host`, `bjl_host`, `capt_host` and 12 Python suites. Normal firmware rebuilt successfully at 3,111,872 bytes with 26% application partition free. QEMU boot smoke and MFC-7470D QEMU checks passed earlier in the same preflight run. The preflight's first host failure was caused by the Windows `python` alias returning 9009 for the PDF vector generator. Re-running with the configured IDF Python passed all 21 C and 12 Python host suites.
+- Flash: COM6 full application flash completed and all four written regions passed esptool hash verification. Boot log confirmed ESP32-S3, 8 MB PSRAM, application `0.5.24`, and no `led_state` stack overflow during the observed 35-second boot window.
+- Current device state: recovery had cleared stored Wi-Fi credentials before the flash, so the device is currently in `OnePrint-Setup-8E2E3D` AP mode at `192.168.4.1`. Station-mode stability after entering Wi-Fi credentials remains to be verified.
+
+## 2027-01-01 Cloud identity persistence rule
+
+- Root cause recorded: the second registration returned HTTP `409` because the
+  recovery path erased `cloud_v1`, and the old signer also tied the P-256 key
+  owner to the rotating cloud bearer. The same eFuse MAC therefore produced a
+  new public key and could not prove possession of the server-side key.
+- Rule added to the N16R8 harness: ordinary serial flashing, OTA, reboot and
+  recoverable settings reset must preserve the same `deviceRef`, `sign_p256`,
+  `sign_bound`, cloud enrollment and permissions. Only an explicit full factory
+  reset may erase those records and require re-enrollment.
+- Implementation: `cloud_identity.h` now owns the signer by
+  `OnePrint signing identity v1:<MAC>`. Legacy bearer-owned records migrate
+  their owner marker in place without generating a new private key.
+  `recovery.c` clears only cloud task/profile runtime state and keeps cloud
+  enrollment. `tools/n16r8_harness.py` and `tools/test_n16r8_harness.py` enforce
+  the policy.
+- Verification: `HardwareRules` 10/10 passed, the normal N16R8 build passed,
+  and `build/usb_host_probe.bin` was regenerated. No device was flashed and no
+  server deployment was performed in this step.

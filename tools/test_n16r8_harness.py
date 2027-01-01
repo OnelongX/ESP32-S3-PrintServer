@@ -23,6 +23,20 @@ class HardwareRules(unittest.TestCase):
     def test_sources(self):
         source_rules()
 
+    def test_cloud_identity_survives_recovery_policy(self):
+        recovery = (ROOT / 'src/recovery.c').read_text('utf8')
+        identity = (ROOT / 'src/cloud_identity.h').read_text('utf8')
+        clear = function(recovery, 'clear_cloud_runtime')
+        reset = function(recovery, 'recovery_clear_settings')
+        self.assertIn('clear_cloud_runtime();', reset)
+        self.assertNotRegex(reset, r'nvs_open\(NS_CLOUD.*?nvs_erase_all\s*\(')
+        self.assertNotIn('"sign_p256"', clear)
+        self.assertNotIn('"sign_bound"', clear)
+        self.assertIn('OnePrint signing identity v1:', identity)
+        self.assertIn('legacy_owner', identity)
+        signer = identity.split('static bool open_signer', 1)[1].split('static bool registration_body', 1)[0]
+        self.assertNotIn('!has_bearer(&config)', signer)
+
     def test_worker_and_flash_dispatch(self):
         scan = (ROOT / 'components/scanner/scan_service.c').read_text('utf8')
         esp = (ROOT / 'src/airprint_esp.c').read_text('utf8')

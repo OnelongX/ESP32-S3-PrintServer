@@ -68,7 +68,7 @@ static inline bool rp_supported(const printer_driver_t *d) {
     return d && d->id && rp_has_a4(d) && !rp_is_bench(d) &&
            strcmp(d->id, "generic-ps") != 0 &&
            strcmp(d->id, "epson-lq630k") != 0 &&
-           strcmp(d->id, "canon-capt-v1") != 0;
+           strncmp(d->id, "canon-capt", 10) != 0;
 }
 
 static inline bool rp_color_supported(const printer_driver_t *d) {

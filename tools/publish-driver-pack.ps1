@@ -9,6 +9,7 @@ param(
     [ValidateSet('fleet', 'device')][string]$Scope = 'fleet',
     [string]$OutDir = '',
     [string]$DeviceIp = '',
+    [string]$DeviceId = '',
     [string]$LanToken = '',
     [switch]$Publish,
     [string]$Server = 'https://oneprint.cloud',
@@ -63,8 +64,13 @@ try {
 
     if ($Publish) {
         $wire = -join ($bytes | ForEach-Object { '{0:x2}' -f $_ })
+        $publishBody = @{ scope = $Scope; wire = $wire }
+        if ($Scope -eq 'device') {
+            if (-not $DeviceId) { throw "-DeviceId is required when -Scope device is used" }
+            $publishBody.device = $DeviceId
+        }
         $published = Invoke-RestMethod -Uri "$Server/api/v1/control/drvpack" -Method Post -TimeoutSec 60 `
-            -ContentType 'application/json' -Body (@{ scope = $Scope; wire = $wire } | ConvertTo-Json)
+            -ContentType 'application/json' -Body ($publishBody | ConvertTo-Json)
         Write-Host "Published OPD1 ($Scope) v$($published.version) ($($bytes.Length) bytes, sha256 $($published.sha256))"
     }
 

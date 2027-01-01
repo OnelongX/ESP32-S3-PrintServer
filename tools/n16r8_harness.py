@@ -98,6 +98,20 @@ def source_rules():
         m = re.search(r'^#define\s+' + key + r'\s+(\d+)u?\b', remote_pal, re.M)
         require(m and int(m[1]) >= 16384, f'{key} below 16384 bytes (mbedTLS handshake requires >= 16 KiB)')
     rec = (ROOT / 'src/recovery.c').read_text('utf8')
+    identity = (ROOT / 'src/cloud_identity.h').read_text('utf8')
+    recover_body = function(rec, 'recovery_clear_settings')
+    cloud_clear = function(rec, 'clear_cloud_runtime')
+    require('clear_cloud_runtime();' in recover_body and
+            not re.search(r'nvs_open\(NS_CLOUD.*?nvs_erase_all\s*\(', recover_body, re.S),
+            'recoverable reset must not erase cloud identity NVS wholesale')
+    require('"sign_p256"' not in cloud_clear and '"sign_bound"' not in cloud_clear,
+            'cloud runtime reset must preserve signing key and registration marker')
+    require('OnePrint signing identity v1:' in identity and 'identity_owner' in identity,
+            'cloud signing key must be owned by the eFuse MAC')
+    require('!has_bearer(&config)' not in identity.split('static bool open_signer', 1)[1].split('static bool registration_body', 1)[0],
+            'cloud signer must not require bearer presence to reopen the hardware key')
+    require('legacy_owner' in identity and 'preserving the private key bytes' in identity,
+            'legacy cloud keys need in-place owner migration')
     rec_calls = re.findall(r'xTaskCreate\w*\([^;]+', rec)
     require(len(rec_calls) >= 2 and all('MALLOC_CAP_INTERNAL' in c for c in rec_calls),
             'every recovery/factory-reset task must use an internal stack')

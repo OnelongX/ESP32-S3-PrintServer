@@ -61,6 +61,18 @@ pwsh tools/collect-windows-acceptance.ps1 -Print -OutFile .\acceptance.json
 
 ## N16R8
 
+### 云端设备身份不可变规则
+
+`tools/n16r8_harness.py` 和 `tools/test_n16r8_harness.py` 固定检查以下规则：
+
+- 同一 eFuse MAC 的 `deviceRef` 和 P-256 签名密钥在普通刷机、OTA、重启和可恢复故障恢复后保持不变；
+- 可恢复恢复流程不能对云端 NVS 执行整体擦除，必须保留 `sign_p256`、`sign_bound`、登记凭据和云端权限；
+- 签名密钥的 owner 使用 eFuse MAC 计算，不能依赖可轮换的 bearer；
+- 旧版本中用 bearer 作为 owner 的密钥只迁移 owner 标记，保留原私钥，禁止静默生成新钥匙；
+- 完整出厂重置仍然可以清除全部 NVS，此操作之后必须重新登记设备，不能伪装成普通升级。
+
+这条规则用于防止第二次刷机后同一台设备出现 `409 Conflict`。`409` 的根因是设备公钥发生变化，而不是“一机一码”重复。
+
 ### 离线检查
 
 ```powershell

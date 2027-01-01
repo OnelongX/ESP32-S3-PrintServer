@@ -27,6 +27,7 @@
 
 
   type Network = { setupOnly?: boolean; token: string; mode: 'dhcp' | 'static'; name: string; hostname: string; ip: string; mask: string; gateway: string; dns: string; defaultHostname: string };
+  type Hotspot = { token: string; open: boolean; active: boolean };
   type Permissions = { name: string; print: boolean; scan: boolean };
   type Rule = Permissions & { kind: 'ip' | 'mac'; address: string };
   type AccessReply = { token: string; enabled: boolean; setupOnly?: boolean; currentMac?: string; devices: (Permissions & { ip?: string; mac?: string })[] };
@@ -35,6 +36,7 @@
   const normalizeMac = (value: string) => value.trim().replaceAll('-', ':').toUpperCase();
   const limit = 12;
   const networkUrl = '/api/settings/network';
+  const hotspotUrl = '/api/settings/hotspot';
   const accessUrl = '/api/settings/access';
   type Admin = { enabled: boolean; authenticated: boolean; available: boolean; csrf: string };
   let admin = $state<Admin | null>(null);
@@ -45,6 +47,7 @@
   let adminBusy = $state(false);
   const adminUrl = '/api/settings/admin';
   let network = $state<Network | null>(null);
+  let hotspot = $state<Hotspot | null>(null);
   let access = $state<Access | null>(null);
   let accessUnavailable = $state(false);
   let loading = $state(true);
@@ -54,6 +57,12 @@
   let networkNote = $state('');
   let accessNote = $state('');
   let networkError = $state(false);
+  let hotspotMode = $state<'open' | 'password'>('open');
+  let hotspotPassword = $state('');
+  let hotspotConfirm = $state('');
+  let hotspotNote = $state('');
+  let hotspotError = $state(false);
+  let savingHotspot = $state(false);
   let accessError = $state(false);
   let reconnect = $state('');
   let restarting = $state(false);
@@ -85,6 +94,14 @@
         return;
       }
       network = data;
+      try {
+        const hs = await api<Hotspot>(hotspotUrl);
+        if (generation !== ticket) return;
+        hotspot = hs;
+        hotspotMode = hs.open ? 'open' : 'password';
+      } catch {
+        if (generation === ticket) hotspot = null;
+      }
     } catch (err) {
       if (generation !== ticket) return;
       const status = err instanceof SettingsError ? err.status : 0;
@@ -126,6 +143,7 @@
     loading = true;
     loadError = '';
     network = null;
+    hotspot = null;
     access = null;
     accessUnavailable = false;
     try {
@@ -194,6 +212,41 @@
       networkNote = err instanceof Error ? err.message : '保存结果未知，请重新连接后检查。';
     } finally {
       savingNetwork = false;
+    }
+  }
+
+  async function saveHotspot(event: SubmitEvent) {
+    event.preventDefault();
+    if (!hotspot || savingHotspot || savingNetwork || savingAccess || restarting) return;
+    hotspotNote = '';
+    hotspotError = false;
+    if (hotspotMode === 'password' && (hotspotPassword !== hotspotConfirm || !/^[ -~]{8,63}$/.test(hotspotPassword))) {
+      hotspotError = true;
+      hotspotNote = '热点密码需为 8–63 个可打印 ASCII 字符，且两次输入一致。';
+      return;
+    }
+    if (hotspotMode === 'open' && (hotspotPassword || hotspotConfirm)) {
+      hotspotError = true;
+      hotspotNote = '开放热点不需要填写密码。';
+      return;
+    }
+    savingHotspot = true;
+    try {
+      const result = await api<Hotspot>(hotspotUrl, {
+        token: hotspot.token,
+        mode: hotspotMode,
+        password: hotspotMode === 'password' ? hotspotPassword : '',
+        confirm: hotspotMode === 'password' ? hotspotConfirm : '',
+      });
+      hotspot = result;
+      hotspotPassword = '';
+      hotspotConfirm = '';
+      hotspotNote = result.active ? '热点设置已保存。当前热点会重新应用安全模式，连接可能短暂中断。' : '热点设置已保存，下次开启 OnePrint 热点时生效。';
+    } catch (err) {
+      hotspotError = true;
+      hotspotNote = err instanceof Error ? err.message : '保存热点设置失败，请重试。';
+    } finally {
+      savingHotspot = false;
     }
   }
 
@@ -409,6 +462,32 @@
       {/if}
       <small class="muted">如果新地址无法访问，可长按 BOOT 约 6 秒进入配网热点恢复 DHCP。</small>
     </section>
+
+    {#if hotspot}
+      <section class="card card-pad" aria-labelledby="hotspot-heading">
+        <h2 id="hotspot-heading">设备热点</h2>
+        <p class="muted small">OnePrint 热点用于手机配网和设备维护，不影响家里的 Wi-Fi。默认开放，按需切换为 WPA2 密码热点。密码只保存在设备中，不会上传云端。</p>
+        <form onsubmit={saveHotspot}>
+          <fieldset disabled={savingHotspot || savingNetwork || savingAccess || restarting}>
+            <label class="field">安全方式
+              <select class="input" bind:value={hotspotMode} onchange={() => { hotspotPassword = ''; hotspotConfirm = ''; }}>
+                <option value="open">开放热点（无需密码）</option>
+                <option value="password">WPA2 密码热点</option>
+              </select>
+            </label>
+            {#if hotspotMode === 'password'}
+              <div class="fields">
+                <label class="field">热点密码<input class="input" type="password" minlength="8" maxlength="63" autocomplete="new-password" bind:value={hotspotPassword} placeholder="8–63 个字符" /></label>
+                <label class="field">确认热点密码<input class="input" type="password" minlength="8" maxlength="63" autocomplete="new-password" bind:value={hotspotConfirm} placeholder="再次输入热点密码" /></label>
+              </div>
+            {/if}
+            <button class="btn primary">{savingHotspot ? '正在保存…' : '保存热点设置'}</button>
+          </fieldset>
+        </form>
+        {#if hotspotNote}<p role={hotspotError ? 'alert' : 'status'}>{hotspotNote}</p>{/if}
+        <small class="muted">修改当前热点时，已连接热点的手机可能会断开。重新连接后打开 192.168.4.1。</small>
+      </section>
+    {/if}
 
     {/if}
     {/if}

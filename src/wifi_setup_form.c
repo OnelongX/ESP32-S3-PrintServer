@@ -233,6 +233,11 @@ bool wifi_setup_ap_password_valid(const char *password)
     return false;
 }
 
+bool wifi_setup_ap_setting_valid(const char *password)
+{
+    return password && (!password[0] || wifi_setup_ap_password_valid(password));
+}
+
 bool wifi_setup_ap_parse(const char *body, size_t len, const char *token, wifi_setup_ap_change_t *out)
 {
     wifi_setup_ap_change_t change = {0};

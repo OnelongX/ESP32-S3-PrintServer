@@ -1,5 +1,12 @@
 # USB/IP optimization worktree
 
+## OnePrint 0.5.28 remote PDF on MFC-7470D (2027-01-02)
+
+- A 0.5.27 signed cloud job started, then the ESP32-S3 rebooted before reporting a page. Reset 4 and the matching ELF dump showed a panic in FreeRTOS task selection. Stack exhaustion is the leading explanation. The 16 KiB internal cloud stack could not accommodate some FreeType frames alone. Both cloud and P2P paths now parse and render on a separate 64 KiB PSRAM stack. Keep signing and progress requests on the cloud worker.
+- Ran `pwsh tools/preflight.ps1` twice. Each run passed 15 checks including normal and USB/IP signing with temporary packages, QEMU boot and the 7470D regression. Web E2E and full host tests were skipped. The final build passed 54 web tests. Flashed the normal image over COM6 with esptool. Final application size 3,118,256 bytes, SHA-256 `93f48ca851d768256b2e8264163dec9ba2bff701b0e043954de0715ebe714447`. Startup internal heap was 32,767 bytes free with a 19,456-byte largest block. No OTA release.
+- Exercised QR retrieval and decoding, claim, upload and status using synthetic single-page JPEG-in-PDF documents through the public service. First build sent 94,120 bytes in 18.5 s and the operator confirmed text and grayscale. Final build sent 541,504 bytes in 30.3 s. Progress and receipt both reported 1/1 at 600 dpi. The renderer logged 51,236 bytes minimum stack headroom. No unexpected reboot on either test.
+- The operator confirmed that the final page printed completely, including both top and bottom markers. The original document was not replayed. Phone WebRTC, multi-page documents and other printers remain outside this hardware check.
+
 ## OnePrint 0.5.24 lossless traffic reduction & WebRTC DataChannel P2P K2 package (2027-01-01)
 
 - Built clean-room ESP32-S3 N16R8 normal (`3,112,096` B, `26%` free, app SHA-256 `d764cdeba6258c579f488642dbb145a4f3377cf9b042cd28926a46c12f34dff8`) and USB/IP (`3,112,096` B, `26%` free, app SHA-256 `ac8fa4202c34be476193c525afe067a19da13d78edeea4f63a7287a41be9cce6`) images in `espressif/idf:v6.1.1` (`.env.example` defaults only; no local secrets). Both passed `tools/n16r8_harness.py` and `test_n16r8_harness` (11/11 OK).

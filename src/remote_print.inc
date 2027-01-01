@@ -1,3 +1,6 @@
+#include <pthread.h>
+#include "esp_pthread.h"
+
 // Included once by the internal-stack cloud worker. A signed request to
 // start is the only transition that permits a first USB write.
 typedef struct {
@@ -10,9 +13,15 @@ typedef struct {
     int64_t last_p2p_poll_us;
     char id[37];
     char reason[32];
-    int page_cur;
+    atomic_int page_cur;
+    int page_total;
     int64_t last_progress_us;
 } remote_transfer_t;
+
+#define RP_LONG_JOB_WINDOW_US (600000000LL)
+#define RP_SHORT_JOB_WINDOW_US (180000000LL)
+#define RP_PROGRESS_INTERVAL_US (15000000LL)
+#define RP_PDF_STACK_SIZE (64 * 1024)
 
 typedef struct {
     size_t output;
@@ -36,6 +45,18 @@ static void remote_p2p_pump(remote_transfer_t *t) {
         t->last_p2p_poll_us = now_us;
         webrtc_p2p_poll(t->p2p, 0);
     }
+}
+
+static bool remote_request(const char *id, const char *op, uint8_t *out, size_t len, remote_transfer_t *t);
+
+static void remote_progress(remote_transfer_t *t, bool force) {
+    if (!t || !t->id[0] || !enabled(0)) return;
+    int64_t now_us = esp_timer_get_time();
+    if (!force && now_us - t->last_progress_us < RP_PROGRESS_INTERVAL_US) return;
+    t->last_progress_us = now_us;
+    uint8_t ack[2];
+    if (!remote_request(t->id, "progress", ack, sizeof ack, t) || memcmp(ack, "OK", 2))
+        ESP_LOGW("cloud", "remote progress not acknowledged");
 }
 
 static bool remote_stop(void *ctx) {
@@ -149,12 +170,13 @@ static int rp_render_pdf_doc(const printer_driver_t *d, const printer_io_t *io, 
     if (!rp_supported(d) || !io || !io->write || !doc || !stop || stop(io->ctx)) return -1;
     int pages = pdf_page_count(doc);
     if (pages < 1 || pages > RP_RASTER_MAX_PAGES) return -1;
-    int dpi = 300;
-    if (!d->color) {
-        dpi = printer_driver_has_dpi(d, 600) ? 600 : (printer_driver_has_dpi(d, 300) ? 300 : printer_driver_default_dpi(d));
-    } else {
+    // Use the same preference as AirPrint and the workbench. This keeps the
+    // default at 600 dpi while making the configured 300 dpi mode effective
+    // for remote PDF jobs too.
+    int dpi = printer_driver_default_dpi(d);
+    if (d->color && dpi > 300) {
         if (d->id && !strcmp(d->id, "oki-hiperc")) dpi = 300;
-        else dpi = printer_driver_has_dpi(d, 300) ? 300 : printer_driver_default_dpi(d);
+        else if (printer_driver_has_dpi(d, 300)) dpi = 300;
     }
     rp_raster_pipe_t p = {
         .drv = d,
@@ -166,12 +188,92 @@ static int rp_render_pdf_doc(const printer_driver_t *d, const printer_io_t *io, 
     const pdf_sink_t sink = {rp_pdf_page_begin, rp_pdf_line, rp_pdf_page_end, rp_pdf_tick};
     int st = PDF_OK;
     for (int i = 0; i < pages && st == PDF_OK; ++i) {
+        atomic_store(&((remote_transfer_t *)io->ctx)->page_cur, i + 1);
         st = pdf_render_page(doc, i, dpi, d->color, &sink, &p);
     }
     bool render_ok = (st == PDF_OK && !p.cb_err && p.pages_done == pages);
     int end = p.drv_job ? d->job_end(p.drv_job) : -1;
     free(p.gray_row);
     return (render_ok && end == 0) ? 0 : -1;
+}
+
+static void remote_io_note(void *ctx, const char *what, int cmd, int status);
+
+// FreeType alone can use >16 KiB on Xtensa. Both preflight parsing and
+// rendering must stay off the internal cloud stack, including P2P jobs.
+typedef struct {
+    const uint8_t *data;
+    size_t len;
+    pdf_doc_t *doc;
+    const printer_driver_t *drv;
+    const printer_io_t *io;
+    void (*on_page)(void *, int);
+    void *page_ctx;
+    SemaphoreHandle_t done;
+    bool ok;
+} rp_pdf_work_t;
+
+static void *rp_pdf_worker(void *arg) {
+    rp_pdf_work_t *w = arg;
+    if (!w->io) {
+        pdf_limits_t lim = {.max_memory = 3u * 1024u * 1024u, .max_pages = RP_RASTER_MAX_PAGES};
+        w->ok = pdf_open(&w->doc, w->data, w->len, &lim) == PDF_OK && pdf_page_count(w->doc) > 0;
+    } else {
+        w->ok = rp_render_pdf_doc(w->drv, w->io, w->doc, w->io->stopped, w->on_page, w->page_ctx) == 0;
+        ESP_LOGI("cloud", "PDF render ok=%d stack_free_min=%u", w->ok,
+                 (unsigned)uxTaskGetStackHighWaterMark(NULL));
+    }
+    xSemaphoreGive(w->done);
+    return NULL;
+}
+
+static bool rp_run_pdf(remote_transfer_t *t, rp_pdf_work_t *w) {
+    pthread_attr_t attr;
+    pthread_t th;
+    int rc = -1;
+    esp_pthread_cfg_t previous = esp_pthread_get_default_config();
+    (void)esp_pthread_get_cfg(&previous);
+    esp_pthread_cfg_t cfg = esp_pthread_get_default_config();
+    cfg.stack_alloc_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    cfg.stack_size = RP_PDF_STACK_SIZE;
+    cfg.pin_to_core = 1;
+    cfg.thread_name = "remote_pdf";
+    cfg.inherit_cfg = false;
+    w->done = xSemaphoreCreateBinary();
+    if (w->done && pthread_attr_init(&attr) == 0) {
+        if (pthread_attr_setstacksize(&attr, RP_PDF_STACK_SIZE) == 0 && esp_pthread_set_cfg(&cfg) == ESP_OK) {
+            rc = pthread_create(&th, &attr, rp_pdf_worker, w);
+            esp_pthread_set_cfg(&previous);
+        }
+        pthread_attr_destroy(&attr);
+    }
+    if (rc == 0) {
+        // Only the cloud thread signs requests. The worker owns USB and
+        // mutable rendering state until join. Only page_cur is shared.
+        int reported = 0;
+        while (xSemaphoreTake(w->done, pdMS_TO_TICKS(500)) != pdTRUE) {
+            if (!w->io) continue;
+            int page = atomic_load(&t->page_cur);
+            if (page > 0) {
+                remote_progress(t, page != reported);
+                reported = page;
+            }
+        }
+        pthread_join(th, NULL);
+    } else {
+        remote_io_note(t, "pdf-memory", 0, 0);
+    }
+    if (w->done) vSemaphoreDelete(w->done);
+    return rc == 0 && w->ok;
+}
+
+static bool rp_open_pdf(remote_transfer_t *t, pdf_doc_t **doc, const uint8_t *data, size_t len) {
+    rp_pdf_work_t w = {.data = data, .len = len};
+    bool ok = rp_run_pdf(t, &w);
+    *doc = w.doc;
+    if (ok) t->page_total = pdf_page_count(w.doc);
+    else remote_io_note(t, "pdf-unsupported", 0, 0);
+    return ok;
 }
 
 static int remote_stream_wire_read(void *ctx,uint8_t *dst,size_t len) {
@@ -219,23 +321,8 @@ static void remote_on_page(void *ctx, int page) {
     if (!t || page < 1) return;
     t->page_cur = page;
     int64_t now_us = esp_timer_get_time();
-    t->deadline = now_us + 180000000LL;
-    if (page <= 1 || !t->id[0] || !enabled(0) || now_us - t->last_progress_us < 2500000LL) return;
-    t->last_progress_us = now_us;
-    char body[224];
-    int n = snprintf(body, sizeof body,
-                     "{\"id\":\"%s\",\"op\":\"progress\",\"boot\":\"%s\",\"generation\":%u,\"page\":%d}",
-                     t->id, boot_id, t->generation, page);
-    if (n < 1 || n >= (int)sizeof body) return;
-    esp_http_client_handle_t c = client_sized_keepalive(HOST "/api/v1/control/remote", 512, 1500, false);
-    if (!c) return;
-    esp_http_client_set_method(c, HTTP_METHOD_POST);
-    if (signed_json(c, "remote", body, (size_t)n) &&
-        esp_http_client_open(c, n) == ESP_OK &&
-        esp_http_client_write(c, body, n) == n) {
-        esp_http_client_fetch_headers(c);
-    }
-    esp_http_client_cleanup(c);
+    t->deadline = now_us + RP_LONG_JOB_WINDOW_US;
+    if (!t->page_total) remote_progress(t, true);
 }
 
 static bool remote_request(const char *id, const char *op, uint8_t *out, size_t len, remote_transfer_t *t) {
@@ -244,8 +331,9 @@ static bool remote_request(const char *id, const char *op, uint8_t *out, size_t 
                      id, op, boot_id, t->generation);
     if (n < 1 || n >= (int)sizeof body || !enabled(0)) return false;
     bool is_final = !strcmp(op, "sent") || !strcmp(op, "failed") || !strcmp(op, "uncertain");
-    if (is_final && t->page_cur > 0) {
-        int extra = snprintf(body + n, sizeof body - (size_t)n, ",\"page\":%d", t->page_cur);
+    int page = atomic_load(&t->page_cur);
+    if ((is_final || !strcmp(op, "progress")) && page > 0) {
+        int extra = snprintf(body + n, sizeof body - (size_t)n, ",\"page\":%d,\"pages\":%d", page, t->page_total);
         if (extra < 1 || n + extra >= (int)sizeof body) return false;
         n += extra;
     }
@@ -306,6 +394,7 @@ static bool remote_oneshot_start(const char *id,remote_transfer_t *t) {
 }
 
 static void remote_print(const char *id,const char *sha,const char *bytes,const char *generation,const char *type) {
+    ESP_LOGI("cloud", "remote begin id=%s type=%s bytes=%s", id ? id : "?", type ? type : "?", bytes ? bytes : "?");
     uint8_t expected[32], actual[32], ack[2];
     if(!id||!uuid(id)||!sha||!unhex(sha,expected,32)||!bytes||strlen(bytes)>8||
        strspn(bytes,"0123456789")!=strlen(bytes)||!generation||!type||!atomic_load(&remote_enabled))return;
@@ -324,7 +413,11 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
     bool mono600=!strcmp(type,"mono600");
     bool mono=!strcmp(type,"mono");
     bool local=raster||is_pdf||mono600||mono;
-    if(!route||(local?strcmp(route,"mono"):strcmp(type,route)))return;
+    if(!route||(local?strcmp(route,"mono"):strcmp(type,route))) {
+        ESP_LOGW("cloud", "remote rejected route=%s type=%s local=%d driver=%s", route ? route : "none",
+                 type ? type : "?", local, drv ? drv->id : "none");
+        return;
+    }
     t.ipp=info.ipp_usb;
     if(raster) {
         if(!rp_supported(drv)||(rp_type_requires_color(type)&&!drv->color)||n<44||n>RP_RASTER_MAX_BYTES)return;
@@ -440,11 +533,7 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
         if(is_pdf) {
             // Pre-open PDF before claiming USB or sending "start", so unsupported
             // or encrypted PDFs fail cleanly with t.wrote == false.
-            pdf_limits_t lim = {.max_memory = 3u * 1024u * 1024u, .max_pages = RP_RASTER_MAX_PAGES};
-            if(pdf_open(&pdf_doc, payload, n, &lim) != PDF_OK || pdf_page_count(pdf_doc) < 1) {
-                remote_io_note(&t, "pdf-unsupported", 0, 0);
-                goto cleanup;
-            }
+            if (!rp_open_pdf(&t, &pdf_doc, payload, n)) goto cleanup;
         }
     } else {
         payload=sbuf_acquire_sized(SBUF_PRINT,n,&cap);
@@ -477,7 +566,8 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
     } else {
         if(!remote_request(id,"start",ack,2,&t)||memcmp(ack,"OK",2)||remote_stop(&t))goto cleanup;
     }
-    t.deadline=esp_timer_get_time()+((raster||is_pdf||is_cups)?180000000LL:120000000LL);
+    ESP_LOGI("cloud", "remote started id=%s driver=%s dpi=%d", id, drv ? drv->id : "cups", printer_preferred_dpi());
+    t.deadline=esp_timer_get_time()+((raster||is_pdf||is_cups)?RP_LONG_JOB_WINDOW_US:RP_SHORT_JOB_WINDOW_US);
     if(local) {
         int want_sides = rp_type_sides(type);
         printer_io_t io={
@@ -494,7 +584,8 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
                    rp_render_raster_ex(drv,&io,rp_mem_read,&cur,rp_type_requires_color(type),remote_stop,remote_on_page,&t)==0;
             }
         } else if(is_pdf) {
-            ok=rp_render_pdf_doc(drv,&io,pdf_doc,remote_stop,remote_on_page,&t)==0;
+            rp_pdf_work_t work = {.doc=pdf_doc, .drv=drv, .io=&io, .on_page=remote_on_page, .page_ctx=&t};
+            ok=rp_run_pdf(&t, &work);
         } else if(mono600) {
             ok=rp_render_mono600(drv,&io,payload,n,row,remote_stop)==0;
         } else {
@@ -510,7 +601,7 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
                 if (got < 0) { ok = false; break; }
                 if (got == 0) break;
                 if (remote_write(&t, chunk, (size_t)got) < 0) { ok = false; break; }
-                t.deadline = esp_timer_get_time() + 180000000LL;
+                t.deadline = esp_timer_get_time() + RP_LONG_JOB_WINDOW_US;
             }
             if (blk.failed) ok = false;
             erase(chunk, 4096);
@@ -549,6 +640,7 @@ cleanup:
     if(payload){erase(payload,cap);sbuf_release(SBUF_PRINT,0);}
     if(row){erase(row,row_bytes);free(row);}
     // Lost acknowledgements become uncertain on the server, never a replay.
+    ESP_LOGI("cloud", "remote end id=%s status=%s page=%d wrote=%d", id, status, t.page_cur, t.wrote);
     if(!remote_request(id,status,ack,2,&t))ESP_LOGW("cloud","remote print receipt pending review");
     remote_close_client(&t);
 }
@@ -660,7 +752,7 @@ static void p2p_on_page(void *ctx, int page) {
     p2p_job_ctx_t *jc = (p2p_job_ctx_t *)ctx;
     if (!jc || page < 1) return;
     jc->t->page_cur = page;
-    jc->t->deadline = esp_timer_get_time() + 180000000LL;
+    jc->t->deadline = esp_timer_get_time() + RP_LONG_JOB_WINDOW_US;
     char msg[64];
     int n = snprintf(msg, sizeof msg, "{\"op\":\"progress\",\"page\":%d}", page);
     if (n > 0 && n < (int)sizeof msg) webrtc_p2p_send_text(jc->p2p, msg, (size_t)n);
@@ -736,10 +828,11 @@ static int p2p_on_binary(void *ctx, webrtc_p2p_t *p, const uint8_t *data, size_t
     memcpy(jc->payload + jc->got_bytes, data, len);
     jc->got_bytes += len;
     if (jc->got_bytes == jc->expected_bytes) {
-        // Return immediately so sctp_handle_packet transmits the final SACK and
-        // unwinds DTLS/SCTP stack frames before mbedTLS / PDF / USB execution.
+        // Return from the receive loop so sctp_handle_packet can transmit the
+        // final SACK before mbedTLS / PDF / USB execution. Keep the DataChannel
+        // alive for started, progress, done and the final cloud receipt.
         jc->rx_done = true;
-        webrtc_p2p_request_close(p);
+        webrtc_p2p_request_handoff(p);
     }
     return 0;
 }
@@ -762,11 +855,7 @@ static void p2p_execute_job(p2p_job_ctx_t *jc, esp_http_client_handle_t *sig_cli
     }
     pdf_doc_t *pdf_doc = NULL;
     if (ok && is_pdf) {
-        pdf_limits_t lim = {.max_memory = 3u * 1024u * 1024u, .max_pages = RP_RASTER_MAX_PAGES};
-        if (pdf_open(&pdf_doc, jc->payload, jc->expected_bytes, &lim) != PDF_OK || pdf_page_count(pdf_doc) < 1) {
-            remote_io_note(jc->t, "pdf-unsupported", 0, 0);
-            ok = false;
-        }
+        ok = rp_open_pdf(jc->t, &pdf_doc, jc->payload, jc->expected_bytes);
     }
     uint8_t *row = NULL;
     size_t row_bytes = 0;
@@ -819,7 +908,7 @@ static void p2p_execute_job(p2p_job_ctx_t *jc, esp_http_client_handle_t *sig_cli
     // Release signaling TLS session before rendering/USB streaming.
     p2p_close_client(sig_cli);
     jc->started_on_server = true;
-    jc->t->deadline = esp_timer_get_time() + 180000000LL;
+    jc->t->deadline = esp_timer_get_time() + RP_LONG_JOB_WINDOW_US;
     jc->t->p2p = p;
     jc->t->last_p2p_poll_us = esp_timer_get_time();
     const char *started_msg = "{\"op\":\"started\"}";
@@ -833,7 +922,8 @@ static void p2p_execute_job(p2p_job_ctx_t *jc, esp_http_client_handle_t *sig_cli
         .sides = (want_sides && printer_driver_duplex(jc->drv, jc->info.device_id)) ? want_sides : 0,
     };
     if (is_pdf) {
-        ok = rp_render_pdf_doc(jc->drv, &io, pdf_doc, p2p_render_stop, p2p_on_page, jc) == 0;
+        rp_pdf_work_t work = {.doc=pdf_doc, .drv=jc->drv, .io=&io, .on_page=p2p_on_page, .page_ctx=jc};
+        ok = rp_run_pdf(jc->t, &work);
     } else if (raster) {
         rp_mem_cursor_t cur = {.buf = jc->payload, .len = jc->expected_bytes, .pos = 0};
         ok = rp_render_raster_ex(jc->drv, &io, rp_mem_read, &cur, rp_type_requires_color(jc->type), p2p_render_stop, p2p_on_page, jc) == 0;

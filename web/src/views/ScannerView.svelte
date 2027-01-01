@@ -7,6 +7,7 @@
   import Download from '@lucide/svelte/icons/download';
   import Layers from '@lucide/svelte/icons/layers';
   import FileDown from '@lucide/svelte/icons/file-down';
+import FileText from '@lucide/svelte/icons/file-text';
   import Plus from '@lucide/svelte/icons/plus';
   import Trash2 from '@lucide/svelte/icons/trash-2';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
@@ -47,6 +48,7 @@
   let gray = $state<boolean>(saved.gray ?? false);
   let clean = $state<boolean>(saved.clean ?? false);
   let adf = $state<boolean>(saved.adf ?? false);
+  let scanFormat = $state<'jpg' | 'pdf'>(saved.format === 'pdf' ? 'pdf' : 'jpg');
   let starting = $state(false);
   let canceling = $state(false);
   let batch = $state<StoredFile[]>([]);
@@ -87,7 +89,7 @@
 
   $effect(() => {
     try {
-      localStorage.setItem('scanSettings.v2', JSON.stringify({ paper, dpi, gray, clean, adf }));
+      localStorage.setItem('scanSettings.v2', JSON.stringify({ paper, dpi, gray, clean, adf, format: scanFormat }));
     } catch {
       /* private mode */
     }
@@ -244,8 +246,22 @@
     }
   }
 
+  async function prepareOutput(f: StoredFile): Promise<StoredFile> {
+    if (scanFormat !== 'pdf') return f;
+    const pdf = await exportPdf(
+      pageItems([f]),
+      { paper: paper === 'card' ? defaultPaper() : paper, dpi: dpi >= 300 ? 300 : 200, fallback: defaultPaper() },
+      () => {},
+    );
+    toast('扫描件已同时保存为 PDF', 'ok');
+    return pdf;
+  }
+
   async function scan() {
-    await runScan();
+    const f = await runScan();
+    if (f) {
+      try { await prepareOutput(f); } catch (e) { toast(`生成 PDF 失败：${displayError(e, '仍可下载 JPG')}`, 'error'); }
+    }
   }
 
   function addToBatch(f: StoredFile) {
@@ -255,7 +271,19 @@
   async function scanNext() {
     if (scanUi.lastFile) addToBatch(scanUi.lastFile);
     const next = await runScan();
-    if (next) addToBatch(next);
+    if (next) {
+      addToBatch(next);
+      try { await prepareOutput(next); } catch (e) { toast(`生成 PDF 失败：${displayError(e, '仍可下载 JPG')}`, 'error'); }
+    }
+  }
+
+  async function downloadScan(f: StoredFile) {
+    try {
+      const deliver = scanFormat === 'pdf' ? await prepareOutput(f) : f;
+      download(deliver.blob, deliver.name);
+    } catch (e) {
+      toast(`生成 PDF 失败：${displayError(e, '仍可下载 JPG')}`, 'error');
+    }
   }
 
   async function mergeBatchPdf() {
@@ -316,6 +344,14 @@
       {#if gray}
         <p class="muted small">单通道灰度 JPEG，体积更小、传输更快。</p>
       {/if}
+    </div>
+    <div class="field">
+      <span class="label">保存格式</span>
+      <div class="seg">
+        <button class:on={scanFormat === 'jpg'} onclick={() => (scanFormat = 'jpg')} disabled={scanning}><FileDown size={16} /> JPG 图片</button>
+        <button class:on={scanFormat === 'pdf'} onclick={() => (scanFormat = 'pdf')} disabled={scanning}><FileText size={16} /> PDF 文档</button>
+      </div>
+      <p class="muted small">设备先接收 JPEG。选择 PDF 时，网页会在本地把扫描页封装成 A4 PDF，原始 JPG 仍会保存在文件库中。</p>
     </div>
     {#if hpEscl}
       <p class="muted small">HP 平板扫描 · 直接接收 JPEG。请在打印机管理页启用 WebScan（网页扫描）。</p>
@@ -421,7 +457,7 @@
               toast('已添加到文档处理', 'ok', [{ label: '打开', run: () => go('process') }]);
             }}><Layers size={17} /> 文档处理</button
           >
-          <button class="btn ghost" onclick={() => download(f.blob, f.name)}><Download size={17} /> 下载</button>
+          <button class="btn ghost" onclick={() => downloadScan(f)}><Download size={17} /> 下载 {scanFormat === 'pdf' ? 'PDF' : 'JPG'}</button>
         </div>
       {/if}
     </div>

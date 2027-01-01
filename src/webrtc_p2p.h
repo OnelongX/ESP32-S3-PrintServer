@@ -58,6 +58,10 @@ int webrtc_p2p_send_text(webrtc_p2p_t *p, const char *text, size_t len);
 // Request clean loop exit (e.g. from on_text / on_binary once transfer completes).
 void webrtc_p2p_request_close(webrtc_p2p_t *p);
 
+// Return from the initial receive loop while keeping the DataChannel usable
+// for started, progress, done and the final cloud receipt messages.
+void webrtc_p2p_request_handoff(webrtc_p2p_t *p);
+
 // Free all sockets, keys, and PSRAM buffers.
 void webrtc_p2p_destroy(webrtc_p2p_t *p);
 

@@ -37,6 +37,9 @@ typedef struct {
 } wifi_setup_ap_change_t;
 
 bool wifi_setup_ap_password_valid(const char *password);
+// Empty means an intentionally open setup hotspot. A non-empty value must be
+// an 8-63 character printable ASCII WPA2 password.
+bool wifi_setup_ap_setting_valid(const char *password);
 bool wifi_setup_ap_parse(const char *body, size_t len, const char *token, wifi_setup_ap_change_t *out);
 bool wifi_setup_valid(const wifi_setup_credentials_t *cfg);
 bool wifi_setup_name_valid(const char *name);

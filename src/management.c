@@ -26,6 +26,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "printer_queues.h"
+#include "wifi.h"
+#include "wifi_setup_store.h"
 
 #define NETWORK_PATH "/api/settings/network"
 #define USBIP_PATH "/api/settings/usbip"
@@ -37,6 +39,7 @@
 #define HEALTH_PATH "/api/settings/health"
 #define FACTORY_RESET_PATH "/api/settings/factory-reset"
 #define DRIVER_PACK_PATH "/api/settings/driver-pack"
+#define HOTSPOT_PATH "/api/settings/hotspot"
 #define REBOOT_PATH "/api/reboot"
 #define SETTINGS_TYPE "application/x-espprint-settings"
 #define JSON_HEADERS "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
@@ -323,6 +326,51 @@ static void get_usbip(airprint_http_t *h)
     json(h, "200 OK", body);
 }
 
+static void get_hotspot(airprint_http_t *h)
+{
+    char csrf[WIFI_SETUP_TOKEN_BYTES + 1], password[WIFI_SETUP_AP_PASSWORD_SIZE];
+    copy_csrf(csrf);
+    esp_err_t err = wifi_setup_ap_load(password);
+    if (err != ESP_OK) {
+        wifi_setup_clear(password, sizeof(password));
+        json(h, "503 Service Unavailable", "{\"error\":\"hotspot_unavailable\"}");
+        return;
+    }
+    char body[192];
+    snprintf(body, sizeof(body), "{\"token\":\"%s\",\"open\":%s,\"active\":%s}",
+             csrf, password[0] ? "false" : "true", wifi_setup_active() ? "true" : "false");
+    wifi_setup_clear(password, sizeof(password));
+    json(h, "200 OK", body);
+}
+
+static void save_hotspot(airprint_http_t *h, const char *body, size_t len)
+{
+    char csrf[WIFI_SETUP_TOKEN_BYTES + 1], mode[10] = {0};
+    char password[WIFI_SETUP_AP_PASSWORD_SIZE] = {0}, confirm[WIFI_SETUP_AP_PASSWORD_SIZE] = {0};
+    copy_csrf(csrf);
+    const wifi_setup_field_t fields[] = {
+        {"mode", mode, sizeof(mode)}, {"password", password, sizeof(password)},
+        {"confirm", confirm, sizeof(confirm)},
+    };
+    bool valid = wifi_setup_parse_fields(body, len, WIFI_SETUP_AP_FORM_MAX, csrf, fields, 3) &&
+                 ((!strcmp(mode, "open") && !password[0] && !confirm[0]) ||
+                  (!strcmp(mode, "password") && wifi_setup_ap_password_valid(password) && !strcmp(password, confirm)));
+    if (!valid) {
+        wifi_setup_clear(password, sizeof(password));
+        wifi_setup_clear(confirm, sizeof(confirm));
+        json(h, "400 Bad Request", "{\"error\":\"invalid_hotspot\"}");
+        return;
+    }
+    esp_err_t err = wifi_update_ap_password(!strcmp(mode, "open") ? "" : password);
+    wifi_setup_clear(password, sizeof(password));
+    wifi_setup_clear(confirm, sizeof(confirm));
+    if (err != ESP_OK) {
+        json(h, "500 Internal Server Error", "{\"error\":\"save_failed\"}");
+        return;
+    }
+    get_hotspot(h);
+}
+
 static void save_usbip(airprint_http_t *h, const char *body, size_t len)
 {
     char csrf[WIFI_SETUP_TOKEN_BYTES + 1];
@@ -424,6 +472,7 @@ static bool admin_route(const char *method, const char *path)
     size_t n = strcspn(path, "?#");
     if (path_eq(path, n, PRINT_PATH) || path_eq(path, n, HEALTH_PATH) || path_eq(path, n, NETWORK_PATH) ||
         path_eq(path, n, USBIP_PATH) || path_eq(path, n, LED_PATH) || path_eq(path, n, ACCESS_PATH) ||
+        path_eq(path, n, HOTSPOT_PATH) ||
         path_eq(path, n, "/api/settings/cloud") || path_eq(path, n, "/api/settings/recovery") ||
         path_eq(path, n, FACTORY_RESET_PATH) || path_eq(path, n, DRIVER_PACK_PATH) ||
         path_eq(path, n, "/api/usb-diagnostics")) return true;
@@ -672,7 +721,8 @@ bool management_http(airprint_http_t *h, const char *method, const char *path)
     bool quality = path_eq(path, n, PRINT_PATH);
     bool led = path_eq(path, n, LED_PATH);
     bool access = path_eq(path, n, ACCESS_PATH);
-    if (!s_hooks || (!cups && !cloud && !drvpack && !usbip && !led && !quality && !network && !queues && !access)) return false;
+    bool hotspot = path_eq(path, n, HOTSPOT_PATH);
+    if (!s_hooks || (!cups && !cloud && !drvpack && !usbip && !led && !quality && !network && !queues && !access && !hotspot)) return false;
     // Keep Host/CSRF and USB/IP setup restrictions even with administrator login.
     if (!local_authority(h)) {
         airprint_http_close_after_response(h);
@@ -686,6 +736,7 @@ bool management_http(airprint_http_t *h, const char *method, const char *path)
         if (usbip) get_usbip(h);
         else if (quality) get_print_quality(h);
         else if (led) get_led(h);
+        else if (hotspot) get_hotspot(h);
         else if (network) get_network(h);
         else if (queues) printer_queues_list(h, admin_state() == ADMIN_OPEN || admin_session_valid(airprint_http_admin_session(h)) ? csrf : "");
         else get_access(h);
@@ -699,7 +750,7 @@ bool management_http(airprint_http_t *h, const char *method, const char *path)
         }
         int64_t len = airprint_http_body_length(h);
         if (strcmp(airprint_http_content_type(h), SETTINGS_TYPE) || len <= 0 ||
-            len > (usbip || led || quality ? 160 : network ? WIFI_SETUP_FORM_MAX : queues ? PRINTER_QUEUE_FORM_MAX : ACCESS_FORM_MAX)) {
+            len > (usbip || led || quality ? 160 : hotspot ? WIFI_SETUP_AP_FORM_MAX : network ? WIFI_SETUP_FORM_MAX : queues ? PRINTER_QUEUE_FORM_MAX : ACCESS_FORM_MAX)) {
             airprint_http_close_after_response(h);
             json(h, "400 Bad Request", "{\"error\":\"invalid_request\"}");
             return true;
@@ -716,6 +767,7 @@ bool management_http(airprint_http_t *h, const char *method, const char *path)
         } else if (usbip) save_usbip(h, body, (size_t)len);
         else if (quality) save_print_quality(h, body, (size_t)len);
         else if (led) save_led(h, body, (size_t)len);
+        else if (hotspot) save_hotspot(h, body, (size_t)len);
         else if (network) save_network(h, body, (size_t)len);
         else if (queues) {
             const char *error = printer_queues_update(h, body, (size_t)len, csrf);

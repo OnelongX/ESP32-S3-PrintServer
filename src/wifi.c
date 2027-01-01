@@ -533,6 +533,19 @@ esp_err_t wifi_update_network_config(const wifi_setup_network_t *network)
     return err;
 }
 
+esp_err_t wifi_update_ap_password(const char *password)
+{
+    if (!wifi_setup_ap_setting_valid(password)) return ESP_ERR_INVALID_ARG;
+    esp_err_t err = wifi_setup_ap_save(password);
+    if (err != ESP_OK) return err;
+    if (!s_ap_netif || !atomic_load(&s_ready)) return ESP_OK;
+    wifi_config_t ap;
+    build_ap_config(&ap);
+    err = esp_wifi_set_config(WIFI_IF_AP, &ap);
+    wifi_setup_clear(&ap, sizeof(ap));
+    return err;
+}
+
 bool wifi_configured(void)
 {
     return atomic_load(&s_configured);

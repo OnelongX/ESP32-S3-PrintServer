@@ -64,6 +64,14 @@ def function(source, name):
 def source_rules():
     config((ROOT / 'sdkconfig.defaults').read_text('utf8'), defaults=True)
     air = (ROOT / 'components/airprint/airprint.c').read_text('utf8')
+    rp = (ROOT / 'src/remote_print.inc').read_text('utf8')
+    require(re.search(r'^#define RP_PDF_STACK_SIZE \(64 \* 1024\)', rp, re.M),
+            'remote PDF needs a separate 64 KiB PSRAM stack')
+    for entry in ('remote_print', 'p2p_execute_job'):
+        body = function(rp, entry)
+        require('rp_open_pdf(' in body and 'rp_run_pdf(' in body and
+                not re.search(r'\b(pdf_open|pdf_render_page|rp_render_pdf_doc)\(', body),
+                f'{entry}: never parse or render PDF on the internal cloud stack')
     esp = (ROOT / 'src/airprint_esp.c').read_text('utf8')
     ota = (ROOT / 'src/web_ota.c').read_text('utf8')
     scan = (ROOT / 'components/scanner/scan_service.c').read_text('utf8')
@@ -71,6 +79,7 @@ def source_rules():
     for src, name, cap, stack in (
         (air, 'listen_thread', 'SPIRAM', 'CONN_STACK_SIZE'),
         (air, 'start_pdf_worker', 'SPIRAM', 'PDF_STACK_SIZE'),
+        (rp, 'rp_run_pdf', 'SPIRAM', 'RP_PDF_STACK_SIZE'),
         (esp, 'web_http', 'INTERNAL', '12*1024'),
         (ota, 'web_ota_http', 'INTERNAL', '8*1024'),
     ):

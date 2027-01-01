@@ -487,6 +487,7 @@ struct webrtc_p2p {
     uint16_t port4;
     uint16_t port6;
     bool close_req;
+    bool handoff_req;
     bool peer_closed;
     uint64_t last_rx_ms;
 
@@ -1601,6 +1602,10 @@ void webrtc_p2p_request_close(webrtc_p2p_t *p) {
     if (p) p->close_req = true;
 }
 
+void webrtc_p2p_request_handoff(webrtc_p2p_t *p) {
+    if (p) p->handoff_req = true;
+}
+
 bool webrtc_p2p_peer_closed(const webrtc_p2p_t *p) {
     return !p || p->peer_closed;
 }
@@ -1664,7 +1669,7 @@ int webrtc_p2p_run(webrtc_p2p_t *p, uint32_t connect_timeout_ms, uint32_t idle_t
     uint64_t start_ms = wp_now_ms();
     p->last_rx_ms = start_ms;
 
-    while (!p->close_req && !p->peer_closed) {
+    while (!p->close_req && !p->handoff_req && !p->peer_closed) {
         if (p->cfg.stop && p->cfg.stop(p->cfg.ctx)) return -1;
         uint64_t now = wp_now_ms();
         if (!p->dc_open && now - start_ms >= connect_timeout_ms) {

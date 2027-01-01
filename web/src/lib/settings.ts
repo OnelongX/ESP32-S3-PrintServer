@@ -25,10 +25,13 @@ export class SettingsError extends Error {
   }
 }
 
-// A lost write response can follow a successful save. Only reads are retried.
+// A 503 on a QR lookup means the device did not accept it. Never replay
+// an upload, feedback, setting change or a POST with a lost response.
 export async function requestSettings<T>(url: string, init: RequestInit = {}): Promise<T> {
   const reading = !init.method || init.method.toUpperCase() === 'GET';
-  const attempts = reading ? 3 : 1;
+  const qrLookup = url === '/api/settings/cloud' && init.method === 'POST' &&
+    typeof init.body === 'string' && /^[^\n]+\nsupport:(invite|read:[a-f0-9]{32})$/.test(init.body);
+  const attempts = reading || qrLookup ? 3 : 1;
   for (let attempt = 0; attempt < attempts; attempt++) {
     try {
       const response = await fetch(url, { ...init, cache: 'no-store', signal: AbortSignal.timeout(8000) });
@@ -47,7 +50,7 @@ export async function requestSettings<T>(url: string, init: RequestInit = {}): P
         ? '读取设置时连接中断或超时，请确认设备在线后重试。'
         : '保存响应中断或超时，保存结果未知。请重新读取设置确认后再操作。');
       const temporary = failure.status === 0 || [408, 429, 502, 503, 504].includes(failure.status);
-      if (!reading || !temporary || attempt === attempts - 1) throw failure;
+      if (!(reading ? temporary : qrLookup && failure.status === 503) || attempt === attempts - 1) throw failure;
     }
     await new Promise(resolve => setTimeout(resolve, (attempt + 1) * 750));
   }

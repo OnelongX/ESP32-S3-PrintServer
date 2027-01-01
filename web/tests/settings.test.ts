@@ -47,6 +47,21 @@ test('settings never repeats a write with a lost response or busy reply', async 
   assert.equal(calls, 2);
 });
 
+test('QR lookup retries an explicit 503 but never a lost POST or feedback submission', async (t) => {
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls++;
+    if (calls === 2) return Response.json({ pending: true });
+    if (calls === 3) throw new TypeError('lost response');
+    return Response.json({error:'busy'}, {status:503});
+  });
+  const post = (v: string) => requestSettings('/api/settings/cloud', {method:'POST',body:'csrf\nsupport:'+v});
+  assert.deepEqual(await post('invite'), {pending:true});
+  await assert.rejects(post('read:'+'a'.repeat(32)), SettingsError);
+  await assert.rejects(post('feedback:{}'), SettingsError);
+  assert.equal(calls, 4);
+});
+
 test('settings retries a truncated JSON read', async (t) => {
   let calls = 0;
   t.mock.method(globalThis, 'fetch', async () => ++calls === 1

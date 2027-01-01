@@ -23,7 +23,7 @@ esp_err_t wifi_setup_ap_load(char out[WIFI_SETUP_AP_PASSWORD_SIZE])
         memcpy(out, initial, sizeof(initial));
         return ESP_OK;
     }
-    if (err == ESP_OK && wifi_setup_ap_password_valid(out))
+    if (err == ESP_OK && wifi_setup_ap_setting_valid(out))
         return ESP_OK;
     wifi_setup_clear(out, WIFI_SETUP_AP_PASSWORD_SIZE);
     return err == ESP_OK ? ESP_ERR_INVALID_STATE : err;
@@ -31,7 +31,7 @@ esp_err_t wifi_setup_ap_load(char out[WIFI_SETUP_AP_PASSWORD_SIZE])
 
 esp_err_t wifi_setup_ap_save(const char *password)
 {
-    if (!wifi_setup_ap_password_valid(password))
+    if (!wifi_setup_ap_setting_valid(password))
         return ESP_ERR_INVALID_ARG;
     nvs_handle_t nvs;
     esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &nvs);

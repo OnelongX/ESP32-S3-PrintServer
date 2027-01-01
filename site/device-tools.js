@@ -1,4 +1,4 @@
-import {lanHost,getPackage,program} from './flash-core.js';
+import {lanHost,getPackage,getStableRelease,program} from './flash-core.js';
 
 const $=id=>document.getElementById(id);
 const supported=!!navigator.serial&&isSecureContext;
@@ -84,6 +84,14 @@ $('ota-download').onclick=async()=>{
   finally{$('ota-download').disabled=false;}
 };
 const file=$('flash-file'),bar=$('flash-progress'),output=$('flash-output');
+let stableLabel=$('flash-source').textContent;
+getStableRelease().then(r=>{
+  stableLabel='官网稳定版 · '+r.version;
+  if(!file.files[0])$('flash-source').textContent=stableLabel;
+  $('ota-download').textContent='下载官方稳定版 ('+r.version+')';
+  const hv=$('hero-version');
+  if(hv)hv.textContent='v'+r.version;
+}).catch(()=>{});
 function log(message,kind=''){
   const line=String(message).trim();
   if(!line)return;
@@ -109,7 +117,7 @@ file.onchange=()=>{
   const selected=file.files[0];
   $('flash-stable').hidden=!selected;
   bar.hidden=true;
-  $('flash-source').textContent=selected?selected.name:'官网稳定版';
+  $('flash-source').textContent=selected?selected.name:stableLabel;
   file.setCustomValidity(selected&&!/\.espota$/i.test(selected.name)?'请选择 .espota 签名包。应用 .bin 和全量 full.bin 不能直接刷入。':'');
   refresh();
   if(!file.validity.valid){report(file.validationMessage,'fail');return;}

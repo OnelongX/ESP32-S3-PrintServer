@@ -1,4 +1,4 @@
-import {boot,partitions,key} from './assets/n16r8.js';
+import {boot,partitions,key,nextKey} from './assets/n16r8.js';
 const origin='https://oneprint.cloud',target='esp32s3-n16r8';
 const max=4194444;
 const hex=bytes=>Array.from(bytes,x=>x.toString(16).padStart(2,'0')).join('');
@@ -28,8 +28,13 @@ export async function verifyPackage(pkg,release){
     pkg[163]===1&&view.getUint32(172,true)===0xabcd5432&&text(188,32)===text(8,32)&&
     text(220,32)==='usb_host_probe'.padEnd(32,'\0')&&text(428,17)==='ESPPRINT/N16R8/1\0');
   if(release)requireValid(release.version===version&&release.size===pkg.length&&release.sha256===await sha(pkg),'文件与稳定版清单不一致，已停止。');
-  const publicKey=await crypto.subtle.importKey('raw',key,{name:'ECDSA',namedCurve:'P-256'},false,['verify']);
-  requireValid(await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},publicKey,pkg.subarray(76,140),pkg.subarray(0,76)),'固件签名不正确。');
+  let sigOk=false;
+  for(const rawKey of [key,nextKey]){
+    if(!(rawKey instanceof Uint8Array)||rawKey.length!==65)continue;
+    const publicKey=await crypto.subtle.importKey('raw',rawKey,{name:'ECDSA',namedCurve:'P-256'},false,['verify']);
+    if(await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},publicKey,pkg.subarray(76,140),pkg.subarray(0,76))){sigOk=true;break;}
+  }
+  requireValid(sigOk,'固件签名不正确。');
   const digest=await sha(pkg.subarray(140,-32));
   requireValid(digest===hex(pkg.subarray(-32))&&digest===hex(pkg.subarray(44,76)),'固件内容不完整，请重新下载。');
   return {pkg,version};
@@ -49,17 +54,22 @@ async function get(url,limit){
   }finally{await reader.cancel().catch(()=>{});}
   return buf.subarray(0,offset);
 }
+export async function getStableRelease(){
+  const index=JSON.parse(new TextDecoder().decode(await get(origin+'/api/v1/ota/'+target+'/stable.json',1024)));
+  const r=index.release;
+  requireValid(index.schema===1&&index.target===target&&index.channel==='stable'&&r&&
+    format.test(r.version)&&r.version.length<32&&
+    /^[a-f0-9]{64}$/.test(r.sha256)&&Number.isSafeInteger(r.size)&&r.size>=4236&&r.size<=max&&
+    r.url===origin+'/ota/v1/'+target+'/'+r.sha256+'.espota','稳定版清单无效或尚未发布。');
+  return r;
+}
 export async function getPackage(file){
   if(file){
     requireValid(/\.espota$/i.test(file.name),'请选择 .espota 签名包。应用 .bin 和全量 full.bin 不能直接在这里刷入。');
     requireValid(file.size<=max&&file.size>=4236);
     return verifyPackage(new Uint8Array(await file.arrayBuffer()));
   }
-  const index=JSON.parse(new TextDecoder().decode(await get(origin+'/api/v1/ota/'+target+'/stable.json',1024)));
-  const r=index.release;
-  requireValid(index.schema===1&&index.target===target&&index.channel==='stable'&&r&&
-    /^[a-f0-9]{64}$/.test(r.sha256)&&Number.isSafeInteger(r.size)&&r.size>=4236&&r.size<=max&&
-    r.url===origin+'/ota/v1/'+target+'/'+r.sha256+'.espota','稳定版清单无效或尚未发布。');
+  const r=await getStableRelease();
   return verifyPackage(await get(r.url,r.size),r);
 }
 export async function program(port,verified,progress,log=()=>{}){

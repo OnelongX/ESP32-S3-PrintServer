@@ -52,7 +52,7 @@
   <main id="main" tabindex="-1">
     <section class="hero shell" aria-labelledby="hero-title">
       <div class="hero-copy">
-        <p class="hero-label"><span class="signal"></span> 开源打印与扫描桥</p>
+        <p class="hero-label"><span class="signal"></span> 开源打印与扫描桥 · <span id="hero-version">v0.5.24</span></p>
         <h1 id="hero-title">旧打印机，<br><em>也能无线打印。</em></h1>
         <p class="hero-lead">用 OnePrint 把兼容的 USB 一体机接入 Wi‑Fi。手机和电脑都能打印，浏览器里就能扫描。</p>
         <div class="actions">
@@ -103,7 +103,7 @@
             <h3>安装 OnePrint 固件</h3>
             <p>用数据线连接 <b>ESP32-S3-N16R8</b> 的 UART 口，关闭其他串口软件。</p>
             <div class="package-line">
-              <svg class="icon" aria-hidden="true"><use href="#i-chip"/></svg><div><strong id="flash-source">官网稳定版</strong><small>自动配齐引导和分区表，仅需 .espota</small></div>
+              <svg class="icon" aria-hidden="true"><use href="#i-chip"/></svg><div><strong id="flash-source">官网稳定版 · 0.5.24</strong><small>自动配齐引导和分区表，仅需 .espota</small></div>
               <label class="button button-outline" for="flash-file">选择本地包</label>
               <input id="flash-file" class="sr-only" type="file" accept=".espota">
               <button class="tool-link" id="flash-stable" hidden>切回稳定版</button>
@@ -160,7 +160,7 @@
           <div data-pane="ota" hidden>
             <h3>无线更新，保留现有配置</h3><p>连接与设备相同的局域网，填写设备地址，进入更新页检查并安装固件。也可以先下载官方签名包，再在设备页面上传。</p>
             <p><a class="tool-link" href="/oneprinthp/">下载 OnePrintHP 专用升级包 ↗</a></p>
-            <div class="tool-line"><button id="ota-download" class="button button-outline">下载官方稳定版</button><span id="download-result" role="status"></span></div>
+            <div class="tool-line"><button id="ota-download" class="button button-outline">下载官方稳定版 (0.5.24)</button><span id="download-result" role="status"></span></div>
           </div>
           <div data-pane="debug" hidden>
             <h3>查看串口日志</h3><p>使用 UART 数据口，波特率 115200。日志仅在当前页面显示，最多保留最近 32,768 个字符。分享前请检查敏感信息。</p>

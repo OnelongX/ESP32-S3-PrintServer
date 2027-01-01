@@ -920,6 +920,14 @@ static void recovery_selftest(void)
     }
     if (nvs_open("cloud_v1", NVS_READWRITE, &h) == ESP_OK) {
         nvs_set_u8(h, "config", one);
+        nvs_set_u8(h, "sign_p256", one);
+        nvs_set_u8(h, "sign_bound", one);
+        nvs_set_u8(h, "receipt", one);
+        nvs_set_u8(h, "pending", one);
+        nvs_set_u8(h, "profile", one);
+        nvs_set_u8(h, "opd_dev", one);
+        nvs_set_u8(h, "drvpack", one);
+        nvs_set_u8(h, "print_optin", one);
         nvs_commit(h);
         nvs_close(h);
     }
@@ -962,7 +970,15 @@ static void recovery_selftest(void)
         ok = false;
     }
     if (nvs_open("cloud_v1", NVS_READONLY, &h) == ESP_OK) {
-        ok = ok && nvs_get_u8(h, "config", &value) == ESP_ERR_NVS_NOT_FOUND;
+        ok = ok && nvs_get_u8(h, "config", &value) == ESP_OK && value == 1;
+        ok = ok && nvs_get_u8(h, "sign_p256", &value) == ESP_OK && value == 1;
+        ok = ok && nvs_get_u8(h, "sign_bound", &value) == ESP_OK && value == 1;
+        ok = ok && nvs_get_u8(h, "receipt", &value) == ESP_ERR_NVS_NOT_FOUND;
+        ok = ok && nvs_get_u8(h, "pending", &value) == ESP_ERR_NVS_NOT_FOUND;
+        ok = ok && nvs_get_u8(h, "profile", &value) == ESP_ERR_NVS_NOT_FOUND;
+        ok = ok && nvs_get_u8(h, "opd_dev", &value) == ESP_ERR_NVS_NOT_FOUND;
+        ok = ok && nvs_get_u8(h, "drvpack", &value) == ESP_ERR_NVS_NOT_FOUND;
+        ok = ok && nvs_get_u8(h, "print_optin", &value) == ESP_ERR_NVS_NOT_FOUND;
         nvs_close(h);
     } else {
         ok = false;
@@ -973,7 +989,7 @@ static void recovery_selftest(void)
     } else {
         ok = false;
     }
-    // Factory reset must wipe every namespace, including ap_pass_v1 and lan_admin.
+    // Factory reset must wipe every namespace, including ap_pass_v1, lan_admin and cloud_v1.
     if (nvs_open("net_setup", NVS_READWRITE, &h) == ESP_OK) {
         nvs_set_u8(h, "ap_pass_v1", one);
         nvs_set_u8(h, "setup_once", one);
@@ -998,6 +1014,7 @@ static void recovery_selftest(void)
     ok = ok && recovery_factory_clear_nvs();
     ok = ok && nvs_open("net_setup", NVS_READONLY, &h) == ESP_ERR_NVS_NOT_FOUND;
     ok = ok && nvs_open("lan_admin", NVS_READONLY, &h) == ESP_ERR_NVS_NOT_FOUND;
+    ok = ok && nvs_open("cloud_v1", NVS_READONLY, &h) == ESP_ERR_NVS_NOT_FOUND;
     ok = ok && nvs_open("oneprint", NVS_READONLY, &h) == ESP_ERR_NVS_NOT_FOUND;
     ok = ok && nvs_open("recovery", NVS_READONLY, &h) == ESP_ERR_NVS_NOT_FOUND;
     recovery_clear_crash_count();

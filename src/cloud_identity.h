@@ -50,10 +50,15 @@ static bool open_signer(psa_key_id_t *key,bool creating) {
     uint8_t owner[32],legacy_owner[32];
     if(!identity_owner(owner))return false;
     nvs_handle_t h;
-    if(nvs_open(NS,NVS_READONLY,&h)!=ESP_OK)return false;
     size_t len=sizeof rec;
-    esp_err_t status=nvs_get_blob(h,"sign_p256",&rec,&len);
-    nvs_close(h);
+    esp_err_t status=ESP_ERR_NVS_NOT_FOUND;
+    esp_err_t open_err=nvs_open(NS,NVS_READONLY,&h);
+    if(open_err==ESP_OK){
+        status=nvs_get_blob(h,"sign_p256",&rec,&len);
+        nvs_close(h);
+    }else if(!creating||open_err!=ESP_ERR_NVS_NOT_FOUND){
+        return false;
+    }
     bool ok=false;
     psa_key_attributes_t a=PSA_KEY_ATTRIBUTES_INIT;
     psa_set_key_type(&a,PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_R1));
@@ -97,6 +102,13 @@ static bool registration_body(char out[192]) {
     hex(pub,raw,sizeof raw);
     int len=snprintf(out,192,"{\"mac\":\"%s\",\"publicKey\":\"%s\"}",factory_mac,pub);
     return len>0&&len<192;
+}
+
+static void clear_sign_bound(void) {
+    nvs_handle_t h;
+    if(nvs_open(NS,NVS_READWRITE,&h)!=ESP_OK)return;
+    if(nvs_erase_key(h,"sign_bound")==ESP_OK)nvs_commit(h);
+    nvs_close(h);
 }
 
 static bool device_headers(esp_http_client_handle_t c,request_stamp_t *s,const char *type) {

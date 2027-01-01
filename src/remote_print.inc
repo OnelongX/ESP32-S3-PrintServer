@@ -6,6 +6,8 @@ typedef struct {
     bool wrote, ipp, ipp_dirty;
     unsigned ipp_exchanges;
     esp_http_client_handle_t cli;
+    webrtc_p2p_t *p2p;
+    int64_t last_p2p_poll_us;
     char id[37];
     char reason[32];
     int page_cur;
@@ -16,6 +18,7 @@ typedef struct {
     size_t output;
     char root[65];
     uint16_t first_block;
+    bool has_block_fmt;
     bool z1;
     bool invalid;
 } remote_fetch_hdr_t;
@@ -26,6 +29,15 @@ typedef struct {
     psa_hash_operation_t *whole;
 } remote_stream_ctx_t;
 
+static void remote_p2p_pump(remote_transfer_t *t) {
+    if (!t || !t->p2p) return;
+    int64_t now_us = esp_timer_get_time();
+    if (now_us - t->last_p2p_poll_us >= 25000LL) {
+        t->last_p2p_poll_us = now_us;
+        webrtc_p2p_poll(t->p2p, 0);
+    }
+}
+
 static bool remote_stop(void *ctx) {
     remote_transfer_t *t=ctx;
     return !atomic_load(&remote_enabled) || !enabled(0) || atomic_load(&usbip_mode) ||
@@ -35,6 +47,7 @@ static bool remote_stop(void *ctx) {
 
 static int remote_write(void *ctx,const uint8_t *b,size_t n) {
     remote_transfer_t *t=ctx;
+    remote_p2p_pump(t);
     if (remote_stop(t)) return -1;
     // Spooling is reversible on small IPP requests; once large chunked jobs spill
     // onto USB bulk OUT, mark wrote so failures become uncertain, never replayed.
@@ -51,6 +64,7 @@ static int remote_write(void *ctx,const uint8_t *b,size_t n) {
 
 static int remote_sync(void *ctx,const char *what) {
     remote_transfer_t *t=ctx;
+    remote_p2p_pump(t);
     if (remote_stop(t)) return -1;
     if (t->ipp) {
         if (!what) return 0; // Defer final commit sync until full stream authenticates.
@@ -96,8 +110,10 @@ static esp_err_t remote_fetch_header(esp_http_client_event_t *e) {
         if (h->root[0]||strlen(v)!=64) h->invalid=true;
         else memcpy(h->root,v,65);
     } else if (!strcasecmp(e->header_key,"X-OnePrint-Block-Format")) {
-        if (!strcmp(v,"sha256-32k-z1")) h->z1=true;
-        else if (strcmp(v,"sha256-32k-v1")!=0) h->invalid=true;
+        if (h->has_block_fmt) h->invalid=true;
+        else if (!strcmp(v,"sha256-32k-z1")) { h->has_block_fmt=true; h->z1=true; }
+        else if (!strcmp(v,"sha256-32k-v1")) h->has_block_fmt=true;
+        else h->invalid=true;
     } else if (!strcasecmp(e->header_key,"X-OnePrint-First-Block")) {
         if (h->first_block||!*v||*v=='0'||strlen(v)>5||strspn(v,"0123456789")!=strlen(v)) h->invalid=true;
         else {
@@ -356,13 +372,15 @@ static void remote_print(const char *id,const char *sha,const char *bytes,const 
            esp_http_client_write(stream_cli,fbody,fn)!=fn)goto cleanup;
         int64_t flen=esp_http_client_fetch_headers(stream_cli);
         if(esp_http_client_get_status_code(stream_cli)!=200||esp_http_client_is_chunked_response(stream_cli))goto cleanup;
-        framed=hdr.output||hdr.root[0]||hdr.z1;
+        const bool any_frame=hdr.output||hdr.root[0]||hdr.has_block_fmt||hdr.first_block;
+        framed=hdr.output&&hdr.root[0]&&(hdr.z1?hdr.first_block>=37u:!hdr.first_block);
+        if(hdr.invalid||(!framed&&any_frame))goto cleanup;
         if(framed) {
             uint8_t root_hash[32];
             bool wire_len_ok = hdr.z1
-                ? (hdr.first_block>=37u && flen>=(int64_t)hdr.first_block && flen<=(int64_t)(n + 36u*((n+RP_BLOCK_DATA_MAX-1u)/RP_BLOCK_DATA_MAX)))
+                ? (flen>=(int64_t)hdr.first_block && flen<=(int64_t)(n + 36u*((n+RP_BLOCK_DATA_MAX-1u)/RP_BLOCK_DATA_MAX)))
                 : (flen==(int64_t)rp_framed_wire_size(n));
-            if(hdr.invalid||hdr.output!=n||!wire_len_ok||!unhex(hdr.root,root_hash,32))
+            if(hdr.output!=n||!wire_len_ok||!unhex(hdr.root,root_hash,32))
                 goto cleanup;
             size_t spool_need = hdr.z1 ? RP_BLOCK_Z1_SPOOL_BYTES : ((n>RP_BLOCK_DATA_MAX?RP_BLOCK_DATA_MAX:n)+32u);
             uint8_t *blk_mem = NULL;
@@ -540,29 +558,63 @@ cleanup:
 
 #define RP_P2P_MAX_BYTES (4u * 1024u * 1024u)
 
-static bool p2p_http_post(const char *body, size_t body_len, char *out, size_t out_cap, size_t *out_len) {
-    if (!enabled(0)) return false;
-    esp_http_client_handle_t c = client_sized_keepalive(HOST "/api/v1/control/p2p", 1024, 5000, false);
-    if (!c) return false;
-    esp_http_client_set_method(c, HTTP_METHOD_POST);
-    bool ok = signed_json(c, "p2p", body, body_len) &&
-              esp_http_client_open(c, (int)body_len) == ESP_OK &&
-              esp_http_client_write(c, body, (int)body_len) == (int)body_len;
-    int64_t rlen = ok ? esp_http_client_fetch_headers(c) : -1;
-    ok = ok && esp_http_client_get_status_code(c) == 200 && !esp_http_client_is_chunked_response(c) && rlen >= 0;
-    size_t got_total = 0;
-    if (ok && out && out_cap > 0) {
-        if ((size_t)rlen >= out_cap) ok = false;
-        while (ok && got_total < (size_t)rlen) {
-            int k = esp_http_client_read(c, out + got_total, (int)((size_t)rlen - got_total));
-            if (k <= 0) { ok = false; break; }
-            got_total += (size_t)k;
-        }
-        if (ok) out[got_total] = 0;
+static void p2p_close_client(esp_http_client_handle_t *cli) {
+    if (cli && *cli) {
+        esp_http_client_cleanup(*cli);
+        *cli = NULL;
     }
-    if (ok && out_len) *out_len = got_total;
-    esp_http_client_cleanup(c);
-    return ok;
+}
+
+static bool p2p_http_post(esp_http_client_handle_t *cli, const char *op,
+                          const char *body, size_t body_len,
+                          char *out, size_t out_cap, size_t *out_len) {
+    if (!enabled(0) || !cli) return false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool reused = (*cli != NULL);
+        if (!*cli) {
+            *cli = client_sized_keepalive(HOST "/api/v1/control/p2p", 1024, 4500, true);
+            if (!*cli) return false;
+        }
+        esp_http_client_handle_t c = *cli;
+        if (reused) esp_http_client_clear_response_buffer(c);
+        esp_http_client_set_method(c, HTTP_METHOD_POST);
+        bool sent = signed_json(c, "p2p", body, body_len) &&
+                    esp_http_client_open(c, (int)body_len) == ESP_OK &&
+                    esp_http_client_write(c, body, (int)body_len) == (int)body_len;
+        int64_t rlen = sent ? esp_http_client_fetch_headers(c) : -1;
+        bool ok = sent && esp_http_client_get_status_code(c) == 200 &&
+                  !esp_http_client_is_chunked_response(c) && rlen >= 0;
+        size_t got_total = 0;
+        if (ok) {
+            if (out && out_cap > 0) {
+                if ((size_t)rlen >= out_cap) ok = false;
+                while (ok && got_total < (size_t)rlen) {
+                    int k = esp_http_client_read(c, out + got_total, (int)((size_t)rlen - got_total));
+                    if (k <= 0) { ok = false; break; }
+                    got_total += (size_t)k;
+                }
+                if (ok) out[got_total] = 0;
+            } else if (rlen <= 256) {
+                char drain[64];
+                while (got_total < (size_t)rlen) {
+                    size_t rem = (size_t)rlen - got_total;
+                    int k = esp_http_client_read(c, drain, (int)(rem > sizeof drain ? sizeof drain : rem));
+                    if (k <= 0) { ok = false; break; }
+                    got_total += (size_t)k;
+                }
+            } else {
+                ok = false;
+            }
+            ok = ok && esp_http_client_is_complete_data_received(c);
+        }
+        if (ok) {
+            if (out_len) *out_len = got_total;
+            return true;
+        }
+        p2p_close_client(cli);
+        if (!reused || (sent && op && !strcmp(op, "start"))) return false;
+    }
+    return false;
 }
 
 typedef struct {
@@ -578,12 +630,30 @@ typedef struct {
     uint8_t expected_sha[32];
     char type[16];
     bool begun;
+    bool rx_done;
+    bool sent_final;
     bool started_on_server;
     const char *status;
 } p2p_job_ctx_t;
 
 static bool p2p_stop(void *ctx) {
     return remote_stop(((p2p_job_ctx_t *)ctx)->t);
+}
+
+static bool p2p_render_stop(void *ctx) {
+    remote_transfer_t *t = (remote_transfer_t *)ctx;
+    remote_p2p_pump(t);
+    return remote_stop(t);
+}
+
+static void p2p_flush_and_wait(webrtc_p2p_t *p, uint32_t max_ms) {
+    if (!p) return;
+    int64_t end_us = esp_timer_get_time() + (int64_t)max_ms * 1000LL;
+    while (!webrtc_p2p_peer_closed(p)) {
+        int64_t rem_ms = (end_us - esp_timer_get_time()) / 1000LL;
+        if (rem_ms <= 0) break;
+        webrtc_p2p_poll(p, rem_ms > 25 ? 25 : (uint32_t)rem_ms);
+    }
 }
 
 static void p2p_on_page(void *ctx, int page) {
@@ -594,6 +664,7 @@ static void p2p_on_page(void *ctx, int page) {
     char msg[64];
     int n = snprintf(msg, sizeof msg, "{\"op\":\"progress\",\"page\":%d}", page);
     if (n > 0 && n < (int)sizeof msg) webrtc_p2p_send_text(jc->p2p, msg, (size_t)n);
+    if (jc->p2p) webrtc_p2p_poll(jc->p2p, 0);
 }
 
 static bool p2p_parse_str_field(const char *json, const char *key, char *out, size_t cap) {
@@ -622,6 +693,7 @@ static void p2p_on_text(void *ctx, webrtc_p2p_t *p, const char *text, size_t len
         strcmp(jid, jc->t->id) != 0 || !unhex(jsha, jc->expected_sha, 32)) {
         const char *fb = "{\"op\":\"fallback\",\"reason\":\"invalid\"}";
         webrtc_p2p_send_text(p, fb, strlen(fb));
+        jc->sent_final = true;
         webrtc_p2p_request_close(p);
         return;
     }
@@ -637,6 +709,7 @@ static void p2p_on_text(void *ctx, webrtc_p2p_t *p, const char *text, size_t len
     if (!ok_type) {
         const char *fb = "{\"op\":\"fallback\",\"reason\":\"size\"}";
         webrtc_p2p_send_text(p, fb, strlen(fb));
+        jc->sent_final = true;
         webrtc_p2p_request_close(p);
         return;
     }
@@ -645,6 +718,7 @@ static void p2p_on_text(void *ctx, webrtc_p2p_t *p, const char *text, size_t len
         if (jc->payload) { sbuf_release(SBUF_PRINT, 0); jc->payload = NULL; }
         const char *fb = "{\"op\":\"fallback\",\"reason\":\"oom\"}";
         webrtc_p2p_send_text(p, fb, strlen(fb));
+        jc->sent_final = true;
         webrtc_p2p_request_close(p);
         return;
     }
@@ -658,12 +732,20 @@ static void p2p_on_text(void *ctx, webrtc_p2p_t *p, const char *text, size_t len
 
 static int p2p_on_binary(void *ctx, webrtc_p2p_t *p, const uint8_t *data, size_t len) {
     p2p_job_ctx_t *jc = (p2p_job_ctx_t *)ctx;
-    if (!jc->begun || !jc->payload || jc->got_bytes + len > jc->expected_bytes) return -1;
+    if (!jc->begun || jc->rx_done || !jc->payload || jc->got_bytes + len > jc->expected_bytes) return -1;
     memcpy(jc->payload + jc->got_bytes, data, len);
     jc->got_bytes += len;
-    if (jc->got_bytes < jc->expected_bytes) return 0;
+    if (jc->got_bytes == jc->expected_bytes) {
+        // Return immediately so sctp_handle_packet transmits the final SACK and
+        // unwinds DTLS/SCTP stack frames before mbedTLS / PDF / USB execution.
+        jc->rx_done = true;
+        webrtc_p2p_request_close(p);
+    }
+    return 0;
+}
 
-    // Full payload received over P2P: verify SHA-256 & pre-open PDF BEFORE touching USB!
+static void p2p_execute_job(p2p_job_ctx_t *jc, esp_http_client_handle_t *sig_cli) {
+    webrtc_p2p_t *p = jc->p2p;
     uint8_t actual[32];
     bool raster = rp_is_raster_type(jc->type);
     bool is_pdf = rp_is_pdf_type(jc->type);
@@ -698,11 +780,12 @@ static int p2p_on_binary(void *ctx, webrtc_p2p_t *p, const uint8_t *data, size_t
         if (row) free(row);
         const char *fb = "{\"op\":\"fallback\",\"reason\":\"verify\"}";
         webrtc_p2p_send_text(p, fb, strlen(fb));
-        webrtc_p2p_request_close(p);
-        return 0;
+        jc->sent_final = true;
+        return;
     }
 
-    // Acquire USB gate and notify server "start" (metadata only)
+    // Acquire USB gate and notify server "start" BEFORE claiming commit to browser.
+    // Any failure prior to "start" has 0 USB writes and cleanly triggers cloud fallback.
     bool owns = false;
     if (jc->t->ipp) {
         owns = (usb_ipp_open(jc->info.vid, jc->info.pid, 0, 0, !jc->info.ipp_usb_vendor) == 0);
@@ -712,61 +795,77 @@ static int p2p_on_binary(void *ctx, webrtc_p2p_t *p, const uint8_t *data, size_t
         if (owns) print_job_reset_sync();
 #endif
     }
-    if (!owns || remote_stop(jc->t) || print_job_usb_driver() != jc->drv || !printer_fw_ready_for_jobs()) {
-        ok = false;
-    } else {
-        char sbody[256], ack[8] = "";
-        int sn = snprintf(sbody, sizeof sbody,
-                          "{\"op\":\"start\",\"session\":\"%s\",\"id\":\"%s\",\"boot\":\"%s\",\"generation\":%u,\"format\":\"%s\",\"bytes\":%u}",
-                          jc->session, jc->t->id, boot_id, jc->t->generation, jc->type, (unsigned)jc->expected_bytes);
-        if (sn < 1 || sn >= (int)sizeof sbody || !p2p_http_post(sbody, (size_t)sn, ack, sizeof ack, NULL) || strcmp(ack, "OK") != 0) {
-            ok = false;
-        } else {
-            jc->started_on_server = true;
-            jc->t->deadline = esp_timer_get_time() + 180000000LL;
-            int want_sides = rp_type_sides(jc->type);
-            printer_io_t io = {
-                .ctx = jc->t, .write = remote_write, .sync = remote_sync, .read = remote_read,
-                .stopped = remote_stop, .note = remote_io_note,
-                .sides = (want_sides && printer_driver_duplex(jc->drv, jc->info.device_id)) ? want_sides : 0,
-            };
-            if (is_pdf) {
-                ok = rp_render_pdf_doc(jc->drv, &io, pdf_doc, remote_stop, p2p_on_page, jc) == 0;
-            } else if (raster) {
-                rp_mem_cursor_t cur = {.buf = jc->payload, .len = jc->expected_bytes, .pos = 0};
-                ok = rp_render_raster_ex(jc->drv, &io, rp_mem_read, &cur, rp_type_requires_color(jc->type), remote_stop, p2p_on_page, jc) == 0;
-            } else if (mono600) {
-                ok = rp_render_mono600(jc->drv, &io, jc->payload, jc->expected_bytes, row, remote_stop) == 0;
-            } else {
-                ok = rp_render(jc->drv, &io, jc->payload, jc->expected_bytes, row, remote_stop) == 0;
-            }
-            if (jc->t->ipp) {
-                if (ok && !remote_stop(jc->t)) {
-                    if (jc->t->ipp_dirty) {
-                        jc->t->wrote = true;
-                        jc->t->ipp_dirty = false;
-                        ok = usb_ipp_sync() == 0 && !remote_stop(jc->t);
-                    }
-                } else ok = false;
-            } else {
-                ok = ok && jc->t->wrote && !remote_stop(jc->t) && cups_sink_flush() == ESP_OK && !remote_stop(jc->t);
-            }
+    char sbody[256], ack[8] = "";
+    int sn = snprintf(sbody, sizeof sbody,
+                      "{\"op\":\"start\",\"session\":\"%s\",\"id\":\"%s\",\"boot\":\"%s\",\"generation\":%u,\"format\":\"%s\",\"bytes\":%u}",
+                      jc->session, jc->t->id, boot_id, jc->t->generation, jc->type, (unsigned)jc->expected_bytes);
+    bool start_ok = owns && !remote_stop(jc->t) && print_job_usb_driver() == jc->drv &&
+                    printer_fw_ready_for_jobs() && sn > 0 && sn < (int)sizeof sbody &&
+                    p2p_http_post(sig_cli, "start", sbody, (size_t)sn, ack, sizeof ack, NULL) &&
+                    strcmp(ack, "OK") == 0;
+    if (!start_ok) {
+        if (owns) {
+            if (jc->t->ipp) usb_ipp_close();
+            else cups_sink_end(false);
         }
+        if (pdf_doc) pdf_close(pdf_doc);
+        if (row) { erase(row, row_bytes); free(row); }
+        const char *fb = "{\"op\":\"fallback\",\"reason\":\"busy\"}";
+        webrtc_p2p_send_text(p, fb, strlen(fb));
+        jc->sent_final = true;
+        return;
     }
-    if (owns) {
-        if (jc->t->ipp) usb_ipp_close();
-        else cups_sink_end(jc->t->wrote && !ok);
+
+    // Release signaling TLS session before rendering/USB streaming.
+    p2p_close_client(sig_cli);
+    jc->started_on_server = true;
+    jc->t->deadline = esp_timer_get_time() + 180000000LL;
+    jc->t->p2p = p;
+    jc->t->last_p2p_poll_us = esp_timer_get_time();
+    const char *started_msg = "{\"op\":\"started\"}";
+    webrtc_p2p_send_text(p, started_msg, strlen(started_msg));
+    webrtc_p2p_poll(p, 0);
+
+    int want_sides = rp_type_sides(jc->type);
+    printer_io_t io = {
+        .ctx = jc->t, .write = remote_write, .sync = remote_sync, .read = remote_read,
+        .stopped = p2p_render_stop, .note = remote_io_note,
+        .sides = (want_sides && printer_driver_duplex(jc->drv, jc->info.device_id)) ? want_sides : 0,
+    };
+    if (is_pdf) {
+        ok = rp_render_pdf_doc(jc->drv, &io, pdf_doc, p2p_render_stop, p2p_on_page, jc) == 0;
+    } else if (raster) {
+        rp_mem_cursor_t cur = {.buf = jc->payload, .len = jc->expected_bytes, .pos = 0};
+        ok = rp_render_raster_ex(jc->drv, &io, rp_mem_read, &cur, rp_type_requires_color(jc->type), p2p_render_stop, p2p_on_page, jc) == 0;
+    } else if (mono600) {
+        ok = rp_render_mono600(jc->drv, &io, jc->payload, jc->expected_bytes, row, p2p_render_stop) == 0;
+    } else {
+        ok = rp_render(jc->drv, &io, jc->payload, jc->expected_bytes, row, p2p_render_stop) == 0;
     }
+    if (jc->t->ipp) {
+        if (ok && !remote_stop(jc->t)) {
+            if (jc->t->ipp_dirty) {
+                jc->t->wrote = true;
+                jc->t->ipp_dirty = false;
+                ok = usb_ipp_sync() == 0 && !remote_stop(jc->t);
+            }
+        } else ok = false;
+    } else {
+        ok = ok && jc->t->wrote && !remote_stop(jc->t) && cups_sink_flush() == ESP_OK && !remote_stop(jc->t);
+    }
+    jc->t->p2p = NULL;
+    if (jc->t->ipp) usb_ipp_close();
+    else cups_sink_end(jc->t->wrote && !ok);
     if (pdf_doc) pdf_close(pdf_doc);
     if (row) { erase(row, row_bytes); free(row); }
+
     jc->status = ok ? "sent" : jc->t->wrote ? "uncertain" : "failed";
     char done_msg[160];
     int dn = snprintf(done_msg, sizeof done_msg,
                       "{\"op\":\"done\",\"state\":\"%s\",\"page\":%d,\"reason\":\"%s\"}",
                       jc->status, jc->t->page_cur, jc->t->reason);
     if (dn > 0 && dn < (int)sizeof done_msg) webrtc_p2p_send_text(p, done_msg, (size_t)dn);
-    webrtc_p2p_request_close(p);
-    return 0;
+    jc->sent_final = true;
 }
 
 static void remote_p2p(const char *session, const char *id, const char *generation) {
@@ -786,6 +885,7 @@ static void remote_p2p(const char *session, const char *id, const char *generati
     char *offer_sdp = (char *)rp_alloc_psram(6145);
     char *answer_sdp = (char *)rp_alloc_psram(2048);
     char *ans_json = (char *)rp_alloc_psram(4608);
+    esp_http_client_handle_t sig_cli = NULL;
     webrtc_p2p_t *p2p = NULL;
     p2p_job_ctx_t jc = {.t = &t, .drv = drv, .info = info, .session = session, .status = "failed"};
     if (!offer_sdp || !answer_sdp || !ans_json) goto cleanup;
@@ -794,7 +894,7 @@ static void remote_p2p(const char *session, const char *id, const char *generati
     int rn = snprintf(req, sizeof req, "{\"op\":\"accept\",\"session\":\"%s\",\"id\":\"%s\",\"boot\":\"%s\",\"generation\":%u}",
                       session, id, boot_id, t.generation);
     size_t offer_len = 0;
-    if (rn < 1 || rn >= (int)sizeof req || !p2p_http_post(req, (size_t)rn, offer_sdp, 6145, &offer_len) || offer_len < 32)
+    if (rn < 1 || rn >= (int)sizeof req || !p2p_http_post(&sig_cli, "accept", req, (size_t)rn, offer_sdp, 6145, &offer_len) || offer_len < 32)
         goto cleanup;
 
     webrtc_p2p_cfg_t cfg = {
@@ -813,7 +913,7 @@ static void remote_p2p(const char *session, const char *id, const char *generati
     if (!p2p) goto cleanup;
     jc.p2p = p2p;
 
-    // JSON-escape answer_sdp (including \r\n) and post back to signaling server
+    // JSON-escape answer_sdp (including \r\n) and post back over the reused keep-alive TLS client
     int pos = snprintf(ans_json, 4608, "{\"op\":\"answer\",\"session\":\"%s\",\"id\":\"%s\",\"boot\":\"%s\",\"generation\":%u,\"sdp\":\"",
                        session, id, boot_id, t.generation);
     for (size_t i = 0; answer_sdp[i] && pos < 4580; ++i) {
@@ -827,25 +927,33 @@ static void remote_p2p(const char *session, const char *id, const char *generati
     ans_json[pos++] = '}';
     ans_json[pos] = 0;
     free(answer_sdp); answer_sdp = NULL;
-    if (!p2p_http_post(ans_json, (size_t)pos, NULL, 0, NULL)) goto cleanup;
+    if (!p2p_http_post(&sig_cli, "answer", ans_json, (size_t)pos, NULL, 0, NULL)) goto cleanup;
     free(ans_json); ans_json = NULL;
 
-    webrtc_p2p_run(p2p, 6500, 15000);
+    if (webrtc_p2p_run(p2p, 6500, 15000) == 0 && jc.rx_done) {
+        p2p_execute_job(&jc, &sig_cli);
+    }
 
 cleanup:
-    if (p2p) webrtc_p2p_destroy(p2p);
+    t.p2p = NULL;
+    if (p2p) {
+        if (jc.sent_final) p2p_flush_and_wait(p2p, 150);
+        webrtc_p2p_destroy(p2p);
+    }
     if (jc.payload) { erase(jc.payload, jc.cap); sbuf_release(SBUF_PRINT, 0); }
     free(offer_sdp);
     free(answer_sdp);
     free(ans_json);
     uint8_t ack[2];
     if (jc.started_on_server) {
+        p2p_close_client(&sig_cli);
         if (!remote_request(id, jc.status, ack, 2, &t)) ESP_LOGW("cloud", "p2p receipt pending review");
         remote_close_client(&t);
     } else {
         char cbody[224];
         int cn = snprintf(cbody, sizeof cbody, "{\"op\":\"cancel\",\"session\":\"%s\",\"id\":\"%s\",\"boot\":\"%s\",\"generation\":%u}",
                           session, id, boot_id, t.generation);
-        if (cn > 0 && cn < (int)sizeof cbody) p2p_http_post(cbody, (size_t)cn, NULL, 0, NULL);
+        if (cn > 0 && cn < (int)sizeof cbody) p2p_http_post(&sig_cli, "cancel", cbody, (size_t)cn, NULL, 0, NULL);
+        p2p_close_client(&sig_cli);
     }
 }

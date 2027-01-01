@@ -45,6 +45,13 @@ webrtc_p2p_t *webrtc_p2p_create(const webrtc_p2p_cfg_t *cfg,
 // Returns 0 on clean close/stop, <0 on timeout/protocol error.
 int webrtc_p2p_run(webrtc_p2p_t *p, uint32_t connect_timeout_ms, uint32_t idle_timeout_ms);
 
+// Pump pending UDP/ICE/DTLS/SCTP packets and timers for up to wait_ms (0 = non-blocking).
+// Returns >=0 (number of packets processed) or <0 on invalid session.
+int webrtc_p2p_poll(webrtc_p2p_t *p, uint32_t wait_ms);
+
+// Return true if the remote peer sent DTLS close_notify or SCTP SHUTDOWN.
+bool webrtc_p2p_peer_closed(const webrtc_p2p_t *p);
+
 // Send a UTF-8 text message (PPID 51) back to the browser over the open DataChannel.
 int webrtc_p2p_send_text(webrtc_p2p_t *p, const char *text, size_t len);
 

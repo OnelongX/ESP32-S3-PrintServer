@@ -39,9 +39,12 @@ static void on_open(void *ctx, webrtc_p2p_t *p) {
 }
 
 static void on_text(void *ctx, webrtc_p2p_t *p, const char *text, size_t len) {
-    (void)len;
     p2p_recv_t *r = (p2p_recv_t *)ctx;
-    fprintf(stderr, "[host] rx text: %s\n", text);
+    if (text[len] != '\0' || strlen(text) != len) {
+        fprintf(stderr, "FAIL: on_text non-NUL-terminated payload (len=%zu)\n", len);
+        abort();
+    }
+    fprintf(stderr, "[host] rx text (%zu B): %.160s\n", len, text);
     const char *bp = strstr(text, "\"bytes\":");
     const char *sp = strstr(text, "\"sha256\":\"");
     if (bp && sp && strstr(text, "\"op\":\"begin\"")) {

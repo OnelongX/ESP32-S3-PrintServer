@@ -425,10 +425,12 @@ static bool build_self_signed_cert(wp_p256_t *key, const uint8_t pub65[65],
 
     uint8_t tbs_hash[32], sig_der[80];
     size_t sig_len = 0;
-    if (!wp_sha256(tbs, tbs_len, tbs_hash) || !wp_p256_sign_hash_der(key, tbs_hash, sig_der, &sig_len))
+    if (!wp_sha256(tbs, tbs_len, tbs_hash) ||
+        !wp_p256_sign_hash_der(key, tbs_hash, sig_der, &sig_len) ||
+        sig_len > sizeof(sig_der))
         return false;
 
-    uint8_t sig_bs[84], cert_body[460];
+    uint8_t sig_bs[84], cert_body[480];
     sig_bs[0] = 0x00;
     memcpy(sig_bs + 1, sig_der, sig_len);
     size_t cp = 0;
@@ -460,6 +462,7 @@ static bool build_self_signed_cert(wp_p256_t *key, const uint8_t pub65[65],
 #define WP_REASM_SLOT_MAX 1536
 #define WP_DTLS_HS_BUF 12288
 #define WP_DTLS_RX_MAX 4096
+#define WP_MSG_MAX 65536
 
 typedef struct {
     struct sockaddr_storage addr;
@@ -484,6 +487,8 @@ struct webrtc_p2p {
     uint16_t port4;
     uint16_t port6;
     bool close_req;
+    bool peer_closed;
+    uint64_t last_rx_ms;
 
     // ICE
     char local_ufrag[16];
@@ -556,11 +561,23 @@ struct webrtc_p2p {
     bool cum_tsn_init;
     wp_sctp_slot_t slots[WP_REASM_SLOTS];
 
-    // Reassembled multi-fragment SCTP user message (up to 64 KiB)
-    uint8_t msg_buf[65536];
+    // Reassembled multi-fragment SCTP user message (up to 64 KiB + NUL terminator)
+    uint8_t msg_buf[WP_MSG_MAX + 1];
     size_t msg_len;
     uint32_t msg_ppid;
     bool msg_active;
+
+    // PSRAM-backed packet/crypto scratch buffers (keeps FreeRTOS worker stack < 1.5 KiB)
+    uint8_t rx_buf[1600];
+    uint8_t stun_chk[512];
+    uint8_t dtls_pt[1600];
+    uint8_t dtls_tx_rec[1500];
+    uint8_t dtls_tx_hs[1200];
+    uint8_t dtls_tx_cert[600];
+    uint8_t sctp_chk[1500];
+    uint8_t sctp_tx_pkt[1380];
+    uint8_t sctp_tx_ch[1240];
+    wp_sctp_slot_t sctp_in_slot;
 };
 
 static void wp_rand_token(char *out, size_t len) {
@@ -668,12 +685,11 @@ static void stun_handle_packet(webrtc_p2p_t *p, const uint8_t *pkt, size_t len, 
         } else if (atype == 0x0025) {
             use_cand = true;
         } else if (atype == 0x0008 && alen == 20) {
-            uint8_t tmp[512];
-            if (pos <= sizeof(tmp)) {
-                memcpy(tmp, pkt, pos);
-                wr16(tmp + 2, (uint16_t)((pos - 20) + 24));
+            if (pos <= sizeof(p->stun_chk)) {
+                memcpy(p->stun_chk, pkt, pos);
+                wr16(p->stun_chk + 2, (uint16_t)((pos - 20) + 24));
                 uint8_t expected[20];
-                if (wp_hmac_sha1((const uint8_t *)p->local_pwd, strlen(p->local_pwd), tmp, pos, expected) &&
+                if (wp_hmac_sha1((const uint8_t *)p->local_pwd, strlen(p->local_pwd), p->stun_chk, pos, expected) &&
                     memcmp(expected, aval, 20) == 0) {
                     mi_ok = true;
                 }
@@ -728,6 +744,10 @@ static void stun_handle_packet(webrtc_p2p_t *p, const uint8_t *pkt, size_t len, 
 
 static bool stun_discover_srflx(int sock4, char ip_out[48], uint16_t *port_out) {
     static const char *const servers[] = {"stun.qq.com", "stun.miwifi.com"};
+    static struct in_addr cached_addr[2];
+    static bool cached_ok[2];
+    static uint64_t cached_until_ms = 0;
+
     uint8_t txid[12];
     wp_random(txid, 12);
     uint8_t req[20];
@@ -736,19 +756,37 @@ static bool stun_discover_srflx(int sock4, char ip_out[48], uint16_t *port_out) 
     wr32(req + 4, 0x2112A442u);
     memcpy(req + 8, txid, 12);
 
+    uint64_t start_ms = wp_now_ms();
+    bool cache_valid = (cached_until_ms > start_ms) && (cached_ok[0] || cached_ok[1]);
+    if (!cache_valid) {
+        cached_ok[0] = cached_ok[1] = false;
+        for (int i = 0; i < 2; ++i) {
+            if (i > 0 && cached_ok[0] && wp_now_ms() - start_ms >= 80) break;
+            struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_DGRAM};
+            struct addrinfo *res = NULL;
+            if (getaddrinfo(servers[i], "3478", &hints, &res) == 0 && res) {
+                cached_addr[i] = ((const struct sockaddr_in *)res->ai_addr)->sin_addr;
+                cached_ok[i] = true;
+                freeaddrinfo(res);
+            }
+        }
+        if (cached_ok[0] || cached_ok[1]) cached_until_ms = wp_now_ms() + 600000ULL;
+    }
+
     bool sent_any = false;
     for (int i = 0; i < 2; ++i) {
-        struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_DGRAM};
-        struct addrinfo *res = NULL;
-        if (getaddrinfo(servers[i], "3478", &hints, &res) == 0 && res) {
-            if (sendto(sock4, (const char *)req, sizeof(req), 0, res->ai_addr, res->ai_addrlen) == (int)sizeof(req))
-                sent_any = true;
-            freeaddrinfo(res);
-        }
+        if (!cached_ok[i]) continue;
+        struct sockaddr_in dst;
+        memset(&dst, 0, sizeof(dst));
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(3478);
+        dst.sin_addr = cached_addr[i];
+        if (sendto(sock4, (const char *)req, sizeof(req), 0, (const struct sockaddr *)&dst, sizeof(dst)) == (int)sizeof(req))
+            sent_any = true;
     }
     if (!sent_any) return false;
 
-    uint64_t deadline = wp_now_ms() + 350;
+    uint64_t deadline = wp_now_ms() + 220;
     while (wp_now_ms() < deadline) {
         fd_set rfds;
         FD_ZERO(&rfds);
@@ -801,7 +839,7 @@ static void dtls_transcript_add(webrtc_p2p_t *p, uint8_t hs_type, uint16_t msg_s
 
 static bool dtls_send_record(webrtc_p2p_t *p, uint8_t ctype, uint16_t epoch, const uint8_t *payload, size_t plen, bool cache_f1) {
     if (!p->peer_valid || plen > 1400) return false;
-    uint8_t rec[1500];
+    uint8_t *rec = p->dtls_tx_rec;
     uint64_t seq = (epoch == 0) ? p->dtls_seq0++ : p->dtls_seq1++;
     rec[0] = ctype;
     rec[1] = 0xFE;
@@ -812,7 +850,7 @@ static bool dtls_send_record(webrtc_p2p_t *p, uint8_t ctype, uint16_t epoch, con
     size_t total_len = 0;
     if (epoch == 0) {
         wr16(rec + 11, (uint16_t)plen);
-        memcpy(rec + 13, payload, plen);
+        if (plen) memcpy(rec + 13, payload, plen);
         total_len = 13 + plen;
     } else {
         uint8_t nonce[12], explicit_iv[8], aad[13];
@@ -844,8 +882,8 @@ static bool dtls_send_record(webrtc_p2p_t *p, uint8_t ctype, uint16_t epoch, con
 static bool dtls_send_hs(webrtc_p2p_t *p, uint8_t hs_type, const uint8_t *body, size_t blen, uint16_t epoch, bool cache_f1) {
     uint16_t seq = p->hs_send_seq++;
     dtls_transcript_add(p, hs_type, seq, body, blen);
-    uint8_t msg[1200];
-    if (12 + blen > sizeof(msg)) return false;
+    uint8_t *msg = p->dtls_tx_hs;
+    if (12 + blen > sizeof(p->dtls_tx_hs)) return false;
     msg[0] = hs_type;
     wr24(msg + 1, (uint32_t)blen);
     wr16(msg + 4, seq);
@@ -888,7 +926,7 @@ static void dtls_send_server_flight1(webrtc_p2p_t *p) {
     dtls_send_hs(p, 2, sh, sp, 0, true);
 
     // 2. Certificate
-    uint8_t cert_msg[600];
+    uint8_t *cert_msg = p->dtls_tx_cert;
     wr24(cert_msg + 0, (uint32_t)(p->cert_len + 3));
     wr24(cert_msg + 3, (uint32_t)p->cert_len);
     memcpy(cert_msg + 6, p->cert_der, p->cert_len);
@@ -1072,9 +1110,10 @@ static void dtls_handle_datagram(webrtc_p2p_t *p, const uint8_t *buf, size_t len
                 WP_LOGW("DTLS rx epoch-0 Alert level=%u desc=%u", (unsigned)rec[0], (unsigned)rec[1]);
             }
         } else if (epoch == 1 && p->got_cke && rlen >= 24) {
-            uint8_t nonce[12], aad[13], pt[1600];
+            uint8_t nonce[12], aad[13];
+            uint8_t *pt = p->dtls_pt;
             size_t pt_len = rlen - 24;
-            if (pt_len <= sizeof(pt)) {
+            if (pt_len <= sizeof(p->dtls_pt)) {
                 memcpy(nonce, p->client_iv, 4);
                 memcpy(nonce + 4, rec, 8); // explicit_iv
                 memcpy(aad, buf + pos + 3, 8); // epoch(2) || seq(6)
@@ -1088,6 +1127,7 @@ static void dtls_handle_datagram(webrtc_p2p_t *p, const uint8_t *buf, size_t len
                     } else if (ctype == 23 && p->dtls_ready) {
                         sctp_handle_packet(p, pt, pt_len);
                     } else if (ctype == 21 && pt_len >= 2 && pt[1] == 0) {
+                        p->peer_closed = true;
                         p->close_req = true; // close_notify
                     }
                 }
@@ -1103,7 +1143,7 @@ static void dtls_handle_datagram(webrtc_p2p_t *p, const uint8_t *buf, size_t len
 
 static void sctp_send_chunks(webrtc_p2p_t *p, uint32_t vtag, const uint8_t *chunks, size_t clen) {
     if (!p->dtls_ready || 12 + clen > 1360) return;
-    uint8_t pkt[1380];
+    uint8_t *pkt = p->sctp_tx_pkt;
     wr16(pkt + 0, p->sctp_port);
     wr16(pkt + 2, p->sctp_port);
     wr32(pkt + 4, vtag);
@@ -1120,8 +1160,9 @@ static void sctp_send_chunks(webrtc_p2p_t *p, uint32_t vtag, const uint8_t *chun
 
 static void sctp_send_data(webrtc_p2p_t *p, uint16_t sid, uint32_t ppid, const uint8_t *data, size_t dlen) {
     if (!p->sctp_est || dlen > 1200) return;
-    uint8_t ch[1240];
-    memset(ch, 0, sizeof(ch));
+    uint8_t *ch = p->sctp_tx_ch;
+    size_t padded = (16 + dlen + 3u) & ~3u;
+    memset(ch, 0, padded);
     ch[0] = 0; // DATA
     ch[1] = 0x03; // B | E (single-fragment ordered)
     wr16(ch + 2, (uint16_t)(16 + dlen));
@@ -1130,7 +1171,6 @@ static void sctp_send_data(webrtc_p2p_t *p, uint16_t sid, uint32_t ppid, const u
     wr16(ch + 10, p->local_ssn[sid & 15u]++);
     wr32(ch + 12, ppid);
     if (dlen) memcpy(ch + 16, data, dlen);
-    size_t padded = (16 + dlen + 3u) & ~3u;
     sctp_send_chunks(p, p->remote_vtag, ch, padded);
 }
 
@@ -1182,18 +1222,12 @@ static void sctp_deliver_user_msg(webrtc_p2p_t *p, uint16_t sid, uint32_t ppid, 
             }
         }
     } else if (ppid == 51 || ppid == 56) { // UTF-8 String (56 = empty)
-        if (p->cfg.on_text) {
-            if (len < sizeof(p->msg_buf)) {
-                char tmp[1024];
-                if (len < sizeof(tmp)) {
-                    memcpy(tmp, data, len);
-                    tmp[len] = 0;
-                    p->cfg.on_text(p->cfg.ctx, p, tmp, len);
-                } else {
-                    p->msg_buf[len] = 0;
-                    p->cfg.on_text(p->cfg.ctx, p, (const char *)data, len);
-                }
+        if (p->cfg.on_text && len <= WP_MSG_MAX) {
+            if (data != p->msg_buf && len > 0) {
+                memcpy(p->msg_buf, data, len);
             }
+            p->msg_buf[len] = 0;
+            p->cfg.on_text(p->cfg.ctx, p, (const char *)p->msg_buf, len);
         }
     } else if (ppid == 53 || ppid == 57) { // Binary (57 = empty)
         if (p->cfg.on_binary && p->cfg.on_binary(p->cfg.ctx, p, data, len) < 0) {
@@ -1215,7 +1249,7 @@ static void sctp_consume_ordered(webrtc_p2p_t *p, wp_sctp_slot_t *s) {
         memcpy(p->msg_buf, s->data, s->len);
         p->msg_len = s->len;
     } else if (p->msg_active) {
-        if (p->msg_len + s->len <= sizeof(p->msg_buf)) {
+        if (p->msg_len + s->len <= WP_MSG_MAX) {
             memcpy(p->msg_buf + p->msg_len, s->data, s->len);
             p->msg_len += s->len;
             if (is_e) {
@@ -1233,8 +1267,8 @@ static void sctp_consume_ordered(webrtc_p2p_t *p, wp_sctp_slot_t *s) {
 static void sctp_handle_packet(webrtc_p2p_t *p, const uint8_t *pkt, size_t len) {
     if (len < 16) return;
     // Verify CRC-32C
-    uint8_t check[1500];
-    if (len > sizeof(check)) return;
+    uint8_t *check = p->sctp_chk;
+    if (len > sizeof(p->sctp_chk)) return;
     memcpy(check, pkt, len);
     uint32_t got_crc = (uint32_t)pkt[8] | ((uint32_t)pkt[9] << 8) | ((uint32_t)pkt[10] << 16) | ((uint32_t)pkt[11] << 24);
     memset(check + 8, 0, 4);
@@ -1290,6 +1324,7 @@ static void sctp_handle_packet(webrtc_p2p_t *p, const uint8_t *pkt, size_t len) 
         } else if (ctype == 7) { // SHUTDOWN -> SHUTDOWN-ACK
             uint8_t sack[4] = {8, 0, 0, 4};
             sctp_send_chunks(p, p->remote_vtag, sack, 4);
+            p->peer_closed = true;
             p->close_req = true;
         } else if (ctype == 0 && cvlen >= 12) { // DATA
             uint32_t tsn = rd32(cval + 0);
@@ -1301,11 +1336,17 @@ static void sctp_handle_packet(webrtc_p2p_t *p, const uint8_t *pkt, size_t len) 
             if (!p->cum_tsn_init) { p->cum_tsn = tsn - 1u; p->cum_tsn_init = true; }
             int32_t diff = (int32_t)(tsn - p->cum_tsn);
             if (diff == 1) {
-                wp_sctp_slot_t tmp = {.used = true, .tsn = tsn, .len = (uint16_t)ulen, .flags = cflags, .ppid = ppid, .sid = sid};
                 if (ulen <= WP_REASM_SLOT_MAX) {
-                    memcpy(tmp.data, ud, ulen);
+                    wp_sctp_slot_t *in_slot = &p->sctp_in_slot;
+                    in_slot->used = true;
+                    in_slot->tsn = tsn;
+                    in_slot->len = (uint16_t)ulen;
+                    in_slot->flags = cflags;
+                    in_slot->ppid = ppid;
+                    in_slot->sid = sid;
+                    if (ulen) memcpy(in_slot->data, ud, ulen);
                     p->cum_tsn = tsn;
-                    sctp_consume_ordered(p, &tmp);
+                    sctp_consume_ordered(p, in_slot);
                     // Drain any contiguous buffered TSNs
                     for (;;) {
                         uint32_t nxt = p->cum_tsn + 1u;
@@ -1560,45 +1601,40 @@ void webrtc_p2p_request_close(webrtc_p2p_t *p) {
     if (p) p->close_req = true;
 }
 
-int webrtc_p2p_run(webrtc_p2p_t *p, uint32_t connect_timeout_ms, uint32_t idle_timeout_ms) {
+bool webrtc_p2p_peer_closed(const webrtc_p2p_t *p) {
+    return !p || p->peer_closed;
+}
+
+int webrtc_p2p_poll(webrtc_p2p_t *p, uint32_t wait_ms) {
     if (!p) return -1;
-    uint64_t start_ms = wp_now_ms();
-    uint64_t last_rx_ms = start_ms;
-    uint8_t buf[1600];
+    bool was_close_req = p->close_req;
+    uint64_t now = wp_now_ms();
 
-    while (!p->close_req) {
-        if (p->cfg.stop && p->cfg.stop(p->cfg.ctx)) return -1;
-        uint64_t now = wp_now_ms();
-        if (!p->dc_open && now - start_ms >= connect_timeout_ms) {
-            WP_LOGW("P2P connect timeout (%ums, peer=%d, ch=%d, cke=%d, ccs=%d, dtls=%d, sctp=%d)",
-                    (unsigned)connect_timeout_ms, p->peer_valid ? 1 : 0, p->got_ch ? 1 : 0,
-                    p->got_cke ? 1 : 0, p->got_ccs ? 1 : 0, p->dtls_ready ? 1 : 0, p->sctp_est ? 1 : 0);
-            return -1;
-        }
-        if (p->dc_open && now - last_rx_ms >= idle_timeout_ms) {
-            WP_LOGW("P2P idle timeout");
-            return -1;
-        }
+    // Active outbound ICE STUN hole-punching every 150ms until DTLS completes
+    if (!p->dtls_ready && p->n_remote_cands > 0 && now - p->last_punch_ms >= 150) {
+        for (int i = 0; i < p->n_remote_cands; ++i)
+            stun_send_binding_req(p, &p->remote_cands[i]);
+        p->last_punch_ms = now;
+    }
+    // DTLS flight 1 retransmission every 400ms
+    if (p->got_ch && !p->got_cke && now - p->last_flight1_ms >= 400) {
+        dtls_retransmit_flight1(p);
+    }
 
-        // Active outbound ICE STUN hole-punching every 150ms until DTLS completes
-        if (!p->dtls_ready && p->n_remote_cands > 0 && now - p->last_punch_ms >= 150) {
-            for (int i = 0; i < p->n_remote_cands; ++i)
-                stun_send_binding_req(p, &p->remote_cands[i]);
-            p->last_punch_ms = now;
-        }
-        // DTLS flight 1 retransmission every 400ms
-        if (p->got_ch && !p->got_cke && now - p->last_flight1_ms >= 400) {
-            dtls_retransmit_flight1(p);
-        }
-
+    int total_rx = 0;
+    uint32_t cur_wait = wait_ms;
+    for (int iter = 0; iter < 16 && !p->peer_closed; ++iter) {
+        if (!was_close_req && p->close_req) break;
         fd_set rfds;
         FD_ZERO(&rfds);
         int maxfd = -1;
         if (p->sock4 >= 0) { FD_SET(p->sock4, &rfds); if (p->sock4 > maxfd) maxfd = p->sock4; }
         if (p->sock6 >= 0) { FD_SET(p->sock6, &rfds); if (p->sock6 > maxfd) maxfd = p->sock6; }
-        struct timeval tv = {.tv_sec = 0, .tv_usec = 50000}; // 50ms tick
+        if (maxfd < 0) return -1;
+        struct timeval tv = {.tv_sec = (long)(cur_wait / 1000u), .tv_usec = (long)((cur_wait % 1000u) * 1000u)};
         int r = select(maxfd + 1, &rfds, NULL, NULL, &tv);
-        if (r <= 0) continue;
+        if (r <= 0) break;
+        cur_wait = 0;
 
         int socks[2] = {p->sock4, p->sock6};
         for (int si = 0; si < 2; ++si) {
@@ -1607,17 +1643,41 @@ int webrtc_p2p_run(webrtc_p2p_t *p, uint32_t connect_timeout_ms, uint32_t idle_t
             wp_addr_t from;
             memset(&from, 0, sizeof(from));
             from.len = sizeof(from.addr);
-            int n = (int)recvfrom(s, (char *)buf, sizeof(buf), 0, (struct sockaddr *)&from.addr, &from.len);
+            int n = (int)recvfrom(s, (char *)p->rx_buf, sizeof(p->rx_buf), 0, (struct sockaddr *)&from.addr, &from.len);
             if (n <= 0) continue;
             from.family = from.addr.ss_family;
-            last_rx_ms = wp_now_ms();
+            p->last_rx_ms = wp_now_ms();
+            total_rx++;
             // RFC 7983 demultiplexing
-            if (buf[0] <= 3) {
-                stun_handle_packet(p, buf, (size_t)n, &from, s);
-            } else if (buf[0] >= 20 && buf[0] <= 63) {
-                dtls_handle_datagram(p, buf, (size_t)n, &from, s);
+            if (p->rx_buf[0] <= 3) {
+                stun_handle_packet(p, p->rx_buf, (size_t)n, &from, s);
+            } else if (p->rx_buf[0] >= 20 && p->rx_buf[0] <= 63) {
+                dtls_handle_datagram(p, p->rx_buf, (size_t)n, &from, s);
             }
         }
+    }
+    return total_rx;
+}
+
+int webrtc_p2p_run(webrtc_p2p_t *p, uint32_t connect_timeout_ms, uint32_t idle_timeout_ms) {
+    if (!p) return -1;
+    uint64_t start_ms = wp_now_ms();
+    p->last_rx_ms = start_ms;
+
+    while (!p->close_req && !p->peer_closed) {
+        if (p->cfg.stop && p->cfg.stop(p->cfg.ctx)) return -1;
+        uint64_t now = wp_now_ms();
+        if (!p->dc_open && now - start_ms >= connect_timeout_ms) {
+            WP_LOGW("P2P connect timeout (%ums, peer=%d, ch=%d, cke=%d, ccs=%d, dtls=%d, sctp=%d)",
+                    (unsigned)connect_timeout_ms, p->peer_valid ? 1 : 0, p->got_ch ? 1 : 0,
+                    p->got_cke ? 1 : 0, p->got_ccs ? 1 : 0, p->dtls_ready ? 1 : 0, p->sctp_est ? 1 : 0);
+            return -1;
+        }
+        if (p->dc_open && now - p->last_rx_ms >= idle_timeout_ms) {
+            WP_LOGW("P2P idle timeout");
+            return -1;
+        }
+        if (webrtc_p2p_poll(p, 50) < 0) return -1;
     }
     return 0;
 }

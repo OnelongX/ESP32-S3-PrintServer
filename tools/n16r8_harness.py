@@ -106,12 +106,16 @@ def source_rules():
             'recoverable reset must not erase cloud identity NVS wholesale')
     require('"sign_p256"' not in cloud_clear and '"sign_bound"' not in cloud_clear,
             'cloud runtime reset must preserve signing key and registration marker')
+    require('"opd_dev"' in cloud_clear and '"drvpack"' in cloud_clear,
+            'cloud runtime reset must clear OPD1 driver overrides')
     require('OnePrint signing identity v1:' in identity and 'identity_owner' in identity,
             'cloud signing key must be owned by the eFuse MAC')
     require('!has_bearer(&config)' not in identity.split('static bool open_signer', 1)[1].split('static bool registration_body', 1)[0],
             'cloud signer must not require bearer presence to reopen the hardware key')
     require('legacy_owner' in identity and 'preserving the private key bytes' in identity,
             'legacy cloud keys need in-place owner migration')
+    require('clear_sign_bound();' in function(cloud, 'cloud_settings'),
+            'credential rotation must clear sign_bound so re-registration sends Bearer')
     rec_calls = re.findall(r'xTaskCreate\w*\([^;]+', rec)
     require(len(rec_calls) >= 2 and all('MALLOC_CAP_INTERNAL' in c for c in rec_calls),
             'every recovery/factory-reset task must use an internal stack')

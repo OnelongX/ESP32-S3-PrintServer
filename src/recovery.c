@@ -51,7 +51,7 @@ static void clear_cloud_runtime(void)
     static const char *const runtime_keys[] = {
         // Keep config, token and flags. They carry the cloud enrollment and
         // permissions needed to resume remote service after Wi-Fi is restored.
-        "receipt", "pending", "profile", "print_optin",
+        "receipt", "pending", "profile", "opd_dev", "drvpack", "print_optin",
     };
     nvs_handle_t h;
     if (nvs_open(NS_CLOUD, NVS_READWRITE, &h) != ESP_OK)

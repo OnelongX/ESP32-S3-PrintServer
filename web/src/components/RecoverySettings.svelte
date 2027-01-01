@@ -12,7 +12,7 @@
   let factoryError = $state(false);
 
   async function recover() {
-    if (!confirm('清除 Wi-Fi、设备登记和驱动等设置，然后重启进入配网热点？此操作不可撤销。')) return;
+    if (!confirm('清除 Wi-Fi、网络队列和驱动覆盖等设置，保留设备登记与管理密码，然后重启进入配网热点？此操作不可撤销。')) return;
     busy = true;
     message = '';
     error = false;
@@ -59,7 +59,7 @@
 <section class="card card-pad" aria-labelledby="recovery-heading">
   <h2 id="recovery-heading">恢复设置</h2>
   <p class="muted small">
-    清除 Wi-Fi 凭据、设备登记、远程打印绑定和驱动档案等设置，然后重启进入配网热点；保留已修改的热点密码与管理员密码，适合日常重新配网或故障排查。不会改动固件分区和 OTA 信任链。
+    清除 Wi-Fi 凭据、远程打印开关、网络队列和驱动覆盖等运行设置，然后重启进入配网热点；保留云端设备登记与签名密钥、已修改的热点密码与管理员密码，适合日常重新配网或故障排查。不会改动固件分区和 OTA 信任链。
   </p>
   {#if message}
     <p role="status" class:error>{message}</p>

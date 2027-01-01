@@ -26,14 +26,19 @@ class HardwareRules(unittest.TestCase):
     def test_cloud_identity_survives_recovery_policy(self):
         recovery = (ROOT / 'src/recovery.c').read_text('utf8')
         identity = (ROOT / 'src/cloud_identity.h').read_text('utf8')
+        cloud = (ROOT / 'src/cloud_control.c').read_text('utf8')
         clear = function(recovery, 'clear_cloud_runtime')
         reset = function(recovery, 'recovery_clear_settings')
+        settings = function(cloud, 'cloud_settings')
         self.assertIn('clear_cloud_runtime();', reset)
         self.assertNotRegex(reset, r'nvs_open\(NS_CLOUD.*?nvs_erase_all\s*\(')
         self.assertNotIn('"sign_p256"', clear)
         self.assertNotIn('"sign_bound"', clear)
+        self.assertIn('"opd_dev"', clear)
+        self.assertIn('"drvpack"', clear)
         self.assertIn('OnePrint signing identity v1:', identity)
         self.assertIn('legacy_owner', identity)
+        self.assertIn('clear_sign_bound();', settings)
         signer = identity.split('static bool open_signer', 1)[1].split('static bool registration_body', 1)[0]
         self.assertNotIn('!has_bearer(&config)', signer)
 

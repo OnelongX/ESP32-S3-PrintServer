@@ -840,6 +840,7 @@ static bool register_cloud(unsigned start_mode) {
             // is retryable after an administrator issues a new enrollment or
             // replaces the device key, so keep the cloud link in waiting
             // instead of reporting a transport or device fault.
+            if(status==409&&known&&has_bearer(&config))clear_sign_bound();
             atomic_store(&registration,status==202||status==409?REG_PENDING:status==410?REG_REVOKED:REG_NONE);
             cloud_contact(status==409?LINK_WAITING:LINK_OK);
         } else cloud_contact(http_link(status));
@@ -1756,6 +1757,12 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
         reply(h,"503 Service Unavailable","{}");
         return true;
     }
+    if(rotate) {
+        // Migrate any legacy bearer-owned signing record to the hardware MAC
+        // owner before replacing config.bearer, preserving the private key.
+        psa_key_id_t migrated=0;
+        if(open_signer(&migrated,false))psa_destroy_key(migrated);
+    }
     cloud_config_t next=config;
     next.mode=managed_mode(f);
     if(rotate) {
@@ -1774,7 +1781,7 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
     erase(t,sizeof t);
     if(ok) {
         config=next;
-        if(rotate){bound_id[0]=0;server_offset=0;}
+        if(rotate){clear_sign_bound();bound_id[0]=0;server_offset=0;}
     }
     unsigned saved_mode=next.mode;
     erase(&next,sizeof next);
@@ -1806,6 +1813,10 @@ bool cloud_http(airprint_http_t *h,const char *method,const char *path,const cha
     return ret;
 }
 static void reply_driver_pack_status(airprint_http_t *h) {
+    if(!settings_lock||xSemaphoreTake(settings_lock,pdMS_TO_TICKS(500))!=pdTRUE) {
+        reply(h,"503 Service Unavailable","{\"error\":\"busy\"}");
+        return;
+    }
     opd_pack_info_t fi={0}, di={0};
     bool has_f=opd_get_active_info(OPD_SCOPE_FLEET,&fi);
     bool has_d=opd_get_active_info(OPD_SCOPE_DEVICE,&di);
@@ -1822,6 +1833,7 @@ static void reply_driver_pack_status(airprint_http_t *h) {
              has_f?"true":"false",(unsigned)fi.version,(unsigned)fi.driver_count,(unsigned)fi.rule_count,fsha,
              has_d?"true":"false",(unsigned)di.version,(unsigned)di.driver_count,(unsigned)di.rule_count,dsha,
              drv?drv->id:"",opd_is_pack_driver(drv)?"true":"false");
+    xSemaphoreGive(settings_lock);
     reply(h,"200 OK",s);
 }
 bool cloud_driver_pack_http(airprint_http_t *h,const char *method,const char *path) {
@@ -1931,6 +1943,7 @@ typedef struct {
     char id[37], digest[65], root[65];
     size_t output;
     uint16_t first_block;
+    bool has_block_fmt;
     bool z1;
     bool invalid;
 } cups_job_t;
@@ -1949,11 +1962,13 @@ static esp_err_t cups_header(esp_http_client_event_t *e)
     cups_job_t *j=e->user_data;
     const char *v=e->header_value;
     if(!strcasecmp(e->header_key,"X-OnePrint-Output-Length")) {
-        if(j->output||!*v||*v=='0'||strlen(v)>7||strspn(v,"0123456789")!=strlen(v))j->invalid=true;
+        if(j->output||!*v||*v=='0'||strlen(v)>8||strspn(v,"0123456789")!=strlen(v))j->invalid=true;
         else j->output=strtoul(v,NULL,10);
     } else if(!strcasecmp(e->header_key,"X-OnePrint-Block-Format")) {
-        if(!strcmp(v,"sha256-32k-z1"))j->z1=true;
-        else if(strcmp(v,"sha256-32k-v1")!=0)j->invalid=true;
+        if(j->has_block_fmt)j->invalid=true;
+        else if(!strcmp(v,"sha256-32k-z1")){j->has_block_fmt=true;j->z1=true;}
+        else if(!strcmp(v,"sha256-32k-v1"))j->has_block_fmt=true;
+        else j->invalid=true;
     } else if(!strcasecmp(e->header_key,"X-OnePrint-First-Block")) {
         if(j->first_block||!*v||*v=='0'||strlen(v)>5||strspn(v,"0123456789")!=strlen(v))j->invalid=true;
         else {
@@ -2072,13 +2087,15 @@ static const char *cups_send(airprint_http_t *h,unsigned generation,const printe
     esp_http_client_set_timeout_ms(c,55000);
     int64_t len=esp_http_client_fetch_headers(c);
     if(esp_http_client_get_status_code(c)==503) {error="converter_busy";goto cleanup;}
-    const bool framed=job.output||job.root[0]||job.z1;
+    const bool any_frame=job.output||job.root[0]||job.has_block_fmt||job.first_block;
+    const bool framed=job.output&&job.root[0]&&(job.z1?job.first_block>=37u:!job.first_block);
+    const size_t max_bytes=framed?RP_RASTER_MAX_BYTES:CUPS_RESULT_MAX;
     const size_t bytes=framed?job.output:(size_t)len;
     const bool wire_ok=framed
-        ? (job.z1 ? (job.first_block>=37u && len>=(int64_t)job.first_block && len<=(int64_t)(bytes+36u*((bytes+32767u)/32768u)))
+        ? (job.z1 ? (len>=(int64_t)job.first_block && len<=(int64_t)(bytes+36u*((bytes+32767u)/32768u)))
                   : (len==(int64_t)(bytes+32u*((bytes+32767u)/32768u))))
-        : (len==(int64_t)bytes);
-    if(job.invalid||bytes<100||bytes>CUPS_RESULT_MAX||!wire_ok||
+        : (!any_frame && len==(int64_t)bytes);
+    if(job.invalid||bytes<100||bytes>max_bytes||!wire_ok||
        esp_http_client_is_chunked_response(c)||esp_http_client_get_status_code(c)!=200||!uuid(job.id))goto cleanup;
     stage="digest header";
     uint8_t want[32],actual[32];
@@ -2147,6 +2164,7 @@ static const char *cups_send(airprint_http_t *h,unsigned generation,const printe
                 if(cups_sink_write(plain_dst+at,count-at>4096?4096:count-at)!=ESP_OK)goto cleanup;
             }
             left-=count;
+            job.deadline=esp_timer_get_time()+125000000;
         }
         *sent=!cups_stopped(&job)&&cups_sink_flush()==ESP_OK&&!cups_stopped(&job);
         goto cleanup;

@@ -4,18 +4,22 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// A gap in an active HP stream, not EOF. The socket keeps its original idle deadline.
+#define RAW9100_IDLE (-2)
+
 // One TCP connection is one binary job. All callbacks are called on the same task.
 typedef struct {
-    // Positive byte count, 0 for orderly EOF, negative for timeout/error/cancel.
+    // Positive byte count, 0 for orderly EOF, RAW9100_IDLE or -1 for errors.
     int (*read)(void *ctx, uint8_t *data, size_t cap);
     int (*begin)(void *ctx);
     int (*write)(void *ctx, const uint8_t *data, size_t len);
     int (*flush)(void *ctx);
     void (*end)(void *ctx, int abort_job);
-    // Optional, only for a CAPT backend with a binary IN endpoint.
+    // Optional binary IN endpoint, shared by CAPT and HP (different framing).
     bool (*capt)(void *ctx);
     int (*read_reply)(void *ctx, uint8_t *data, size_t cap, uint32_t timeout_ms);
     int (*send_reply)(void *ctx, const uint8_t *data, size_t len);
+    bool (*hp_bidi)(void *ctx);
 } raw9100_io_t;
 
 typedef enum {

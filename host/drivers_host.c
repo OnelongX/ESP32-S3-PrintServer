@@ -358,6 +358,17 @@ static uint8_t l1110_pattern(int x, int y, int channel)
     return (uint8_t)((x / 144 + 31 * y + 63 * channel) % 251);
 }
 
+// Epson ESC/P-R 1.8.10, L1110 A4: REMOTE1 exit, mode switch and first command.
+// Keep the wire bytes independent of the encoder's C string escaping.
+static bool l1110_header(const uint8_t *buf, size_t len)
+{
+    static const uint8_t expected[] = {
+        0x1b, 0, 0, 0, 0x1b, 0x28, 0x52, 6, 0, 0, 0x45, 0x53, 0x43, 0x50, 0x52,
+        0x1b, 'q', 9, 0, 0, 0, 's', 'e', 't', 'q'
+    };
+    return find_seq(buf, len, expected, sizeof expected) >= 0;
+}
+
 static bool l1110_pixels(const uint8_t *buf, size_t len, int dpi, int bpp)
 {
     int first = find_seq(buf, len, (const uint8_t *)"dsnd", 4);
@@ -416,6 +427,8 @@ static void check_l1110_raster(int dpi, int bpp)
     if (!rc) rc = d->page_end(job);
     if (d->job_end(job) || rc || !l1110_pixels(s.buf, s.len, dpi, bpp))
         fail(d, "L1110 A4 raster geometry or pixel values");
+    if (!l1110_header(s.buf, s.len))
+        fail(d, "L1110 invalid ESC/P-R mode switch before setq");
 }
 
 static void check_field_streams(void)
@@ -577,6 +590,7 @@ static void check_reference_matches(void)
 
 typedef struct { size_t sent; bool fail, stop; } remote_test_t;
 static bool rp_stop(void *ctx) { return ((remote_test_t *)ctx)->stop; }
+static bool never_stop(void *ctx) { (void)ctx; return false; }
 static int rp_write(void *ctx, const uint8_t *p, size_t n)
 {
     remote_test_t *s = ctx;
@@ -964,6 +978,8 @@ static void check_remote_print(void)
         ph[18] = (3508 >> 8) & 255; ph[19] = 3508 & 255;
         ph[22] = (300 >> 8) & 255;  ph[23] = 300 & 255;
         memcpy(urf2 + urf2_len, ph, 32); urf2_len += 32;
+        // Start below the unprintable top margin so the test exercises dsnd.
+        urf2[urf2_len++] = 63; urf2[urf2_len++] = 128;
         // 32 colored stripe lines (rep=31): 128 pixels of (0xe0,0x30,0x20), rest white.
         urf2[urf2_len++] = 31;
         urf2[urf2_len++] = 127;
@@ -971,7 +987,7 @@ static void check_remote_print(void)
         urf2[urf2_len++] = 0x30;
         urf2[urf2_len++] = pg ? 0xe0 : 0x20;
         urf2[urf2_len++] = 128;
-        int rem_y = 3508 - 32;
+        int rem_y = 3508 - 64 - 32;
         while (rem_y > 0) {
             int run = rem_y > 256 ? 256 : rem_y;
             urf2[urf2_len++] = (uint8_t)(run - 1);
@@ -994,10 +1010,11 @@ static void check_remote_print(void)
     uint32_t bpl = 2480u * 3u;
     pwh[394] = (uint8_t)(bpl >> 8); pwh[395] = (uint8_t)(bpl & 255);
     pwh[403] = 19; pwh[423] = 3;
+    pwg1[pwg1_len++] = 63; pwg1[pwg1_len++] = 128;
     pwg1[pwg1_len++] = 15;
     pwg1[pwg1_len++] = 63; pwg1[pwg1_len++] = 0x10; pwg1[pwg1_len++] = 0x90; pwg1[pwg1_len++] = 0xd0;
     pwg1[pwg1_len++] = 128;
-    for (int rem_y = 3508 - 16; rem_y > 0; ) {
+    for (int rem_y = 3508 - 64 - 16; rem_y > 0; ) {
         int run = rem_y > 256 ? 256 : rem_y;
         pwg1[pwg1_len++] = (uint8_t)(run - 1);
         pwg1[pwg1_len++] = 128;
@@ -1007,13 +1024,17 @@ static void check_remote_print(void)
     static const char *raster_color_ids[] = {"canon-mg2500", "epson-l1110-escpr"};
     for (size_t i = 0; i < sizeof raster_color_ids / sizeof raster_color_ids[0]; i++) {
         const printer_driver_t *d = printer_driver_find(raster_color_ids[i]);
-        remote_test_t s = {0};
-        printer_io_t io = {.ctx = &s, .write = rp_write};
-        if (rp_render_raster_mem(d, &io, urf2, urf2_len, "color", rp_stop) || s.sent < 100)
-            fail(d, "remote 2-page color URF output");
-        s.sent = 0;
-        if (rp_render_raster_mem(d, &io, pwg1, pwg1_len, "pwg", rp_stop) || s.sent < 100)
-            fail(d, "remote color PWG output");
+        big_sink_t s = {.buf = pclxl_stream, .cap = sizeof pclxl_stream};
+        printer_io_t io = {.ctx = &s, .write = big_write};
+        for (int pwg = 0; pwg <= 1; pwg++) {
+            s.len = 0;
+            if (rp_render_raster_mem(d, &io, pwg ? pwg1 : urf2, pwg ? pwg1_len : urf2_len,
+                                     pwg ? "pwg" : "color", never_stop) || s.len < 100)
+                fail(d, pwg ? "remote color PWG output" : "remote 2-page color URF output");
+            if (!strcmp(d->id, "epson-l1110-escpr") &&
+                (!l1110_header(s.buf, s.len) || find_seq(s.buf, s.len, (const uint8_t *)"dsnd", 4) < 0))
+                fail(d, pwg ? "L1110 PWG mode switch or data" : "L1110 URF mode switch or data");
+        }
     }
 
     // hp-deskjet1110 advertises {600} dpi only: rejects 300-dpi URF, renders 600-dpi color URF/PWG.

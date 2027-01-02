@@ -14,6 +14,8 @@ typedef struct {
     void (*end)(bool abort_job);
     bool (*capt)(void);
     int (*read_reply)(uint8_t *buf, size_t cap, uint32_t timeout_ms);
+    bool (*hp_bidi)(void);
+    unsigned (*out_bytes)(void);
 } raw9100_backend_t;
 
 // NULL uses the USB printer. The emulator supplies a test backend.

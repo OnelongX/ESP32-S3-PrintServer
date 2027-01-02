@@ -193,7 +193,8 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
     static const uint8_t esc_init[2] = {0x1b, '@'};
     static const char remote_enter[] = "\x1b(R\x08\x00\x00REMOTE1";
     static const uint8_t remote_exit[4] = {0x1b, 0x00, 0x00, 0x00};
-    static const char escpr_enter[] = "\x1b(R\x06\x00\x00ESCPR";
+    // ESC ( R, little-endian length 6, NUL + ESCPR. Keep 'E' out of any hex escape.
+    static const uint8_t escpr_enter[] = {0x1b, '(', 'R', 6, 0, 0, 'E', 'S', 'C', 'P', 'R'};
     static const uint8_t js_data[3] = {0x00, 0x00, 0x00};
     static const char jh_data[] = "\x00\x00\x00\x00\x01" "AirPrint";
     static const uint8_t hd_data[2] = {0x03, 0x04};
@@ -219,7 +220,7 @@ static void *job_begin(const printer_driver_t *d, const printer_io_t *io, int dp
         remote1_cmd(j, "PP", pp_data, sizeof(pp_data)) ||
         (j->l1110 && (remote1_cmd(j, "US", us5, sizeof us5) || remote1_cmd(j, "US", us8, sizeof us8))) ||
         out_append(j, remote_exit, sizeof(remote_exit)) ||
-        out_append(j, escpr_enter, sizeof(escpr_enter) - 1) ||
+        out_append(j, escpr_enter, sizeof(escpr_enter)) ||
         escpr_cmd(j, 'q', "setq", setq, sizeof(setq)) ||
         (j->l1110 && escpr_cmd(j, 'q', "seti", seti, sizeof seti)) ||
         escpr_cmd(j, 'j', "setj", setj, sizeof(setj))) {

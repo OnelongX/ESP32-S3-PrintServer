@@ -1,6 +1,7 @@
 #include "raw9100.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -26,13 +27,14 @@ static raw9100_backend_t s_backend;
 
 typedef struct {
     int fd;
-    bool owned;
-    TickType_t flushed;
+    bool owned, loopback, hp;
+    TickType_t flushed, idle_since;
+    unsigned polls, received, delivered, returned;
 } client_t;
 
 static int socket_read(void *ctx, uint8_t *buf, size_t cap)
 {
-    const client_t *client = ctx;
+    client_t *client = ctx;
     // Poll up to once per second during a job so unplug and BOOT-cancel
     // free the shared USB slot without waiting out the full idle timeout.
     int idle = 0;
@@ -40,8 +42,26 @@ static int socket_read(void *ctx, uint8_t *buf, size_t cap)
         if (client->owned && !s_backend.ready())
             return -1;
         int n = recv(client->fd, buf, cap, 0);
-        if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+        if (n > 0) {
+            client->received += (unsigned)n;
+            client->polls = 0;
             return n;
+        }
+        if (n == 0)
+            return 0;
+        if (errno == EINTR)
+            continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK)
+            return -1;
+        if (client->hp) {
+            if (xTaskGetTickCount() - client->idle_since >= pdMS_TO_TICKS(READ_TIMEOUT_S * 1000))
+                return -1;
+            if (client->polls < 3) {
+                client->polls++;
+                return RAW9100_IDLE;
+            }
+            continue;
+        }
         if (++idle == READ_TIMEOUT_S)
             return -1;
     }
@@ -57,7 +77,12 @@ static int job_begin(void *ctx)
 
 static int job_write(void *ctx, const uint8_t *data, size_t len)
 {
-    return s_backend.write(data, len) == ESP_OK ? 0 : -1;
+    if (s_backend.write(data, len) != ESP_OK)
+        return -1;
+    client_t *client = ctx;
+    if (client->hp)
+        client->idle_since = xTaskGetTickCount();
+    return 0;
 }
 
 static int job_flush(void *ctx)
@@ -73,6 +98,19 @@ static bool job_capt(void *ctx)
     return s_backend.capt && s_backend.read_reply && s_backend.capt();
 }
 
+static bool job_hp_bidi(void *ctx)
+{
+    client_t *client = ctx;
+    client->hp = !client->loopback && s_backend.hp_bidi && s_backend.read_reply && s_backend.hp_bidi();
+    if (client->hp) {
+        // Flush short requests before a monitor with a one-second deadline gives up.
+        // If unsupported the original one-second socket timeout still applies.
+        const struct timeval gap = {.tv_usec = 250000};
+        setsockopt(client->fd, SOL_SOCKET, SO_RCVTIMEO, &gap, sizeof gap);
+    }
+    return client->hp;
+}
+
 static int job_read_reply(void *ctx, uint8_t *buf, size_t cap, uint32_t timeout_ms)
 {
     const client_t *client = ctx;
@@ -86,13 +124,14 @@ static int job_read_reply(void *ctx, uint8_t *buf, size_t cap, uint32_t timeout_
 
 static int socket_reply(void *ctx, const uint8_t *data, size_t len)
 {
-    const client_t *client = ctx;
+    client_t *client = ctx;
     while (len) {
         int n = send(client->fd, data, len, 0);
         if (n < 0 && errno == EINTR)
             continue;
         if (n <= 0)
             return -1;
+        client->returned += (unsigned)n;
         data += n;
         len -= n;
     }
@@ -101,6 +140,9 @@ static int socket_reply(void *ctx, const uint8_t *data, size_t len)
 
 static void job_end(void *ctx, int abort_job)
 {
+    client_t *client = ctx;
+    // Snapshot before releasing the FIFO to another USB job.
+    client->delivered = s_backend.out_bytes ? s_backend.out_bytes() : (abort_job ? 0 : client->received);
     s_backend.end(abort_job != 0);
 }
 
@@ -113,25 +155,27 @@ static void usb_job_end(bool abort_job)
     usb_printer_job_end(abort_job);
 }
 
-static void serve(int fd)
+static void serve(int fd, bool loopback)
 {
     static const raw9100_io_t io = {socket_read, job_begin, job_write, job_flush, job_end,
-                                    job_capt, job_read_reply, socket_reply};
+                                    job_capt, job_read_reply, socket_reply, job_hp_bidi};
     const struct timeval timeout = {.tv_sec = 1};
     raw9100_result_t result = RAW9100_READ_ERROR;
+    client_t client = {.fd = fd, .loopback = loopback};
     if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0 &&
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0) {
-        client_t client = {.fd = fd};
         result = raw9100_session(&io, &client, s_buf, sizeof(s_buf));
     }
-    usb_diag_event(UD_RAW_RESULT, result, 0);
+    usb_diag_raw_result(result, client.delivered > INT_MAX ? INT_MAX : (int)client.delivered,
+                        client.hp, client.returned != 0);
     if (result == RAW9100_OK) {
-        ESP_LOGI(TAG, "job sent to USB");
+        ESP_LOGI(TAG, "job sent to USB: TCP=%u USB=%u reply=%u", client.received, client.delivered, client.returned);
     } else if (result != RAW9100_EMPTY) {
         const struct linger reset = {.l_onoff = 1, .l_linger = 0};
         setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset));
-        ESP_LOGW(TAG, "job incomplete (%s)", result == RAW9100_UNAVAILABLE ? "USB unavailable/busy" :
-                 result == RAW9100_REPLY_ERROR ? "CAPT back channel failed" :
+        ESP_LOGW(TAG, "job incomplete TCP=%u USB=%u reply=%u (%s)", client.received, client.delivered, client.returned,
+                 result == RAW9100_UNAVAILABLE ? "USB unavailable/busy" :
+                 result == RAW9100_REPLY_ERROR ? "USB back channel failed" :
                  result == RAW9100_WRITE_ERROR ? "USB transfer failed" : "network timeout, disconnect or cancel");
     }
     close(fd);
@@ -172,7 +216,7 @@ static void listener(void *arg)
             close(fd);
             continue;
         }
-        serve(fd);
+        serve(fd, loopback);
     }
 }
 
@@ -224,6 +268,8 @@ esp_err_t raw9100_start(const raw9100_backend_t *backend)
         .end = usb_job_end,
         .capt = usb_printer_raw_capt,
         .read_reply = usb_printer_read,
+        .hp_bidi = usb_printer_raw_hp_bidi,
+        .out_bytes = usb_printer_fw_bytes,
     };
     if (xTaskCreate(listener, "raw9100", 4096, (void *)(intptr_t)fd, 4, NULL) != pdPASS) {
         close(fd);

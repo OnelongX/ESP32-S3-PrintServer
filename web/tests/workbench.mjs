@@ -53,6 +53,9 @@ try {
     {id:'brother-mfc7360',model:'Brother MFC-7360 series',color:false},
   ];
   const diag={capacity:32,overwritten:2,claimed:true,vid:0x04f9,pid:0x1234,driver:'example-7360',events:[
+    {s:78,kind:'raw_result',a:0,b:8321,label:'hp_reply'},
+    {s:77,kind:'raw_result',a:1,b:0,label:''},
+    {s:76,kind:'raw_result',a:5,b:14,label:'hp_bidi'},
     {s:75,kind:'scan_failed',a:-2,b:0x88,label:'StartJob'},
     {s:76,kind:'brother_wait',a:425,b:425,label:'trailer_marker',missing:1,planes:0,zlp:250,polls:0,bed_max:1753,bed_mm:297},
     {s:74,kind:'brother_wait',a:16,b:425,label:'payload',missing:603,planes:1,zlp:250,polls:0,bed_max:1753,bed_mm:297},
@@ -281,6 +284,11 @@ try {
       if(path==='/api/usb-printer') return route.fulfill({json:{connected:true,model:'Brother MFC-7360',vid:0x04f9,pid:0x0270,driver:'brother-mfc7360',scan:true}});
       if(path===cupsPath) return route.fulfill({json:cupsOffer});
       if(path==='/api/settings/network') return route.fulfill({json:{...networkSettings,setupOnly}});
+      if(path==='/api/settings/hotspot') return route.fulfill({json:{token:'mock-hotspot',open:true,active:setupOnly}});
+      if(path==='/api/settings/driver-pack') {
+        const empty={active:false,version:0,drivers:0,rules:0,sha256:''};
+        return route.fulfill({json:{format:'OPD1',fleet:empty,device:empty,activeDriver:'brother-mfc7360',packDriver:false}});
+      }
       if(path===queuePath) return route.fulfill({json:queues});
       if(path==='/api/settings/access') return route.fulfill({json:accessSettings});
       if(path==='/api/printer-target') return route.fulfill({status:200, json:{...targetCfg, drivers:targetDrivers}});
@@ -939,6 +947,9 @@ try {
   const [tab]=await Promise.all([page.context().waitForEvent('page'),link.click()]);
   await tab.getByRole('heading',{name:'USB 诊断'}).waitFor();
   assert.equal(await tab.title(), 'USB 诊断 · OnePrint');
+  await tab.getByText(/RAW 9100.*USB 已写入 8321 字节.*已向客户端回传 HP 应答/).waitFor();
+  await tab.getByText(/RAW 9100.*空连接/).waitFor();
+  await tab.locator('li.bad').filter({hasText:/RAW 9100.*回传失败/}).waitFor();
   await tab.getByText('扫描失败 · 初始化扫描作业 · 等待超时 · 端点 0x88').waitFor();
   await tab.getByText('已接管扫描接口 1 · OUT 0x03 / IN 0x82').waitFor();
   await tab.getByText(/页尾结束标记还差 1 字节/).waitFor();

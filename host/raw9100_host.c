@@ -12,7 +12,7 @@ typedef struct {
     const uint8_t *input, *reply;
     size_t reply_len, received, sent, fragment;
     size_t input_len, pos, written, read_stop;
-    bool deny, fail_write, fail_flush, fail_send, fail_read, capt;
+    bool deny, fail_write, fail_flush, fail_send, fail_read, capt, hp, gap;
     unsigned opens, flushes, ends;
     bool abort_job;
     uint8_t result[256];
@@ -23,6 +23,12 @@ static int read_data(void *ctx, uint8_t *buf, size_t cap)
     fixture_t *f = ctx;
     if (f->read_stop && f->pos + 1 >= f->read_stop)
         return -1;
+    if (f->gap && f->pos == 4) {
+        f->gap = false;
+        return RAW9100_IDLE;
+    }
+    if (f->hp && f->pos == 4 && f->input_len > 4)
+        assert(f->flushes && f->sent == f->reply_len);
     size_t n = f->input_len - f->pos;
     if (n > cap)
         n = cap;
@@ -70,11 +76,18 @@ static bool capt(void *ctx)
     return f->capt;
 }
 
+static bool hp_bidi(void *ctx)
+{
+    fixture_t *f = ctx;
+    assert(f->opens == 1);
+    return f->hp;
+}
+
 static int read_reply(void *ctx, uint8_t *buf, size_t cap, uint32_t timeout_ms)
 {
     fixture_t *f = ctx;
-    assert(f->capt && f->flushes && !f->ends);
-    assert(timeout_ms == 25 || timeout_ms == 15000);
+    assert((f->capt || f->hp) && f->flushes && !f->ends);
+    assert(f->hp ? timeout_ms == 250 || timeout_ms == 50 : timeout_ms == 25 || timeout_ms == 15000);
     if (f->fail_read)
         return -1;
     size_t n = f->reply_len - f->received;
@@ -101,12 +114,35 @@ static int send_reply(void *ctx, const uint8_t *data, size_t len)
 static void run(fixture_t *f, raw9100_result_t status, unsigned opens,
                 unsigned flushes, unsigned ends, bool abort_job)
 {
-    const raw9100_io_t io = {read_data, begin, write_data, flush, end, capt, read_reply, send_reply};
+    const raw9100_io_t io = {read_data, begin, write_data, flush, end, capt, read_reply, send_reply, hp_bidi};
     uint8_t buf[4];
     assert(raw9100_session(&io, f, buf, sizeof(buf)) == status);
     assert(f->opens == opens && f->flushes == flushes && f->ends == ends && f->abort_job == abort_job);
     if (f->input && status == RAW9100_OK)
         assert(f->written == f->input_len && !memcmp(f->input, f->result, f->written));
+}
+
+static void check_hp(void)
+{
+    static const uint8_t stream[] = "JZJZ\x00\xff@PJL\x00";
+    static const uint8_t reply[] = {0, 0xff, 0x1b, 'A', 0, 0x81};
+    fixture_t f = {.hp=true, .input=stream, .input_len=sizeof stream, .gap=true,
+                   .reply=reply, .reply_len=sizeof reply, .fragment=2};
+    run(&f, RAW9100_OK, 1, 2, 1, false);
+    assert(f.sent == sizeof reply);
+    fixture_t silent = {.hp=true, .input=stream, .input_len=sizeof stream, .gap=true};
+    run(&silent, RAW9100_OK, 1, 2, 1, false);
+    assert(!silent.sent);
+    fixture_t fin = {.hp=true, .input_len=3, .reply=reply, .reply_len=sizeof reply};
+    run(&fin, RAW9100_OK, 1, 1, 1, false);
+    assert(fin.sent == sizeof reply);
+    run(&(fixture_t){.hp=true, .input_len=3, .reply=reply, .reply_len=sizeof reply, .fail_send=true},
+        RAW9100_REPLY_ERROR, 1, 1, 1, false);
+    run(&(fixture_t){.hp=true, .input_len=5, .gap=true, .fail_read=true},
+        RAW9100_REPLY_ERROR, 1, 1, 1, true);
+    run(&(fixture_t){.hp=true, .input_len=5, .gap=true, .fail_flush=true},
+        RAW9100_WRITE_ERROR, 1, 1, 1, true);
+    puts("RAW HP gap, split binary replies, silent printer, half-close and failures passed");
 }
 
 static void check_capt(void)
@@ -209,5 +245,6 @@ int main(void)
 
     puts("RAW 9100 session & dual-stack loopback: 19 cases passed");
     check_capt();
+    check_hp();
     return 0;
 }

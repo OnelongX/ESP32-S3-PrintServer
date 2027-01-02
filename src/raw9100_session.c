@@ -124,6 +124,23 @@ static raw9100_result_t forward(const raw9100_io_t *io, void *ctx, capt_stream_t
     return RAW9100_OK;
 }
 
+// A Windows monitor may wait for a reply before writing the next bytes or FIN.
+// Drain only during a TCP gap, never scan/rewrite ZjStream or invent PJL replies.
+// Reuse the already forwarded input buffer and bound each turn even on noisy USB.
+static raw9100_result_t hp_turn(const raw9100_io_t *io, void *ctx, uint8_t *buf, size_t cap)
+{
+    if (io->flush(ctx))
+        return RAW9100_WRITE_ERROR;
+    for (int i = 0; i < 8; ++i) {
+        int n = io->read_reply(ctx, buf, cap, i ? 50 : 250);
+        if (!n)
+            break; // no status is normal for a one-way RAW job
+        if (n < 0 || (size_t)n > cap || io->send_reply(ctx, buf, (size_t)n))
+            return RAW9100_REPLY_ERROR;
+    }
+    return RAW9100_OK;
+}
+
 raw9100_result_t raw9100_session(const raw9100_io_t *io, void *ctx, uint8_t *buf, size_t cap)
 {
     int n = io->read(ctx, buf, cap);
@@ -134,12 +151,24 @@ raw9100_result_t raw9100_session(const raw9100_io_t *io, void *ctx, uint8_t *buf
         return RAW9100_UNAVAILABLE;
 
     capt_stream_t capt = {.enabled = io->capt && io->read_reply && io->send_reply && io->capt(ctx)};
+    const bool hp = !capt.enabled && io->hp_bidi && io->read_reply && io->send_reply && io->hp_bidi(ctx);
     raw9100_result_t result = RAW9100_OK;
     do {
         result = forward(io, ctx, &capt, buf, (size_t)n);
         if (result != RAW9100_OK)
             break;
-        n = io->read(ctx, buf, cap);
+        do {
+            n = io->read(ctx, buf, cap);
+            if (!hp || (n != RAW9100_IDLE && n != 0))
+                break;
+            result = hp_turn(io, ctx, buf, cap);
+            // A peer may close its receive side after sending the job. Never
+            // soft-reset a printer that has already accepted all output on FIN.
+            if (n == 0 || result != RAW9100_OK) {
+                io->end(ctx, result != RAW9100_OK && !(n == 0 && result == RAW9100_REPLY_ERROR));
+                return result;
+            }
+        } while (n == RAW9100_IDLE);
     } while (n > 0);
     if (n < 0 || (result == RAW9100_OK && capt.enabled && capt.started && capt.have))
         result = RAW9100_READ_ERROR;

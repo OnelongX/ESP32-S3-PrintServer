@@ -82,6 +82,10 @@ void usb_diag_fw_id(int actual, int declared) {
     record(UD_TRANSFER, actual, declared, "hp_fw_id_lengths");
 }
 void usb_diag_event(usb_diag_kind_t k, int a, int b) { record(k, a, b, NULL); }
+void usb_diag_raw_result(int result, int bytes, bool hp, bool replied)
+{
+    record(UD_RAW_RESULT, result, bytes, hp ? (replied ? "hp_reply" : "hp_bidi") : "raw");
+}
 void usb_diag_control_failed(unsigned bmRequestType, unsigned bRequest, int status)
 {
     const char *label = "ctrl_other";

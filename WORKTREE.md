@@ -1,5 +1,26 @@
 # USB/IP optimization worktree
 
+## OnePrint 0.5.29 stable release (2027-01-02)
+
+- Published the normal ESP32-S3-N16R8 OTA with the #7 and #8 changes below. The signed package is 3,119,484 bytes with SHA-256 `d4db83d8751f484f5ae8f16916426f9b8fc34763d5378762f3bcb04907f73982`. The origin and public stable manifests returned 0.5.29. The public download matched the package hash and passed P-256 verification.
+- Preflight passed 15 checks with no failures. The optional full host and web E2E groups were skipped. The separate Edge workbench checks are recorded below. N16R8 image and package validation passed.
+- Cloud diagnostics were deployed on the current production image. Management access checks returned 200 for the dashboard and 401 for unauthenticated device listing. The existing OTA policy was unchanged. No customer upgrade was initiated.
+- Hardware acceptance remains open for iPhone AirPrint to L1110 and Windows RAW 9100 to P1108. The following sections record the earlier local tests.
+
+## HP P1108 RAW 9100, feedback #8 (2027-01-02)
+
+- Local 0.5.28-based build includes the L1110 change below. No OTA package, release, production changes or device access. IPP and web output were reported working. The four older UI messages do not establish a result code or a Windows handshake requirement.
+- Limit the new bidirectional RAW path to 03f0:002a, USB printer protocol 2 with bulk IN, after FIFO acquisition. Exclude the USB/IP loopback proxy. Forward data unchanged, flush short bursts on TCP idle and relay only real USB replies, with bounded reads. No reply is valid. No USB control or vendor port monitor emulation. USB diagnostics now distinguish empty connections, USB byte counts and return-path errors.
+- Passed raw9100_host with warnings as errors, including fragmented replies, silent printer, half-close, failure cases and CAPT. Temporary Winsock loopback harness used raw9100_session with simulated USB, 17-byte PJL query, binary response before FIN and 64 KiB exact payload. Portable tests passed (21 C + 12 Python), mobile and desktop workbench.mjs passed in Edge, normal build and qemu-smoke.ps1 -Rebuild -CheckWeb passed. QEMU verifies boot and web availability only. Full POSIX suite and real Windows/USB output pending.
+- Acceptance requires the original Windows P1108 driver on RAW 9100, one test page and a second job. Check USB diagnostic mode, completed OUT byte count, reply and actual paper. Repeat IPP 631 to check handback. If no job arrives, capture only the event metadata and compare a print-to-file job via RAW before attributing failure to the USB protocol.
+
+## EPSON L1110 Series, feedback #7 (2027-01-02)
+
+- Local build based on 0.5.28, no signed OTA or deployment. The ESC/P-R switch in 0.5.21 and 0.5.28 lost the E to a hex escape. The old 0.5.28 image contained `1b 28 52 06 00 0e 53 43 50 52`. Both rebuilt images contain the correct `1b 28 52 06 00 00 45 53 43 50 52`. No driver selection or scaling change.
+- Before the fix, the updated drivers_host failed five checks (URF, PWG and three A4 cases). After the fix, `pwsh tools/run-portable-host-tests.ps1` passed 21 C and 12 Python suites. The generic ESC/P-R round trip from net_printer_host also passed in isolation on Windows.
+- Replayed the synthetic Epson ESC/P-R 1.8.10 L1110 A4 reference as 360 dpi URF and PWG through raster_decode and the driver. Both matched the mode switch through setn, all 1,402 emitted row positions and decoded RGB data, and endp through job exit. The reference input stays outside this repository.
+- `pwsh tools/build-n16r8.ps1` and `pwsh tools/qemu-smoke.ps1 -Rebuild -CheckWeb` passed. QEMU covers boot, IPP readiness and web state only. Full POSIX/Gutenprint/AirPrint suite and physical iPhone to L1110 output still pending. Check the built-in test page and an iPhone A4 page with text and color blocks before marking verified.
+
 ## OnePrint 0.5.28 remote PDF on MFC-7470D (2027-01-02)
 
 - A 0.5.27 signed cloud job started, then the ESP32-S3 rebooted before reporting a page. Reset 4 and the matching ELF dump showed a panic in FreeRTOS task selection. Stack exhaustion is the leading explanation. The 16 KiB internal cloud stack could not accommodate some FreeType frames alone. Both cloud and P2P paths now parse and render on a separate 64 KiB PSRAM stack. Keep signing and progress requests on the cloud worker.

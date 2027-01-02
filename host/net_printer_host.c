@@ -1189,7 +1189,7 @@ static void test_escpr_driver(void)
     assert(d->job_end(j) == 0);
 
     static const char ejl[] = "\x00\x00\x00\x1b\x01@EJL 1284.4\n@EJL     \n";
-    static const char escpr_enter[] = "\x1b(R\x06\x00\x00ESCPR";
+    static const uint8_t escpr_enter[] = {0x1b, '(', 'R', 6, 0, 0, 'E', 'S', 'C', 'P', 'R'};
     size_t pos = 0;
     assert(out.len >= (sizeof(ejl) - 1) + 2 && memcmp(out.data, ejl, sizeof(ejl) - 1) == 0);
     pos += sizeof(ejl) - 1;
@@ -1197,8 +1197,8 @@ static void test_escpr_driver(void)
     pos += 2;
     const char *const start_r1[] = {"JS", "JH", "HD", "PP"};
     pos = parse_remote1_block(out.data, pos, out.len, start_r1, 4);
-    assert(pos + (sizeof(escpr_enter) - 1) <= out.len && memcmp(out.data + pos, escpr_enter, sizeof(escpr_enter) - 1) == 0);
-    pos += sizeof(escpr_enter) - 1;
+    assert(pos + sizeof escpr_enter <= out.len && !memcmp(out.data + pos, escpr_enter, sizeof escpr_enter));
+    pos += sizeof escpr_enter;
 
     uint8_t *dec = malloc((size_t)print_w * 3u);
     assert(dec != NULL);

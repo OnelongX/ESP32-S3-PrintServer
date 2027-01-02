@@ -37,6 +37,11 @@ function rejection(label,a,b){
  }}
 function describe({kind,a,b,label,row,header,declared,missing,planes,zlp,polls,bed_max,bed_mm}) {
  switch(kind){
+ case 'raw_result':{
+   const status=['数据已写入 USB，出纸待确认','空连接，未收到打印数据','打印机不可用或排队超时','客户端断开、超时或任务取消','USB 写入失败','打印机应答读取或回传失败'];
+   const mode=label==='hp_reply'?' · 已向客户端回传 HP 应答':label==='hp_bidi'?' · HP 双向通道，未回传应答':'';
+   return 'RAW 9100 · '+(status[a]||'结果码 '+a)+(a===1||(!label&&!b)?'':' · USB 已写入 '+b+' 字节')+mode;
+ }
  case 'host':return 'USB 主机已就绪，等待设备';case 'attach':return '发现 USB 设备 · 地址 '+a;
  case 'ignored':return '已有设备占用，忽略地址 '+a;case 'ids':return '已枚举 · VID:PID '+ids(a,b);
  case 'open_failed':return '打开设备失败 · 地址 '+a+' · 错误 '+b;case 'no_print':return '未找到支持的打印接口，已忽略该设备';
@@ -57,7 +62,7 @@ function render(d){
  el('meta').textContent='开机后的时间，最新在前'+(d.overwritten?' · 已覆盖 '+d.overwritten+' 条旧记录':'');
  const list=document.createDocumentFragment();
  for(const e of d.events){const li=document.createElement('li'), t=document.createElement('time'); t.textContent='开机 +'+Math.floor(e.s/60)+'分 '+e.s%60+'秒';
- li.append(t,document.createTextNode(describe(e)));if(/brother_wait|reject|failed|no_print|timeout|reconnect|transfer/.test(e.kind))li.className='bad';list.append(li);}
+ li.append(t,document.createTextNode(describe(e)));if(/brother_wait|reject|failed|no_print|timeout|reconnect|transfer/.test(e.kind)||(e.kind==='raw_result'&&e.a>=2))li.className='bad';list.append(li);}
  if(!d.events.length){const li=document.createElement('li');li.textContent='尚无事件，连接打印机后查看。';list.append(li);}el('events').replaceChildren(list);
 }
 async function refresh(){

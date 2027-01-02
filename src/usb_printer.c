@@ -1650,6 +1650,13 @@ bool usb_printer_raw_capt(void)
     return s_p.protocol == 2 && s_p.ep_in && s_p.in && is_capt_printer(&s_p.info);
 }
 
+bool usb_printer_raw_hp_bidi(void)
+{
+    // P1108 shares this USB ID with the P1102. No guessing for other HP families.
+    return s_p.info.vid == 0x03f0 && s_p.info.pid == 0x002a && s_p.protocol == 2 &&
+           s_p.ep_in && s_p.in && !atomic_load(&s_p.in_stopped);
+}
+
 static void log_stall(TickType_t since)
 {
     uint32_t secs = (xTaskGetTickCount() - since) / configTICK_RATE_HZ;

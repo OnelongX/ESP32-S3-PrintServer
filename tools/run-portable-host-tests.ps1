@@ -68,6 +68,7 @@ try {
     $null = Build-And-Run 'catalog_host' ($inc + @("-I$root\components\printers", "$hostDir\catalog_host.c", "$root\components\printers\catalog.c"))
     $null = Build-And-Run 'ipp_out_host' @('-Dgmtime_r(tp,tmp)=gmtime_s((tmp),(tp))', "-I$root\components\airprint\include", "$hostDir\ipp_out_host.c", "$root\components\airprint\ipp.c")
     $null = Build-And-Run 'wifi_setup_host' @("-I$root\src", "$hostDir\wifi_setup_host.c", "$root\src\wifi_setup_form.c")
+    $null = Build-And-Run 'cloud_scan_cache_host' @("$hostDir\cloud_scan_cache_host.c")
     $null = Build-And-Run 'status_led_host' @("-I$root\src", "$hostDir\status_led_host.c")
     $null = Build-And-Run 'printer_fw_manifest_host' @("$hostDir\printer_fw_manifest_host.c", "$root\src\printer_fw_manifest.c", "$root\src\printer_fw_policy.c")
     $null = Build-And-Run 'printer_fw_format_host' @("-I$hostDir", "$hostDir\printer_fw_format_host.c", "$root\src\printer_fw_format.c", "$root\src\printer_fw_policy.c")
@@ -153,7 +154,7 @@ try {
         else { $env:DRIVER_PACK_HOST = $prevDrvPackHost }
     }
 
-    Write-Output "Portable host suites passed: 21 C + $($pySuites.Count) Python (no hardware)"
+    Write-Output "Portable host suites passed: 22 C + $($pySuites.Count) Python (no hardware)"
 } finally {
     if (Test-Path -LiteralPath $tmp) {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue

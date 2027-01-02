@@ -6,6 +6,7 @@ typedef struct {
     char id[33], data[SUPPORT_CAP];
     enum { SUPPORT_WAIT, SUPPORT_WORK, SUPPORT_DONE } phase;
     bool invite, canceled;
+    uint32_t generation;
     int64_t expires;
 } support_slot_t;
 static support_slot_t *support_slot;
@@ -18,6 +19,25 @@ static void support_clear(void) {
 }
 static bool invite_allowed(void) {
     return atomic_load(&remote_enabled)&&!atomic_load(&usbip_mode)&&!printer_target_is_net();
+}
+static void invite_reset(void) {
+    scan_forget();
+    if(support_slot&&support_slot->invite)support_clear();
+}
+// A click during a held poll can complete from that very response.
+// Keep only a request handle so a simultaneous feedback request can proceed.
+static void invite_ready(uint32_t generation) {
+    support_slot_t *s=support_slot;
+    if(!s||!s->invite||s->phase==SUPPORT_WORK)return;
+    if(!s->canceled&&s->generation==generation&&s->expires>esp_timer_get_time()){
+        memcpy(scan_cache.request,s->id,sizeof scan_cache.request);
+        scan_cache.request_until=s->expires;
+    }
+    support_clear();
+}
+static bool scan_available(void) {
+    return enabled(0)&&atomic_load(&online)&&invite_allowed()&&!atomic_load(&sync_print_consent)&&
+           printer_fw_ready_for_jobs()&&scan_known(usb_printer_generation());
 }
 static bool support_send(support_slot_t *s) {
     const char *path=s->invite?"invite":"feedback";
@@ -49,7 +69,7 @@ static void support_step(void) {
     }
     s->phase=SUPPORT_WORK;
     bool run=enabled(0)&&atomic_load(&online)&&bound_id[0]&&!is_busy()&&!atomic_load(&cups_busy)&&
-        (!s->invite||invite_allowed());
+        (!s->invite||(invite_allowed()&&s->generation==usb_printer_generation()));
     polling=true;
     xSemaphoreGive(settings_lock);
     bool ok=false;
@@ -61,19 +81,29 @@ static void support_step(void) {
     xSemaphoreTake(settings_lock,portMAX_DELAY);
     polling=false;
     s->phase=SUPPORT_DONE;
-    if(s->canceled||!enabled(0)||s->expires<=esp_timer_get_time())support_clear();
+    if(s->canceled||!enabled(0)||s->expires<=esp_timer_get_time()||
+       (s->invite&&(!invite_allowed()||s->generation!=usb_printer_generation())))support_clear();
     else if(!ok)strcpy(s->data,run?"{\"error\":\"unreachable\"}":"{\"error\":\"busy\"}");
     xSemaphoreGive(settings_lock);
 }
 static void reply(airprint_http_t *h,const char *status,const char *s);
+static void support_pending(airprint_http_t *h,const support_slot_t *s) {
+    char result[64];
+    snprintf(result,sizeof result,"{\"request\":\"%s\"}",s->id);
+    reply(h,"200 OK",result);
+}
 static void support_local(airprint_http_t *h,const char *v) {
     if(LAN_TOKEN[0]&&!airprint_token_matches(LAN_TOKEN,airprint_http_auth_token(h))){
         reply(h,"403 Forbidden","{}");return;
     }
-    if(support_slot&&support_slot->expires<=esp_timer_get_time())support_clear();
+    if(support_slot&&(support_slot->expires<=esp_timer_get_time()||
+       (support_slot->invite&&support_slot->generation!=usb_printer_generation())))support_clear();
     support_slot_t *s=support_slot;
     if(!strncmp(v,"read:",5)){
-        if(!s||s->canceled||strcmp(v+5,s->id)||!enabled(0)||(s->invite&&!invite_allowed())){
+        if(scan_cache.request_until>esp_timer_get_time()&&!strcmp(v+5,scan_cache.request)&&scan_available()){
+            reply(h,"200 OK",scan_cache.json);return;
+        }
+        if(!s||s->canceled||strcmp(v+5,s->id)||!enabled(0)||(s->invite&&(!atomic_load(&online)||!invite_allowed()))){
             reply(h,"200 OK","{\"error\":\"expired\"}");return;
         }
         if(s->phase!=SUPPORT_DONE){reply(h,"200 OK","{\"pending\":true}");return;}
@@ -88,6 +118,16 @@ static void support_local(airprint_http_t *h,const char *v) {
     if(!enabled(0)||!atomic_load(&online)||!worker_handle||(invite&&!invite_allowed())){
         reply(h,"200 OK","{\"error\":\"offline\"}");return;
     }
+    if(invite&&scan_available()){
+        reply(h,"200 OK",scan_cache.json);return;
+    }
+    if(invite&&s&&s->invite&&!s->canceled){
+        // Reopening a dismissed dialog joins its pending read, never a write.
+        if(s->phase==SUPPORT_DONE){
+            reply(h,"200 OK",s->data);support_clear();return;
+        }
+        support_pending(h,s);return;
+    }
     if(s||is_busy()||atomic_load(&cups_busy)){
         reply(h,"200 OK","{\"error\":\"busy\"}");return;
     }
@@ -97,11 +137,10 @@ static void support_local(airprint_http_t *h,const char *v) {
     hex(s->id,random,sizeof random);
     s->expires=esp_timer_get_time()+25LL*1000000;
     s->invite=invite;
+    s->generation=usb_printer_generation();
     if(invite)snprintf(s->data,sizeof s->data,"{\"op\":\"%s\",\"boot\":\"%s\",\"generation\":%u}",
-        v,boot_id,(unsigned)usb_printer_generation());
+        v,boot_id,(unsigned)s->generation);
     else strcpy(s->data,v+9);
     support_slot=s;
-    char result[64];
-    snprintf(result,sizeof result,"{\"request\":\"%s\"}",s->id);
-    reply(h,"200 OK",result);
+    support_pending(h,s);
 }

@@ -36,8 +36,9 @@
     let r=await post(command);
     const id=r.request;
     if(id&&/^[a-f0-9]{32}$/.test(id)){
-      for(let i=0;i<25&&active;i++){
-        await new Promise(resolve=>setTimeout(resolve,800));
+      const quick=command==='invite'?[120,240,480]:[];
+      for(let i=0;i<25+quick.length&&active;i++){
+        await new Promise(resolve=>setTimeout(resolve,quick[i]??800));
         if(!active)throw Error();
         r=await post('read:'+id);
         if(!r.pending)break;
@@ -108,7 +109,7 @@
       </fieldset>
     </form>
   {/if}
-  {#if busy}<p role="status">正在连接云服务…</p>{/if}
+  {#if busy}<p role="status">{printing?'正在读取打印二维码…':'正在连接云服务…'}</p>{/if}
   {#if error}<p role="alert">{error}</p>{/if}
   {#if note}<p role="status">{note}</p>{/if}
   {#if loaded&&!tickets.length}<p>暂无反馈记录。</p>{/if}

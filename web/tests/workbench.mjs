@@ -22,6 +22,8 @@ try {
   let fwStatus={auto_enabled:false,auto_attempts:0,download_state:'idle',download_received:0,download_total:0,download_error:'',supported:true,stored:true,vid:0x03f0,pid:0,name:'legacy.dl',size:129143,crc32:'12345678',usb_needs_fw:false,last_upload:'idle',last_error:'',busy:false,eligible:false,model:'',blocked_reason:'legacy wildcard firmware blocked; re-upload with an explicit model'};
   let pollReply=null, polls=0, ippState=7, printPosts=0, cancelStatus=503, cancelPosts=0;
   let remotePrint=false, cloudOnline=false, cloudFlags=7;
+  let qrReads=0, qrOpens=0;
+  const qrSample={permanent:true,revision:1,rows:Array(37).fill('10'.repeat(18)+'1'),model:initial.printer.model};
   const settingsToken = '1'.repeat(32);
   let adminAuthenticated=false;
   const adminCsrf='2'.repeat(32);
@@ -92,6 +94,14 @@ try {
         assert.equal(req.headers()['content-type'],'application/x-espprint-settings');
         const command=req.postData().split('\n')[1];
         assert.equal(req.postData(),settingsToken+'\n'+command);
+        if(command==='support:invite'){
+          qrOpens++;
+          return route.fulfill({json:qrOpens===1?qrSample:{request:'a'.repeat(32)}});
+        }
+        if(command==='support:read:'+'a'.repeat(32)){
+          qrReads++;
+          return route.fulfill({json:qrReads===1?{pending:true}:qrSample});
+        }
         assert.equal(command,remotePrint?'print-off':'print-on');remotePrint=!remotePrint;
       }
       return route.fulfill({json:{enabled:true,autoManaged:true,online:cloudOnline,remotePrint,
@@ -963,6 +973,19 @@ try {
   await tab.getByText('当前没有已接管的打印接口').waitFor();await tab.getByText('打印机已断开',{exact:false}).waitFor();
   await tab.getByText('扫描失败 · 读取图像 · 协议错误 · 端点 0x81').waitFor();await tab.close();
   assert.equal(page.url(),originalUrl);assert.equal(await page.evaluate(()=>window.originMarker),'scan-tab-still-alive');
+  cloudOnline=remotePrint=true;
+  await goto('');
+  await push(initial);
+  for(const reads of [0,2]){
+    await main.getByRole('button',{name:/扫码打印/}).click();
+    const modal=page.getByRole('dialog',{name:'扫码打印'});
+    await modal.getByRole('button',{name:'保存二维码'}).waitFor();
+    assert.equal(await modal.locator('canvas').evaluate(el=>el.width),270);
+    assert.equal(qrReads,reads);
+    await modal.getByRole('button',{name:'关闭窗口'}).click();
+    await modal.waitFor({state:'hidden'});
+  }
+  assert.equal(qrOpens,2);
   assert.deepEqual(unexpected,[]);await page.close();console.log(`${name}: workbench OK`);
  }
 } finally { await browser.close(); }

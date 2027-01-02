@@ -1077,7 +1077,8 @@ static void dl_fetch(const char *id,const char *sha) {
 }
 static void remote_print(const char *,const char *,const char *,const char *,const char *);
 static void remote_p2p(const char *,const char *,const char *);
-static void support_clear(void);
+#include "cloud_scan_cache.inc"
+#include "cloud_support.inc"
 static void command(char *s) {
     char *ctx=NULL,*type=strtok_r(s," ",&ctx),*id=strtok_r(NULL," ",&ctx),*arg=strtok_r(NULL," ",&ctx);
     if(!type)return;
@@ -1134,9 +1135,11 @@ static void command(char *s) {
         if((!strcmp(arg,"on")||!strcmp(arg,"off"))&&enabled(0)) {
             uint8_t allow=!strcmp(arg,"on")?1:0;
             if(save("print_optin",&allow,sizeof allow)) {
+                xSemaphoreTake(settings_lock,portMAX_DELAY);
                 atomic_store(&remote_enabled,allow!=0);
-                if(!allow)support_clear();
+                if(!allow)invite_reset();
                 atomic_store(&sync_print_consent,true);
+                xSemaphoreGive(settings_lock);
                 result(id,"applied");
             } else {
                 result(id,"failed");
@@ -1260,7 +1263,8 @@ static void cloud_poll(char *cmd_out,size_t cmd_cap) {
         n=extra>0?n-1+extra:CAP;
     }
     const char *route=printer_fw_ready_for_jobs()?rp_route(drv,i.vid,i.pid,i.ipp_usb):NULL;
-    if(n>0&&n<CAP&&route&&atomic_load(&remote_enabled)&&!atomic_load(&usbip_mode)&&!printer_target_is_net()) {
+    bool want_scan=route&&invite_allowed();
+    if(n>0&&n<CAP&&want_scan) {
         int extra=snprintf(body+n-1,CAP-n+1,",\"remotePrint\":\"%s\"}",route);
         n=extra>0?n-1+extra:CAP;
     }
@@ -1273,7 +1277,13 @@ static void cloud_poll(char *cmd_out,size_t cmd_cap) {
     bool want_long_poll=start_mode!=CLOUD_READY&&bound_id[0]&&time(NULL)>1735689600&&!cups_live;
     esp_http_client_handle_t cli=client_sized_keepalive(HOST "/api/v1/control/poll",1024,want_long_poll?30000:4000,false);
     if(cli) {
-        char response[400], urf_caps[96]="";
+        char response[400], urf_caps[96]="", scan_header[20];
+        char *scan_part=NULL;
+        if(want_scan) {
+            xSemaphoreTake(settings_lock,portMAX_DELAY);
+            snprintf(scan_header,sizeof scan_header,"v1,%u",scan_known(usb_generation));
+            xSemaphoreGive(settings_lock);
+        }
         bool ok=false;
         int64_t poll_started=esp_timer_get_time();
         link=LINK_UNREACHABLE;
@@ -1288,6 +1298,7 @@ static void cloud_poll(char *cmd_out,size_t cmd_cap) {
            esp_http_client_set_header(cli,"X-OnePrint-CUPS-Capability","mismatch-v1")==ESP_OK&&
            esp_http_client_set_header(cli,"X-OnePrint-DrvPack",opd_hdr)==ESP_OK&&
            esp_http_client_set_header(cli,"X-OnePrint-Remote-Control","v1")==ESP_OK&&
+           (!want_scan||esp_http_client_set_header(cli,"X-OnePrint-Scan-Cache",scan_header)==ESP_OK)&&
            (!want_long_poll||esp_http_client_set_header(cli,"X-OnePrint-Long-Poll","v1")==ESP_OK)&&
            (!use_poll_keep||esp_http_client_set_header(cli,"X-OnePrint-Poll-Keep","v1")==ESP_OK)&&
            (!local_remote||esp_http_client_set_header(cli,"X-OnePrint-Remote-Format",rp_has_600(drv)?"mono600-v1":"mono300z-v1")==ESP_OK)&&
@@ -1302,10 +1313,19 @@ static void cloud_poll(char *cmd_out,size_t cmd_cap) {
             int status=len>=0?esp_http_client_get_status_code(cli):0;
             if(status==400&&detail)simple_receipt=true;
             if(status!=200)link=http_link(status);
-            if(len>0&&len<sizeof response&&!esp_http_client_is_chunked_response(cli)&&status==200&&exact(cli,response,len,esp_timer_get_time()+5000000,0)&&esp_http_client_is_complete_data_received(cli)) {
-                response[len]=0;
-                ok=true;
-                atomic_store(&last_poll_held,want_long_poll&&(!is_idle_poll_reply(response)||(esp_timer_get_time()-poll_started)>=1500000));
+            // Reuse the transmitted report buffer. Only an idle response may
+            // have a QR trailer. Never forward the trailer to command().
+            if(len>0&&len<(want_scan?SUPPORT_CAP:400)&&!esp_http_client_is_chunked_response(cli)&&status==200&&
+               exact(cli,body,len,esp_timer_get_time()+5000000,0)&&esp_http_client_is_complete_data_received(cli)&&!memchr(body,0,len)) {
+                body[len]=0;
+                scan_part=strchr(body,'\n');
+                if(scan_part)*scan_part++=0;
+                if(strlen(body)<sizeof response&&(!scan_part||(want_scan&&is_idle_poll_reply(body)))) {
+                    strcpy(response,body);
+                    ok=true;
+                    bool refresh=scan_part&&strchr(scan_part,'\n');
+                    atomic_store(&last_poll_held,want_long_poll&&(refresh||!is_idle_poll_reply(response)||(esp_timer_get_time()-poll_started)>=1500000));
+                }
             }
         }
         if(!ok)atomic_store(&last_poll_held,false);
@@ -1322,6 +1342,9 @@ static void cloud_poll(char *cmd_out,size_t cmd_cap) {
             }
             cloud_contact(LINK_OK);
             atomic_store(&online,true);
+            if(want_scan&&invite_allowed()&&!atomic_load(&sync_print_consent)&&usb_generation==usb_printer_generation()&&
+               scan_update(scan_part,usb_generation,ed))invite_ready(usb_generation);
+            else scan_forget();
             if(!atomic_load(&cups_busy)) {
                 unsigned now=(unsigned)(esp_timer_get_time()/1000000);
                 bool system=!strcmp(response,drv?"cups-ready-mismatch-ipp":"cups-ready-ipp");
@@ -1345,6 +1368,7 @@ static void cloud_poll(char *cmd_out,size_t cmd_cap) {
             }
         }
         xSemaphoreGive(settings_lock);
+        if(want_scan)erase(body,CAP);
         if(ok)link=LINK_OK;
         if(ok&&enabled(0)) {
             // The previous report was acknowledged. Clear persisted completion only now.
@@ -1376,6 +1400,7 @@ contact:
         xSemaphoreTake(settings_lock,portMAX_DELAY);
         if(atomic_load(&mode)==start_mode) {
             atomic_store(&online,false);
+            invite_reset();
             atomic_store(&cups_ready_until,0);
             cloud_contact(link);
         }
@@ -1418,7 +1443,6 @@ static void poll_if_enabled(void) {
     }
 }
 #endif
-#include "cloud_support.inc"
 static void worker(void *arg) {
     (void)arg;
     unsigned wait_s=30;
@@ -1434,7 +1458,13 @@ static void worker(void *arg) {
         else poll_if_enabled();
         unsigned delay_ms=4000;  // Keep the server's real poll rate limit.
 #else
-        if(!atomic_load(&mode)||!wifi_connected()){atomic_store(&online,false);wait_s=30;}
+        if(!atomic_load(&mode)||!wifi_connected()){
+            xSemaphoreTake(settings_lock,portMAX_DELAY);
+            atomic_store(&online,false);
+            invite_reset();
+            xSemaphoreGive(settings_lock);
+            wait_s=30;
+        }
 #ifndef PRINTSERVER_QEMU_SELFTEST
         else if(time(NULL)<=1735689600) {
             // Use the single configured SNTP slot in rotation until first sync.
@@ -1639,7 +1669,7 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
         if(allow&&!atomic_load(&mode)){reply(h,"409 Conflict","{}");return true;}
         if(!save("print_optin",&allow,sizeof allow)){reply(h,"500 Internal Server Error","{}");return true;}
         if(atomic_exchange(&remote_enabled,allow!=0)!=(allow!=0))atomic_store(&sync_print_consent,true);
-        if(!allow&&support_slot&&support_slot->invite)support_clear();
+        if(!allow)invite_reset();
         reply(h,"200 OK",allow?"{\"remotePrint\":true}":"{\"remotePrint\":false}");
         return true;
     }
@@ -1660,6 +1690,7 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
         cloud_config_t next=config;
         next.mode=off?0:CLOUD_READY;
         if(off) {
+            invite_reset();
             support_clear();
             grant_until=0;
             atomic_store(&remote_enabled,false);
@@ -1767,6 +1798,7 @@ static bool cloud_settings(airprint_http_t *h,const char *method,const char *csr
     next.mode=managed_mode(f);
     if(rotate) {
         uint8_t denied=0;
+        invite_reset();
         atomic_store(&remote_enabled,false);
         if(!save("print_optin",&denied,sizeof denied)){
             erase(&next,sizeof next);
@@ -1803,7 +1835,7 @@ bool cloud_http(airprint_http_t *h,const char *method,const char *path,const cha
 {
     size_t plen=strcspn(path,"?#");
     if(plen!=19||memcmp(path,"/api/settings/cloud",19))return false;
-    if(!atomic_load(&started)||!settings_lock||xSemaphoreTake(settings_lock,0)!=pdTRUE) {
+    if(!atomic_load(&started)||!settings_lock||xSemaphoreTake(settings_lock,pdMS_TO_TICKS(50))!=pdTRUE) {
         airprint_http_close_after_response(h);
         reply(h,"503 Service Unavailable","{}");
         return true;

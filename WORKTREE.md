@@ -1,5 +1,26 @@
 # USB/IP optimization worktree
 
+## 0.5.30 LAN OTA and QR lookup on the MFC-7470D board (2027-01-02)
+
+- Verified the normal package below and sent one authorized LAN POST via `tools/signed_ota.py`. HTTP 202, 0.5.28 ota_0 to 0.5.30 ota_1, valid and locked. Cloud reporting confirmed 0.5.30. USB printer connected, print and scan idle, USB/IP ready.
+- Three LAN lookups including the settings token took 76, 98 and 121 ms. Each returned the same permanent revision 1 with 37 rows and no follow-up reads. These timings exclude browser rendering. No code rotation, print or scan was requested.
+
+## OnePrint 0.5.30 stable release (2027-01-02)
+
+- Deployed QR prefetch support to the private control service after backup and isolated tests. The service passed 98 checks with two optional fixture skips. Release API tests passed 18/18. The existing OTA policy and fixed codes were preserved.
+- Published the normal ESP32-S3-N16R8 package `release-0.5.30/ota/OnePrint-0.5.30.espota`, 3,121,820 bytes, SHA-256 `f0962dd73de7a77fbec62ed594fff31dc4ea80c1789e43a5f700ea85c5578d38`. Verified the origin and public stable manifests, then downloaded the public package and checked the normal image, digest and P-256 signature with `tools/n16r8_harness.py`.
+- `pwsh -NoProfile -File tools/preflight.ps1 -E2e` passed 17 groups including the new QR host test, both builds, browser tests and QEMU boot and MFC-7470D scenarios. The optional full host suite was skipped. Separately ran the site tools simulation with ONEPRINT_SITE_OTA pointing at the signed 0.5.30 release, including chip guard and download checks.
+- No device upgrade was dispatched. On-board QR timing, rotation and reconnect are still pending.
+
+## Home QR latency, local work based on 0.5.29 (2027-01-02)
+
+- The existing board on 0.5.28 took 4.45 s and five status reads in one fixed-code lookup. Another read returned 503. No codes were rotated. Do not put QR payloads, matrix rows or tickets in diagnostics.
+- Signed ESP32 polls advertise the cached revision only when remote printing has a local route. An upgraded service can return the matrix on the first idle response and after rotation, or confirm the revision to renew a 60 s RAM lease. The old on-demand API remains the fallback. LAN admin, CSRF and token checks still apply. Cloud permission and the current printer are checked again at claim time.
+- The normal and USB/IP builds retain the development base version. Only temporary preflight packages were signed and verified. The public stable package has not changed. A release requires a new version and a matching private control service rollout.
+- Ran `pwsh -NoProfile -File tools/preflight.ps1 -E2e` with 17 passes, no failures and the optional full host group skipped. Includes 54 web unit tests, QEMU boot and 7470D IPP, DPI and scan checks. The site signed fixture was not set. A separate Git Bash full run stopped at missing GNU make after 12 hardware harness tests.
+- The native scan cache test passed with GCC -std=c11 -Wall -Wextra -Werror and was added to the portable suite after its run. A separate simulated LAN test covered pending/reopen, feedback coexistence, bad token, timeout, offline, disabled remote printing, USB/IP and USB swap. The private service ran 98 passing tests with two optional archived fixture skips.
+- Edge mobile and desktop workbench tests exercised both an immediate matrix and deferred reads. In ten simulated hits with 68 ms and 46 ms request delays the canvas appeared in 141 to 233 ms with zero status reads. Physical latency, heap headroom, administrator rotation and reconnect on updated hardware remain unverified. No deployment or device upgrade.
+
 ## OnePrint 0.5.29 stable release (2027-01-02)
 
 - Published the normal ESP32-S3-N16R8 OTA with the #7 and #8 changes below. The signed package is 3,119,484 bytes with SHA-256 `d4db83d8751f484f5ae8f16916426f9b8fc34763d5378762f3bcb04907f73982`. The origin and public stable manifests returned 0.5.29. The public download matched the package hash and passed P-256 verification.

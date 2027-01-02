@@ -52,7 +52,8 @@ export async function requestSettings<T>(url: string, init: RequestInit = {}): P
       const temporary = failure.status === 0 || [408, 429, 502, 503, 504].includes(failure.status);
       if (!(reading ? temporary : qrLookup && failure.status === 503) || attempt === attempts - 1) throw failure;
     }
-    await new Promise(resolve => setTimeout(resolve, (attempt + 1) * 750));
+    const delay = qrLookup ? (attempt === 0 ? 150 : 450) : (attempt + 1) * 750;
+    await new Promise(resolve => setTimeout(resolve, delay));
   }
   throw new Error('Settings request exhausted');
 }
